@@ -127,6 +127,9 @@ enum ColabCommand {
     },
     /// Sign out of Google Colab OAuth2 and clear cached credentials.
     Logout {
+        /// Authentication mode: oauth2 (default) or adc.
+        #[arg(long)]
+        auth_mode: Option<String>,
         /// Optional explicit path to the `colab` CLI binary.
         #[arg(long)]
         colab_bin: Option<String>,
@@ -145,9 +148,9 @@ enum ColabCommand {
     /// Inspect Google Colab GPU/TPU/CPU accelerator profiles, VRAM/HBM envelopes, and CU/hr rates.
     Hardware {
         /// Target Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tpu")]
         gpu: Option<String>,
-        /// Target Colab TPU accelerator (v5e1, v6e1). Takes precedence over --gpu.
+        /// Target Colab TPU accelerator (v5e1, v6e1).
         #[arg(long)]
         tpu: Option<String>,
         /// Select high-memory VM variant where supported (cpu, t4, a100).
@@ -157,9 +160,9 @@ enum ColabCommand {
     /// List and rank Hugging Face GGUF and vLLM/SGLang/TPU safetensors models for a Google Colab accelerator.
     Models {
         /// Target Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tpu")]
         gpu: Option<String>,
-        /// Target Colab TPU accelerator (v5e1, v6e1). Takes precedence over --gpu.
+        /// Target Colab TPU accelerator (v5e1, v6e1).
         #[arg(long)]
         tpu: Option<String>,
         /// Select high-memory VM variant where supported (cpu, t4, a100).
@@ -196,9 +199,9 @@ enum ColabCommand {
         #[arg(long)]
         model: Option<String>,
         /// Target Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tpu")]
         gpu: Option<String>,
-        /// Target Colab TPU accelerator (v5e1, v6e1). Takes precedence over --gpu.
+        /// Target Colab TPU accelerator (v5e1, v6e1).
         #[arg(long)]
         tpu: Option<String>,
         /// Request high-memory VM variant where supported (cpu, t4, a100).
@@ -239,9 +242,13 @@ enum ColabCommand {
         #[arg(
             long,
             default_value_t = ai_personas::colab_cli::DEFAULT_COLAB_CLI_PORT,
-            value_parser = clap::value_parser!(u16).range(1..=65535)
+            value_parser = clap::value_parser!(u16).range(1..=65535),
+            conflicts_with = "endpoint"
         )]
         port: u16,
+        /// Explicit loopback endpoint base URL to probe (e.g. http://127.0.0.1:18081/v1).
+        #[arg(long, conflicts_with = "port")]
+        endpoint: Option<String>,
         /// Authentication mode: oauth2 (default) or adc.
         #[arg(long)]
         auth_mode: Option<String>,
@@ -1572,7 +1579,15 @@ fn parse_colab_accelerator(
     tpu: Option<&str>,
 ) -> runtime::Result<ai_personas::colab_cli::accelerators::ColabAccelerator> {
     use ai_personas::colab_cli::accelerators::ColabAccelerator;
-    if let Some(raw) = tpu.map(str::trim).filter(|s| !s.is_empty()) {
+    let gpu = gpu.map(str::trim).filter(|s| !s.is_empty());
+    let tpu = tpu.map(str::trim).filter(|s| !s.is_empty());
+    if gpu.is_some() && tpu.is_some() {
+        return Err(runtime::RuntimeError::Invalid(
+            "Cannot specify both --gpu and --tpu at the same time. Pass either --gpu or --tpu."
+                .to_owned(),
+        ));
+    }
+    if let Some(raw) = tpu {
         let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
             runtime::RuntimeError::Invalid(format!(
                 "Unknown Colab TPU '{raw}'. Supported TPUs: v5e1, v6e1."
@@ -1585,7 +1600,7 @@ fn parse_colab_accelerator(
         }
         return Ok(accel);
     }
-    if let Some(raw) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = gpu {
         let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
             runtime::RuntimeError::Invalid(format!(
                 "Unknown Colab GPU '{raw}'. Supported GPUs: t4, l4, g4, a100, h100 (or cpu)."
@@ -1963,6 +1978,84 @@ fn format_colab_hardware_human(
     lines.join("\n")
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct ColabOllamaModelEntry {
+    tag: String,
+    display_name: String,
+    size_gb: f64,
+    min_memory_gb: f64,
+    fits: bool,
+    running: bool,
+    notes: String,
+}
+
+const COLAB_OLLAMA_GUIDANCE: &str = "Ollama pulls models directly from the Ollama registry by tag (default: qwen2.5:7b). Start with `ai-personas colab start --engine ollama --model <tag>` or pass any Ollama tag (e.g. `llama3.1:8b`, `gemma3:12b`) or `hf.co/<owner>/<repo>` GGUF reference.";
+
+fn curated_colab_ollama_models(
+    accel: ai_personas::colab_cli::accelerators::ColabAccelerator,
+    effective_high_mem: bool,
+    live: Option<&ai_personas::colab_cli::runtime::ManagedColabState>,
+    filter: Option<&str>,
+    runnable_only: bool,
+) -> Vec<ColabOllamaModelEntry> {
+    let available_mem_gb = if accel.is_cpu() {
+        accel.system_ram_gb(effective_high_mem)
+    } else {
+        accel.accelerator_memory_gb(effective_high_mem)
+    };
+    let catalog: &[(&str, &str, f64, f64, &str)] = &[
+        ("qwen2.5:3b", "Qwen 2.5 3B Instruct", 1.9, 4.0, "Fast lightweight general model (CPU / T4)"),
+        ("llama3.2:3b", "Llama 3.2 3B Instruct", 2.0, 4.0, "Compact Llama 3.2 instruct model (CPU / T4)"),
+        ("qwen2.5:7b", "Qwen 2.5 7B Instruct (default)", 4.7, 8.0, "Default balanced Colab Ollama model (T4 / L4+)"),
+        ("llama3.1:8b", "Llama 3.1 8B Instruct", 4.9, 8.0, "General-purpose 8B instruct model (T4 / L4+)"),
+        ("qwen3:8b", "Qwen 3 8B", 5.2, 8.0, "Reasoning + instruct 8B model (T4 / L4+)"),
+        ("gemma3:12b", "Gemma 3 12B Instruct", 8.1, 12.0, "Strong mid-size instruct model (T4 / L4+)"),
+        ("qwen2.5:14b", "Qwen 2.5 14B Instruct", 9.0, 12.0, "High-quality 14B instruct model (T4 / L4+)"),
+        ("qwen3:14b", "Qwen 3 14B", 9.3, 12.0, "High-quality 14B reasoning model (T4 / L4+)"),
+        ("gemma3:27b", "Gemma 3 27B Instruct", 17.0, 24.0, "Large Gemma 3 model (L4 / A100 / H100)"),
+        ("qwen2.5:32b", "Qwen 2.5 32B Instruct", 19.9, 24.0, "Flagship 32B instruct model (L4 / A100 / H100)"),
+        ("qwen3:32b", "Qwen 3 32B", 20.2, 24.0, "Flagship 32B reasoning model (L4 / A100 / H100)"),
+        ("llama3.3:70b", "Llama 3.3 70B Instruct", 42.5, 48.0, "70B instruct model (A100 80GB / H100)"),
+    ];
+    let tokens: Vec<String> = filter
+        .map(|q| {
+            q.split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default();
+    catalog
+        .iter()
+        .filter_map(|&(tag, display_name, size_gb, min_memory_gb, notes)| {
+            if !tokens.is_empty() {
+                let hay = format!("{tag} {display_name} {notes}").to_ascii_lowercase();
+                if !tokens.iter().all(|tok| hay.contains(tok)) {
+                    return None;
+                }
+            }
+            let fits = available_mem_gb >= min_memory_gb;
+            if runnable_only && !fits {
+                return None;
+            }
+            let running = live.is_some_and(|st| {
+                st.status == "running"
+                    && st.accelerator == accel
+                    && st.high_mem == effective_high_mem
+                    && st.model_id.eq_ignore_ascii_case(tag)
+            });
+            Some(ColabOllamaModelEntry {
+                tag: tag.to_owned(),
+                display_name: display_name.to_owned(),
+                size_gb,
+                min_memory_gb,
+                fits,
+                running,
+                notes: notes.to_owned(),
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_colab_models_human(
     accel: ai_personas::colab_cli::accelerators::ColabAccelerator,
@@ -1974,6 +2067,7 @@ fn format_colab_models_human(
     highest_quality: Option<&ai_personas::local_llm::RankedLocalModel>,
     models: &[ai_personas::local_llm::RankedLocalModel],
     presets: &[ai_personas::colab_cli::accelerators::ColabPresetModel],
+    ollama_models: &[ColabOllamaModelEntry],
 ) -> String {
     use ai_personas::colab_cli::accelerators::ColabServingEngine;
     let mem_str = if accel.is_tpu() {
@@ -2043,7 +2137,8 @@ fn format_colab_models_human(
                 };
                 let effective_high_mem = high_mem && accel.supports_high_mem();
                 let running = live.is_some_and(|st| {
-                    st.accelerator == accel
+                    st.status == "running"
+                        && st.accelerator == accel
                         && st.high_mem == effective_high_mem
                         && st.model_id.eq_ignore_ascii_case(&p.model_id)
                 });
@@ -2248,6 +2343,81 @@ fn format_colab_models_human(
             | ColabServingEngine::Ollama => "vLLM / SGLang Safetensors Models:",
         };
         push_presets(&mut lines, heading, presets);
+    } else if engine == ColabServingEngine::Ollama {
+        lines.push(String::new());
+        lines.push("Recommended Ollama Registry Models:".to_owned());
+        lines.push(format!("  {COLAB_OLLAMA_GUIDANCE}"));
+        if ollama_models.is_empty() {
+            lines.push("  No matching curated Ollama models found; you can still start any Ollama registry tag directly with `--engine ollama --model <tag>`.".into());
+        } else {
+            let rows: Vec<[String; 5]> = ollama_models
+                .iter()
+                .map(|m| {
+                    let fit_str = if m.running {
+                        "RUNNING".to_owned()
+                    } else if m.fits {
+                        if accel.is_cpu() {
+                            "CPU RAM".to_owned()
+                        } else {
+                            "GPU VRAM".to_owned()
+                        }
+                    } else {
+                        "Too Large".to_owned()
+                    };
+                    [
+                        m.tag.clone(),
+                        m.display_name.clone(),
+                        format!("{:.1} GB", m.size_gb),
+                        format!("{:.0} GB", m.min_memory_gb),
+                        fit_str,
+                    ]
+                })
+                .collect();
+            let headers = ["MODEL TAG", "NAME", "SIZE", "MIN MEM", "FIT"];
+            let mut widths = headers.map(str::len);
+            for row in &rows {
+                for (i, cell) in row.iter().enumerate() {
+                    widths[i] = widths[i].max(cell.len());
+                }
+            }
+            lines.push(String::new());
+            lines.push(format!(
+                "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:<w4$}",
+                headers[0],
+                headers[1],
+                headers[2],
+                headers[3],
+                headers[4],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+                w3 = widths[3],
+                w4 = widths[4],
+            ));
+            lines.push(format!(
+                "{}  {}  {}  {}  {}",
+                "-".repeat(widths[0]),
+                "-".repeat(widths[1]),
+                "-".repeat(widths[2]),
+                "-".repeat(widths[3]),
+                "-".repeat(widths[4]),
+            ));
+            for row in &rows {
+                lines.push(format!(
+                    "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:<w4$}",
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    w0 = widths[0],
+                    w1 = widths[1],
+                    w2 = widths[2],
+                    w3 = widths[3],
+                    w4 = widths[4],
+                ));
+            }
+        }
     } else if accel.is_tpu() {
         push_presets(
             &mut lines,
@@ -2894,19 +3064,37 @@ async fn resolve_colab_start_model(
     ))
 }
 
+fn cli_wants_json(cli: &Cli) -> bool {
+    matches!(
+        &cli.command,
+        Command::LocalLlm { json: true, .. }
+            | Command::Colab { json: true, .. }
+            | Command::Run { json: true, .. }
+            | Command::Result { json: true, .. }
+    )
+}
+
 #[tokio::main]
 async fn main() {
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    let json_output = cli_wants_json(&cli);
+    match run(cli).await {
         Ok(()) => {
             if let Some(code) = ai_personas::process_control::exit_code() {
                 std::process::exit(code);
             }
         }
         Err(error) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"status":"error","error":error.to_string(),"automatic_retry":false})
-            );
+            let payload = serde_json::json!({
+                "status": "error",
+                "error": error.to_string(),
+                "automatic_retry": false,
+            });
+            if json_output {
+                println!("{payload}");
+            } else {
+                eprintln!("{payload}");
+            }
             std::process::exit(ai_personas::process_control::exit_code().unwrap_or(1));
         }
     }
@@ -2920,10 +3108,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                 command: LocalLlmCommand::Start { .. },
                 ..
             }
-            | Command::Colab {
-                command: ColabCommand::Start { .. },
-                ..
-            }
+            | Command::Colab { .. }
             | Command::Neural {
                 command: ai_personas::neural::cli::Command::Run { .. }
                     | ai_personas::neural::cli::Command::Init { .. }
@@ -3253,14 +3438,8 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
                 let (auth, bin_path, ssh_available) = tokio::task::spawn_blocking(move || {
-                    let ensured_bin = cli_bridge::ensure_colab_binary(bin_override.as_deref()).ok();
-                    let effective_override = ensured_bin
-                        .as_deref()
-                        .and_then(|p| p.to_str())
-                        .or(bin_override.as_deref());
-                    let auth = cli_bridge::probe_auth(effective_override, auth_mode);
-                    let bin_path =
-                        ensured_bin.or_else(|| cli_bridge::find_colab_binary(bin_override.as_deref()));
+                    let auth = colab_cli::probe_auth_fresh(bin_override.as_deref(), auth_mode);
+                    let bin_path = colab_cli::find_colab_binary(bin_override.as_deref());
                     let ssh_available = cli_bridge::has_openssh_client();
                     (auth, bin_path, ssh_available)
                 })
@@ -3327,20 +3506,48 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                 );
                 return Ok(());
             }
-            ColabCommand::Logout { colab_bin } => {
+            ColabCommand::Logout {
+                auth_mode,
+                colab_bin,
+            } => {
+                let auth_mode = parse_colab_auth_mode(auth_mode.as_deref())?;
                 let bin_override = colab_bin
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                let active_state = colab_cli::load_colab_state();
                 tokio::task::spawn_blocking(move || cli_bridge::logout(bin_override.as_deref()))
                     .await
                     .map_err(|e| runtime::RuntimeError::Invalid(format!("colab logout failed: {e}")))?
                     .map_err(runtime::RuntimeError::Invalid)?;
+                let mut warnings = Vec::new();
+                if let Some(ref st) = active_state {
+                    warnings.push(format!(
+                        "Active Colab session '{}' ({} at {}) may still be running and consuming Compute Units. Run `ai-personas colab stop` to terminate it.",
+                        st.colab_session_name,
+                        st.accelerator.display_label(st.high_mem),
+                        st.endpoint_base,
+                    ));
+                }
+                if auth_mode == colab_cli::ColabAuthMode::Adc {
+                    warnings.push(
+                        "ADC credentials are managed by gcloud; run `gcloud auth application-default revoke` to revoke ADC tokens."
+                            .to_owned(),
+                    );
+                }
                 if json {
-                    return emit(&serde_json::json!({ "signed_out": true }));
+                    return emit(&serde_json::json!({
+                        "signed_out": true,
+                        "auth_mode": auth_mode,
+                        "active_session": active_state,
+                        "warnings": warnings,
+                    }));
                 }
                 println!("Signed out of Google Colab and cleared cached credentials.");
+                for warning in &warnings {
+                    eprintln!("Warning: {warning}");
+                }
                 return Ok(());
             }
             ColabCommand::InstallCli => {
@@ -3420,11 +3627,16 @@ async fn run(cli: Cli) -> runtime::Result<()> {
             ColabCommand::Hardware { gpu, tpu, high_mem } => {
                 let selected = parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?;
                 let effective_high_mem = high_mem && selected.supports_high_mem();
-                if high_mem && !selected.supports_high_mem() && !json {
-                    eprintln!(
-                        "Note: --high-mem is only supported on CPU, T4, and A100; showing standard {}.",
+                let mut warnings = Vec::new();
+                if high_mem && !selected.supports_high_mem() {
+                    let msg = format!(
+                        "--high-mem is only supported on CPU, T4, and A100; showing standard {}.",
                         selected.colab_name()
                     );
+                    if !json {
+                        eprintln!("Note: {msg}");
+                    }
+                    warnings.push(msg);
                 }
                 let hw = selected.synthetic_hardware_profile(effective_high_mem);
                 let ranked = rank_models_for_colab(selected, effective_high_mem, &[]);
@@ -3482,10 +3694,13 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                         }
                     }
                     return emit(&serde_json::json!({
+                        "requested_high_mem": high_mem,
+                        "warnings": warnings,
                         "selected": {
                             "accelerator": selected,
                             "colab_name": selected.colab_name(),
                             "variant": selected.variant_str(),
+                            "requested_high_mem": high_mem,
                             "high_mem": effective_high_mem,
                             "supports_high_mem": selected.supports_high_mem(),
                             "display_label": selected.display_label(effective_high_mem),
@@ -3531,6 +3746,17 @@ async fn run(cli: Cli) -> runtime::Result<()> {
             } => {
                 let accel = parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?;
                 let effective_high_mem = high_mem && accel.supports_high_mem();
+                let mut warnings = Vec::new();
+                if high_mem && !accel.supports_high_mem() {
+                    let msg = format!(
+                        "--high-mem is only supported on CPU, T4, and A100; showing standard {}.",
+                        accel.colab_name()
+                    );
+                    if !json {
+                        eprintln!("Note: {msg}");
+                    }
+                    warnings.push(msg);
+                }
                 let engine = parse_colab_engine(engine.as_deref())?;
                 if !engine.supports_accelerator(accel) {
                     return Err(runtime::RuntimeError::Invalid(format!(
@@ -3547,13 +3773,15 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let want_gguf =
-                    !engine.is_vllm_or_sglang() && engine != ColabServingEngine::Ollama;
+                let want_ollama = engine == ColabServingEngine::Ollama;
+                let want_gguf = !engine.is_vllm_or_sglang() && !want_ollama;
                 let want_safetensors_catalog =
                     engine == ColabServingEngine::Auto || engine.is_vllm_or_sglang();
                 let want_safetensors_live = !accel.is_cpu() && want_safetensors_catalog;
 
-                let (extra_gguf, extra_presets) = if let Some(r) = repo_trimmed {
+                let (extra_gguf, extra_presets) = if want_ollama {
+                    (Vec::new(), Vec::new())
+                } else if let Some(r) = repo_trimmed {
                     let (gguf_res, st_res) = tokio::join!(
                         async {
                             if want_gguf {
@@ -3672,10 +3900,11 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                         let (repo_part, _) = local_llm::catalog::parse_hf_selector_quant(r);
                         list.retain(|m| m.spec.hf_repo.eq_ignore_ascii_case(repo_part));
                     }
-                    if let Some(st) = live
-                        .as_ref()
-                        .filter(|st| st.accelerator == accel && st.high_mem == effective_high_mem)
-                    {
+                    if let Some(st) = live.as_ref().filter(|st| {
+                        st.status == "running"
+                            && st.accelerator == accel
+                            && st.high_mem == effective_high_mem
+                    }) {
                         for m in &mut list {
                             if m.spec.model_id.eq_ignore_ascii_case(&st.model_id) {
                                 m.running = true;
@@ -3725,12 +3954,25 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                 } else {
                     Vec::new()
                 };
+                let ollama_models = if want_ollama {
+                    curated_colab_ollama_models(
+                        accel,
+                        effective_high_mem,
+                        live.as_ref(),
+                        search_trimmed.or(repo_trimmed),
+                        runnable_only,
+                    )
+                } else {
+                    Vec::new()
+                };
                 if json {
                     return emit(&serde_json::json!({
                         "accelerator": accel,
                         "colab_name": accel.colab_name(),
                         "variant": accel.variant_str(),
+                        "requested_high_mem": high_mem,
                         "high_mem": effective_high_mem,
+                        "warnings": warnings,
                         "engine": engine,
                         "display_label": accel.display_label(effective_high_mem),
                         "accelerator_memory_gb": accel.accelerator_memory_gb(effective_high_mem),
@@ -3743,6 +3985,8 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                         "highest_quality": highest_quality,
                         "models": ranked,
                         "tpu_vllm_models": presets,
+                        "ollama_models": ollama_models,
+                        "ollama_guidance": want_ollama.then_some(COLAB_OLLAMA_GUIDANCE),
                     }));
                 }
                 println!(
@@ -3757,6 +4001,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                         highest_quality.as_ref(),
                         &ranked,
                         &presets,
+                        &ollama_models,
                     )
                 );
                 return Ok(());
@@ -3813,11 +4058,16 @@ async fn run(cli: Cli) -> runtime::Result<()> {
             } => {
                 let accel = parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?;
                 let effective_high_mem = high_mem && accel.supports_high_mem();
-                if high_mem && !accel.supports_high_mem() && !json {
-                    eprintln!(
-                        "Note: --high-mem is not applicable to {}; using standard shape.",
+                let mut warnings = Vec::new();
+                if high_mem && !accel.supports_high_mem() {
+                    let msg = format!(
+                        "--high-mem is not applicable to {}; using standard shape.",
                         accel.colab_name()
                     );
+                    if !json {
+                        eprintln!("Note: {msg}");
+                    }
+                    warnings.push(msg);
                 }
                 let engine = parse_colab_engine(engine.as_deref())?;
                 if !engine.supports_accelerator(accel) {
@@ -3911,6 +4161,9 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                 if json {
                     return emit(&serde_json::json!({
                         "status": "running",
+                        "requested_high_mem": high_mem,
+                        "high_mem": effective_high_mem,
+                        "warnings": warnings,
                         "server": state,
                     }));
                 }
@@ -3919,6 +4172,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
             }
             ColabCommand::Status {
                 port,
+                endpoint,
                 auth_mode,
                 colab_bin,
             } => {
@@ -3935,7 +4189,15 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
-                let endpoint = default_endpoint_base(port);
+                let endpoint = match endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(ep) => colab_cli::normalize_colab_endpoint_base(ep)
+                        .map_err(runtime::RuntimeError::Invalid)?,
+                    None => default_endpoint_base(port),
+                };
                 let status = probe_colab_server(&endpoint).await;
                 let effective_auth_mode = explicit_auth_mode
                     .or_else(|| status.managed_state.as_ref().map(|st| st.auth_mode))
@@ -3949,12 +4211,12 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                         .map(ToOwned::to_owned)
                 });
                 let auth = tokio::task::spawn_blocking(move || {
-                    let ensured = cli_bridge::ensure_colab_binary(effective_bin.as_deref()).ok();
-                    let bin_arg = ensured
+                    let bin_path = colab_cli::find_colab_binary(effective_bin.as_deref());
+                    let bin_arg = bin_path
                         .as_deref()
                         .and_then(|p| p.to_str())
                         .or(effective_bin.as_deref());
-                    cli_bridge::probe_auth(bin_arg, effective_auth_mode)
+                    colab_cli::probe_auth(bin_arg, effective_auth_mode)
                 })
                 .await
                 .map_err(|e| {

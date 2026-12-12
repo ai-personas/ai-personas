@@ -788,10 +788,11 @@ impl App {
         let active_tool = self.tool;
         let can_start_run = self.can_start_run();
         let has_open_work = ready && self.stage.model.works.iter().any(|w| w.is_open());
+        let in_flight_colab_boot = ai_personas::colab_cli::in_flight_colab_boot_status();
         let starting_colab = matches!(
             &self.dialog,
             Some(Dialog::Settings(form)) if form.is_starting_colab()
-        );
+        ) || in_flight_colab_boot.is_some();
         let stopping_colab = matches!(
             &self.dialog,
             Some(Dialog::Settings(form)) if form.is_stopping_colab()
@@ -804,6 +805,9 @@ impl App {
         if let Some(route_is_colab) = featured_route_is_colab {
             if route_is_colab && (starting_colab || stopping_colab) {
                 self.stage.live_route_checked = None;
+                if in_flight_colab_boot.is_some() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
             } else {
                 self.stage.refresh_live_route_cache();
             }
@@ -3880,8 +3884,14 @@ fn paint_route_pill(
 ) -> bool {
     let is_colab = is_colab_route(route);
     let wide = state.viewport_w >= 1260.0_f32 && ui.available_width() >= 340.0_f32;
+    let in_flight_boot = is_colab
+        .then(ai_personas::colab_cli::in_flight_colab_boot_status)
+        .flatten();
     let (display_label, tone, dot_hollow) = if is_colab {
-        if state.starting_colab {
+        if let Some((accel_kind, high_mem, _)) = &in_flight_boot {
+            let accel = accel_kind.short_label(*high_mem);
+            (format!("Colab · Provisioning {accel}…"), p.accent, false)
+        } else if state.starting_colab {
             ("Colab · Starting…".to_owned(), p.accent, false)
         } else if state.stopping_colab {
             ("Colab · Stopping…".to_owned(), p.amber, false)
@@ -3989,7 +3999,20 @@ fn paint_route_pill(
     let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         let tip = if is_colab {
-            if state.starting_colab {
+            if let Some((accel_kind, high_mem, progress)) = &in_flight_boot {
+                let accel = accel_kind.short_label(*high_mem);
+                let mut tip = format!("Google Colab · Provisioning {accel}…");
+                if let Some(prog) = progress {
+                    let detail = prog.message.trim();
+                    if !detail.is_empty() {
+                        tip.push_str(&format!("\n{detail}"));
+                    }
+                } else {
+                    tip.push_str("\nProvisioning remote runtime and loopback bridge in the background.");
+                }
+                tip.push_str("\nClick to inspect startup progress in Connection Settings");
+                tip
+            } else if state.starting_colab {
                 "Google Colab · Starting…\nProvisioning remote runtime and loopback bridge.\nClick to inspect startup progress in Connection Settings".to_owned()
             } else if state.stopping_colab {
                 "Google Colab · Stopping…\nReleasing remote Colab VM and shutting down loopback bridge.\nClick to inspect status in Connection Settings".to_owned()

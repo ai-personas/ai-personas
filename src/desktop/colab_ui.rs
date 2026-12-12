@@ -30,7 +30,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -39,6 +39,22 @@ const MAX_EXTRA_PRESETS: usize = 48;
 const GCLOUD_ADC_LOGIN_CMD: &str = "gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory";
 const PIP_INSTALL_COLAB_CMD: &str = "pip install google-colab-cli";
 const UV_INSTALL_URL: &str = "https://docs.astral.sh/uv/getting-started/installation/";
+const DEFER_LIFECYCLE_TOOLTIP: &str = "A turn is currently active. Use \"Finish Turn & Switch\" to apply Colab VM changes safely after the turn finishes.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartedTargetSpec {
+    accelerator: ColabAccelerator,
+    normalized_high_mem: bool,
+    engine: ColabServingEngine,
+    model_id: String,
+    hf_repo: Option<String>,
+    hf_file: Option<String>,
+    endpoint_base: String,
+    session_name: String,
+    auth_mode: ColabAuthMode,
+    colab_binary: Option<String>,
+    allow_low_tier_fallback: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SortMode {
@@ -152,7 +168,11 @@ enum WorkerMsg {
         seq: u64,
         result: Result<ColabAuthStatus, String>,
     },
-    SearchFinished(String, HfSearchOutcome),
+    SearchFinished {
+        seq: u64,
+        query: String,
+        outcome: HfSearchOutcome,
+    },
     TrendingFinished {
         seq: u64,
         manual: bool,
@@ -235,12 +255,16 @@ pub struct ColabPanel {
     auth_seq: u64,
     probe_seq: u64,
     trending_seq: u64,
+    search_seq: u64,
     in_flight_probe: bool,
     pending_probe: bool,
     login_seq: u64,
+    login_cancel: Arc<AtomicBool>,
     start_gen: u64,
     pending_restart_after_cancel: bool,
-    started_target: Option<(ColabAccelerator, bool, ColabServingEngine, String)>,
+    started_target: Option<StartedTargetSpec>,
+    defer_lifecycle_actions: bool,
+    last_prefetch_key: Mutex<Option<(String, String, Option<String>)>>,
 
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMsg>,
@@ -388,12 +412,16 @@ impl ColabPanel {
             auth_seq: 0,
             probe_seq: 0,
             trending_seq: 0,
+            search_seq: 0,
             in_flight_probe: false,
             pending_probe: false,
             login_seq: 0,
+            login_cancel: Arc::new(AtomicBool::new(false)),
             start_gen: 0,
             pending_restart_after_cancel: false,
             started_target: None,
+            defer_lifecycle_actions: false,
+            last_prefetch_key: Mutex::new(None),
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
@@ -659,8 +687,38 @@ impl ColabPanel {
         self.busy_starting
     }
 
+    pub fn is_cancelling(&self) -> bool {
+        self.busy_starting && self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn set_defer_lifecycle_actions(&mut self, defer: bool) {
+        self.defer_lifecycle_actions = defer;
+    }
+
     pub fn is_stopping(&self) -> bool {
         self.busy_stopping
+    }
+
+    fn current_target_spec(&self) -> StartedTargetSpec {
+        let normalized_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+        let endpoint_base = runtime::normalize_colab_endpoint_base(&self.endpoint_base)
+            .unwrap_or_else(|_| self.endpoint_base.trim().to_owned());
+        StartedTargetSpec {
+            accelerator: self.accelerator,
+            normalized_high_mem,
+            engine: self.engine,
+            model_id: self.selected_model_id.trim().to_ascii_lowercase(),
+            hf_repo: self.hf_repo().map(|s| s.to_ascii_lowercase()),
+            hf_file: self.hf_file().map(|s| s.to_ascii_lowercase()),
+            endpoint_base,
+            session_name: self
+                .session_name()
+                .unwrap_or(DEFAULT_COLAB_SESSION_NAME)
+                .to_owned(),
+            auth_mode: self.auth_mode,
+            colab_binary: self.colab_binary().map(str::to_owned),
+            allow_low_tier_fallback: self.allow_low_tier_fallback,
+        }
     }
 
     pub fn is_user_edited(&self) -> bool {
@@ -699,13 +757,15 @@ impl ColabPanel {
                 Some(diagnose_colab_error(detail).0.to_owned())
             }
             Some(ColabAuthStatus::SignedIn { .. })
-                if !self.is_selected_running() && !self.busy_starting =>
+                if !self.is_selected_running() && !self.is_starting_selected_target() =>
             {
                 if self.selected_model_is_unsupported_fp8() {
                     let accel_name = if self.accelerator.is_cpu() {
                         "CPU"
                     } else if self.accelerator == ColabAccelerator::TpuV5e1 {
                         "TPU v5e-1"
+                    } else if self.accelerator == ColabAccelerator::A100 {
+                        "A100"
                     } else {
                         "T4"
                     };
@@ -1178,13 +1238,16 @@ impl ColabPanel {
     fn selected_memory_budget(&self) -> (&'static str, f64) {
         let resolved = self.resolved_engine();
         if self.accelerator.is_cpu() {
-            let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+            let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
             ("Usable Host RAM", usable_ram)
         } else if self.accelerator.is_tpu() && resolved == ColabServingEngine::LlamaServer {
-            let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+            let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
             ("Usable Host RAM", usable_ram)
         } else if self.accelerator.is_tpu() {
-            ("TPU HBM", self.accelerator.accelerator_memory_gb(self.high_mem))
+            (
+                "TPU HBM",
+                self.accelerator.usable_accelerator_memory_gb(self.high_mem),
+            )
         } else {
             let sel = self.selected_model_id.trim();
             if !sel.is_empty()
@@ -1192,13 +1255,16 @@ impl ColabPanel {
                     m.spec.model_id == sel && m.estimate.fit == ExecutionFit::GpuPartial
                 })
             {
-                let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+                let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
                 (
                     "GPU VRAM + RAM",
-                    self.accelerator.accelerator_memory_gb(self.high_mem) + usable_ram,
+                    self.accelerator.usable_accelerator_memory_gb(self.high_mem) + usable_ram,
                 )
             } else {
-                ("GPU VRAM", self.accelerator.accelerator_memory_gb(self.high_mem))
+                (
+                    "GPU VRAM",
+                    self.accelerator.usable_accelerator_memory_gb(self.high_mem),
+                )
             }
         }
     }
@@ -1215,11 +1281,11 @@ impl ColabPanel {
             return false;
         }
         if self.accelerator.is_cpu() {
-            let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+            let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
             return req_gb > usable_ram;
         }
         let (_, mem_cap) = self.selected_memory_budget();
-        mem_cap > 0.5 && req_gb > mem_cap + 0.5
+        mem_cap > 0.5 && req_gb > mem_cap
     }
 
     fn is_known_catalog_model(&self, model_id: &str) -> bool {
@@ -1398,13 +1464,13 @@ impl ColabPanel {
                 return;
             }
             if !self.accelerator.is_cpu() {
-                let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
+                let mem = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
                 if let Some(preset) = self
                     .merged_presets
                     .iter()
                     .filter(|pr| {
                         accelerators::preset_compatible_with_accelerator(pr, self.accelerator)
-                            && pr.min_memory_gb <= mem + 0.5
+                            && pr.min_memory_gb <= mem
                     })
                     .min_by(|a, b| a.min_memory_gb.total_cmp(&b.min_memory_gb))
                     .cloned()
@@ -1437,13 +1503,13 @@ impl ColabPanel {
             || (self.accelerator.is_tpu() && self.engine != ColabServingEngine::LlamaServer);
 
         if on_safetensors_mode {
-            let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
+            let mem = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
             let smaller_preset = self
                 .merged_presets
                 .iter()
                 .filter(|pr| {
                     accelerators::preset_compatible_with_accelerator(pr, self.accelerator)
-                        && pr.min_memory_gb <= mem + 0.5
+                        && pr.min_memory_gb <= mem
                         && pr.model_id != current_sel
                         && (current_req <= 0.1 || pr.min_memory_gb < current_req)
                 })
@@ -1529,6 +1595,8 @@ impl ColabPanel {
             self.engine = ColabServingEngine::Auto;
         }
         if from_user {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            self.busy_searching = false;
             self.user_edited = true;
             self.error = None;
         }
@@ -1547,6 +1615,8 @@ impl ColabPanel {
             self.engine = ColabServingEngine::Auto;
         }
         if from_user {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            self.busy_searching = false;
             self.user_edited = true;
             self.error = None;
         }
@@ -1580,6 +1650,8 @@ impl ColabPanel {
             self.custom_model_input = self.selected_model_id.clone();
         }
         if from_user {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            self.busy_searching = false;
             self.user_edited = true;
             self.error = None;
         }
@@ -1661,6 +1733,8 @@ impl ColabPanel {
                 self.engine = ColabServingEngine::Auto;
             }
         }
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.busy_searching = false;
         self.user_edited = true;
         self.error = None;
     }
@@ -1688,12 +1762,14 @@ impl ColabPanel {
         } else if !self.engine.supports_accelerator(self.accelerator) {
             self.engine = ColabServingEngine::Auto;
         }
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.busy_searching = false;
         self.user_edited = true;
         self.error = None;
         self.rebuild_ranked();
         let has_custom_input = !self.custom_model_input.trim().is_empty();
         if self.accelerator.is_tpu() {
-            let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
+            let mem = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
             let is_gguf_selected = self.selected_hf_file.is_some()
                 || accelerators::looks_like_gguf_selector(&self.selected_model_id);
             let is_ollama_ok = self.engine == ColabServingEngine::Ollama
@@ -1707,7 +1783,7 @@ impl ColabPanel {
             } else {
                 self.merged_presets.iter().any(|p| {
                     accelerators::preset_compatible_with_accelerator(p, self.accelerator)
-                        && p.min_memory_gb <= mem + 0.5
+                        && p.min_memory_gb <= mem
                         && p.model_id == self.selected_model_id
                 }) || has_custom_input
             };
@@ -1861,7 +1937,7 @@ impl ColabPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
-            let auth = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode);
+            let auth = colab_cli::probe_auth_fresh(bin_override.as_deref(), auth_mode);
             let is_signed_in = auth.is_signed_in();
             let public_api = cli_bridge::probe_public_api_status();
             let _ = tx.send(WorkerMsg::AuthRefreshed {
@@ -2037,6 +2113,8 @@ impl ColabPanel {
         let cli_version = self.current_cli_version();
         self.cancel_login();
         let login_seq = self.login_seq;
+        self.login_cancel = Arc::new(AtomicBool::new(false));
+        let login_cancel = Arc::clone(&self.login_cancel);
         self.error = None;
         self.notice = None;
         self.login_code_input.clear();
@@ -2059,29 +2137,46 @@ impl ColabPanel {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            if login_cancel.load(Ordering::Acquire) {
+                return;
+            }
             let colab_bin = match cli_bridge::ensure_colab_binary(bin_override.as_deref()) {
                 Ok(bin) => bin,
                 Err(error) => {
-                    let _ = tx.send(WorkerMsg::LoginPromptFailed {
-                        seq: login_seq,
-                        error,
-                    });
-                    ctx.request_repaint();
+                    if !login_cancel.load(Ordering::Acquire) {
+                        let _ = tx.send(WorkerMsg::LoginPromptFailed {
+                            seq: login_seq,
+                            error,
+                        });
+                        ctx.request_repaint();
+                    }
                     return;
                 }
             };
+            if login_cancel.load(Ordering::Acquire) {
+                return;
+            }
             if needs_logout {
                 if let Err(err) = cli_bridge::logout(bin_override.as_deref()) {
-                    let _ = tx.send(WorkerMsg::LoginPromptFailed {
-                        seq: login_seq,
-                        error: err,
-                    });
-                    ctx.request_repaint();
+                    if !login_cancel.load(Ordering::Acquire) {
+                        let _ = tx.send(WorkerMsg::LoginPromptFailed {
+                            seq: login_seq,
+                            error: err,
+                        });
+                        ctx.request_repaint();
+                    }
                     return;
                 }
             }
+            if login_cancel.load(Ordering::Acquire) {
+                return;
+            }
             match ColabLoginSession::start(&colab_bin) {
                 Ok((session, prompt)) => {
+                    if login_cancel.load(Ordering::Acquire) {
+                        session.cancel();
+                        return;
+                    }
                     let _ = tx.send(WorkerMsg::LoginPromptReady {
                         seq: login_seq,
                         prompt,
@@ -2102,11 +2197,13 @@ impl ColabPanel {
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(WorkerMsg::LoginPromptFailed {
-                        seq: login_seq,
-                        error: err,
-                    });
-                    ctx.request_repaint();
+                    if !login_cancel.load(Ordering::Acquire) {
+                        let _ = tx.send(WorkerMsg::LoginPromptFailed {
+                            seq: login_seq,
+                            error: err,
+                        });
+                        ctx.request_repaint();
+                    }
                 }
             }
         });
@@ -2133,6 +2230,7 @@ impl ColabPanel {
             || self.login_prompt.is_some()
             || self.busy_login_start
             || self.busy_login_submit;
+        self.login_cancel.store(true, Ordering::Release);
         self.login_seq = self.login_seq.wrapping_add(1);
         if let Some(cmd_tx) = self.login_cmd_tx.take() {
             let _ = cmd_tx.send(LoginWorkerCmd::Cancel);
@@ -2173,6 +2271,8 @@ impl ColabPanel {
             return;
         }
         self.busy_searching = true;
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let search_seq = self.search_seq;
         self.error = None;
         let accelerator = self.accelerator;
         let engine = self.engine;
@@ -2412,7 +2512,11 @@ impl ColabPanel {
                     error: Some(e.to_string()),
                 },
             };
-            let _ = tx.send(WorkerMsg::SearchFinished(query_for_msg, outcome));
+            let _ = tx.send(WorkerMsg::SearchFinished {
+                seq: search_seq,
+                query: query_for_msg,
+                outcome,
+            });
             ctx.request_repaint();
         });
     }
@@ -2420,19 +2524,76 @@ impl ColabPanel {
     /// Best-effort background weight prefetch over the live local bridge (`/_ap/prefetch`)
     /// so model weights download while an active turn finishes or before cutover.
     pub fn trigger_prefetch_selected(&self) {
-        let Some(live) = self.cached_live_state.as_ref() else {
+        let Some(status) = self
+            .server_status
+            .as_ref()
+            .filter(|st| st.healthy && st.managed)
+        else {
             return;
         };
-        if live.accelerator != self.accelerator || live.high_mem != self.high_mem {
+        let Some(live) = status
+            .managed_state
+            .as_ref()
+            .or(self.cached_live_state.as_ref())
+        else {
+            return;
+        };
+        let desired_endpoint = runtime::normalize_colab_endpoint_base(&self.endpoint_base)
+            .unwrap_or_else(|_| self.endpoint_base.trim().to_owned());
+        let live_endpoint = runtime::normalize_colab_endpoint_base(&live.endpoint_base)
+            .unwrap_or_else(|_| live.endpoint_base.trim().to_owned());
+        if !desired_endpoint.eq_ignore_ascii_case(&live_endpoint) {
+            return;
+        }
+        let desired_session = self.session_name().unwrap_or(DEFAULT_COLAB_SESSION_NAME);
+        if live.colab_session_name != desired_session || live.auth_mode != self.auth_mode {
+            return;
+        }
+        let desired_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+        let live_high_mem = live.high_mem && live.accelerator.supports_high_mem();
+        if live.accelerator != self.accelerator || live_high_mem != desired_high_mem {
             return;
         }
         let model_id = self.selected_model_id.trim().to_owned();
-        if model_id.is_empty() || live.model_id.eq_ignore_ascii_case(&model_id) {
+        if model_id.is_empty() {
             return;
         }
+        let Some(hf_repo_str) = self
+            .hf_repo()
+            .filter(|r| !r.is_empty() && local_llm::validate_hf_repo(r).is_ok())
+        else {
+            return;
+        };
+        let hf_file_opt = self.hf_file();
+        let live_repo = live.hf_repo.trim();
+        let live_file = live
+            .hf_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty());
+        let same_repo = !live_repo.is_empty() && live_repo.eq_ignore_ascii_case(hf_repo_str);
+        let same_file = match (live_file, hf_file_opt) {
+            (Some(lf), Some(sf)) => lf.eq_ignore_ascii_case(sf),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_repo && same_file {
+            return;
+        }
+        let prefetch_key = (
+            live_endpoint.clone(),
+            hf_repo_str.to_ascii_lowercase(),
+            hf_file_opt.map(|f| f.to_ascii_lowercase()),
+        );
+        if let Ok(mut guard) = self.last_prefetch_key.lock() {
+            if guard.as_ref() == Some(&prefetch_key) {
+                return;
+            }
+            *guard = Some(prefetch_key);
+        }
         let endpoint = live.endpoint_base.clone();
-        let hf_repo = self.hf_repo().map(str::to_owned);
-        let hf_file = self.hf_file().map(str::to_owned);
+        let hf_repo = Some(hf_repo_str.to_owned());
+        let hf_file = hf_file_opt.map(str::to_owned);
         std::thread::spawn(move || {
             let _ = runtime::request_remote_prefetch_blocking(
                 &endpoint,
@@ -2504,7 +2665,7 @@ impl ColabPanel {
 
         self.busy_starting = true;
         self.pending_restart_after_cancel = false;
-        self.started_target = Some((self.accelerator, self.high_mem, self.engine, model_id.clone()));
+        self.started_target = Some(self.current_target_spec());
         self.start_gen = self.start_gen.wrapping_add(1);
         let start_gen = self.start_gen;
         self.error = None;
@@ -2551,9 +2712,13 @@ impl ColabPanel {
         if self.busy_stopping {
             return;
         }
-        if self.busy_starting {
-            self.cancel_start();
-        }
+        self.cancel.store(true, Ordering::Release);
+        colab_cli::cancel_in_flight_colab_boot();
+        self.busy_starting = false;
+        self.pending_restart_after_cancel = false;
+        self.started_target = None;
+        self.progress = None;
+        self.start_gen = self.start_gen.wrapping_add(1);
         self.busy_stopping = true;
         if !self
             .error
@@ -2583,13 +2748,16 @@ impl ColabPanel {
                 let mut seen = BTreeSet::new();
                 let stoppable_names: Vec<String> = sessions
                     .iter()
-                    .filter(|s| !s.is_orphan)
+                    .filter(|s| !s.is_orphan && session_entry_is_active(s))
                     .map(|s| s.name.trim())
                     .filter(|n| !n.is_empty() && seen.insert((*n).to_owned()))
                     .map(ToOwned::to_owned)
                     .collect();
                 if stoppable_names.is_empty() {
-                    if sessions.is_empty() {
+                    let has_active_orphans = sessions
+                        .iter()
+                        .any(|s| s.is_orphan && session_entry_is_active(s));
+                    if !has_active_orphans {
                         if has_active_assignments {
                             if let Some(cfg_path) = colab_cli::sessions_config_path() {
                                 match cli_bridge::stop_session(
@@ -2674,12 +2842,10 @@ impl ColabPanel {
     pub fn is_starting_selected_target(&self) -> bool {
         self.busy_starting
             && !self.cancel.load(Ordering::Acquire)
-            && self.started_target.as_ref().is_some_and(|(a, hm, eng, m)| {
-                *a == self.accelerator
-                    && *hm == self.high_mem
-                    && *eng == self.engine
-                    && m.eq_ignore_ascii_case(self.selected_model_id.trim())
-            })
+            && self
+                .started_target
+                .as_ref()
+                .is_some_and(|target| *target == self.current_target_spec())
     }
 
     /// Ensure provisioning for the currently selected target is running in the
@@ -3040,10 +3206,26 @@ impl ColabPanel {
                         Err(err) => {
                             self.notice = None;
                             self.error = Some(err);
+                            let cli_version = self.current_cli_version();
+                            self.auth_status = Some(ColabAuthStatus::SignedOut {
+                                auth_mode: ColabAuthMode::OAuth2,
+                                cli_version,
+                                oauth_url: None,
+                                hint: "Google Colab sign-in did not complete. Click 'Sign in' to try again."
+                                    .into(),
+                            });
+                            self.trigger_auth_refresh(ctx);
                         }
                     }
                 }
-                WorkerMsg::SearchFinished(searched_query, outcome) => {
+                WorkerMsg::SearchFinished {
+                    seq,
+                    query: searched_query,
+                    outcome,
+                } => {
+                    if seq != self.search_seq {
+                        continue;
+                    }
                     self.busy_searching = false;
                     let gguf_count = outcome.gguf.len();
                     let preset_count = outcome.presets.len();
@@ -3104,8 +3286,12 @@ impl ColabPanel {
                         self.rebuild_presets();
                         self.rebuild_ranked();
                         let hw_lbl = self.accelerator.short_label(self.high_mem);
-                        if let Some(exact) = outcome.exact_preset {
-                            self.select_preset(&exact, true);
+                        if let Some(exact) = outcome.exact_preset.filter(|p| {
+                            accelerators::preset_compatible_with_accelerator(p, self.accelerator)
+                        }) {
+                            self.select_preset(&exact, false);
+                            self.user_edited = true;
+                            self.error = None;
                             selection_changed = true;
                             self.notice = Some(format!(
                                 "Loaded '{}' ({} · ~{:.1} GB) from Hugging Face for {hw_lbl}.",
@@ -3247,20 +3433,27 @@ impl ColabPanel {
                         continue;
                     }
                     self.busy_starting = false;
+                    let was_cancelled = self.cancel.load(Ordering::Acquire);
+                    self.progress = None;
                     let launched_target = self.started_target.take();
                     if std::mem::take(&mut self.pending_restart_after_cancel) {
                         self.trigger_start(ctx);
                         continue;
                     }
+                    if was_cancelled {
+                        self.notice = Some("Cancelled Google Colab provisioning.".into());
+                        self.error = None;
+                        self.trigger_refresh_all(ctx);
+                        continue;
+                    }
                     match res {
                         Ok(state) => {
-                            let user_edited_during_start =
-                                launched_target.as_ref().is_some_and(|(a, hm, eng, m)| {
-                                    *a != self.accelerator
-                                        || *hm != self.high_mem
-                                        || *eng != self.engine
-                                        || !m.eq_ignore_ascii_case(self.selected_model_id.trim())
-                                });
+                            if let Ok(mut guard) = self.last_prefetch_key.lock() {
+                                *guard = None;
+                            }
+                            let user_edited_during_start = launched_target
+                                .as_ref()
+                                .is_some_and(|target| *target != self.current_target_spec());
                             let fell_back = state.requested_accelerator.is_some_and(|ra| {
                                 ra != state.accelerator
                                     || (ra.supports_high_mem()
@@ -3275,12 +3468,12 @@ impl ColabPanel {
                                 self.last_requested_accelerator = None;
                                 self.last_requested_high_mem = false;
                             }
-                            self.endpoint_base = state.endpoint_base.clone();
-                            self.auth_mode = state.auth_mode;
-                            self.session_name = state.colab_session_name.clone();
-                            self.auto_stop_on_exit = state.auto_stop_on_exit;
                             self.ensure_live_model_in_extra_models(&state);
                             if !user_edited_during_start {
+                                self.endpoint_base = state.endpoint_base.clone();
+                                self.auth_mode = state.auth_mode;
+                                self.session_name = state.colab_session_name.clone();
+                                self.auto_stop_on_exit = state.auto_stop_on_exit;
                                 // Sync to the actually running accelerator so `is_selected_running()`
                                 // stays true for active dialog connection flows; when a fallback
                                 // occurred, `last_requested_accelerator` surfaces a prominent amber
@@ -3388,6 +3581,9 @@ impl ColabPanel {
                                 classify_colab_error_kind(e) == ColabErrorKind::SessionLimit412
                             });
                             if outcome.stopped {
+                                if let Ok(mut guard) = self.last_prefetch_key.lock() {
+                                    *guard = None;
+                                }
                                 self.cached_live_state = None;
                                 self.server_status = None;
                                 self.last_requested_accelerator = None;
@@ -3478,6 +3674,7 @@ impl ColabPanel {
                     probing_bridge,
                     busy_stopping: self.busy_stopping,
                     can_edit,
+                    defer_lifecycle_actions: self.defer_lifecycle_actions,
                     selector_differs,
                     auto_stop_on_exit: self.auto_stop_on_exit,
                     last_requested,
@@ -3485,7 +3682,7 @@ impl ColabPanel {
                 p,
                 dark,
             );
-            if running_action.stop_vm {
+            if running_action.stop_vm && !self.defer_lifecycle_actions {
                 self.trigger_stop(ctx);
             }
             if running_action.use_running && self.apply_running_instance_to_selection() {
@@ -3499,7 +3696,8 @@ impl ColabPanel {
                 self.on_accelerator_changed(req_accel, req_hm);
                 changed = true;
                 let ep_ok = runtime::normalize_colab_endpoint_base(&self.endpoint_base).is_ok();
-                if !self.selected_model_id.trim().is_empty()
+                if !self.defer_lifecycle_actions
+                    && !self.selected_model_id.trim().is_empty()
                     && ep_ok
                     && self.is_signed_in()
                     && !self.selected_model_exceeds_memory()
@@ -4045,6 +4243,7 @@ impl ColabPanel {
                             busy_stopping: self.busy_stopping,
                             auto_stop_on_exit: self.auto_stop_on_exit,
                             can_edit,
+                            defer_lifecycle_actions: self.defer_lifecycle_actions,
                         },
                         p,
                     ) {
@@ -4073,7 +4272,7 @@ impl ColabPanel {
             self.on_accelerator_changed(ColabAccelerator::Cpu, false);
             changed = true;
         }
-        if do_stop {
+        if do_stop && !self.defer_lifecycle_actions {
             self.trigger_stop(ctx);
         }
         if do_install_cli {
@@ -4329,32 +4528,42 @@ impl ColabPanel {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                                     let reconnect_enabled = can_edit
+                                        && !self.defer_lifecycle_actions
                                         && !self.is_probing()
                                         && !self.busy_stopping
                                         && self.is_signed_in()
                                         && endpoint_ok;
-                                    if ui
+                                    let reconnect_resp = ui
                                         .add_enabled_ui(reconnect_enabled, |ui| {
                                             theme::tinted_btn(ui, "Reconnect Bridge (fast)", p.blue)
                                         })
                                         .inner
                                         .on_hover_text(
                                             "Fast-reattach the local loopback bridge to your warm remote Colab VM (~10s, without re-downloading the model).",
-                                        )
-                                        .clicked()
-                                    {
+                                        );
+                                    let reconnect_resp = if self.defer_lifecycle_actions {
+                                        reconnect_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                    } else {
+                                        reconnect_resp
+                                    };
+                                    if reconnect_resp.clicked() {
                                         reconnect_target = Some(parsed);
                                     }
-                                    if ui
-                                        .add_enabled_ui(can_edit && !self.busy_stopping, |ui| {
-                                            theme::tinted_btn(ui, "Stop VM", p.coral)
-                                        })
+                                    let stop_disc_resp = ui
+                                        .add_enabled_ui(
+                                            can_edit && !self.busy_stopping && !self.defer_lifecycle_actions,
+                                            |ui| theme::tinted_btn(ui, "Stop VM", p.coral),
+                                        )
                                         .inner
                                         .on_hover_text(
                                             "Stop the active remote Colab VM immediately to end Compute Unit burn.",
-                                        )
-                                        .clicked()
-                                    {
+                                        );
+                                    let stop_disc_resp = if self.defer_lifecycle_actions {
+                                        stop_disc_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                    } else {
+                                        stop_disc_resp
+                                    };
+                                    if stop_disc_resp.clicked() {
                                         stop_disconnected_vm = true;
                                     }
                                 });
@@ -4364,7 +4573,7 @@ impl ColabPanel {
                 })
                 .response;
             paint_left_accent_spine(ui, disc_resp.rect, p.ink_on(p.amber, disc_fill));
-            if stop_disconnected_vm {
+            if stop_disconnected_vm && !self.defer_lifecycle_actions {
                 self.trigger_stop(ctx);
             } else if let Some(target) = reconnect_target {
                 self.error = None;
@@ -4389,7 +4598,8 @@ impl ColabPanel {
                     }
                     changed = true;
                 }
-                if !self.selected_model_id.trim().is_empty()
+                if !self.defer_lifecycle_actions
+                    && !self.selected_model_id.trim().is_empty()
                     && endpoint_ok
                     && self.is_signed_in()
                 {
@@ -4453,10 +4663,11 @@ impl ColabPanel {
                                 );
                                 if let Some((accel, high_mem)) = parsed {
                                     let adopt_enabled = can_edit
+                                        && !self.defer_lifecycle_actions
                                         && !self.is_probing()
                                         && self.is_signed_in()
                                         && endpoint_ok;
-                                    if ui
+                                    let adopt_resp = ui
                                         .add_enabled_ui(adopt_enabled, |ui| {
                                             theme::tinted_btn(ui, "Adopt & Use", p.blue)
                                         })
@@ -4475,9 +4686,13 @@ impl ColabPanel {
                                                 )
                                                 .wrap(),
                                             );
-                                        })
-                                        .clicked()
-                                    {
+                                        });
+                                    let adopt_resp = if self.defer_lifecycle_actions {
+                                        adopt_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                    } else {
+                                        adopt_resp
+                                    };
+                                    if adopt_resp.clicked() {
                                         adopt_target = Some((accel, high_mem));
                                     }
                                 }
@@ -4518,7 +4733,8 @@ impl ColabPanel {
                         "Switched hardware to {} for the active Colab runtime. Paste HF_TOKEN or switch to an open model below before starting.",
                         self.accelerator.short_label(self.high_mem)
                     ));
-                } else if !self.selected_model_id.trim().is_empty()
+                } else if !self.defer_lifecycle_actions
+                    && !self.selected_model_id.trim().is_empty()
                     && endpoint_ok
                     && self.is_signed_in()
                 {
@@ -4585,16 +4801,20 @@ impl ColabPanel {
                         } else {
                             format!("Start {hw_lbl} VM")
                         };
-                        if ui
-                            .add_enabled_ui(can_edit, |ui| {
+                        let hw_btn = ui
+                            .add_enabled_ui(can_edit && !self.defer_lifecycle_actions, |ui| {
                                 theme::tinted_btn(ui, &btn_lbl, p.accent)
                             })
                             .inner
                             .on_hover_text(
                                 "Start or switch the Google Colab VM & model directly (independent of workspace persona state).",
-                            )
-                            .clicked()
-                        {
+                            );
+                        let hw_btn = if self.defer_lifecycle_actions {
+                            hw_btn.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                        } else {
+                            hw_btn
+                        };
+                        if hw_btn.clicked() {
                             hw_switch_vm_clicked = true;
                         }
                     }
@@ -4965,17 +5185,19 @@ impl ColabPanel {
                     );
                 }
 
-                // Proactive FP8-on-T4 / TPU v5e-1 / CPU incompatibility banner
+                // Proactive FP8-on-T4 / A100 / TPU v5e-1 / CPU incompatibility banner
                 if !self.is_selected_running()
-                    && !self.busy_starting
+                    && !self.is_starting_selected_target()
                     && self.selected_model_is_unsupported_fp8()
                 {
                     let mut fp8_switch_bf16 = false;
                     let mut fp8_switch_l4 = false;
                     let fp8_msg = if self.accelerator.is_cpu() {
-                        "FP8 models are not supported on Colab CPU. Switch to an open GGUF/BF16 model or move to an Ada+ GPU (L4, A100, H100, G4) or TPU v6e-1."
+                        "FP8 models are not supported on Colab CPU. Switch to an open GGUF/BF16 model or move to an Ada+ GPU (L4, H100, G4) or TPU v6e-1."
                     } else if self.accelerator == ColabAccelerator::TpuV5e1 {
                         "Cloud TPU v5e-1 (16 GB HBM) does not support native FP8 models. Pick an open BF16 model or switch to TPU v6e-1 / L4 (24G)."
+                    } else if self.accelerator == ColabAccelerator::A100 {
+                        "NVIDIA A100 (Ampere sm_80) does not support native FP8 models. Pick an open BF16/AWQ/GGUF model or switch to L4 (24G) / H100 / G4 / TPU v6e-1."
                     } else {
                         "NVIDIA T4 (Turing sm_75) does not support native FP8 models. Pick an open BF16/GGUF model or switch to L4 (24G) / TPU v6e-1."
                     };
@@ -5044,7 +5266,7 @@ impl ColabPanel {
 
                 // Proactive Model-Too-Large memory warning banner
                 if !self.is_selected_running()
-                    && !self.busy_starting
+                    && !self.is_starting_selected_target()
                     && self.selected_model_exceeds_memory()
                 {
                     let mut pick_fitting = false;
@@ -5333,7 +5555,7 @@ impl ColabPanel {
             p,
             dark,
         );
-        if hw_switch_vm_clicked {
+        if hw_switch_vm_clicked && !self.defer_lifecycle_actions {
             self.trigger_start(ctx);
         }
 
@@ -5570,7 +5792,7 @@ impl ColabPanel {
         let search_toks = search_tokens(&self.search_query);
         let match_live_search_preset_ids = !self.last_search_preset_ids.is_empty()
             && self.search_query.trim() == self.last_search_query;
-        let preset_mem_cap = self.accelerator.accelerator_memory_gb(self.high_mem);
+        let preset_mem_cap = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
         let preset_engine_for_default = if self.engine.is_vllm_or_sglang() {
             self.engine
         } else if self.accelerator.is_tpu() {
@@ -5600,7 +5822,7 @@ impl ColabPanel {
                         && self.last_search_preset_ids.contains(&pr.model_id))
                     || preset_matches_tokens(pr, &search_toks)
             })
-            .filter(|pr| !self.runnable_only || pr.min_memory_gb <= preset_mem_cap + 0.5)
+            .filter(|pr| !self.runnable_only || pr.min_memory_gb <= preset_mem_cap)
             .cloned()
             .collect();
 
@@ -5611,9 +5833,9 @@ impl ColabPanel {
                         && self.last_search_preset_ids.contains(&a.model_id);
                     let b_searched = match_live_search_preset_ids
                         && self.last_search_preset_ids.contains(&b.model_id);
-                    let a_fits = a.min_memory_gb <= preset_mem_cap + 0.5
+                    let a_fits = a.min_memory_gb <= preset_mem_cap
                         && accelerators::preset_compatible_with_accelerator(a, self.accelerator);
-                    let b_fits = b.min_memory_gb <= preset_mem_cap + 0.5
+                    let b_fits = b.min_memory_gb <= preset_mem_cap
                         && accelerators::preset_compatible_with_accelerator(b, self.accelerator);
                     let a_rec = default_preset_id.as_deref() == Some(a.model_id.as_str());
                     let b_rec = default_preset_id.as_deref() == Some(b.model_id.as_str());
@@ -5632,8 +5854,8 @@ impl ColabPanel {
             }
             SortMode::FastestTokS => {
                 presets_for_accel.sort_by(|a, b| {
-                    let a_fits = a.min_memory_gb <= preset_mem_cap + 0.5;
-                    let b_fits = b.min_memory_gb <= preset_mem_cap + 0.5;
+                    let a_fits = a.min_memory_gb <= preset_mem_cap;
+                    let b_fits = b.min_memory_gb <= preset_mem_cap;
                     let a_act = if a.active_params_b > 0.0 {
                         a.active_params_b
                     } else {
@@ -5652,8 +5874,8 @@ impl ColabPanel {
             }
             SortMode::HighestQuality => {
                 presets_for_accel.sort_by(|a, b| {
-                    let a_fits = a.min_memory_gb <= preset_mem_cap + 0.5;
-                    let b_fits = b.min_memory_gb <= preset_mem_cap + 0.5;
+                    let a_fits = a.min_memory_gb <= preset_mem_cap;
+                    let b_fits = b.min_memory_gb <= preset_mem_cap;
                     b_fits
                         .cmp(&a_fits)
                         .then_with(|| b.params_b.total_cmp(&a.params_b))
@@ -5719,16 +5941,21 @@ impl ColabPanel {
                                     if probing {
                                         design::inline_calm_spinner(ui, 11.0_f32, p.teal);
                                     }
-                                    if ui
-                                        .add_enabled_ui(can_edit && !probing, |ui| {
-                                            theme::tinted_btn(ui, best_btn_lbl, spotlight_tone)
-                                        })
+                                    let best_st_resp = ui
+                                        .add_enabled_ui(
+                                            can_edit && !probing && !self.defer_lifecycle_actions,
+                                            |ui| theme::tinted_btn(ui, best_btn_lbl, spotlight_tone),
+                                        )
                                         .inner
                                         .on_hover_text(
                                             "Select this accelerator-matched safetensors model and immediately provision & start on Google Colab.",
-                                        )
-                                        .clicked()
-                                    {
+                                        );
+                                    let best_st_resp = if self.defer_lifecycle_actions {
+                                        best_st_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                    } else {
+                                        best_st_resp
+                                    };
+                                    if best_st_resp.clicked() {
                                         use_and_start_best = true;
                                     }
                                 } else if self.selected_model_id != best_preset.model_id {
@@ -5800,7 +6027,9 @@ impl ColabPanel {
                 if use_and_start_best {
                     self.select_preset(&best_preset, true);
                     changed = true;
-                    self.trigger_start(ctx);
+                    if !self.defer_lifecycle_actions {
+                        self.trigger_start(ctx);
+                    }
                 } else if select_best_only {
                     self.select_preset(&best_preset, true);
                     changed = true;
@@ -5885,7 +6114,7 @@ impl ColabPanel {
                                     if row_idx > 0 {
                                         ui.add_space(4.0_f32);
                                     }
-                                    let fits = preset.min_memory_gb <= preset_mem_cap + 0.5;
+                                    let fits = preset.min_memory_gb <= preset_mem_cap;
                                     let selected = self.selected_model_id == preset.model_id;
                                     let is_recommended = default_preset_id.as_deref()
                                         == Some(preset.model_id.as_str());
@@ -6005,17 +6234,21 @@ impl ColabPanel {
                                     if probing {
                                         design::inline_calm_spinner(ui, 11.0_f32, p.teal);
                                     }
+                                    let disabled_hint = if self.defer_lifecycle_actions {
+                                        DEFER_LIFECYCLE_TOOLTIP
+                                    } else {
+                                        "Checking Google Colab CLI authentication and loopback bridge status…"
+                                    };
                                     if ui
-                                        .add_enabled_ui(can_edit && !probing, |ui| {
-                                            theme::tinted_btn(ui, best_btn_lbl, p.green)
-                                        })
+                                        .add_enabled_ui(
+                                            can_edit && !probing && !self.defer_lifecycle_actions,
+                                            |ui| theme::tinted_btn(ui, best_btn_lbl, p.green),
+                                        )
                                         .inner
                                         .on_hover_text(
                                             "Select this accelerator-matched model and immediately provision & start on Google Colab.",
                                         )
-                                        .on_disabled_hover_text(
-                                            "Checking Google Colab CLI authentication and loopback bridge status…",
-                                        )
+                                        .on_disabled_hover_text(disabled_hint)
                                         .clicked()
                                     {
                                         use_and_start_best = true;
@@ -6095,7 +6328,9 @@ impl ColabPanel {
                 if use_and_start_best {
                     self.select_gguf_spec(&best.spec, true);
                     changed = true;
-                    self.trigger_start(ctx);
+                    if !self.defer_lifecycle_actions {
+                        self.trigger_start(ctx);
+                    }
                 } else if select_best_only {
                     self.select_gguf_spec(&best.spec, true);
                     changed = true;
@@ -6377,12 +6612,10 @@ impl ColabPanel {
                 let already_running = self.is_selected_running();
                 let probing = self.is_probing();
                 let target_changed_during_start = self.busy_starting
-                    && self.started_target.as_ref().is_some_and(|(a, hm, eng, m)| {
-                        *a != self.accelerator
-                            || *hm != self.high_mem
-                            || *eng != self.engine
-                            || !m.eq_ignore_ascii_case(self.selected_model_id.trim())
-                    });
+                    && self
+                        .started_target
+                        .as_ref()
+                        .is_some_and(|target| *target != self.current_target_spec());
                 let switch_btn_label = format!(
                     "Switch to {}",
                     self.accelerator.short_label(self.high_mem)
@@ -6408,13 +6641,16 @@ impl ColabPanel {
                     "Start Colab Runtime"
                 };
                 let start_enabled = can_edit
+                    && !self.defer_lifecycle_actions
                     && !probing
                     && self.is_signed_in()
                     && !self.selected_model_id.trim().is_empty()
                     && !already_running
                     && endpoint_ok
                     && (!self.busy_starting || (target_changed_during_start && !cancelling));
-                let hover_hint = if probing {
+                let hover_hint = if self.defer_lifecycle_actions {
+                    DEFER_LIFECYCLE_TOOLTIP
+                } else if probing {
                     "Checking Google Colab CLI authentication and loopback bridge status…"
                 } else if !self.is_signed_in() {
                     "Sign in with Google Colab CLI above before provisioning a remote runtime."
@@ -6458,7 +6694,7 @@ impl ColabPanel {
                     .wrap(),
                 );
             });
-            if do_start {
+            if do_start && !self.defer_lifecycle_actions {
                 self.trigger_start(ctx);
             }
         }
@@ -6525,6 +6761,8 @@ impl ColabPanel {
                                 self.user_edited = true;
                                 self.server_status = None;
                                 self.probe_seq = self.probe_seq.wrapping_add(1);
+                                self.probed_once = false;
+                                self.pending_probe = true;
                                 changed = true;
                             }
                             if url_resp.lost_focus()
@@ -6630,6 +6868,13 @@ impl ColabPanel {
                     )
                     .changed()
                 {
+                    let updated = self.auto_stop_on_exit;
+                    if let Some(live) = self.cached_live_state.as_mut() {
+                        live.auto_stop_on_exit = updated;
+                    }
+                    std::thread::spawn(move || {
+                        colab_cli::update_live_auto_stop_on_exit(updated);
+                    });
                     self.user_edited = true;
                     changed = true;
                 }
@@ -6757,6 +7002,12 @@ impl ColabPanel {
                 .unwrap_or_else(|| self.selected_cu_rate());
             if paint_auto_stop_warning(ui, true, can_edit, Some((warn_rate, warn_live)), p) {
                 self.auto_stop_on_exit = true;
+                if let Some(live) = self.cached_live_state.as_mut() {
+                    live.auto_stop_on_exit = true;
+                }
+                std::thread::spawn(move || {
+                    colab_cli::update_live_auto_stop_on_exit(true);
+                });
                 self.user_edited = true;
                 changed = true;
             }
@@ -6803,7 +7054,9 @@ impl ColabPanel {
         let mut copied_notice: Option<&'static str> = None;
         let mut hf_token_action = HfTokenAction::None;
 
+        let defer_lifecycle = self.defer_lifecycle_actions;
         let can_retry = can_edit
+            && !defer_lifecycle
             && !self.is_probing()
             && self.is_signed_in()
             && endpoint_ok
@@ -6985,13 +7238,18 @@ impl ColabPanel {
                                 }
                             }
                             ColabErrorKind::SessionLimit412 => {
-                                if ui
-                                    .add_enabled_ui(can_edit && !busy_stopping, |ui| {
-                                        theme::tinted_btn(ui, "Stop active sessions", p.amber)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
+                                let stop_sess_resp = ui
+                                    .add_enabled_ui(
+                                        can_edit && !busy_stopping && !defer_lifecycle,
+                                        |ui| theme::tinted_btn(ui, "Stop active sessions", p.amber),
+                                    )
+                                    .inner;
+                                let stop_sess_resp = if defer_lifecycle {
+                                    stop_sess_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                } else {
+                                    stop_sess_resp
+                                };
+                                if stop_sess_resp.clicked() {
                                     stop_sessions_clicked = true;
                                 }
                                 if theme::ghost_btn(ui, "Manage sessions in Colab ↗").clicked() {
@@ -7079,44 +7337,59 @@ impl ColabPanel {
                                 }
                             }
                             ColabErrorKind::BridgeFailed => {
-                                if ui
+                                let recon_resp = ui
                                     .add_enabled_ui(can_retry, |ui| {
                                         theme::tinted_btn(ui, "Reconnect Bridge", p.blue)
                                     })
                                     .inner
                                     .on_hover_text(
                                         "Fast-reattach the local loopback bridge on a fresh kernel without re-downloading the model.",
-                                    )
-                                    .clicked()
-                                {
+                                    );
+                                let recon_resp = if defer_lifecycle {
+                                    recon_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                } else {
+                                    recon_resp
+                                };
+                                if recon_resp.clicked() {
                                     retry_clicked = true;
                                 }
-                                if has_active_vm
-                                    && ui
-                                        .add_enabled_ui(can_edit && !busy_stopping, |ui| {
-                                            theme::tinted_btn(ui, "Stop Active VM", p.amber)
-                                        })
+                                if has_active_vm {
+                                    let stop_vm_resp = ui
+                                        .add_enabled_ui(
+                                            can_edit && !busy_stopping && !defer_lifecycle,
+                                            |ui| theme::tinted_btn(ui, "Stop Active VM", p.amber),
+                                        )
                                         .inner
                                         .on_hover_text(
                                             "Stop the active remote Colab VM immediately to end Compute Unit burn.",
-                                        )
-                                        .clicked()
-                                {
-                                    stop_sessions_clicked = true;
+                                        );
+                                    let stop_vm_resp = if defer_lifecycle {
+                                        stop_vm_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                    } else {
+                                        stop_vm_resp
+                                    };
+                                    if stop_vm_resp.clicked() {
+                                        stop_sessions_clicked = true;
+                                    }
                                 }
                             }
                             ColabErrorKind::LoopbackInvalid
                             | ColabErrorKind::Generic => {}
                         }
-                        if kind != ColabErrorKind::BridgeFailed
-                            && ui
+                        if kind != ColabErrorKind::BridgeFailed {
+                            let retry_resp = ui
                                 .add_enabled_ui(can_retry, |ui| {
                                     theme::tinted_btn(ui, "Retry", p.coral)
                                 })
-                                .inner
-                                .clicked()
-                        {
-                            retry_clicked = true;
+                                .inner;
+                            let retry_resp = if defer_lifecycle {
+                                retry_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                            } else {
+                                retry_resp
+                            };
+                            if retry_resp.clicked() {
+                                retry_clicked = true;
+                            }
                         }
                         if ui
                             .add_enabled_ui(can_edit, |ui| theme::ghost_btn(ui, "Refresh status"))
@@ -7187,7 +7460,7 @@ impl ColabPanel {
                 self.user_edited = true;
             }
             changed = true;
-        } else if stop_sessions_clicked {
+        } else if stop_sessions_clicked && !self.defer_lifecycle_actions {
             self.trigger_stop(ctx);
         } else if pick_open_model_clicked {
             self.error = None;
@@ -7197,7 +7470,7 @@ impl ColabPanel {
             self.error = None;
             self.pick_smaller_runnable_model();
             changed = true;
-        } else if retry_clicked {
+        } else if retry_clicked && !self.defer_lifecycle_actions {
             self.trigger_start(ctx);
         } else if refresh_clicked {
             self.error = None;
@@ -7289,12 +7562,7 @@ fn colab_usable_accel_memory_gb(
     if let Some(obs) = observed_vram_gb.filter(|v| v.is_finite() && *v > 0.5) {
         return obs.min(cap);
     }
-    if accelerator == ColabAccelerator::T4 {
-        // NVIDIA Tesla T4 has 16 GB physical GPU memory (~15360 MiB = 15 GB usable VRAM).
-        15.0
-    } else {
-        cap
-    }
+    accelerator.usable_accelerator_memory_gb(high_mem)
 }
 
 fn colab_accel_memory_summary(
@@ -7439,6 +7707,7 @@ struct RunningInstanceCard<'a> {
     probing_bridge: bool,
     busy_stopping: bool,
     can_edit: bool,
+    defer_lifecycle_actions: bool,
     selector_differs: bool,
     auto_stop_on_exit: bool,
     last_requested: Option<(ColabAccelerator, bool)>,
@@ -7467,6 +7736,7 @@ fn paint_running_instance_card(
         probing_bridge,
         busy_stopping,
         can_edit,
+        defer_lifecycle_actions,
         selector_differs,
         auto_stop_on_exit,
         last_requested,
@@ -7660,16 +7930,21 @@ fn paint_running_instance_card(
                         } else {
                             "Stop VM"
                         };
-                        if ui
-                            .add_enabled_ui(can_edit && !busy_stopping, |ui| {
-                                theme::tinted_btn(ui, stop_lbl, p.coral)
-                            })
+                        let stop_btn = ui
+                            .add_enabled_ui(
+                                can_edit && !busy_stopping && !defer_lifecycle_actions,
+                                |ui| theme::tinted_btn(ui, stop_lbl, p.coral),
+                            )
                             .inner
                             .on_hover_text(
                                 "Terminate the local bridge and release the remote Google Colab VM to stop Compute Unit billing.",
-                            )
-                            .clicked()
-                        {
+                            );
+                        let stop_btn = if defer_lifecycle_actions {
+                            stop_btn.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                        } else {
+                            stop_btn
+                        };
+                        if stop_btn.clicked() {
                             action.stop_vm = true;
                         }
                     }
@@ -7831,17 +8106,22 @@ fn paint_running_instance_card(
                             );
                             if let Some((req_accel, req_hm)) = fallback_target {
                                 let retry_lbl = format!("Retry {}", req_accel.short_label(req_hm));
-                                if ui
-                                    .add_enabled_ui(can_edit && !busy_stopping, |ui| {
-                                        theme::tinted_btn(ui, &retry_lbl, p.amber)
-                                    })
+                                let retry_btn = ui
+                                    .add_enabled_ui(
+                                        can_edit && !busy_stopping && !defer_lifecycle_actions,
+                                        |ui| theme::tinted_btn(ui, &retry_lbl, p.amber),
+                                    )
                                     .inner
                                     .on_hover_text(format!(
                                         "Switch accelerator target back to {} and attempt to upgrade/provision it now.",
                                         req_accel.short_label(req_hm)
-                                    ))
-                                    .clicked()
-                                {
+                                    ));
+                                let retry_btn = if defer_lifecycle_actions {
+                                    retry_btn.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+                                } else {
+                                    retry_btn
+                                };
+                                if retry_btn.clicked() {
                                     action.retry_requested = Some((req_accel, req_hm));
                                 }
                             }
@@ -7876,6 +8156,7 @@ struct SessionStatusStrip<'a> {
     busy_stopping: bool,
     auto_stop_on_exit: bool,
     can_edit: bool,
+    defer_lifecycle_actions: bool,
 }
 
 fn paint_session_status_strip(
@@ -7894,6 +8175,7 @@ fn paint_session_status_strip(
         busy_stopping,
         auto_stop_on_exit,
         can_edit,
+        defer_lifecycle_actions,
     } = strip;
     let mut stop_clicked = false;
     let mut fallback_pill: Option<(String, Option<String>)> = None;
@@ -8111,16 +8393,21 @@ fn paint_session_status_strip(
             } else {
                 "Stop Session & Release VM"
             };
-            if ui
-                .add_enabled_ui(can_edit && !busy_stopping, |ui| {
-                    theme::tinted_btn(ui, stop_lbl, p.coral)
-                })
+            let stop_resp = ui
+                .add_enabled_ui(
+                    can_edit && !busy_stopping && !defer_lifecycle_actions,
+                    |ui| theme::tinted_btn(ui, stop_lbl, p.coral),
+                )
                 .inner
                 .on_hover_text(
                     "Terminate the local SSH tunnel / kernel proxy and release the Google Colab remote runtime to stop Compute Unit consumption.",
-                )
-                .clicked()
-            {
+                );
+            let stop_resp = if defer_lifecycle_actions {
+                stop_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
+            } else {
+                stop_resp
+            };
+            if stop_resp.clicked() {
                 stop_clicked = true;
             }
         });
@@ -8183,7 +8470,7 @@ fn paint_colab_memory_readiness_meter(
         if let Some(preset) = selected_preset {
             let req = preset.min_memory_gb;
             if has_accel_mem {
-                let overflow = req > accel_cap_gb + 0.5;
+                let overflow = req > accel_meter_cap_gb;
                 let bar_tone = if overflow {
                     p.coral
                 } else if req > accel_meter_cap_gb * 0.88 {
@@ -8979,7 +9266,7 @@ fn paint_gguf_specimen_row(
     // On Cloud TPU, GGUF executes via llama-server on the VM's host CPU RAM (matching rank_models_for_colab_with_running).
     let has_gpu_for_gguf = accelerator.is_gpu();
     let vram_gb = if has_gpu_for_gguf {
-        accelerator.accelerator_memory_gb(high_mem)
+        accelerator.usable_accelerator_memory_gb(high_mem)
     } else {
         0.0
     };

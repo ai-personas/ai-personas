@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
+import concurrent.futures
 import datetime
 import hmac
 import ipaddress
@@ -34,6 +36,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -50,6 +53,9 @@ DEFAULT_REMOTE_KEY_FILE = "/tmp/ai-personas-colab/server.key"
 DEFAULT_IDLE_TIMEOUT_SECS = 900.0
 MIN_IDLE_TIMEOUT_SECS = 30.0
 MAX_IDLE_TIMEOUT_SECS = 3600.0
+DEFAULT_EXEC_TIMEOUT_SECS = 1860.0
+MIN_EXEC_TIMEOUT_SECS = 30.0
+MAX_EXEC_TIMEOUT_SECS = 7200.0
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
 MAX_STREAM_LINE_BYTES = 4 * 1024 * 1024  # 4 MiB defensive stdout line buffer cap
 MAX_CACHED_MODELS_BYTES = 512 * 1024  # 512 KiB cap for cached /v1/models JSON
@@ -231,6 +237,74 @@ def _sanitize_idle_timeout(
     if not math.isfinite(num):
         return default
     return max(MIN_IDLE_TIMEOUT_SECS, min(MAX_IDLE_TIMEOUT_SECS, num))
+
+
+def _sanitize_exec_timeout(
+    value: Any, default: float = DEFAULT_EXEC_TIMEOUT_SECS
+) -> float:
+    """Clamp per-request exec timeout to finite values in [30.0, 7200.0], defaulting to 1860.0."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(MIN_EXEC_TIMEOUT_SECS, min(MAX_EXEC_TIMEOUT_SECS, num))
+
+
+def _is_pid_alive(ppid: int, initial_ppid: Optional[int] = None) -> bool:
+    """Return True while `ppid` is still alive, False once it has exited."""
+    if ppid <= 1:
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, int(ppid)
+            )
+            if not handle:
+                return kernel32.GetLastError() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    if initial_ppid is not None and ppid == initial_ppid:
+        try:
+            if os.getppid() == 1:
+                return False
+        except Exception:
+            pass
+    try:
+        os.kill(ppid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _session_auto_stop_enabled(local_key_file: str) -> bool:
+    """Return True only if sibling session.json still records auto_stop_on_exit: true."""
+    try:
+        state_dir = os.path.dirname(os.path.abspath(local_key_file))
+        session_path = os.path.join(state_dir, "session.json")
+        with open(session_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return isinstance(data, dict) and data.get("auto_stop_on_exit") is True
+    except Exception:
+        return False
 
 
 def _is_benign_teardown_attr_error(exc: Optional[BaseException]) -> bool:
@@ -787,11 +861,11 @@ def _build_remote_forwarder_code(
         "                chunk = read_fn(16384)\n"
         "                if not chunk:\n"
         "                    break\n"
-        f"                _emit({CHUNK_PREFIX!r} + base64.b64encode(chunk).decode('ascii') + '\\n')\n"
+        f"                _emit('\\n' + {CHUNK_PREFIX!r} + base64.b64encode(chunk).decode('ascii') + '\\n')\n"
         "        if not resp.isclosed():\n"
         "            _tail = resp.read()\n"
         "            if _tail and has_body:\n"
-        f"                _emit({CHUNK_PREFIX!r} + base64.b64encode(_tail).decode('ascii') + '\\n')\n"
+        f"                _emit('\\n' + {CHUNK_PREFIX!r} + base64.b64encode(_tail).decode('ascii') + '\\n')\n"
         "        stream_ok = True\n"
         "        if not resp.will_close and resp.isclosed():\n"
         "            keep_conn = True\n"
@@ -1084,12 +1158,14 @@ class _ColabKernelPool:
         idle_timeout: float,
         colab_bin: Optional[str],
         fresh_kernel: bool = False,
+        exec_timeout: float = DEFAULT_EXEC_TIMEOUT_SECS,
     ) -> None:
         self.session_name = session_name
         self.config_path = config_path
         self.auth_mode = auth_mode
         self.max_kernels = max(1, min(int(max_kernels), 12))
         self.idle_timeout = _sanitize_idle_timeout(idle_timeout)
+        self.exec_timeout = _sanitize_exec_timeout(exec_timeout)
         self.colab_bin = self._resolve_colab_bin(colab_bin)
         self.fresh_kernel = bool(fresh_kernel)
 
@@ -1279,7 +1355,7 @@ class _ColabKernelPool:
                 token=str(sess.token),
                 kernel_id=kid,
                 session_id=sid,
-                owned=False,
+                owned=self.fresh_kernel,
                 session_name=self.session_name,
             )
             self._all_slots.append(primary)
@@ -1430,7 +1506,7 @@ class _ColabKernelPool:
             kid_snap = slot.kernel_id
             sid_snap = slot.session_id
 
-        if slot.slot_index == 0 and (kid_snap or sid_snap):
+        if slot.slot_index == 0 and not self.fresh_kernel and (kid_snap or sid_snap):
             with self._lock:
                 if self._session is not None and self._state is not None:
                     needs_save = False
@@ -1468,18 +1544,51 @@ class _ColabKernelPool:
                 except Exception:
                     pass
         kid = (getattr(kc, "id", None) if kc is not None else None) or slot_kid
-        if kid and slot_url and slot_token:
-            endpoint = f"{slot_url.rstrip('/')}/api/kernels/{kid}/interrupt"
-            headers = {
-                "X-Colab-Client-Agent": "colab-cli",
-                "X-Colab-Runtime-Proxy-Token": slot_token,
-            }
-            req = urllib.request.Request(endpoint, data=b"", headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=5):
+        if kid:
+            if self._state is not None:
+                try:
+                    fresh_url, fresh_token = self._get_fresh_credentials(force=False)
+                    if fresh_url and fresh_token:
+                        slot_url, slot_token = fresh_url, fresh_token
+                except (Exception, SystemExit):
                     pass
-            except Exception:
-                pass
+            if slot_url and slot_token:
+                endpoint = f"{slot_url.rstrip('/')}/api/kernels/{kid}/interrupt"
+                headers = {
+                    "X-Colab-Client-Agent": "colab-cli",
+                    "X-Colab-Runtime-Proxy-Token": slot_token,
+                }
+                req = urllib.request.Request(endpoint, data=b"", headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=5):
+                        pass
+                except Exception:
+                    pass
+
+    def _retire_slot_kernel(self, slot: _KernelSlot) -> None:
+        """Clear slot kernel/session IDs and asynchronously delete owned kernel."""
+        with slot._lock:
+            kid = slot.kernel_id
+            owned = slot.owned
+            url = slot.url
+            token = slot.token
+            slot.kernel_id = None
+            slot.session_id = None
+        if owned and kid:
+            if self._state is not None:
+                try:
+                    fresh_url, fresh_token = self._get_fresh_credentials(force=False)
+                    if fresh_url and fresh_token:
+                        url, token = fresh_url, fresh_token
+                except (Exception, SystemExit):
+                    pass
+            if url and token:
+                threading.Thread(
+                    target=self._delete_secondary_kernel,
+                    args=(url, token, kid),
+                    name=f"colab-retire-kernel-{slot.slot_index}",
+                    daemon=True,
+                ).start()
 
     def has_active_healthy_stream(self) -> bool:
         with self._active_streams_lock:
@@ -1598,8 +1707,11 @@ class _ColabKernelPool:
         is_health_probe: bool = False,
         is_models_probe: bool = False,
         is_background_task: bool = False,
+        force_live_probe: bool = False,
     ) -> Optional[_KernelSlot]:
         if self._closed:
+            return None
+        if is_background_task and self.is_actively_serving():
             return None
         try:
             slot = self._available.get_nowait()
@@ -1608,14 +1720,21 @@ class _ColabKernelPool:
                 return None
             return slot
         except queue.Empty:
-            pass
+            if is_background_task:
+                return None
 
         is_lightweight_probe = is_health_probe or is_models_probe
 
         # If all kernel slots are currently busy executing live inference/prefill,
         # immediately let lightweight /health and /v1/models probes fast-path instead
-        # of blocking behind 60-150s streams or spawning extra kernels.
-        if (is_lightweight_probe and not is_background_task) and self.is_actively_serving():
+        # of blocking behind 60-150s streams or spawning extra kernels (unless live
+        # recovery probe bypass is explicitly requested).
+        if (
+            is_lightweight_probe
+            and not is_background_task
+            and not force_live_probe
+            and self.is_actively_serving()
+        ):
             return None
 
         with self._active_streams_lock:
@@ -1623,9 +1742,9 @@ class _ColabKernelPool:
 
         # All current slots busy: lazily open a secondary kernel if allowed.
         # Skip secondary spawns for lightweight health/models probes once warm,
-        # but ALLOW them during cold start (not _has_ever_succeeded) so a wedged
-        # slot #0 can never block initial /health or /v1/models verification.
-        if (not is_lightweight_probe or cold_start) and not self._closed:
+        # but ALLOW them during cold start (not _has_ever_succeeded) or live
+        # recovery probes so a wedged slot #0 never blocks verification.
+        if (not is_lightweight_probe or cold_start or force_live_probe) and not self._closed:
             spawned = self._try_spawn_secondary_slot()
             if spawned is not None:
                 if self._closed:
@@ -1639,7 +1758,7 @@ class _ColabKernelPool:
         if is_lightweight_probe:
             with self._active_streams_lock:
                 cold_start = not self._has_ever_succeeded
-            if cold_start:
+            if cold_start or force_live_probe:
                 wait_budget = min(COLD_START_PROBE_WAIT_SECS, self.idle_timeout)
             else:
                 wait_budget = (
@@ -1649,7 +1768,7 @@ class _ColabKernelPool:
                 )
             deadline = time.monotonic() + wait_budget
             while not self._closed:
-                if self.is_actively_serving():
+                if not force_live_probe and self.is_actively_serving():
                     return None
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -1734,6 +1853,7 @@ class _ColabKernelPool:
         get_cached_models: Optional[Callable[[], Optional[Tuple[bytes, str]]]] = None,
         on_heartbeat: Optional[Callable[[], None]] = None,
         is_background_task: bool = False,
+        force_live_probe: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         """Execute forwarder snippet in a pooled Colab kernel (or `colab exec`
         fallback). Returns (meta_was_sent, error_message_if_any)."""
@@ -1750,20 +1870,30 @@ class _ColabKernelPool:
                 is_models_probe=is_models_probe,
                 get_cached_models=get_cached_models,
                 on_heartbeat=on_heartbeat,
+                is_background_task=is_background_task,
+                force_live_probe=force_live_probe,
             )
 
         slot = self._acquire_slot(
             is_health_probe=is_health_probe,
             is_models_probe=is_models_probe,
             is_background_task=is_background_task,
+            force_live_probe=force_live_probe,
         )
         if slot is None:
             if self._closed:
                 return False, "Colab kernel proxy is shutting down"
-            if is_health_probe and self.is_actively_serving():
+            if is_background_task:
+                return False, "Skipped background task: no idle Colab kernel slot available"
+            if not force_live_probe and is_health_probe and self.is_actively_serving():
                 # Remote server is actively prefilling/streaming right now on the busy kernel(s).
                 return self._emit_fast_health_ok(on_meta, on_chunk)
-            if is_models_probe and self.is_actively_serving() and get_cached_models is not None:
+            if (
+                not force_live_probe
+                and is_models_probe
+                and self.is_actively_serving()
+                and get_cached_models is not None
+            ):
                 cached = get_cached_models()
                 if cached is not None:
                     return self._emit_fast_json_ok(
@@ -1781,9 +1911,9 @@ class _ColabKernelPool:
         current_attempt = [0]
         is_inference_req = not is_health_probe and not is_models_probe and not is_background_task
         exec_timeout = (
-            min(PROBE_KERNEL_TIMEOUT_SECS, self.idle_timeout)
+            min(PROBE_KERNEL_TIMEOUT_SECS, self.exec_timeout)
             if not is_inference_req
-            else self.idle_timeout
+            else self.exec_timeout
         )
 
         def wrapped_on_meta(meta: Dict[str, Any]) -> None:
@@ -1957,6 +2087,8 @@ class _ColabKernelPool:
                     )
                 except Exception as exc:
                     self._sync_slot_ids(slot, rt)
+                    if rt is not None:
+                        self._best_effort_interrupt(slot)
                     formatted = _format_exc_with_status(exc)
                     err_low = formatted.lower()
                     err_status, _ = _classify_colab_error(formatted, exc)
@@ -1966,7 +2098,13 @@ class _ColabKernelPool:
                         and not self._closed
                         and not (rt is None and err_status in (401, 403))
                     )
-                    if (
+                    if meta_sent_flag[0]:
+                        _log(
+                            f"Kernel slot #{slot.slot_index} mid-stream error ({formatted}); "
+                            "retiring kernel to prevent orphaned cell stalls."
+                        )
+                        self._retire_slot_kernel(slot)
+                    elif (
                         will_retry
                         or "404" in err_low
                         or "kernel not found" in err_low
@@ -2008,36 +2146,47 @@ class _ColabKernelPool:
         is_models_probe: bool = False,
         get_cached_models: Optional[Callable[[], Optional[Tuple[bytes, str]]]] = None,
         on_heartbeat: Optional[Callable[[], None]] = None,
+        is_background_task: bool = False,
+        force_live_probe: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         if not self.colab_bin:
             return False, "Neither colab_cli Python SDK nor 'colab' binary is available"
 
+        if is_background_task and self.is_actively_serving():
+            return False, "Skipped background task while inference is active"
+
         acquired = self._subprocess_lock.acquire(blocking=False)
         if not acquired:
+            if is_background_task:
+                return False, "Skipped background task: Colab subprocess slot busy"
             with self._active_streams_lock:
                 cold_start = not self._has_ever_succeeded
             if is_health_probe:
-                if self.is_actively_serving():
+                if not force_live_probe and self.is_actively_serving():
                     return self._emit_fast_health_ok(on_meta, on_chunk)
                 wait_budget = (
                     min(COLD_START_PROBE_WAIT_SECS, self.idle_timeout)
-                    if cold_start
+                    if (cold_start or force_live_probe)
                     else HEALTH_BUSY_WAIT_SECS
                 )
                 deadline = time.monotonic() + wait_budget
                 while not acquired and not self._closed:
-                    if self.is_actively_serving():
+                    if not force_live_probe and self.is_actively_serving():
                         return self._emit_fast_health_ok(on_meta, on_chunk)
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                     acquired = self._subprocess_lock.acquire(timeout=min(0.25, rem))
                 if not acquired:
-                    if self.is_actively_serving():
+                    if not force_live_probe and self.is_actively_serving():
                         return self._emit_fast_health_ok(on_meta, on_chunk)
                     return False, "Timed out waiting for Colab subprocess slot"
             elif is_models_probe:
-                if self.is_actively_serving() and get_cached_models is not None:
+                if (
+                    not force_live_probe
+                    and self.is_actively_serving()
+                    and get_cached_models is not None
+                ):
                     cached = get_cached_models()
                     if cached is not None:
                         return self._emit_fast_json_ok(
@@ -2049,12 +2198,16 @@ class _ColabKernelPool:
                         )
                 wait_budget = (
                     min(COLD_START_PROBE_WAIT_SECS, self.idle_timeout)
-                    if cold_start
+                    if (cold_start or force_live_probe)
                     else min(MODELS_BUSY_WAIT_SECS, self.idle_timeout)
                 )
                 deadline = time.monotonic() + wait_budget
                 while not acquired and not self._closed:
-                    if self.is_actively_serving() and get_cached_models is not None:
+                    if (
+                        not force_live_probe
+                        and self.is_actively_serving()
+                        and get_cached_models is not None
+                    ):
                         cached = get_cached_models()
                         if cached is not None:
                             return self._emit_fast_json_ok(
@@ -2069,7 +2222,11 @@ class _ColabKernelPool:
                         break
                     acquired = self._subprocess_lock.acquire(timeout=min(0.25, rem))
                 if not acquired:
-                    if self.is_actively_serving() and get_cached_models is not None:
+                    if (
+                        not force_live_probe
+                        and self.is_actively_serving()
+                        and get_cached_models is not None
+                    ):
                         cached = get_cached_models()
                         if cached is not None:
                             return self._emit_fast_json_ok(
@@ -2085,11 +2242,13 @@ class _ColabKernelPool:
                 if not acquired:
                     return False, "Timed out waiting for Colab subprocess slot"
 
-        is_inference_req = not is_health_probe and not is_models_probe
+        is_inference_req = (
+            not is_health_probe and not is_models_probe and not is_background_task
+        )
         subproc_timeout = (
-            min(PROBE_KERNEL_TIMEOUT_SECS, self.idle_timeout)
+            min(PROBE_KERNEL_TIMEOUT_SECS, self.exec_timeout)
             if not is_inference_req
-            else self.idle_timeout
+            else self.exec_timeout
         )
         cmd: List[str] = [self.colab_bin]
         if self.config_path:
@@ -2122,7 +2281,7 @@ class _ColabKernelPool:
             status = int(meta.get("status", 0) or 0)
             on_meta(meta)
             meta_sent[0] = True
-            if 200 <= status < 300:
+            if 200 <= status < 300 and not is_background_task:
                 self._mark_ever_succeeded()
                 if is_inference_req and not marked_healthy[0]:
                     marked_healthy[0] = True
@@ -2207,15 +2366,25 @@ class _ColabKernelPool:
             stdin_thread.start()
             stderr_thread.start()
 
+            utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while True:
-                raw_line = proc.stdout.readline()
-                if not raw_line:
+                raw_chunk = proc.stdout.read(4096)
+                if not raw_chunk:
+                    tail_txt = utf8_dec.decode(b"", final=True)
+                    if tail_txt:
+                        if not decoder.meta_received and stdout_fallback_len[0] < 4096:
+                            take_txt = tail_txt[: 4096 - stdout_fallback_len[0]]
+                            stdout_fallback.append(take_txt)
+                            stdout_fallback_len[0] += len(take_txt)
+                        decoder.feed(tail_txt)
                     break
-                line_txt = raw_line.decode("utf-8", errors="replace")
+                chunk_txt = utf8_dec.decode(raw_chunk, final=False)
+                if not chunk_txt:
+                    continue
                 if (
                     not decoder.meta_received
                     and stdout_fallback_len[0] < 4096
-                    and not line_txt.startswith(
+                    and not chunk_txt.lstrip("\r\n").startswith(
                         (
                             META_PREFIX,
                             CHUNK_PREFIX,
@@ -2225,10 +2394,12 @@ class _ColabKernelPool:
                         )
                     )
                 ):
-                    take_txt = line_txt[: 4096 - stdout_fallback_len[0]]
+                    take_txt = chunk_txt[: 4096 - stdout_fallback_len[0]]
                     stdout_fallback.append(take_txt)
                     stdout_fallback_len[0] += len(take_txt)
-                decoder.feed(line_txt)
+                decoder.feed(chunk_txt)
+                if decoder.stream_error:
+                    break
             decoder.finish()
 
             rc = proc.wait(timeout=15)
@@ -2294,6 +2465,8 @@ class _ColabKernelPool:
     def close(self) -> None:
         self._prewarm_stop.set()
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             slots = list(self._all_slots)
             sess = self._session
@@ -2314,16 +2487,43 @@ class _ColabKernelPool:
             except Exception:
                 pass
 
-        for slot in slots:
-            if slot.has_runtime():
-                self._best_effort_interrupt(slot)
-            slot.close_connection(permanent=True)
-            with slot._lock:
-                kid = slot.kernel_id
-            if slot.owned and kid and sess is not None:
-                self._delete_secondary_kernel(
-                    str(sess.url), str(sess.token), kid
-                )
+        if not slots:
+            return
+
+        def _close_slot(slot: _KernelSlot) -> None:
+            try:
+                if slot.has_runtime():
+                    self._best_effort_interrupt(slot)
+                slot.close_connection(permanent=True)
+                with slot._lock:
+                    kid = slot.kernel_id
+                    slot_url = slot.url
+                    slot_token = slot.token
+                if slot.owned and kid:
+                    del_url = (
+                        str(sess.url)
+                        if sess is not None and getattr(sess, "url", None)
+                        else slot_url
+                    )
+                    del_token = (
+                        str(sess.token)
+                        if sess is not None and getattr(sess, "token", None)
+                        else slot_token
+                    )
+                    if del_url and del_token:
+                        self._delete_secondary_kernel(del_url, del_token, kid)
+            except Exception:
+                pass
+
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(slots), 8),
+            thread_name_prefix="colab-close",
+        )
+        try:
+            futs = [executor.submit(_close_slot, slot) for slot in slots]
+            concurrent.futures.wait(futs, timeout=1.5)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 class _ProxyHTTPServer(ThreadingHTTPServer):
@@ -2339,6 +2539,7 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         remote_port: int,
         remote_key_file: str,
         default_model: Optional[str] = None,
+        local_key_file: Optional[str] = None,
     ) -> None:
         host, port = server_address
         try:
@@ -2361,16 +2562,49 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
             raise ValueError(f"Refusing non-loopback bound address {bound_host!r}")
         self.pool = pool
         self.local_key = local_key
+        self.local_key_file = local_key_file
+        self._local_key_lock = threading.Lock()
+        self._local_key_stat: Optional[Tuple[int, int]] = None
+        if local_key_file:
+            try:
+                st = os.stat(local_key_file)
+                self._local_key_stat = (st.st_mtime_ns, st.st_ino)
+            except OSError:
+                pass
         self.remote_port = remote_port
         self.remote_key_file = remote_key_file
         self._models_cache_lock = threading.Lock()
         self.cached_models_body: Optional[bytes] = None
         self.cached_models_content_type: str = "application/json"
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_active: Dict[Tuple[str, str], float] = {}
         self.default_model: Optional[str] = (
             default_model.strip()
             if isinstance(default_model, str) and default_model.strip()
             else None
         )
+
+    def get_local_key(self) -> str:
+        key_file = self.local_key_file
+        if not key_file:
+            return self.local_key
+        try:
+            st = os.stat(key_file)
+            sig = (st.st_mtime_ns, st.st_ino)
+        except OSError:
+            return self.local_key
+        with self._local_key_lock:
+            if sig != self._local_key_stat:
+                try:
+                    new_key = _load_key_file(key_file)
+                    self.local_key = new_key
+                    self._local_key_stat = sig
+                    _log("Reloaded rotated local API key file.")
+                except Exception as exc:
+                    _log(
+                        f"Failed reloading local API key file ({exc}); keeping previous key."
+                    )
+            return self.local_key
 
     def set_cached_models(self, body: bytes, content_type: Optional[str]) -> None:
         if not body or len(body) > MAX_CACHED_MODELS_BYTES:
@@ -2462,6 +2696,17 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         path_only = self.path.split("?", 1)[0].rstrip("/")
         return path_only in ("/v1/models", "/models")
 
+    def _is_force_live_probe(self) -> bool:
+        hdr = (self.headers.get("X-Colab-Force-Live-Probe") or "").strip().lower()
+        if hdr in ("1", "true", "yes"):
+            return True
+        if "?" in self.path:
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1], keep_blank_values=False)
+            for val in qs.get("live", ()):
+                if val.strip().lower() in ("1", "true", "yes"):
+                    return True
+        return False
+
     def _send_cached_models(self, body: bytes, content_type: str) -> None:
         try:
             self.send_response(200, "OK")
@@ -2492,7 +2737,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(
             provided.encode("utf-8"),
-            self.server.local_key.encode("utf-8"),
+            self.server.get_local_key().encode("utf-8"),
         )
 
     def _read_request_body(self) -> Optional[bytes]:
@@ -2632,6 +2877,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         is_health = self._is_health_path()
         is_unauth_health = is_health and self.command in ("GET", "HEAD")
         is_models_get = self._is_models_path() and self.command in ("GET", "HEAD")
+        force_live_probe = (is_unauth_health or is_models_get) and self._is_force_live_probe()
 
         if not self._check_local_auth():
             self._send_json_error(
@@ -2641,7 +2887,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if is_models_get and self.server.pool.is_actively_serving():
+        if is_models_get and not force_live_probe and self.server.pool.is_actively_serving():
             cached = self.server.get_cached_models()
             if cached is not None:
                 self._send_cached_models(cached[0], cached[1])
@@ -2667,6 +2913,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 "authorization",
                 "content-length",
                 "expect",
+                "x-colab-force-live-probe",
             ):
                 continue
             forward_headers.append((k, v))
@@ -2848,6 +3095,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 is_models_probe=is_models_get,
                 get_cached_models=self.server.get_cached_models if is_models_get else None,
                 on_heartbeat=on_heartbeat,
+                force_live_probe=force_live_probe,
             )
         finally:
             keepalive_stop.set()
@@ -2897,13 +3145,18 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
 
     def _send_prefetch_json(self, status: int, obj: Dict[str, Any]) -> None:
         resp = json.dumps(obj).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(resp)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(resp)
-        self.wfile.flush()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(resp)
+                self.wfile.flush()
+        except Exception:
+            pass
+        self.close_connection = True
 
     def _handle_prefetch_request(self) -> None:
         self.close_connection = True
@@ -2931,18 +3184,26 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         raw_repo = payload.get("hf_repo")
         raw_file = payload.get("hf_file")
         raw_model = payload.get("model_id")
+        raw_token = payload.get("hf_token")
         hf_repo = raw_repo.strip() if isinstance(raw_repo, str) else ""
         hf_file = raw_file.strip() if isinstance(raw_file, str) and raw_file.strip() else None
         model_id = raw_model.strip() if isinstance(raw_model, str) else ""
+        hf_token = (
+            raw_token.strip()
+            if isinstance(raw_token, str) and raw_token.strip()
+            else None
+        )
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", hf_repo) or len(hf_repo) > 256:
             self._send_prefetch_json(200, {"queued": False, "reason": "no_hf_repo"})
             return
         if hf_file is not None and (
             len(hf_file) > 512
             or hf_file.startswith("/")
-            or ".." in hf_file.split("/")
             or "\\" in hf_file
+            or "?" in hf_file
+            or "#" in hf_file
             or any(ord(c) < 32 or ord(c) == 127 for c in hf_file)
+            or any(seg in ("", ".", "..") for seg in hf_file.split("/"))
         ):
             self._send_json_error(400, "Invalid hf_file path", "invalid_request_error")
             return
@@ -2951,11 +3212,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             self._send_prefetch_json(200, {"queued": False, "reason": "shutting_down"})
             return
 
-        lock = getattr(self.server, "_prefetch_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self.server._prefetch_lock = lock
-            self.server._prefetch_active = set()
+        lock = self.server._prefetch_lock
         key = (hf_repo, hf_file or "")
         with lock:
             if key in self.server._prefetch_active:
@@ -2964,33 +3221,121 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             if len(self.server._prefetch_active) >= 2:
                 self._send_prefetch_json(200, {"queued": False, "reason": "rate_limited"})
                 return
-            self.server._prefetch_active.add(key)
+            self.server._prefetch_active[key] = time.monotonic()
 
         child_code = (
-            "import os, sys\n"
-            "os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')\n"
-            "from huggingface_hub import hf_hub_download, snapshot_download\n"
+            "import fcntl, hashlib, os, re, sys, urllib.parse, urllib.request\n"
+            "BASE_DIR = '/tmp/ai-personas-colab'\n"
+            "MODELS_DIR = os.path.join(BASE_DIR, 'models')\n"
+            "os.makedirs(BASE_DIR, exist_ok=True)\n"
             "repo = sys.argv[1]\n"
             "fname = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None\n"
-            "tok = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN') or None\n"
-            "if fname:\n"
-            "    hf_hub_download(repo_id=repo, filename=fname, token=tok)\n"
-            "else:\n"
-            "    snapshot_download(repo_id=repo, token=tok, max_workers=8)\n"
+            "key_hash = hashlib.sha256((repo + chr(0) + (fname or '')).encode('utf-8')).hexdigest()\n"
+            "dedup_fh = open(os.path.join(BASE_DIR, f'prefetch-{key_hash}.lock'), 'w')\n"
+            "try:\n"
+            "    fcntl.flock(dedup_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "except OSError:\n"
+            "    dedup_fh.close()\n"
+            "    sys.exit(0)\n"
+            "slot_fh = None\n"
+            "for _slot in (0, 1):\n"
+            "    _fh = open(os.path.join(BASE_DIR, f'prefetch-slot-{_slot}.lock'), 'w')\n"
+            "    try:\n"
+            "        fcntl.flock(_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "        slot_fh = _fh\n"
+            "        break\n"
+            "    except OSError:\n"
+            "        _fh.close()\n"
+            "if slot_fh is None:\n"
+            "    dedup_fh.close()\n"
+            "    sys.exit(0)\n"
+            "try:\n"
+            "    os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')\n"
+            "    tok = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN') or None\n"
+            "    if fname and fname.lower().endswith('.gguf'):\n"
+            "        safe_repo = re.sub(r'[^A-Za-z0-9._-]+', '_', repo)\n"
+            "        repo_dir = os.path.join(MODELS_DIR, safe_repo)\n"
+            "        os.makedirs(repo_dir, exist_ok=True)\n"
+            "        real_repo = os.path.realpath(repo_dir)\n"
+            "        dest = os.path.realpath(os.path.join(real_repo, *fname.split('/')))\n"
+            "        if not dest.startswith(real_repo + os.sep):\n"
+            "            sys.exit(0)\n"
+            "        if os.path.isfile(dest) and os.path.getsize(dest) > 0:\n"
+            "            sys.exit(0)\n"
+            "        os.makedirs(os.path.dirname(dest), exist_ok=True)\n"
+            "        part_path = dest + '.prefetch.part'\n"
+            "        class _SafeRedirect(urllib.request.HTTPRedirectHandler):\n"
+            "            def redirect_request(self, req, fp, code, msg, headers, newurl):\n"
+            "                nr = super().redirect_request(req, fp, code, msg, headers, newurl)\n"
+            "                if nr is not None:\n"
+            "                    host = (urllib.parse.urlparse(newurl).hostname or '').lower()\n"
+            "                    if not (host == 'huggingface.co' or host.endswith('.huggingface.co') or host == 'hf.co' or host.endswith('.hf.co')):\n"
+            "                        nr.remove_header('Authorization')\n"
+            "                return nr\n"
+            "        enc_repo = '/'.join(urllib.parse.quote(s, safe='') for s in repo.split('/'))\n"
+            "        enc_file = '/'.join(urllib.parse.quote(s, safe='') for s in fname.split('/'))\n"
+            "        url = f'https://huggingface.co/{enc_repo}/resolve/main/{enc_file}'\n"
+            "        hdrs = {'User-Agent': 'ai-personas-colab/0.3'}\n"
+            "        if tok:\n"
+            "            hdrs['Authorization'] = f'Bearer {tok}'\n"
+            "        opener = urllib.request.build_opener(_SafeRedirect())\n"
+            "        try:\n"
+            "            req = urllib.request.Request(url, headers=hdrs)\n"
+            "            with opener.open(req, timeout=60) as resp, open(part_path, 'wb') as out:\n"
+            "                first = resp.read(4)\n"
+            "                if first != b'GGUF':\n"
+            "                    raise RuntimeError('Not a valid GGUF file')\n"
+            "                out.write(first)\n"
+            "                while True:\n"
+            "                    buf = resp.read(1024 * 1024)\n"
+            "                    if not buf:\n"
+            "                        break\n"
+            "                    out.write(buf)\n"
+            "                out.flush()\n"
+            "            os.replace(part_path, dest)\n"
+            "        except Exception:\n"
+            "            try:\n"
+            "                if os.path.exists(part_path):\n"
+            "                    os.unlink(part_path)\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "            raise\n"
+            "    else:\n"
+            "        from huggingface_hub import hf_hub_download, snapshot_download\n"
+            "        if fname:\n"
+            "            hf_hub_download(repo_id=repo, filename=fname, token=tok)\n"
+            "        else:\n"
+            "            snapshot_download(repo_id=repo, token=tok, max_workers=8)\n"
+            "finally:\n"
+            "    try:\n"
+            "        slot_fh.close()\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    try:\n"
+            "        dedup_fh.close()\n"
+            "    except Exception:\n"
+            "        pass\n"
         )
         remote_code = (
             "def _ap_run_prefetch():\n"
-            "    import json, subprocess, sys\n"
+            "    import json, os, subprocess, sys\n"
             "    try:\n"
-            f"        subprocess.Popen([sys.executable, '-c', {child_code!r}, {hf_repo!r}, {hf_file or ''!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+            "        _env = os.environ.copy()\n"
+            f"        _tok = {hf_token!r}\n"
+            "        if _tok:\n"
+            "            _env['HF_TOKEN'] = _tok\n"
+            f"        subprocess.Popen([sys.executable, '-c', {child_code!r}, {hf_repo!r}, {hf_file or ''!r}], env=_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
             "    except Exception:\n"
             "        pass\n"
-            f"    print({META_PREFIX!r} + json.dumps({{'status': 202, 'headers': [['Content-Type', 'application/json']]}}), flush=True)\n"
-            f"    print({END_MARKER!r}, flush=True)\n"
+            f"    print('\\n' + {META_PREFIX!r} + json.dumps({{'status': 202, 'headers': [['Content-Type', 'application/json']]}}), flush=True)\n"
+            f"    print('\\n' + {END_MARKER!r}, flush=True)\n"
             "try:\n"
             "    _ap_run_prefetch()\n"
             "finally:\n"
-            "    del _ap_run_prefetch\n"
+            "    try:\n"
+            "        del _ap_run_prefetch\n"
+            "    except Exception:\n"
+            "        pass\n"
         )
 
         def _bg_prefetch() -> None:
@@ -3006,7 +3351,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 _log(f"Prefetch background thread error for {hf_repo}: {_redact_secrets(str(exc))}")
             finally:
                 with lock:
-                    self.server._prefetch_active.discard(key)
+                    self.server._prefetch_active.pop(key, None)
 
         threading.Thread(target=_bg_prefetch, name="ap-prefetch", daemon=True).start()
         self._send_prefetch_json(
@@ -3048,12 +3393,30 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-kernels", type=int, default=2)
     parser.add_argument("--colab-bin", default=None)
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SECS)
+    parser.add_argument(
+        "--exec-timeout",
+        type=int,
+        default=int(DEFAULT_EXEC_TIMEOUT_SECS),
+        help="Maximum per-request remote execution timeout in seconds (decoupled from --idle-timeout).",
+    )
     parser.add_argument("--default-model", default=None)
     parser.add_argument(
         "--fresh-kernel",
         action="store_true",
         default=False,
         help="Start slot #0 with a fresh Jupyter kernel instead of reusing the persisted kernel_id.",
+    )
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=None,
+        help="Optional parent process PID to watch; shut down cleanly when it exits.",
+    )
+    parser.add_argument(
+        "--stop-session-on-parent-exit",
+        action="store_true",
+        default=False,
+        help="Stop the remote Colab session if --parent-pid exits while session.json has auto_stop_on_exit: true.",
     )
     return parser.parse_args(argv)
 
@@ -3095,6 +3458,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         idle_timeout=args.idle_timeout,
         colab_bin=args.colab_bin,
         fresh_kernel=args.fresh_kernel,
+        exec_timeout=args.exec_timeout,
     )
 
     try:
@@ -3106,6 +3470,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             remote_port=args.remote_port,
             remote_key_file=args.remote_key_file,
             default_model=args.default_model,
+            local_key_file=args.local_key_file,
         )
     except (OSError, ValueError) as exc:
         _log(f"Failed binding http://{listen_host}:{args.listen_port}: {exc}")
@@ -3113,6 +3478,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     shutdown_once = threading.Event()
+    watchdog_stop = threading.Event()
+    watchdog_triggered = threading.Event()
+    watchdog_thread: Optional[threading.Thread] = None
 
     def _request_shutdown(signum: int, _frame: Any) -> None:
         if shutdown_once.is_set():
@@ -3122,6 +3490,65 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     signal.signal(signal.SIGTERM, _request_shutdown)
     signal.signal(signal.SIGINT, _request_shutdown)
+
+    if args.parent_pid is not None and args.parent_pid > 1:
+        initial_ppid = os.getppid() if os.name != "nt" else None
+        watched_ppid = int(args.parent_pid)
+
+        def _parent_watchdog() -> None:
+            while not watchdog_stop.wait(2.0):
+                if _is_pid_alive(watched_ppid, initial_ppid=initial_ppid):
+                    continue
+                if shutdown_once.is_set():
+                    return
+                shutdown_once.set()
+                watchdog_triggered.set()
+                _log(
+                    f"Parent PID {watched_ppid} exited; shutting down kernel proxy."
+                )
+                try:
+                    httpd.shutdown()
+                except Exception:
+                    pass
+                try:
+                    pool.close()
+                except Exception:
+                    pass
+                if args.stop_session_on_parent_exit and _session_auto_stop_enabled(
+                    args.local_key_file
+                ):
+                    colab_bin = pool.colab_bin or _ColabKernelPool._resolve_colab_bin(
+                        args.colab_bin
+                    )
+                    if colab_bin:
+                        stop_cmd: List[str] = [colab_bin]
+                        if args.config:
+                            stop_cmd.extend(["--config", args.config])
+                        stop_cmd.extend(
+                            ["--auth", args.auth, "stop", "-s", args.session]
+                        )
+                        try:
+                            subprocess.run(
+                                stop_cmd,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=20,
+                                check=False,
+                            )
+                        except Exception as exc:
+                            _log(f"Parent-exit colab stop failed: {exc}")
+                    else:
+                        _log(
+                            "Parent-exit colab stop skipped: 'colab' binary unavailable."
+                        )
+                return
+
+        watchdog_thread = threading.Thread(
+            target=_parent_watchdog,
+            name="colab-parent-watchdog",
+            daemon=True,
+        )
+        watchdog_thread.start()
 
     _log(
         f"Listening on http://{listen_host}:{args.listen_port} -> "
@@ -3135,11 +3562,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        watchdog_stop.set()
         try:
             httpd.server_close()
         except Exception:
             pass
         pool.close()
+        if (
+            watchdog_thread is not None
+            and watchdog_triggered.is_set()
+            and watchdog_thread.is_alive()
+        ):
+            watchdog_thread.join(timeout=25.0)
         _log("Shutdown complete.")
     return 0
 

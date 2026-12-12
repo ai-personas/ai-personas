@@ -534,7 +534,7 @@ impl DirectSettings {
             } else {
                 trimmed_effort.into()
             },
-            max_output_tokens: None,
+            max_output_tokens: Some(8192),
             endpoint_url: Some(normalized),
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
@@ -2742,6 +2742,11 @@ impl DirectCall {
             let is_chat_completions = is_chat_completions_mode(settings.mode);
             let idle_timeout =
                 std::time::Duration::from_secs(if is_chat_completions { 300 } else { 180 });
+            let pre_first_token_timeout = if is_colab {
+                std::time::Duration::from_secs(900)
+            } else {
+                idle_timeout
+            };
             let total_timeout =
                 std::time::Duration::from_secs(if is_chat_completions { 1800 } else { 900 });
             let error_body_timeout = std::time::Duration::from_secs(15);
@@ -2763,7 +2768,7 @@ impl DirectCall {
                         receipt.dispatch_may_have_begun = true;
                     }
                     let header_deadline =
-                        (tokio::time::Instant::now() + idle_timeout).min(total_deadline);
+                        (tokio::time::Instant::now() + pre_first_token_timeout).min(total_deadline);
                     let response = tokio::time::timeout_at(
                         header_deadline,
                         inner.transport.post_observed(
@@ -2805,7 +2810,7 @@ impl DirectCall {
                         return Err(Failure::ContentType);
                     }
                     let mut body = response.body;
-                    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    let mut idle_deadline = tokio::time::Instant::now() + pre_first_token_timeout;
                     let mut last_progress = collector.substantive_progress();
                     loop {
                         // Even an always-ready body must allow explicit
@@ -3013,8 +3018,28 @@ pub(super) fn model_matches_requested(mode: AccessMode, requested: &str, reporte
         | AccessMode::ChatgptOAuth
         | AccessMode::SiwcOAuth
         | AccessMode::OpenCodeApiKey => is_date_pinned_snapshot(requested, reported),
-        AccessMode::LocalLlm | AccessMode::ColabCli => false,
+        AccessMode::LocalLlm | AccessMode::ColabCli => {
+            let norm_requested = normalize_local_or_colab_model_id(requested);
+            let norm_reported = normalize_local_or_colab_model_id(reported);
+            !norm_requested.is_empty() && norm_requested == norm_reported
+        }
     }
+}
+fn normalize_local_or_colab_model_id(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase();
+    loop {
+        if let Some(rest) = normalized.strip_prefix("ollama:") {
+            normalized = rest.to_owned();
+        } else if let Some(rest) = normalized.strip_prefix("hf.co/") {
+            normalized = rest.to_owned();
+        } else {
+            break;
+        }
+    }
+    if let Some(base) = normalized.strip_suffix(":latest") {
+        normalized = base.to_owned();
+    }
+    normalized
 }
 fn model_matches_requested_for_profile(
     transport_profile: &str,

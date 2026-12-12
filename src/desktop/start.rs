@@ -457,7 +457,6 @@ pub struct App {
     local_llm: super::local_llm_ui::LocalLlmPanel,
     pending_create_after_local_llm: bool,
     colab: super::colab_ui::ColabPanel,
-    pending_create_after_colab: bool,
     personas: Vec<PersonaDraft>,
     expanded_persona: Option<usize>,
     show_folder_settings: bool,
@@ -1540,7 +1539,6 @@ impl App {
             local_llm: super::local_llm_ui::LocalLlmPanel::new(),
             pending_create_after_local_llm: false,
             colab: super::colab_ui::ColabPanel::new(),
-            pending_create_after_colab: false,
             personas: drafts_from_preset(&PRESET_FOUR_DIVERSE),
             expanded_persona: None,
             show_folder_settings: false,
@@ -1814,12 +1812,11 @@ impl App {
             return;
         }
         let route_is_colab = self.provider_route == ProviderRoute::ColabCli;
-        if route_is_colab && self.colab.is_stopping() {
+        if route_is_colab && (self.colab.is_stopping() || self.colab.is_cancelling()) {
             return;
         }
         if route_is_colab {
             self.error = None;
-            self.pending_create_after_colab = false;
             self.colab.commit_start_detached(ctx);
         }
         self.create_now(ctx, false);
@@ -1839,7 +1836,7 @@ impl App {
         let seeds = json!({"personas": self.personas.iter().zip(persona_ids.iter()).map(|(p, id)| {
             let mut obj = json!({"id": id, "label": p.name.trim(), "seed": p.profile});
             let pm = p.model.trim();
-            if !route_is_local_llm && !pm.is_empty() {
+            if !route_is_local_llm && !route_is_colab && !pm.is_empty() {
                 obj["model"] = json!(pm);
             }
             obj
@@ -2345,7 +2342,9 @@ impl App {
                         missing.push("Google Colab sign-in".into());
                     }
                 }
-                if self.colab.is_stopping() {
+                if self.colab.is_cancelling() {
+                    missing.push("Google Colab startup cancellation is still in progress".into());
+                } else if self.colab.is_stopping() {
                     missing.push("Google Colab VM release is still in progress".into());
                 }
                 has_model
@@ -2353,6 +2352,7 @@ impl App {
                     && auth_ok
                     && !action_needed
                     && !self.colab.is_stopping()
+                    && !self.colab.is_cancelling()
             }
             ProviderRoute::Codex => {
                 if self.codex.executable.trim().is_empty() {
@@ -2568,7 +2568,6 @@ impl App {
         if go_back {
             self.create_mode = false;
             self.pending_create_after_local_llm = false;
-            self.pending_create_after_colab = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }
@@ -2908,9 +2907,9 @@ impl App {
                                             && !self.colab.is_selected_running()
                                         {
                                             if has_brief && self.auto_run_brief {
-                                                "All steps ready — provisions Google Colab runtime, creates workspace, and starts personas."
+                                                "All steps ready — creates workspace immediately while Google Colab provisions in the background, then starts personas."
                                             } else {
-                                                "All steps ready — provisions Google Colab runtime, then creates workspace."
+                                                "All steps ready — creates workspace immediately while Google Colab provisions in the background."
                                             }
                                         } else if has_brief && self.auto_run_brief {
                                             "Creates workspace, issues brief, and starts personas immediately."
@@ -2961,7 +2960,6 @@ impl App {
         if back {
             self.create_mode = false;
             self.pending_create_after_local_llm = false;
-            self.pending_create_after_colab = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }
@@ -3800,7 +3798,6 @@ impl App {
             }
             if prev_route == ProviderRoute::ColabCli && self.colab.is_starting() {
                 self.colab.cancel_start();
-                self.pending_create_after_colab = false;
             }
             match self.provider_route {
                 ProviderRoute::Codex | ProviderRoute::OpenAi => {
@@ -4561,7 +4558,6 @@ impl eframe::App for App {
         self.cancellation.cancel();
         self.openrouter_cancel.store(true, Ordering::Release);
         self.pending_create_after_local_llm = false;
-        self.pending_create_after_colab = false;
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
         }
@@ -4580,7 +4576,6 @@ impl eframe::App for App {
             self.cancellation.cancel();
             self.openrouter_cancel.store(true, Ordering::Release);
             self.pending_create_after_local_llm = false;
-            self.pending_create_after_colab = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }
@@ -4619,7 +4614,6 @@ impl eframe::App for App {
                 self.create_mode = false;
                 self.was_create_mode = false;
                 self.pending_create_after_local_llm = false;
-                self.pending_create_after_colab = false;
                 self.local_llm_needs_probe = true;
                 self.local_llm.server_status = None;
                 self.colab_needs_probe = true;
@@ -4635,7 +4629,6 @@ impl eframe::App for App {
         }
         if (self.create_mode && self.provider_route == ProviderRoute::ColabCli)
             || self.colab.is_busy()
-            || self.pending_create_after_colab
         {
             let _ = self.colab.poll(ctx);
         }
@@ -4650,17 +4643,6 @@ impl eframe::App for App {
                 self.create_now(ctx, false);
             }
         }
-        if self.pending_create_after_colab && !self.colab.is_starting() {
-            self.pending_create_after_colab = false;
-            if !self.closing
-                && self.create_mode
-                && self.provider_route == ProviderRoute::ColabCli
-                && !self.colab.has_error()
-                && self.colab.is_selected_running()
-            {
-                self.create_now(ctx, false);
-            }
-        }
         if ctx.input(|i| i.viewport().close_requested())
             && (self.busy
                 || self.local_llm.busy_pulling
@@ -4671,7 +4653,6 @@ impl eframe::App for App {
             if !self.closing {
                 self.closing = true;
                 self.pending_create_after_local_llm = false;
-                self.pending_create_after_colab = false;
                 self.cancellation.cancel();
                 self.openrouter_cancel.store(true, Ordering::Release);
                 if self.local_llm.busy_pulling {
@@ -4698,7 +4679,6 @@ impl eframe::App for App {
         if self.was_create_mode && !self.create_mode {
             self.was_create_mode = false;
             self.pending_create_after_local_llm = false;
-            self.pending_create_after_colab = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }

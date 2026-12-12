@@ -1167,17 +1167,9 @@ impl ChatCompletions {
         r.stream_diagnostic = self.diagnostic.clone();
         r.response_id = self.id.as_deref().and_then(RetainedResponseId::from_wire);
         r.response_id_sha256 = self.id.as_ref().map(|id| digest(id.as_bytes()));
-        // Bind to exact requested model when local server returned matching alias or omitted model name.
-        // External single-model servers may report a `.gguf` filename while serving our requested alias;
-        // any differing server-reported model is preserved in `stream_progress["server_reported_model"]`.
-        r.reported_model = if completed {
-            match self.reported_model.as_deref() {
-                Some(m) if m == self.model => Some(m.to_owned()),
-                _ => Some(self.model.clone()),
-            }
-        } else {
-            self.reported_model.clone()
-        };
+        // Preserve the server-reported model verbatim for ColabCli and LocalLlm so
+        // `ProviderOutput::bound_to` genuinely verifies the served model ID.
+        r.reported_model = self.reported_model.clone();
         let mut usage = self.usage.clone();
         if let (Some(cached), Some(input)) = (usage.cached_input_tokens, usage.input_tokens) {
             if cached > input {

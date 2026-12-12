@@ -461,11 +461,60 @@ _SPEC = json.loads(base64.b64decode("__SPEC_B64__").decode("utf-8"))
 WORK_DIR = "/tmp/ai-personas-colab"
 BIN_ROOT = os.path.join(WORK_DIR, "bin")
 CURRENT_BIN_DIR = os.path.join(BIN_ROOT, "current")
-MODELS_DIR = os.path.join(WORK_DIR, "models")
 KEY_FILE = os.path.join(WORK_DIR, "server.key")
 LOG_FILE = os.path.join(WORK_DIR, "server.log")
 PID_FILE = os.path.join(WORK_DIR, "server.pid")
+OLLAMA_META_FILE = os.path.join(WORK_DIR, "ollama-meta.json")
 READY_PREFIX = "AI_PERSONAS_COLAB_READY_JSON:"
+
+
+def _is_tmpfs_path(path):
+    try:
+        real = os.path.realpath(path)
+        best_mount = ""
+        best_fstype = ""
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                parts = ln.split()
+                if len(parts) < 3:
+                    continue
+                mnt = parts[1].replace("\\040", " ")
+                fstype = parts[2].lower()
+                if real == mnt or real.startswith(mnt.rstrip("/") + "/"):
+                    if len(mnt) >= len(best_mount):
+                        best_mount = mnt
+                        best_fstype = fstype
+        return best_fstype in ("tmpfs", "ramfs")
+    except OSError:
+        return False
+
+
+def _resolve_storage_root():
+    content_dir = "/content"
+    if os.path.isdir(content_dir) and os.access(content_dir, os.W_OK):
+        try:
+            tmp_is_tmpfs = _is_tmpfs_path("/tmp")
+            tmp_free = shutil.disk_usage("/tmp").free
+            content_free = shutil.disk_usage(content_dir).free
+            if tmp_is_tmpfs or (content_free - tmp_free) > (4 * 1024 * 1024 * 1024):
+                cand = os.path.join(content_dir, ".ai-personas-colab")
+                os.makedirs(cand, mode=0o700, exist_ok=True)
+                try:
+                    os.chmod(cand, 0o700)
+                except OSError:
+                    pass
+                return cand
+        except OSError:
+            pass
+    return WORK_DIR
+
+
+STORAGE_ROOT = _resolve_storage_root()
+MODELS_DIR = os.path.join(STORAGE_ROOT, "models")
+HF_HOME_DIR = os.path.join(STORAGE_ROOT, "hf")
+HF_HUB_CACHE_DIR = os.path.join(HF_HOME_DIR, "hub")
+OLLAMA_MODELS_DIR = os.path.join(STORAGE_ROOT, "ollama-models")
+VENVS_ROOT = os.path.join(STORAGE_ROOT, "venvs")
 
 _SECRETS_TO_REDACT = [
     s for s in (_SPEC.get("api_key"), _SPEC.get("hf_token")) if isinstance(s, str) and len(s) >= 4
@@ -492,7 +541,71 @@ def _ensure_work_dirs():
     except OSError:
         pass
     os.makedirs(BIN_ROOT, mode=0o700, exist_ok=True)
-    os.makedirs(MODELS_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(STORAGE_ROOT, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(STORAGE_ROOT, 0o700)
+    except OSError:
+        pass
+    for d in (MODELS_DIR, HF_HOME_DIR, HF_HUB_CACHE_DIR, OLLAMA_MODELS_DIR, VENVS_ROOT):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    os.environ["HF_HOME"] = HF_HOME_DIR
+    os.environ["HF_HUB_CACHE"] = HF_HUB_CACHE_DIR
+    os.environ["OLLAMA_MODELS"] = OLLAMA_MODELS_DIR
+
+
+def _evict_inactive_cached_models(active_repo=None, min_free_gb=12.0):
+    min_free_bytes = int(float(min_free_gb) * 1024 * 1024 * 1024)
+    try:
+        if shutil.disk_usage(STORAGE_ROOT).free >= min_free_bytes:
+            return
+    except OSError:
+        return
+
+    safe_active = re.sub(r"[^A-Za-z0-9._-]+", "_", active_repo) if isinstance(active_repo, str) and active_repo else ""
+    hf_active = ("models--" + active_repo.replace("/", "--")) if isinstance(active_repo, str) and active_repo else ""
+
+    candidates = []
+    if os.path.isdir(MODELS_DIR):
+        try:
+            for entry in os.listdir(MODELS_DIR):
+                if safe_active and entry == safe_active:
+                    continue
+                full = os.path.join(MODELS_DIR, entry)
+                if os.path.isdir(full):
+                    try:
+                        mtime = os.path.getmtime(full)
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, full))
+        except OSError:
+            pass
+
+    if os.path.isdir(HF_HUB_CACHE_DIR):
+        try:
+            for entry in os.listdir(HF_HUB_CACHE_DIR):
+                if not entry.startswith("models--"):
+                    continue
+                if hf_active and entry == hf_active:
+                    continue
+                full = os.path.join(HF_HUB_CACHE_DIR, entry)
+                if os.path.isdir(full):
+                    try:
+                        mtime = os.path.getmtime(full)
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, full))
+        except OSError:
+            pass
+
+    candidates.sort(key=lambda item: item[0])
+    for _mtime, target in candidates:
+        try:
+            if shutil.disk_usage(STORAGE_ROOT).free >= min_free_bytes:
+                break
+        except OSError:
+            break
+        _log(f"Low disk headroom on {STORAGE_ROOT}; evicting inactive cached model {os.path.basename(target)}...")
+        shutil.rmtree(target, ignore_errors=True)
 
 
 def _write_key_atomic(api_key):
@@ -791,14 +904,13 @@ def _find_pids_listening_on_port(port):
     if not inodes:
         return []
 
-    my_pid = os.getpid()
-    parent_pid = os.getppid()
+    protected_pids, _ = _protected_pids_and_pgids()
     pids = set()
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         pid = int(entry)
-        if pid in (my_pid, parent_pid, 1):
+        if pid in protected_pids:
             continue
         fd_dir = f"/proc/{pid}/fd"
         try:
@@ -816,26 +928,102 @@ def _find_pids_listening_on_port(port):
     return sorted(pids)
 
 
-def _terminate_pid(pid, wait_secs=4.0):
-    if pid <= 1 or pid in (os.getpid(), os.getppid()):
-        return
+def _protected_pids_and_pgids():
+    protected_pids = {0, 1}
+    protected_pgids = {0, 1}
     try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgrp():
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
+        protected_pgids.add(os.getpgrp())
     except OSError:
+        pass
+    cur = os.getpid()
+    for _ in range(128):
+        if cur <= 1 or cur in protected_pids:
+            break
+        protected_pids.add(cur)
+        ppid = 0
+        try:
+            with open(f"/proc/{cur}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                stat_txt = fh.read()
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                fields = stat_txt[rparen + 1 :].split()
+                if len(fields) >= 3:
+                    ppid = int(fields[1])
+                    pgrp = int(fields[2])
+                    if pgrp > 0:
+                        protected_pgids.add(pgrp)
+        except Exception:
+            try:
+                protected_pgids.add(os.getpgid(cur))
+            except OSError:
+                pass
+            if cur == os.getpid():
+                ppid = os.getppid()
+        if ppid <= 1:
+            break
+        cur = ppid
+    return protected_pids, protected_pgids
+
+
+_KNOWN_ENGINE_CMDLINE_TOKENS = (
+    "llama-server",
+    "vllm",
+    "sglang",
+    "sgl_jax",
+    "sglang_jax",
+    "ollama",
+    "ai-personas-colab",
+    "ai-personas-vllm",
+    "ai-personas-sglang",
+)
+
+
+def _pid_looks_like_managed_engine(pid):
+    if pid <= 1 or not _pid_alive(pid):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read(8192)
+        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+    except OSError:
+        return False
+    return any(tok in cmdline for tok in _KNOWN_ENGINE_CMDLINE_TOKENS)
+
+
+def _terminate_pid(pid, wait_secs=4.0):
+    protected_pids, protected_pgids = _protected_pids_and_pgids()
+    if pid <= 1 or pid in protected_pids:
+        return
+    pgid = None
+    try:
+        cand_pgid = os.getpgid(pid)
+        if cand_pgid > 1 and cand_pgid not in protected_pgids:
+            pgid = cand_pgid
+    except OSError:
+        pgid = None
+
+    sent_term = False
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            sent_term = True
+        except OSError:
+            pass
+    if not sent_term:
         try:
             os.kill(pid, signal.SIGTERM)
+            sent_term = True
         except OSError:
             return
+
     def _group_alive():
         if _pid_alive(pid):
             return True
-        if pgid and pgid != os.getpgrp():
+        if pgid is not None and pgid > 1 and pgid not in protected_pgids:
             try:
                 os.killpg(pgid, 0)
+                return True
+            except PermissionError:
                 return True
             except OSError:
                 return False
@@ -846,20 +1034,19 @@ def _terminate_pid(pid, wait_secs=4.0):
         if not _group_alive():
             return
         time.sleep(0.15)
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgrp():
+    if pgid is not None and pgid > 1 and pgid not in protected_pgids:
+        try:
             os.killpg(pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except OSError:
+        except OSError:
+            pass
+    if _pid_alive(pid):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
     reap_deadline = time.monotonic() + 1.5
     while time.monotonic() < reap_deadline:
-        if not _pid_alive(pid):
+        if not _group_alive():
             return
         time.sleep(0.05)
 
@@ -902,17 +1089,17 @@ def _tpu_lock_holders(include_vfio=True):
 
 
 def _release_tpu_lock(include_vfio=True):
-    my_pid = os.getpid()
-    parent_pid = os.getppid()
+    protected_pids, _ = _protected_pids_and_pgids()
     holders = _tpu_lock_holders(include_vfio=include_vfio)
-    if my_pid in holders:
+    protected_holders = sorted(set(holders) & protected_pids)
+    if protected_holders:
         raise RuntimeError(
-            "TPU device (/tmp/libtpu_lockfile or /dev/accel*) is currently held by "
-            "the active Colab Jupyter kernel process. Restart the Colab kernel "
-            "(e.g., via 'colab restart') before launching vLLM TPU."
+            f"TPU device (/tmp/libtpu_lockfile, /dev/accel*, or /dev/vfio/*) is currently held by "
+            f"protected/ancestor process(es) {protected_holders} (likely the active Colab Jupyter kernel). "
+            "Restart the Colab runtime/kernel (e.g., via 'colab restart') before launching on TPU."
         )
     for pid in holders:
-        if pid in (my_pid, parent_pid, 1):
+        if pid in protected_pids:
             continue
         _log(f"Releasing TPU device lock held by PID {pid}...")
         _terminate_pid(pid, wait_secs=4.0)
@@ -922,10 +1109,11 @@ def _release_tpu_lock(include_vfio=True):
         remaining = _tpu_lock_holders(include_vfio=include_vfio)
         if not remaining:
             break
-        if my_pid in remaining:
+        rem_protected = sorted(set(remaining) & protected_pids)
+        if rem_protected:
             raise RuntimeError(
-                "TPU device lock is held by the active Colab Jupyter kernel process. "
-                "Restart the Colab kernel before launching vLLM TPU."
+                f"TPU device lock is held by protected/ancestor process(es) {rem_protected} "
+                "(likely the active Colab Jupyter kernel). Restart the Colab runtime/kernel before launching on TPU."
             )
         time.sleep(0.2)
 
@@ -947,7 +1135,7 @@ def _stop_prior_listener(port):
         try:
             with open(PID_FILE, "r", encoding="utf-8") as fh:
                 old_pid = int(fh.read().strip())
-            if old_pid > 1:
+            if old_pid > 1 and _pid_looks_like_managed_engine(old_pid):
                 pids.append(old_pid)
         except Exception:
             pass
@@ -1046,7 +1234,8 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
         except OSError:
             pass
 
-    part_path = dest_path + ".part"
+    parallel_part_path = dest_path + ".parallel.part"
+    seq_part_path = dest_path + ".seq.part"
 
     def _try_parallel_range_download():
         import concurrent.futures
@@ -1059,15 +1248,27 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
             with _URL_OPENER.open(probe_req, timeout=20) as pr:
                 if getattr(pr, "status", 200) != 206:
                     return False
-                cr = pr.headers.get("Content-Range", "")
-                if "/" not in cr:
+                cr = (pr.headers.get("Content-Range") or "").strip()
+                if not cr.startswith("bytes 0-0/") or "/" not in cr:
                     return False
                 total_len = int(cr.rsplit("/", 1)[1])
+                expected_etag = (pr.headers.get("ETag") or "").strip() or None
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                raise RuntimeError(
+                    f"Download failed for {nice_label} (HTTP {err.code}): repository may be gated "
+                    "or private; configure a valid HF_TOKEN with access granted to this repo."
+                ) from err
+            if err.code == 404:
+                raise RuntimeError(
+                    f"Download failed for {nice_label} (HTTP 404): file not found in repository."
+                ) from err
+            return False
         except Exception:
             return False
         if total_len < 32 * 1024 * 1024:
             return False
-        with open(part_path, "wb") as f:
+        with open(parallel_part_path, "wb") as f:
             f.truncate(total_len)
         workers = 8
         chunk_size = (total_len + workers - 1) // workers
@@ -1081,11 +1282,15 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
         progress_bytes = [0]
         progress_lock = threading.Lock()
         last_log_t = [time.monotonic()]
+        abort_event = threading.Event()
         _log(f"Downloading {nice_label} ({total_len / (1024*1024):.1f} MiB via {len(ranges)} parallel streams)...")
 
         def _fetch_range(bounds):
             start, end = bounds
+            expected_cr = f"bytes {start}-{end}/{total_len}"
             for r_attempt in range(3):
+                if abort_event.is_set():
+                    return False
                 r_headers = {
                     "User-Agent": "ai-personas-colab/0.3",
                     "Range": f"bytes={start}-{end}",
@@ -1093,14 +1298,29 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
                 if hf_token and _is_hf_https_url(url):
                     r_headers["Authorization"] = f"Bearer {hf_token}"
                 r_req = urllib.request.Request(url, headers=r_headers)
+                attempt_written = 0
                 try:
                     with _URL_OPENER.open(r_req, timeout=60) as resp:
                         if getattr(resp, "status", 0) != 206:
                             raise RuntimeError(f"Expected HTTP 206 for range request, got {getattr(resp, 'status', 0)}")
+                        resp_cr = (resp.headers.get("Content-Range") or "").strip()
+                        if resp_cr != expected_cr:
+                            raise RuntimeError(
+                                f"Content-Range mismatch: got {resp_cr!r}, expected {expected_cr!r}"
+                            )
+                        if expected_etag:
+                            resp_etag = (resp.headers.get("ETag") or "").strip()
+                            if resp_etag and resp_etag != expected_etag:
+                                abort_event.set()
+                                raise RuntimeError(
+                                    f"ETag mismatch during parallel download: got {resp_etag!r}, expected {expected_etag!r}"
+                                )
                         offset = start
-                        with open(part_path, "r+b") as fh:
+                        with open(parallel_part_path, "r+b") as fh:
                             fh.seek(offset)
                             while offset <= end:
+                                if abort_event.is_set():
+                                    return False
                                 want = min(1024 * 512, end - offset + 1)
                                 data = resp.read(want)
                                 if not data:
@@ -1108,6 +1328,7 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
                                 fh.write(data)
                                 n = len(data)
                                 offset += n
+                                attempt_written += n
                                 with progress_lock:
                                     progress_bytes[0] += n
                                     now_t = time.monotonic()
@@ -1121,49 +1342,68 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
                         if offset <= end:
                             raise RuntimeError("truncated range stream")
                         return True
-                except Exception:
+                except Exception as exc:
+                    if attempt_written > 0:
+                        with progress_lock:
+                            progress_bytes[0] = max(0, progress_bytes[0] - attempt_written)
+                    if abort_event.is_set() or (
+                        isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 404)
+                    ):
+                        abort_event.set()
+                        raise
                     if r_attempt == 2:
+                        abort_event.set()
                         raise
                     time.sleep(1.5 * (r_attempt + 1))
             return False
 
+        completed = False
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
                 futs = [pool.submit(_fetch_range, b) for b in ranges]
                 for fut in futs:
                     fut.result()
-            return os.path.isfile(part_path) and os.path.getsize(part_path) == total_len
+            completed = (
+                (not abort_event.is_set())
+                and os.path.isfile(parallel_part_path)
+                and os.path.getsize(parallel_part_path) == total_len
+            )
+            return completed
         except Exception as exc:
+            abort_event.set()
             _log(f"Parallel range download fallback for {nice_label}: {exc}")
-            try:
-                os.unlink(part_path)
-            except OSError:
-                pass
             return False
-
-    if not (os.path.isfile(part_path) and os.path.getsize(part_path) > 0):
-        if _try_parallel_range_download():
-            if check_gguf_magic and not _file_has_gguf_magic(part_path):
+        finally:
+            if not completed and os.path.lexists(parallel_part_path):
                 try:
-                    os.unlink(part_path)
+                    os.unlink(parallel_part_path)
                 except OSError:
                     pass
-                raise RuntimeError(f"Downloaded file {nice_label} failed GGUF header magic verification")
-            if expected_sha256:
-                actual = _file_sha256(part_path)
-                if actual != expected_sha256.lower():
-                    try:
-                        os.unlink(part_path)
-                    except OSError:
-                        pass
-                    raise RuntimeError(
-                        f"SHA-256 mismatch for {nice_label}: expected {expected_sha256.lower()}, got {actual}"
-                    )
-            os.replace(part_path, dest_path)
-            return dest_path
 
+    if not (os.path.isfile(seq_part_path) and os.path.getsize(seq_part_path) > 0):
+        try:
+            if _try_parallel_range_download():
+                if check_gguf_magic and not _file_has_gguf_magic(parallel_part_path):
+                    raise RuntimeError(f"Downloaded file {nice_label} failed GGUF header magic verification")
+                if expected_sha256:
+                    actual = _file_sha256(parallel_part_path)
+                    if actual != expected_sha256.lower():
+                        raise RuntimeError(
+                            f"SHA-256 mismatch for {nice_label}: expected {expected_sha256.lower()}, got {actual}"
+                        )
+                os.replace(parallel_part_path, dest_path)
+                return dest_path
+        finally:
+            if os.path.lexists(parallel_part_path):
+                try:
+                    os.unlink(parallel_part_path)
+                except OSError:
+                    pass
+
+    total = None
+    downloaded = 0
     for attempt in range(3):
-        existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+        existing = os.path.getsize(seq_part_path) if os.path.isfile(seq_part_path) else 0
         headers = {"User-Agent": "ai-personas-colab/0.3"}
         if hf_token and _is_hf_https_url(url):
             headers["Authorization"] = f"Bearer {hf_token}"
@@ -1192,7 +1432,7 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
 
                 _log(f"Downloading {nice_label}...")
                 last_log = time.monotonic()
-                with open(part_path, mode) as out_fh:
+                with open(seq_part_path, mode) as out_fh:
                     while True:
                         chunk = resp.read(1024 * 512)
                         if not chunk:
@@ -1210,16 +1450,25 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
                             else:
                                 _log(f"Downloading {nice_label}: {downloaded / (1024*1024):.1f} MiB")
                             last_log = now
+                if total is not None and downloaded != total:
+                    raise RuntimeError(
+                        f"Truncated download for {nice_label}: received {downloaded} of {total} bytes"
+                    )
                 break
         except urllib.error.HTTPError as err:
             if err.code == 416 and existing > 0:
                 try:
-                    os.unlink(part_path)
+                    os.unlink(seq_part_path)
                 except OSError:
                     pass
                 continue
-            if err.code in (401, 403, 404):
-                raise RuntimeError(f"Download failed for {nice_label} (HTTP {err.code})") from err
+            if err.code in (401, 403):
+                raise RuntimeError(
+                    f"Download failed for {nice_label} (HTTP {err.code}): repository may be gated "
+                    "or private; configure a valid HF_TOKEN with access granted to this repo."
+                ) from err
+            if err.code == 404:
+                raise RuntimeError(f"Download failed for {nice_label} (HTTP 404)") from err
             if attempt == 2:
                 raise RuntimeError(f"Download failed for {nice_label} (HTTP {err.code})") from err
             time.sleep(2 ** attempt)
@@ -1228,25 +1477,29 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
                 raise RuntimeError(f"Download failed for {nice_label}: {exc}") from exc
             time.sleep(2 ** attempt)
 
-    if not os.path.isfile(part_path) or os.path.getsize(part_path) == 0:
+    if not os.path.isfile(seq_part_path) or os.path.getsize(seq_part_path) == 0:
         raise RuntimeError(f"Downloaded file {nice_label} is empty")
-    if check_gguf_magic and not _file_has_gguf_magic(part_path):
+    if total is not None and os.path.getsize(seq_part_path) != total:
+        raise RuntimeError(
+            f"Truncated download for {nice_label}: file size {os.path.getsize(seq_part_path)} != expected {total}"
+        )
+    if check_gguf_magic and not _file_has_gguf_magic(seq_part_path):
         try:
-            os.unlink(part_path)
+            os.unlink(seq_part_path)
         except OSError:
             pass
         raise RuntimeError(f"Downloaded file {nice_label} failed GGUF header magic verification")
     if expected_sha256:
-        actual = _file_sha256(part_path)
+        actual = _file_sha256(seq_part_path)
         if actual != expected_sha256.lower():
             try:
-                os.unlink(part_path)
+                os.unlink(seq_part_path)
             except OSError:
                 pass
             raise RuntimeError(
                 f"SHA-256 mismatch for {nice_label}: expected {expected_sha256.lower()}, got {actual}"
             )
-    os.replace(part_path, dest_path)
+    os.replace(seq_part_path, dest_path)
     return dest_path
 
 
@@ -1818,6 +2071,7 @@ def _download_gguf_files(hf_repo, hf_file, extra_files, sha256, hf_token):
     else:
         primary_file, discovered_siblings = _discover_gguf_file(hf_repo, hf_token)
 
+    _evict_inactive_cached_models(active_repo=hf_repo)
     safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "_", hf_repo)
     repo_dir = os.path.join(MODELS_DIR, safe_repo)
     os.makedirs(repo_dir, exist_ok=True)
@@ -1837,6 +2091,7 @@ def _download_gguf_files(hf_repo, hf_file, extra_files, sha256, hf_token):
         if extra and extra not in seen_extras:
             seen_extras.add(extra)
             all_extras.append(extra)
+    extra_dests = []
     for extra in all_extras:
         extra_dest = _safe_repo_dest_path(repo_dir, extra)
         _download_file(
@@ -1844,10 +2099,11 @@ def _download_gguf_files(hf_repo, hf_file, extra_files, sha256, hf_token):
             extra_dest,
             hf_token=hf_token,
             expected_sha256=None,
-            check_gguf_magic=True,
+            check_gguf_magic=extra.lower().endswith(".gguf"),
             label=extra,
         )
-    return primary_dest
+        extra_dests.append(extra_dest)
+    return primary_dest, extra_dests
 
 
 def _http_get_json(port, path, api_key=None, timeout=6.0):
@@ -1862,7 +2118,7 @@ def _http_get_json(port, path, api_key=None, timeout=6.0):
         resp = conn.getresponse()
         chunks = []
         total = 0
-        while total < 262144:
+        while total < 2097152:
             rem = req_deadline - time.monotonic()
             if rem <= 0.0:
                 return None, None
@@ -1876,7 +2132,7 @@ def _http_get_json(port, path, api_key=None, timeout=6.0):
                     sock.settimeout(max(0.2, rem))
                 except OSError:
                     pass
-            chunk = resp.read(min(65536, 262144 - total))
+            chunk = resp.read(min(65536, 2097152 - total))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -1897,6 +2153,102 @@ def _http_get_json(port, path, api_key=None, timeout=6.0):
             pass
 
 
+def _http_post_json(port, path, payload, api_key=None, timeout=30.0):
+    eff_timeout = max(1.0, float(timeout))
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=eff_timeout)
+    try:
+        body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body_bytes)),
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        conn.request("POST", path, body=body_bytes, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read(2097152)
+        data = None
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        return resp.status, data
+    except Exception:
+        return None, None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _read_cgroup_memory_info():
+    info = {"limit_gb": None, "oom_kill": None}
+    for lim_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        if os.path.isfile(lim_path):
+            try:
+                raw = open(lim_path, "r", encoding="utf-8").read().strip()
+                if raw.isdigit():
+                    val = int(raw)
+                    if 0 < val < (1 << 58):
+                        info["limit_gb"] = round(val / (1024.0 * 1024.0 * 1024.0), 2)
+                        break
+            except OSError:
+                pass
+    if os.path.isfile("/sys/fs/cgroup/memory.events"):
+        try:
+            with open("/sys/fs/cgroup/memory.events", "r", encoding="utf-8") as fh:
+                for ln in fh:
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[0] == "oom_kill" and parts[1].isdigit():
+                        info["oom_kill"] = int(parts[1])
+                        break
+        except OSError:
+            pass
+    elif os.path.isfile("/sys/fs/cgroup/memory/memory.oom_control"):
+        try:
+            with open("/sys/fs/cgroup/memory/memory.oom_control", "r", encoding="utf-8") as fh:
+                for ln in fh:
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[0] == "oom_kill" and parts[1].isdigit():
+                        info["oom_kill"] = int(parts[1])
+                        break
+        except OSError:
+            pass
+    return info
+
+
+def _is_host_ram_oom_error(err_text):
+    low = (err_text or "").lower()
+    return (
+        "host-ram oom" in low
+        or "cgroup oom_kill" in low
+        or "exited prematurely (code -9)" in low
+        or "exited prematurely (code 137)" in low
+    )
+
+
+def _is_hf_auth_or_not_found_error(err_text):
+    low = (err_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "401 client error",
+            "403 client error",
+            "404 client error",
+            "gatedrepoerror",
+            "repositorynotfounderror",
+            "cannot access gated repo",
+            "access to model",
+            "http 401",
+            "http 403",
+            "http 404",
+            "invalid username or password",
+            "configure a valid hf_token",
+        )
+    )
+
+
 def _wait_for_ready(
     proc,
     port,
@@ -1914,13 +2266,31 @@ def _wait_for_ready(
     last_beat = start
     last_health_status = None
     last_models_status = None
+    cg_before = _read_cgroup_memory_info()
 
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
+            cg_after = _read_cgroup_memory_info()
+            oom_before = cg_before.get("oom_kill")
+            oom_after = cg_after.get("oom_kill")
+            cgroup_oom_bumped = (
+                isinstance(oom_before, int)
+                and isinstance(oom_after, int)
+                and oom_after > oom_before
+            )
+            oom_diag = ""
+            if rc in (-9, 137) or cgroup_oom_bumped:
+                lim = cg_after.get("limit_gb")
+                lim_str = f" (cgroup memory.max={lim} GB)" if lim else ""
+                oom_str = f" [cgroup oom_kill={oom_after}]" if cgroup_oom_bumped else ""
+                oom_diag = (
+                    f" Host-RAM OOM suspected{lim_str}{oom_str}: process was SIGKILLed (exit {rc}). "
+                    "Enable High-RAM in Colab or use a smaller/quantized model."
+                )
             return (
                 False,
-                f"{label} exited prematurely (code {rc}). Log tail:\n"
+                f"{label} exited prematurely (code {rc}).{oom_diag} Log tail:\n"
                 f"{_read_log_tail(max_lines=max_log_lines, start_offset=log_offset)}",
             )
 
@@ -2043,15 +2413,29 @@ def _gguf_total_size_bytes(model_path):
 
 def _launch_llama_server(hw):
     bin_path, lib_dir, has_gpu, bin_fallback_note = _ensure_llama_server(hw)
-    model_path = _download_gguf_files(
+    model_path, extra_dests = _download_gguf_files(
         _SPEC["hf_repo"],
         _SPEC.get("hf_file"),
         _SPEC.get("hf_extra_files") or [],
         _SPEC.get("sha256"),
         _SPEC.get("hf_token"),
     )
+    mmproj_path = next(
+        (
+            p
+            for p in (extra_dests or [])
+            if isinstance(p, str)
+            and "mmproj" in os.path.basename(p).lower()
+            and p.lower().endswith(".gguf")
+            and os.path.isfile(p)
+        ),
+        None,
+    )
     # Weights are now on local disk; stop the prior listener right before starting llama-server.
     _stop_prior_listener(int(_SPEC["remote_port"]))
+    if hw.get("tpu_detected"):
+        _release_tpu_lock(include_vfio=True)
+    _write_key_atomic(_SPEC["api_key"])
 
     help_text = _llama_help_text(bin_path, lib_dir)
 
@@ -2165,6 +2549,8 @@ def _launch_llama_server(hw):
             "--api-key-file",
             KEY_FILE,
         ]
+        if mmproj_path and supports("--mmproj"):
+            cmd.extend(["--mmproj", mmproj_path])
         if cont_batching_enabled:
             cmd.append("--cont-batching")
         if kv_unified_enabled:
@@ -2622,34 +3008,106 @@ def _ensure_uv():
     return None
 
 
-def _ensure_isolated_venv(venv_dir):
+def _python_is_at_least_312(py_bin):
+    res = _run_cmd(
+        [py_bin, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)"],
+        timeout=15,
+    )
+    return bool(res is not None and res.returncode == 0)
+
+
+def _ensure_libibverbs():
+    try:
+        if glob.glob("/usr/lib/*/libibverbs.so*") or glob.glob("/lib/*/libibverbs.so*"):
+            return
+    except OSError:
+        pass
+    dpkg_chk = _run_cmd(["dpkg", "-s", "libibverbs1"], timeout=10)
+    if dpkg_chk is not None and dpkg_chk.returncode == 0:
+        return
+    if not shutil.which("apt-get"):
+        return
+    apt_env = os.environ.copy()
+    apt_env["DEBIAN_FRONTEND"] = "noninteractive"
+    try:
+        _log("Installing missing libibverbs1 system library for vllm-torchtpu...")
+        _run_cmd(["apt-get", "update", "-qq"], timeout=60, env=apt_env)
+        _run_long_cmd_with_heartbeat(
+            ["apt-get", "install", "-y", "-qq", "libibverbs1"],
+            label="Installing libibverbs1",
+            timeout=120,
+            env=apt_env,
+        )
+    except Exception as exc:
+        _log(f"Optional libibverbs1 install skipped ({_redact(str(exc))})")
+
+
+def _ensure_isolated_venv(venv_dir, require_py312=False, system_site_packages=True):
     uv_bin = _ensure_uv()
     py_bin = os.path.join(venv_dir, "bin", "python")
     if os.path.isfile(py_bin):
-        return uv_bin, py_bin
+        if (not require_py312) or _python_is_at_least_312(py_bin):
+            return uv_bin, py_bin
+        _log(f"Existing venv at {venv_dir} is older than Python 3.12; recreating...")
+        shutil.rmtree(venv_dir, ignore_errors=True)
+
+    os.makedirs(os.path.dirname(venv_dir), mode=0o700, exist_ok=True)
+    site_args = ["--system-site-packages"] if system_site_packages else []
 
     if uv_bin:
         try:
             _run_long_cmd_with_heartbeat(
-                [uv_bin, "venv", "--system-site-packages", venv_dir, "--python", "3.12"],
+                [uv_bin, "venv", *site_args, venv_dir, "--python", "3.12"],
                 label=f"Creating uv Python 3.12 venv at {venv_dir}",
                 timeout=180,
             )
-            return uv_bin, py_bin
+            if (not require_py312) or _python_is_at_least_312(py_bin):
+                return uv_bin, py_bin
         except Exception as exc:
+            if require_py312:
+                _log(f"uv venv --python 3.12 failed ({exc}); installing Python 3.12 via uv...")
+                shutil.rmtree(venv_dir, ignore_errors=True)
+                _run_long_cmd_with_heartbeat(
+                    [uv_bin, "python", "install", "3.12"],
+                    label="Installing Python 3.12 via uv",
+                    timeout=300,
+                )
+                _run_long_cmd_with_heartbeat(
+                    [uv_bin, "venv", *site_args, venv_dir, "--python", "3.12"],
+                    label=f"Creating uv Python 3.12 venv at {venv_dir}",
+                    timeout=180,
+                )
+                if not _python_is_at_least_312(py_bin):
+                    raise RuntimeError(
+                        f"Created venv at {venv_dir} does not satisfy Python >= 3.12 requirement."
+                    )
+                return uv_bin, py_bin
             _log(f"uv venv --python 3.12 unavailable ({exc}); retrying with default Python")
+            shutil.rmtree(venv_dir, ignore_errors=True)
             _run_long_cmd_with_heartbeat(
-                [uv_bin, "venv", "--system-site-packages", venv_dir],
+                [uv_bin, "venv", *site_args, venv_dir],
                 label=f"Creating uv venv at {venv_dir}",
                 timeout=180,
             )
             return uv_bin, py_bin
 
+    base_py = sys.executable
+    if require_py312:
+        if sys.version_info < (3, 12):
+            py312 = shutil.which("python3.12")
+            if py312:
+                base_py = py312
+            else:
+                raise RuntimeError(
+                    "Python 3.12+ is required for Cloud TPU engines, and neither uv nor python3.12 is available."
+                )
     _run_long_cmd_with_heartbeat(
-        [sys.executable, "-m", "venv", "--system-site-packages", venv_dir],
+        [base_py, "-m", "venv", *site_args, venv_dir],
         label=f"Creating Python venv at {venv_dir}",
         timeout=180,
     )
+    if require_py312 and not _python_is_at_least_312(py_bin):
+        raise RuntimeError(f"Created venv at {venv_dir} does not satisfy Python >= 3.12 requirement.")
     return None, py_bin
 
 
@@ -2892,6 +3350,8 @@ def _probe_hf_model_config(hf_repo, hf_token=None):
         "is_multimodal": False,
         "supports_enable_thinking": False,
         "has_fast_tokenizer": False,
+        "head_dim": None,
+        "has_hybrid_linear_attn": False,
     }
     if not isinstance(hf_repo, str) or not hf_repo.strip():
         return info
@@ -3037,6 +3497,41 @@ def _probe_hf_model_config(hf_repo, hf_token=None):
         if isinstance(jinja_text, str) and "enable_thinking" in jinja_text:
             info["supports_enable_thinking"] = True
 
+    for sub in (cfg, text_cfg, llm_cfg):
+        hd = sub.get("head_dim")
+        if isinstance(hd, int) and not isinstance(hd, bool) and hd > 0:
+            info["head_dim"] = hd
+            break
+        hs = sub.get("hidden_size")
+        nh = sub.get("num_attention_heads")
+        if (
+            isinstance(hs, int)
+            and not isinstance(hs, bool)
+            and isinstance(nh, int)
+            and not isinstance(nh, bool)
+            and hs > 0
+            and nh > 0
+        ):
+            info["head_dim"] = hs // nh
+            break
+
+    mt_low = (info.get("model_type") or "").lower()
+    if "qwen3_5" in mt_low or "qwen3.5" in mt_low:
+        info["has_hybrid_linear_attn"] = True
+    else:
+        for sub in (cfg, text_cfg, llm_cfg):
+            if sub.get("linear_num_key_heads") or sub.get("linear_key_head_dim"):
+                info["has_hybrid_linear_attn"] = True
+                break
+            lt = sub.get("layer_types")
+            if isinstance(lt, list) and any(
+                isinstance(x, str)
+                and any(k in x.lower() for k in ("linear_attention", "deltanet", "mamba", "ssm"))
+                for x in lt
+            ):
+                info["has_hybrid_linear_attn"] = True
+                break
+
     if (
         _hf_repo_file_exists(hf_repo, "tokenizer.json", hf_token=hf_token, timeout=15) is True
         or _hf_repo_file_exists(hf_repo, "tekken.json", hf_token=hf_token, timeout=15) is True
@@ -3107,8 +3602,12 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True, help_timeout=4
     result["structured_outputs_backend"] = None
     result["help_timed_out"] = False
 
+    probe_env = os.environ.copy()
+    probe_env["JAX_PLATFORMS"] = "cpu"
+    probe_env["PJRT_DEVICE"] = "CPU"
+
     help_text = ""
-    res = _run_cmd([vllm_bin, "serve", "--help"], timeout=help_timeout)
+    res = _run_cmd([vllm_bin, "serve", "--help"], timeout=help_timeout, env=probe_env)
     if res is not None:
         help_text = (res.stdout or "") + "\n" + (res.stderr or "")
 
@@ -3123,14 +3622,16 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True, help_timeout=4
             or not _help_has_flag(help_text, "--max-model-len")
         )
     ):
-        res_all = _run_cmd([vllm_bin, "serve", "--help=all"], timeout=help_timeout)
+        res_all = _run_cmd([vllm_bin, "serve", "--help=all"], timeout=help_timeout, env=probe_env)
         if res_all is not None and res_all.returncode == 0:
             help_text += "\n" + (res_all.stdout or "") + "\n" + (res_all.stderr or "")
         elif "--help=" in help_text and not _help_has_flag(help_text, "--max-model-len"):
             for flag in target_flags.values():
                 if not _help_has_flag(help_text, flag):
                     res_flag = _run_cmd(
-                        [vllm_bin, "serve", f"--help={flag.lstrip('-')}"], timeout=30
+                        [vllm_bin, "serve", f"--help={flag.lstrip('-')}"],
+                        timeout=30,
+                        env=probe_env,
                     )
                     if res_flag is not None and res_flag.returncode == 0:
                         flag_txt = (res_flag.stdout or "") + "\n" + (res_flag.stderr or "")
@@ -3151,11 +3652,11 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True, help_timeout=4
 
     if py_bin:
         if allow_guidance:
-            llg_probe = _run_cmd([py_bin, "-c", "import llguidance"], timeout=15)
+            llg_probe = _run_cmd([py_bin, "-c", "import llguidance"], timeout=15, env=probe_env)
             if llg_probe is not None and llg_probe.returncode == 0:
                 result["structured_outputs_backend"] = "guidance"
         if result["structured_outputs_backend"] is None:
-            xg_probe = _run_cmd([py_bin, "-c", "import xgrammar"], timeout=15)
+            xg_probe = _run_cmd([py_bin, "-c", "import xgrammar"], timeout=15, env=probe_env)
             if xg_probe is not None and xg_probe.returncode == 0:
                 result["structured_outputs_backend"] = "xgrammar"
 
@@ -3309,8 +3810,8 @@ def _resolve_tpu_cache_dirs():
             return xla_cache, jax_cache
         except OSError as exc:
             _log(f"Google Drive TPU cache unavailable ({exc}); using local /tmp cache")
-    xla_cache = os.path.join(WORK_DIR, "xla_cache")
-    jax_cache = os.path.join(WORK_DIR, "jax_cache")
+    xla_cache = os.path.join(STORAGE_ROOT, "xla_cache")
+    jax_cache = os.path.join(STORAGE_ROOT, "jax_cache")
     os.makedirs(xla_cache, exist_ok=True)
     os.makedirs(jax_cache, exist_ok=True)
     return xla_cache, jax_cache
@@ -3432,23 +3933,123 @@ def _build_ctx_candidates(ctx_size):
     return candidates
 
 
-def _prefetch_hf_snapshot(hf_repo, hf_token=None):
+def _prefetch_hf_snapshot(hf_repo, hf_token=None, py_bin=None, is_tpu=False, env=None):
     if not hf_repo or not isinstance(hf_repo, str) or "/" not in hf_repo:
         return
+    _evict_inactive_cached_models(active_repo=hf_repo)
+    runner_py = py_bin if (py_bin and os.path.isfile(py_bin)) else sys.executable
+    sub_env = (env.copy() if isinstance(env, dict) else os.environ.copy())
+    sub_env["HF_HOME"] = HF_HOME_DIR
+    sub_env["HF_HUB_CACHE"] = HF_HUB_CACHE_DIR
+    sub_env["JAX_PLATFORMS"] = "cpu"
+    sub_env["PJRT_DEVICE"] = "CPU"
+    if hf_token:
+        sub_env["HF_TOKEN"] = hf_token
+        sub_env["HUGGING_FACE_HUB_TOKEN"] = hf_token
+
+    helper_code = r"""
+import os, sys
+repo_id = sys.argv[1]
+cache_dir = sys.argv[2]
+is_tpu = sys.argv[3] == "1"
+token = os.environ.get("HF_TOKEN") or None
+
+try:
+    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
+except Exception:
+    sys.exit(0)
+
+ignore_patterns = None
+try:
+    files = HfApi(token=token).list_repo_files(repo_id=repo_id)
+    if any(f.lower().endswith(".safetensors") for f in files):
+        ignore_patterns = ["*.pth", "*.pt", "*.bin", "*.gguf", "*.msgpack", "*.h5", "*.ot", "original/*"]
+except GatedRepoError as exc:
+    sys.stderr.write(f"HF_AUTH_ERROR:403:{exc}\n")
+    sys.exit(41)
+except RepositoryNotFoundError as exc:
+    sys.stderr.write(f"HF_NOT_FOUND_ERROR:404:{exc}\n")
+    sys.exit(44)
+except HfHubHTTPError as exc:
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code in (401, 403):
+        sys.stderr.write(f"HF_AUTH_ERROR:{code}:{exc}\n")
+        sys.exit(41)
+    if code == 404:
+        sys.stderr.write(f"HF_NOT_FOUND_ERROR:404:{exc}\n")
+        sys.exit(44)
+except Exception:
+    pass
+
+try:
+    snap_dir = snapshot_download(
+        repo_id=repo_id,
+        cache_dir=cache_dir,
+        token=token,
+        max_workers=2 if is_tpu else 8,
+        ignore_patterns=ignore_patterns,
+    )
+    if is_tpu and snap_dir and os.path.isdir(snap_dir) and hasattr(os, "posix_fadvise"):
+        fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if fadv_dontneed is not None:
+            for root, _, names in os.walk(snap_dir):
+                for name in names:
+                    p = os.path.join(root, name)
+                    try:
+                        fd = os.open(p, os.O_RDONLY)
+                        try:
+                            os.posix_fadvise(fd, 0, 0, fadv_dontneed)
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        pass
+except GatedRepoError as exc:
+    sys.stderr.write(f"HF_AUTH_ERROR:403:{exc}\n")
+    sys.exit(41)
+except RepositoryNotFoundError as exc:
+    sys.stderr.write(f"HF_NOT_FOUND_ERROR:404:{exc}\n")
+    sys.exit(44)
+except HfHubHTTPError as exc:
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code in (401, 403):
+        sys.stderr.write(f"HF_AUTH_ERROR:{code}:{exc}\n")
+        sys.exit(41)
+    if code == 404:
+        sys.stderr.write(f"HF_NOT_FOUND_ERROR:404:{exc}\n")
+        sys.exit(44)
+    sys.stderr.write(f"HF_PREFETCH_WARN:{exc}\n")
+    sys.exit(2)
+except Exception as exc:
+    sys.stderr.write(f"HF_PREFETCH_WARN:{exc}\n")
+    sys.exit(2)
+"""
+    _log(
+        f"Pre-downloading Hugging Face weights for {hf_repo} in isolated subprocess "
+        f"(cache_dir={HF_HUB_CACHE_DIR}, max_workers={2 if is_tpu else 8}) before switching listener..."
+    )
     try:
-        from huggingface_hub import snapshot_download
-    except Exception:
-        return
-    try:
-        _log(f"Pre-downloading Hugging Face weights for {hf_repo} in parallel before switching listener...")
-        snapshot_download(
-            repo_id=hf_repo,
-            token=hf_token or None,
-            max_workers=8,
+        _run_long_cmd_with_heartbeat(
+            [runner_py, "-c", helper_code, hf_repo, HF_HUB_CACHE_DIR, "1" if is_tpu else "0"],
+            label=f"Pre-downloading {hf_repo}",
+            timeout=900,
+            env=sub_env,
         )
         _log(f"Pre-download complete for {hf_repo}.")
-    except Exception as exc:
-        _log(f"Non-fatal HF snapshot pre-download note for {hf_repo}: {exc}")
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "exit 41" in msg or "HF_AUTH_ERROR:" in msg:
+            raise RuntimeError(
+                f"Access denied to Hugging Face repository '{hf_repo}' (HTTP 401/403). "
+                "This repository is gated or private; configure a valid HF_TOKEN with access granted "
+                f"before switching models. Details: {_redact(msg)}"
+            ) from None
+        if "exit 44" in msg or "HF_NOT_FOUND_ERROR:" in msg:
+            raise RuntimeError(
+                f"Hugging Face repository '{hf_repo}' was not found (HTTP 404). "
+                f"Verify the repository ID. Details: {_redact(msg)}"
+            ) from None
+        _log(f"Non-fatal HF snapshot pre-download note for {hf_repo}: {_redact(msg)}")
 
 
 def _launch_vllm(hw):
@@ -3487,7 +4088,7 @@ def _launch_vllm(hw):
                 f"Clamped max_model_len from {requested_ctx_size} to {ctx_size} (model native_max_len={native_max_len})",
             )
 
-    venv_dir = "/tmp/ai-personas-vllm"
+    venv_dir = os.path.join(VENVS_ROOT, "vllm")
     uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
     vllm_bin = os.path.join(venv_dir, "bin", "vllm")
     if not os.path.isfile(vllm_bin):
@@ -3530,6 +4131,8 @@ def _launch_vllm(hw):
     env["PATH"] = ":".join(path_parts)
     env["VLLM_API_KEY"] = api_key
     env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    env["HF_HOME"] = HF_HOME_DIR
+    env["HF_HUB_CACHE"] = HF_HUB_CACHE_DIR
     drive_root = "/content/drive/MyDrive"
     if os.path.isdir(drive_root) and os.access(drive_root, os.W_OK):
         try:
@@ -3601,8 +4204,9 @@ def _launch_vllm(hw):
     retried_without_speculative = False
     bumped_gpu_mem_util = False
 
-    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"), py_bin=py_bin, is_tpu=False, env=env)
     _stop_prior_listener(port)
+    _write_key_atomic(api_key)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -3654,6 +4258,17 @@ def _launch_vllm(hw):
                     ),
                 ]
             )
+        if model_cfg.get("is_multimodal"):
+            if vllm_flags.get("language_model_only"):
+                cmd.append("--language-model-only")
+            elif vllm_flags.get("limit_mm_per_prompt"):
+                cmd.extend(
+                    [
+                        "--limit-mm-per-prompt",
+                        json.dumps({"image": 0, "video": 0}, separators=(",", ":")),
+                    ]
+                )
+
         # Skip 150-220s cold Inductor torch.compile while keeping fast CUDA graphs
         # for 1-16 concurrent personas — slashes Colab L4/A100 switch time by ~4x.
         if use_fast_compile_cfg:
@@ -3716,18 +4331,6 @@ def _launch_vllm(hw):
                     ]
                 )
                 passed_optional_flags = True
-            if model_cfg.get("is_multimodal"):
-                if vllm_flags.get("language_model_only"):
-                    cmd.append("--language-model-only")
-                    passed_optional_flags = True
-                elif vllm_flags.get("limit_mm_per_prompt"):
-                    cmd.extend(
-                        [
-                            "--limit-mm-per-prompt",
-                            json.dumps({"image": 0, "video": 0}, separators=(",", ":")),
-                        ]
-                    )
-                    passed_optional_flags = True
             if model_cfg.get("supports_enable_thinking") and vllm_flags.get(
                 "default_chat_template_kwargs"
             ):
@@ -3853,6 +4456,8 @@ def _launch_vllm(hw):
 
         attempt_log = _read_log_since(log_offset)
         check_text = f"{err}\n{attempt_log}" if attempt_log else err
+        if _is_hf_auth_or_not_found_error(check_text) or _is_host_ram_oom_error(check_text):
+            break
 
         if dtype_arg == "half" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "half"
@@ -4075,7 +4680,7 @@ def _launch_sglang(hw):
     hf_repo = _SPEC["hf_repo"]
     fallback_note = None
 
-    venv_dir = "/tmp/ai-personas-sglang"
+    venv_dir = os.path.join(VENVS_ROOT, "sglang")
     uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
     sglang_installed = False
     chk_sgl = _run_cmd(
@@ -4181,6 +4786,8 @@ def _launch_sglang(hw):
         path_parts.append(env["PATH"])
     env["PATH"] = ":".join(path_parts)
     env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    env["HF_HOME"] = HF_HOME_DIR
+    env["HF_HUB_CACHE"] = HF_HUB_CACHE_DIR
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
@@ -4241,8 +4848,9 @@ def _launch_sglang(hw):
     retried_triton_backend = False
     retried_without_cuda_graph = False
 
-    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"), py_bin=py_bin, is_tpu=False, env=env)
     _stop_prior_listener(port)
+    _write_key_atomic(api_key)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -4428,6 +5036,10 @@ def _launch_sglang(hw):
 
         attempt_log = _read_log_since(log_offset)
         check_text = f"{err}\n{attempt_log}" if attempt_log else err
+        if _is_hf_auth_or_not_found_error(check_text):
+            raise RuntimeError(f"SGLang failed due to Hugging Face repository access error: {last_err}")
+        if _is_host_ram_oom_error(check_text):
+            break
 
         if (
             (not retried_triton_backend)
@@ -4614,17 +5226,34 @@ def _launch_vllm_tpu(hw):
                 f"Clamped max_model_len from {requested_ctx_size} to {ctx_size} (model native_max_len={native_max_len})",
             )
 
+    cache_base = os.path.dirname(xla_cache)
+    vllm_cache = os.path.join(cache_base, "vllm_cache")
+    inductor_cache = os.path.join(cache_base, "torchinductor_cache")
+    os.makedirs(vllm_cache, exist_ok=True)
+    os.makedirs(inductor_cache, exist_ok=True)
+
     env = os.environ.copy()
+    env["PJRT_DEVICE"] = "TPU"
+    env["VLLM_TPU_BUCKET_PADDING_GAP"] = "256"
+    env["MALLOC_ARENA_MAX"] = "2"
     env["VLLM_XLA_CACHE_PATH"] = xla_cache
     env["JAX_COMPILATION_CACHE_DIR"] = jax_cache
+    env["VLLM_CACHE_ROOT"] = vllm_cache
+    env["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
+    env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
+    env["JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES"] = "-1"
     env["VLLM_API_KEY"] = api_key
     env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    env["HF_HOME"] = HF_HOME_DIR
+    env["HF_HUB_CACHE"] = HF_HUB_CACHE_DIR
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
 
-    venv_dir = "/tmp/ai-personas-vllm-tpu"
-    uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+    venv_dir = os.path.join(VENVS_ROOT, "vllm-tpu")
+    uv_bin, py_bin = _ensure_isolated_venv(
+        venv_dir, require_py312=True, system_site_packages=False
+    )
     vllm_bin = os.path.join(venv_dir, "bin", "vllm")
     installed_pkg = None
 
@@ -4635,11 +5264,14 @@ def _launch_vllm_tpu(hw):
             if idx > 0:
                 _log(f"Recreating clean venv at {venv_dir} before trying {pkg}...")
                 shutil.rmtree(venv_dir, ignore_errors=True)
-                uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+                uv_bin, py_bin = _ensure_isolated_venv(
+                    venv_dir, require_py312=True, system_site_packages=False
+                )
             try:
                 extra_uv_args = None
                 extra_pip_args = None
                 if pkg == "vllm-torchtpu":
+                    _ensure_libibverbs()
                     extra_uv_args = [
                         "--extra-index-url",
                         "https://download.pytorch.org/whl/cpu",
@@ -4688,6 +5320,8 @@ def _launch_vllm_tpu(hw):
             timeout=15,
         )
         is_torchtpu = bool(tp_chk is not None and tp_chk.returncode == 0)
+    if is_torchtpu:
+        _ensure_libibverbs()
 
     vllm_flags = _probe_vllm_flags(
         vllm_bin,
@@ -4723,8 +5357,18 @@ def _launch_vllm_tpu(hw):
     # Quantized checkpoints (fp8, nvfp4, mxfp4, int8, compressed-tensors) need
     # --dtype auto so vLLM preserves native quantized weight loaders.
     dtype_arg = "auto" if model_cfg.get("quant_method") else "bfloat16"
+    mt_low = (model_cfg.get("model_type") or "").lower()
+    head_dim = model_cfg.get("head_dim")
+    fp8_kv_unsafe_tpu = (
+        "qwen3_5" in mt_low
+        or "qwen3.5" in mt_low
+        or bool(model_cfg.get("has_hybrid_linear_attn"))
+        or (isinstance(head_dim, int) and head_dim > 256)
+    )
     kv_cache_dtype_arg = (
-        "fp8" if (accel == "V6E1" and vllm_flags.get("kv_cache_dtype")) else None
+        "fp8"
+        if (accel == "V6E1" and vllm_flags.get("kv_cache_dtype") and not fp8_kv_unsafe_tpu)
+        else None
     )
 
     ctx_candidates = _build_ctx_candidates(ctx_size)
@@ -4735,9 +5379,10 @@ def _launch_vllm_tpu(hw):
     use_optional_flags = True
     retried_without_optional_flags = False
 
-    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"), py_bin=py_bin, is_tpu=True, env=env)
     _stop_prior_listener(port)
     _release_tpu_lock(include_vfio=True)
+    _write_key_atomic(api_key)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -4770,6 +5415,16 @@ def _launch_vllm_tpu(hw):
             prefix_caching_enabled = True
         if kv_cache_dtype_arg:
             cmd.extend(["--kv-cache-dtype", kv_cache_dtype_arg])
+        if model_cfg.get("is_multimodal"):
+            if vllm_flags.get("language_model_only"):
+                cmd.append("--language-model-only")
+            elif vllm_flags.get("limit_mm_per_prompt"):
+                cmd.extend(
+                    [
+                        "--limit-mm-per-prompt",
+                        json.dumps({"image": 0, "video": 0}, separators=(",", ":")),
+                    ]
+                )
 
         passed_optional_flags = False
         async_sched_active = False
@@ -4901,6 +5556,8 @@ def _launch_vllm_tpu(hw):
 
         attempt_log = _read_log_since(log_offset)
         check_text = f"{err}\n{attempt_log}" if attempt_log else err
+        if _is_hf_auth_or_not_found_error(check_text) or _is_host_ram_oom_error(check_text):
+            break
 
         if dtype_arg == "bfloat16" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "bfloat16"
@@ -5023,12 +5680,16 @@ def _probe_sglang_jax_flags(py_bin, mod_name, allow_guidance=True):
         "grammar_backend": "--grammar-backend",
         "disable_radix_cache": "--disable-radix-cache",
         "chat_template_kwargs": "--chat-template-kwargs",
+        "trust_remote_code": "--trust-remote-code",
+        "download_dir": "--download-dir",
     }
     result = {key: False for key in target_flags}
     result["grammar_backend_value"] = None
+    result["attention_backend_value"] = None
 
     probe_env = os.environ.copy()
     probe_env["JAX_PLATFORMS"] = "cpu"
+    probe_env["PJRT_DEVICE"] = "CPU"
     help_text = ""
     res = _run_cmd([py_bin, "-m", mod_name, "--help"], timeout=45, env=probe_env)
     if res is not None:
@@ -5037,8 +5698,13 @@ def _probe_sglang_jax_flags(py_bin, mod_name, allow_guidance=True):
     for key, flag in target_flags.items():
         result[key] = _help_has_flag(help_text, flag)
 
+    if result["attention_backend"] and help_text:
+        if "fa" in re.findall(r"[A-Za-z0-9_]+", help_text.lower()):
+            result["attention_backend_value"] = "fa"
+
     if not help_text.strip():
         for core_key in (
+            "api_key",
             "device",
             "tp_size",
             "dtype",
@@ -5082,8 +5748,10 @@ def _launch_sglang_jax(hw):
     accel = str(_SPEC.get("accelerator") or "").upper()
     fallback_note = None
 
-    venv_dir = "/tmp/ai-personas-sglang-jax"
-    uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+    venv_dir = os.path.join(VENVS_ROOT, "sglang-jax")
+    uv_bin, py_bin = _ensure_isolated_venv(
+        venv_dir, require_py312=True, system_site_packages=False
+    )
     mod_name = _find_sglang_jax_module(py_bin)
     if not mod_name:
         last_install_err = ""
@@ -5091,7 +5759,9 @@ def _launch_sglang_jax(hw):
             if idx > 0:
                 _log(f"Recreating clean venv at {venv_dir} before trying {pkg}...")
                 shutil.rmtree(venv_dir, ignore_errors=True)
-                uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+                uv_bin, py_bin = _ensure_isolated_venv(
+                    venv_dir, require_py312=True, system_site_packages=False
+                )
             try:
                 _install_venv_package(uv_bin, py_bin, pkg, timeout=600)
                 mod_name = _find_sglang_jax_module(py_bin)
@@ -5152,10 +5822,24 @@ def _launch_sglang_jax(hw):
         f"grammar_backend={sj_flags['grammar_backend']} (value={sj_flags['grammar_backend_value']})"
     )
 
+    cache_base = os.path.dirname(xla_cache)
+    vllm_cache = os.path.join(cache_base, "vllm_cache")
+    inductor_cache = os.path.join(cache_base, "torchinductor_cache")
+    os.makedirs(vllm_cache, exist_ok=True)
+    os.makedirs(inductor_cache, exist_ok=True)
+
     env = os.environ.copy()
+    env["PJRT_DEVICE"] = "TPU"
+    env["MALLOC_ARENA_MAX"] = "2"
     env["JAX_COMPILATION_CACHE_DIR"] = jax_cache
     env["VLLM_XLA_CACHE_PATH"] = xla_cache
+    env["VLLM_CACHE_ROOT"] = vllm_cache
+    env["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
+    env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
+    env["JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES"] = "-1"
     env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    env["HF_HOME"] = HF_HOME_DIR
+    env["HF_HUB_CACHE"] = HF_HUB_CACHE_DIR
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
@@ -5174,9 +5858,10 @@ def _launch_sglang_jax(hw):
     use_optional_flags = True
     retried_without_optional_flags = False
 
-    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"), py_bin=py_bin, is_tpu=True, env=env)
     _stop_prior_listener(port)
     _release_tpu_lock(include_vfio=True)
+    _write_key_atomic(api_key)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -5212,6 +5897,10 @@ def _launch_sglang_jax(hw):
             cmd.extend(["--context-length", str(try_ctx)])
         if sj_flags.get("mem_fraction_static"):
             cmd.extend(["--mem-fraction-static", mem_fraction_str])
+        if sj_flags.get("download_dir"):
+            cmd.extend(["--download-dir", HF_HUB_CACHE_DIR])
+        if sj_flags.get("trust_remote_code"):
+            cmd.append("--trust-remote-code")
 
         use_max_reqs = bool(sj_flags.get("max_running_requests"))
         if use_max_reqs:
@@ -5221,6 +5910,12 @@ def _launch_sglang_jax(hw):
         # RadixAttention prefix caching is ON by default in SGLang-JAX (never pass --disable-radix-cache).
         passed_optional_flags = False
         if use_optional_flags:
+            if sj_flags.get("attention_backend") and sj_flags.get("attention_backend_value"):
+                cmd.extend(["--attention-backend", sj_flags["attention_backend_value"]])
+                passed_optional_flags = True
+            if sj_flags.get("page_size"):
+                cmd.extend(["--page-size", "128"])
+                passed_optional_flags = True
             if sj_flags.get("chunked_prefill_size"):
                 cmd.extend(["--chunked-prefill-size", str(chunked_prefill_size)])
                 passed_optional_flags = True
@@ -5330,6 +6025,10 @@ def _launch_sglang_jax(hw):
 
         attempt_log = _read_log_since(log_offset)
         check_text = f"{err}\n{attempt_log}" if attempt_log else err
+        if _is_hf_auth_or_not_found_error(check_text):
+            raise RuntimeError(f"SGLang-JAX failed due to Hugging Face repository access error: {last_err}")
+        if _is_host_ram_oom_error(check_text):
+            break
 
         if dtype_arg == "bfloat16" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "bfloat16"
@@ -5398,7 +6097,14 @@ def _launch_sglang_jax(hw):
 
         break
 
-    raise RuntimeError(f"SGLang-JAX failed to become ready: {last_err}")
+    short_err = " ".join(_redact(last_err).split())[:220]
+    _log(f"SGLang-JAX failed to start ({short_err}); falling back cleanly to vLLM TPU...")
+    _SPEC["engine"] = "vllm_tpu"
+    pid, vllm_tpu_note = _launch_vllm_tpu(hw)
+    return pid, _append_note(
+        f"SGLang-JAX failed to start ({short_err}); fell back to vLLM TPU",
+        vllm_tpu_note,
+    )
 
 
 def _ensure_ollama():
@@ -5455,11 +6161,130 @@ def _strip_ollama_prefix(name):
     return name.strip() if isinstance(name, str) else ""
 
 
+def _read_ollama_meta():
+    try:
+        if os.path.isfile(OLLAMA_META_FILE):
+            with open(OLLAMA_META_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _write_ollama_meta(ctx_size, parallel_slots, ollama_ctx_len):
+    try:
+        tmp = OLLAMA_META_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ctx_size": int(ctx_size),
+                    "parallel_slots": int(parallel_slots),
+                    "ollama_context_length": int(ollama_ctx_len),
+                },
+                fh,
+            )
+        os.replace(tmp, OLLAMA_META_FILE)
+    except OSError:
+        pass
+
+
+def _pick_ephemeral_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _ollama_pull_and_alias(ollama_bin, pull_target, clean_model_id, pull_env):
+    fallback_note = None
+    try:
+        _run_long_cmd_with_heartbeat(
+            [ollama_bin, "pull", pull_target],
+            label=f"Pulling Ollama model {pull_target}",
+            timeout=600,
+            env=pull_env,
+        )
+    except Exception as first_exc:
+        if "/" in pull_target and not pull_target.startswith("hf.co/"):
+            alt_target = f"hf.co/{pull_target}"
+            _log(f"Direct ollama pull failed; retrying Hugging Face registry {alt_target}...")
+            _run_long_cmd_with_heartbeat(
+                [ollama_bin, "pull", alt_target],
+                label=f"Pulling Ollama model {alt_target}",
+                timeout=600,
+                env=pull_env,
+            )
+            pull_target = alt_target
+            fallback_note = f"Pulled via Hugging Face Ollama mirror ({alt_target})"
+        else:
+            raise first_exc
+
+    effective_model_id = clean_model_id or pull_target
+    if effective_model_id and effective_model_id != pull_target:
+        cp_res = _run_cmd([ollama_bin, "cp", pull_target, effective_model_id], timeout=30, env=pull_env)
+        if not (cp_res and cp_res.returncode == 0):
+            effective_model_id = pull_target
+    return pull_target, effective_model_id, fallback_note
+
+
+def _ollama_unload_other_models(port, keep_names):
+    keep_norm = set()
+    for name in keep_names:
+        if isinstance(name, str) and name.strip():
+            low = name.strip().lower()
+            keep_norm.add(low)
+            if low.endswith(":latest"):
+                keep_norm.add(low[:-7])
+    status, data = _http_get_json(port, "/api/ps", timeout=5.0)
+    if status != 200 or not isinstance(data, dict):
+        return
+    models = data.get("models")
+    if not isinstance(models, list):
+        return
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        m_name = str(entry.get("name") or entry.get("model") or "").strip()
+        if not m_name:
+            continue
+        m_low = m_name.lower()
+        m_base = m_low[:-7] if m_low.endswith(":latest") else m_low
+        if m_low in keep_norm or m_base in keep_norm:
+            continue
+        _log(f"Unloading prior pinned Ollama model {m_name} (keep_alive=0)...")
+        _http_post_json(
+            port,
+            "/api/generate",
+            {"model": m_name, "keep_alive": 0},
+            timeout=15.0,
+        )
+
+
+def _ollama_warmup_model(port, model_name):
+    _log(f"Warming up Ollama model {model_name} (1-token generate, keep_alive=-1)...")
+    status, _ = _http_post_json(
+        port,
+        "/api/generate",
+        {
+            "model": model_name,
+            "prompt": "hi",
+            "stream": False,
+            "keep_alive": -1,
+            "options": {"num_predict": 1},
+        },
+        timeout=120.0,
+    )
+    if status is None or not (200 <= status < 300):
+        _log(f"Non-fatal Ollama warmup note for {model_name}: status={status}")
+
+
 def _launch_ollama(hw):
     ollama_bin = _ensure_ollama()
     port = int(_SPEC["remote_port"])
     parallel_slots = int(_SPEC["parallel_slots"])
     ctx_size = int(_SPEC["ctx_size"])
+    ollama_ctx_len = max(4096, ctx_size // max(1, parallel_slots))
     hf_repo = _SPEC["hf_repo"]
     model_id = _SPEC["model_id"]
     api_key = _SPEC["api_key"]
@@ -5469,10 +6294,13 @@ def _launch_ollama(hw):
     if not pull_target:
         raise RuntimeError(f"Invalid empty Ollama model target from {hf_repo!r}")
 
+    _evict_inactive_cached_models(active_repo=pull_target)
+
     env = os.environ.copy()
     env["OLLAMA_HOST"] = f"127.0.0.1:{port}"
+    env["OLLAMA_MODELS"] = OLLAMA_MODELS_DIR
     env["OLLAMA_NUM_PARALLEL"] = str(parallel_slots)
-    env["OLLAMA_CONTEXT_LENGTH"] = str(ctx_size)
+    env["OLLAMA_CONTEXT_LENGTH"] = str(ollama_ctx_len)
     env["OLLAMA_KEEP_ALIVE"] = "-1"
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
@@ -5480,92 +6308,157 @@ def _launch_ollama(hw):
 
     reused_ollama_pid = None
     existing_status, _ = _http_get_json(port, "/api/tags", timeout=2.0)
-    if existing_status is not None and 200 <= existing_status < 300:
-        _log(f"Reusing warm Ollama daemon on 127.0.0.1:{port}...")
-        if os.path.isfile(PID_FILE):
-            try:
-                cand_pid = int(open(PID_FILE, encoding="utf-8").read().strip())
-                if _pid_alive(cand_pid):
-                    reused_ollama_pid = cand_pid
-            except Exception:
-                pass
-        if not reused_ollama_pid:
-            listeners = _find_pids_listening_on_port(port)
-            reused_ollama_pid = listeners[0] if listeners else 0
-        proc = None
-    else:
-        _stop_prior_listener(port)
-        _log(f"Starting Ollama daemon on 127.0.0.1:{port} (ctx={ctx_size})...")
-        proc = _spawn_detached([ollama_bin, "serve"], env=env)
+    warm_ollama_running = existing_status is not None and 200 <= existing_status < 300
 
-        # Wait for Ollama daemon API readiness
-        deadline = time.monotonic() + 30.0
-        daemon_up = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                _terminate_pid(proc.pid)
-                raise RuntimeError(f"ollama serve exited prematurely. Log tail:\n{_read_log_tail()}")
-            status, _ = _http_get_json(
-                port, "/api/tags", timeout=min(5.0, max(0.5, deadline - time.monotonic()))
-            )
-            if status is not None and 200 <= status < 300:
-                daemon_up = True
-                break
-            time.sleep(0.4)
-        if not daemon_up:
-            _terminate_pid(proc.pid)
-            raise RuntimeError(f"Timed out waiting for ollama serve. Log tail:\n{_read_log_tail()}")
-
-    fallback_note = None
-    try:
-        try:
-            _run_long_cmd_with_heartbeat(
-                [ollama_bin, "pull", pull_target],
-                label=f"Pulling Ollama model {pull_target}",
-                timeout=600,
-                env=env,
-            )
-        except Exception as first_exc:
-            if "/" in pull_target and not pull_target.startswith("hf.co/"):
-                alt_target = f"hf.co/{pull_target}"
-                _log(f"Direct ollama pull failed; retrying Hugging Face registry {alt_target}...")
-                _run_long_cmd_with_heartbeat(
-                    [ollama_bin, "pull", alt_target],
-                    label=f"Pulling Ollama model {alt_target}",
-                    timeout=600,
-                    env=env,
-                )
-                pull_target = alt_target
-                fallback_note = f"Pulled via Hugging Face Ollama mirror ({alt_target})"
-            else:
-                raise first_exc
-    except Exception:
-        if proc is not None:
-            _terminate_pid(proc.pid)
-        raise
-
-    effective_model_id = clean_model_id or pull_target
-    if effective_model_id and effective_model_id != pull_target:
-        cp_res = _run_cmd([ollama_bin, "cp", pull_target, effective_model_id], timeout=30, env=env)
-        if not (cp_res and cp_res.returncode == 0):
-            effective_model_id = pull_target
-
-    if proc is not None:
-        ok, err = _wait_for_ready(
-            proc,
-            port=port,
-            api_key=api_key,
-            model_id=effective_model_id,
-            timeout_secs=60,
-            health_path="/",
-            require_model_match=False,
-            label="ollama",
+    if warm_ollama_running:
+        prev_meta = _read_ollama_meta()
+        meta_matches = (
+            prev_meta.get("ctx_size") == ctx_size
+            and prev_meta.get("parallel_slots") == parallel_slots
         )
-        if not ok:
+        if meta_matches:
+            if os.path.isfile(PID_FILE):
+                try:
+                    cand_pid = int(open(PID_FILE, encoding="utf-8").read().strip())
+                    if cand_pid > 1 and _pid_looks_like_managed_engine(cand_pid):
+                        reused_ollama_pid = cand_pid
+                except Exception:
+                    pass
+            if not reused_ollama_pid:
+                listeners = _find_pids_listening_on_port(port)
+                if listeners and listeners[0] > 1:
+                    reused_ollama_pid = listeners[0]
+            if reused_ollama_pid and reused_ollama_pid > 1:
+                _log(
+                    f"Reusing warm Ollama daemon on 127.0.0.1:{port} "
+                    f"(pid={reused_ollama_pid}, ctx={ctx_size}, slots={parallel_slots})..."
+                )
+            else:
+                _log(f"Warm Ollama PID could not be verified on port {port}; restarting cleanly...")
+                reused_ollama_pid = None
+        else:
+            _log(
+                f"Warm Ollama config changed ({prev_meta.get('ctx_size')}/{prev_meta.get('parallel_slots')} "
+                f"-> {ctx_size}/{parallel_slots}); pulling before restarting daemon..."
+            )
+
+    pulled_before_stop = False
+    fallback_note = None
+    effective_model_id = clean_model_id or pull_target
+
+    if reused_ollama_pid:
+        pull_target, effective_model_id, fallback_note = _ollama_pull_and_alias(
+            ollama_bin, pull_target, clean_model_id, env
+        )
+        _write_key_atomic(api_key)
+        _ollama_unload_other_models(port, (effective_model_id, pull_target))
+        _ollama_warmup_model(port, effective_model_id)
+        with open(PID_FILE, "w", encoding="utf-8") as pf:
+            pf.write(f"{int(reused_ollama_pid)}\n")
+        _write_ollama_meta(ctx_size, parallel_slots, ollama_ctx_len)
+        return int(reused_ollama_pid), effective_model_id, fallback_note
+
+    # Pull BEFORE stopping prior listener (either via existing warm Ollama daemon whose config
+    # changed, or via a temporary ephemeral loopback Ollama daemon on cross-engine switch).
+    if warm_ollama_running:
+        pull_target, effective_model_id, fallback_note = _ollama_pull_and_alias(
+            ollama_bin, pull_target, clean_model_id, env
+        )
+        pulled_before_stop = True
+    elif _find_pids_listening_on_port(port):
+        temp_port = _pick_ephemeral_loopback_port()
+        temp_env = env.copy()
+        temp_env["OLLAMA_HOST"] = f"127.0.0.1:{temp_port}"
+        _log(
+            f"Pre-pulling Ollama model {pull_target} via ephemeral loopback daemon "
+            f"on 127.0.0.1:{temp_port} before stopping prior listener on port {port}..."
+        )
+        temp_log = open(os.path.join(WORK_DIR, "ollama-prepull.log"), "wb")
+        temp_proc = None
+        try:
+            temp_proc = subprocess.Popen(
+                [ollama_bin, "serve"],
+                stdin=subprocess.DEVNULL,
+                stdout=temp_log,
+                stderr=subprocess.STDOUT,
+                env=temp_env,
+                start_new_session=True,
+            )
+            temp_deadline = time.monotonic() + 30.0
+            temp_up = False
+            while time.monotonic() < temp_deadline:
+                if temp_proc.poll() is not None:
+                    raise RuntimeError("Ephemeral ollama serve for pre-pull exited prematurely")
+                t_status, _ = _http_get_json(temp_port, "/api/tags", timeout=2.0)
+                if t_status is not None and 200 <= t_status < 300:
+                    temp_up = True
+                    break
+                time.sleep(0.3)
+            if not temp_up:
+                raise RuntimeError("Timed out waiting for ephemeral ollama serve during pre-pull")
+            pull_target, effective_model_id, fallback_note = _ollama_pull_and_alias(
+                ollama_bin, pull_target, clean_model_id, temp_env
+            )
+            pulled_before_stop = True
+        finally:
+            temp_log.close()
+            if temp_proc is not None:
+                _terminate_pid(temp_proc.pid)
+
+    _stop_prior_listener(port)
+    if hw.get("tpu_detected"):
+        _release_tpu_lock(include_vfio=True)
+    _write_key_atomic(api_key)
+    _log(
+        f"Starting Ollama daemon on 127.0.0.1:{port} "
+        f"(ctx={ctx_size}, ollama_context_length={ollama_ctx_len}, parallel={parallel_slots})..."
+    )
+    proc = _spawn_detached([ollama_bin, "serve"], env=env)
+
+    # Wait for Ollama daemon API readiness
+    deadline = time.monotonic() + 30.0
+    daemon_up = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
             _terminate_pid(proc.pid)
-            raise RuntimeError(f"Ollama readiness check failed: {err}")
-        return proc.pid, effective_model_id, fallback_note
-    return int(reused_ollama_pid or 0), effective_model_id, fallback_note
+            raise RuntimeError(f"ollama serve exited prematurely. Log tail:\n{_read_log_tail()}")
+        status, _ = _http_get_json(
+            port, "/api/tags", timeout=min(5.0, max(0.5, deadline - time.monotonic()))
+        )
+        if status is not None and 200 <= status < 300:
+            daemon_up = True
+            break
+        time.sleep(0.4)
+    if not daemon_up:
+        _terminate_pid(proc.pid)
+        raise RuntimeError(f"Timed out waiting for ollama serve. Log tail:\n{_read_log_tail()}")
+
+    if not pulled_before_stop:
+        try:
+            pull_target, effective_model_id, fallback_note = _ollama_pull_and_alias(
+                ollama_bin, pull_target, clean_model_id, env
+            )
+        except Exception:
+            _terminate_pid(proc.pid)
+            raise
+
+    _ollama_warmup_model(port, effective_model_id)
+
+    ok, err = _wait_for_ready(
+        proc,
+        port=port,
+        api_key=api_key,
+        model_id=effective_model_id,
+        timeout_secs=60,
+        health_path="/",
+        require_model_match=False,
+        label="ollama",
+    )
+    if not ok:
+        _terminate_pid(proc.pid)
+        raise RuntimeError(f"Ollama readiness check failed: {err}")
+    _write_ollama_meta(ctx_size, parallel_slots, ollama_ctx_len)
+    return proc.pid, effective_model_id, fallback_note
 
 
 def _main():
@@ -5577,7 +6470,6 @@ def _main():
         f"cpu_cores={hw.get('cpu_cores')}, ram_gb={hw.get('ram_gb')}"
     )
 
-    _write_key_atomic(_SPEC["api_key"])
     engine = _SPEC["engine"]
     remote_port = int(_SPEC["remote_port"])
     # Download-before-kill: all engines keep the prior listener alive while installing/downloading
@@ -5731,13 +6623,13 @@ def _find_pids_on_port(port):
             pass
     if not inodes:
         return []
-    me = {os.getpid(), os.getppid(), 1}
+    protected_pids, _ = _protected_pids_and_pgids()
     pids = set()
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         pid = int(entry)
-        if pid in me:
+        if pid in protected_pids:
             continue
         try:
             for fd_name in os.listdir(f"/proc/{pid}/fd"):
@@ -5753,41 +6645,127 @@ def _find_pids_on_port(port):
     return sorted(pids)
 
 
+def _protected_pids_and_pgids():
+    protected_pids = {0, 1}
+    protected_pgids = {0, 1}
+    try:
+        protected_pgids.add(os.getpgrp())
+    except OSError:
+        pass
+    cur = os.getpid()
+    for _ in range(128):
+        if cur <= 1 or cur in protected_pids:
+            break
+        protected_pids.add(cur)
+        ppid = 0
+        try:
+            with open(f"/proc/{cur}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                stat_txt = fh.read()
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                fields = stat_txt[rparen + 1 :].split()
+                if len(fields) >= 3:
+                    ppid = int(fields[1])
+                    pgrp = int(fields[2])
+                    if pgrp > 0:
+                        protected_pgids.add(pgrp)
+        except Exception:
+            try:
+                protected_pgids.add(os.getpgid(cur))
+            except OSError:
+                pass
+            if cur == os.getpid():
+                ppid = os.getppid()
+        if ppid <= 1:
+            break
+        cur = ppid
+    return protected_pids, protected_pgids
+
+
+_KNOWN_ENGINE_CMDLINE_TOKENS = (
+    "llama-server",
+    "vllm",
+    "sglang",
+    "sgl_jax",
+    "sglang_jax",
+    "ollama",
+    "ai-personas-colab",
+    "ai-personas-vllm",
+    "ai-personas-sglang",
+)
+
+
+def _pid_looks_like_managed_engine(pid):
+    if pid <= 1 or not _pid_alive(pid):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read(8192)
+        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+    except OSError:
+        return False
+    return any(tok in cmdline for tok in _KNOWN_ENGINE_CMDLINE_TOKENS)
+
+
 def _kill_pid(pid):
-    if pid <= 1 or pid in (os.getpid(), os.getppid()):
+    protected_pids, protected_pgids = _protected_pids_and_pgids()
+    if pid <= 1 or pid in protected_pids:
         return False
     if not _pid_alive(pid):
         return False
+    pgid = None
     try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgrp():
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
+        cand_pgid = os.getpgid(pid)
+        if cand_pgid > 1 and cand_pgid not in protected_pgids:
+            pgid = cand_pgid
     except OSError:
+        pgid = None
+
+    sent_term = False
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            sent_term = True
+        except OSError:
+            pass
+    if not sent_term:
         try:
             os.kill(pid, signal.SIGTERM)
+            sent_term = True
         except OSError:
             return False
+
+    def _group_alive():
+        if _pid_alive(pid):
+            return True
+        if pgid is not None and pgid > 1 and pgid not in protected_pgids:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+        return False
+
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        if not _pid_alive(pid):
+        if not _group_alive():
             return True
         time.sleep(0.15)
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgrp():
+    if pgid is not None and pgid > 1 and pgid not in protected_pgids:
+        try:
             os.killpg(pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except OSError:
+        except OSError:
+            pass
+    if _pid_alive(pid):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
     reap_deadline = time.monotonic() + 1.5
     while time.monotonic() < reap_deadline:
-        if not _pid_alive(pid):
+        if not _group_alive():
             break
         time.sleep(0.05)
     return True
@@ -5832,17 +6810,17 @@ def _tpu_lock_holders(include_vfio=False):
 
 def _release_tpu_lock():
     include_vfio = _has_tpu_hardware()
-    me = {os.getpid(), os.getppid(), 1}
+    protected_pids, _ = _protected_pids_and_pgids()
     stopped_tpu = []
     for pid in _tpu_lock_holders(include_vfio=include_vfio):
-        if pid in me:
+        if pid in protected_pids:
             continue
         if _kill_pid(pid):
             stopped_tpu.append(pid)
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         remaining = _tpu_lock_holders(include_vfio=include_vfio)
-        if not remaining or all(p in me for p in remaining):
+        if not remaining or all(p in protected_pids for p in remaining):
             break
         time.sleep(0.15)
     if not _tpu_lock_holders(include_vfio=include_vfio) and os.path.lexists("/tmp/libtpu_lockfile"):
@@ -5859,7 +6837,7 @@ def _main():
         try:
             with open(PID_FILE, "r", encoding="utf-8") as fh:
                 pid = int(fh.read().strip())
-            if pid > 1:
+            if pid > 1 and _pid_looks_like_managed_engine(pid):
                 candidates.append(pid)
         except Exception:
             pass
@@ -6112,7 +7090,7 @@ WORK_DIR = "/tmp/ai-personas-colab"
 KEY_FILE = os.path.join(WORK_DIR, "server.key")
 PID_FILE = os.path.join(WORK_DIR, "server.pid")
 _TOTAL_BUDGET_SECS = 8.0
-_MAX_REQ_TIMEOUT_SECS = 8.0
+_MAX_REQ_TIMEOUT_SECS = 3.5
 
 
 def _probe_get(port, path, headers, deadline):
@@ -6126,7 +7104,7 @@ def _probe_get(port, path, headers, deadline):
         resp = conn.getresponse()
         chunks = []
         total = 0
-        while total < 262144:
+        while total < 2097152:
             rem = deadline - time.monotonic()
             if rem <= 0.0:
                 return None, b""
@@ -6140,7 +7118,7 @@ def _probe_get(port, path, headers, deadline):
                     sock.settimeout(min(_MAX_REQ_TIMEOUT_SECS, max(0.2, rem)))
                 except OSError:
                     pass
-            chunk = resp.read(min(65536, 262144 - total))
+            chunk = resp.read(min(65536, 2097152 - total))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -6230,10 +7208,16 @@ def _main():
             ]
             if ids:
                 out["alive"] = True
+                def _norm_model(name):
+                    s = name.strip().lower()
+                    return s[:-7] if s.endswith(":latest") else s
+                exp_norm = _norm_model(expected_model) if expected_model else ""
                 out["model_match"] = bool(
                     expected_model
                     and any(
-                        m == expected_model or m.lower() == expected_model.lower()
+                        m == expected_model
+                        or m.lower() == expected_model.lower()
+                        or _norm_model(m) == exp_norm
                         for m in ids
                     )
                 )

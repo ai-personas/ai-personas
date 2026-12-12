@@ -2193,19 +2193,28 @@ fn live_per_slot_context_tokens(
             if state.ctx_size == 0 {
                 return None;
             }
-            if state.engine == crate::colab_cli::ColabServingEngine::LlamaServer {
-                // Colab llama-server runs `--cont-batching --kv-unified` (one shared KV pool across
-                // concurrent slots rather than hard-dividing `ctx_size` by `parallel_slots`). Cap
-                // the soft divisor at 2 so a 131K 4-slot unified GPU server isn't misclassified as
-                // tight (<=40K), while 28K 1-slot or 32K 2-slot servers activate compact prefix mode.
-                let divisor = state.parallel_slots.clamp(1, 2);
-                Some((state.ctx_size / divisor).max(1))
-            } else if state.engine.is_vllm_or_sglang() {
-                // PagedAttention / RadixAttention allocates KV dynamically per token, so
-                // per-slot context is the full configured `state.ctx_size`.
-                Some(state.ctx_size)
-            } else {
-                Some(state.ctx_size)
+            match state.engine {
+                crate::colab_cli::ColabServingEngine::LlamaServer => {
+                    // Colab llama-server runs `--cont-batching --kv-unified` (one shared KV pool
+                    // across concurrent slots). Scale the divisor up to 3 for 4-slot servers so
+                    // persona context budgets reflect realistic multi-slot concurrency without
+                    // overcommitting KV cache, while keeping 131K unified GPUs above the 40K
+                    // compact-prefix threshold.
+                    let divisor = state.parallel_slots.clamp(1, 3);
+                    Some((state.ctx_size / divisor).max(1))
+                }
+                crate::colab_cli::ColabServingEngine::Ollama => {
+                    // Ollama partitions KV cache across `OLLAMA_NUM_PARALLEL` slots, so divide
+                    // `ctx_size` by the full parallel slot count.
+                    let divisor = state.parallel_slots.max(1);
+                    Some((state.ctx_size / divisor).max(1))
+                }
+                engine if engine.is_vllm_or_sglang() => {
+                    // PagedAttention / RadixAttention allocates KV dynamically per token, so
+                    // per-slot context is the full configured `state.ctx_size`.
+                    Some(state.ctx_size)
+                }
+                _ => Some(state.ctx_size),
             }
         }
         provider::AccessMode::LocalLlm => {

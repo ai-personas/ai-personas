@@ -863,14 +863,27 @@ impl LocalHardwareProfile {
             matched_profile,
             confidence,
         ) = if self.has_gpu() && self.total_vram_gb >= 4.0 {
-            // Budget for 2 parallel slots (with --kv-unified) on >=20 GB GPUs,
-            // falling back to 1 slot before downgrading to GpuPartial / TooLarge.
+            // Budget for 2 parallel slots (with --kv-unified) on >=20 GB GPUs at >=32K
+            // (or native ceiling when <32K), then try 1-slot >=32K before falling back
+            // to 16K (1 slot) or downgrading to GpuPartial / TooLarge.
             let gpu_fit = if self.total_vram_gb >= 20.0 {
                 candidates
                     .iter()
-                    .find_map(|&c| {
+                    .copied()
+                    .filter(|&c| c >= 32_768 || c == ctx_ceiling)
+                    .find_map(|c| {
                         let r = mem_for(c, kv_bytes_gpu_q8, 2);
                         (r <= usable_vram).then_some((c, r, 2u32))
+                    })
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .copied()
+                            .filter(|&c| c >= 32_768)
+                            .find_map(|c| {
+                                let r = mem_for(c, kv_bytes_gpu_q8, 1);
+                                (r <= usable_vram).then_some((c, r, 1u32))
+                            })
                     })
                     .or_else(|| {
                         candidates.iter().find_map(|&c| {

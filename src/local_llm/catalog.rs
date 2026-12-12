@@ -2660,9 +2660,9 @@ fn infer_safetensors_quant(
 }
 
 fn is_tpu_compatible_quant(quant: &str) -> bool {
-    !matches!(
+    matches!(
         quant.trim().to_ascii_uppercase().as_str(),
-        "AWQ" | "GPTQ" | "W4A16" | "INT4"
+        "BF16" | "FP16" | "F16" | "F32" | "FP8"
     )
 }
 
@@ -2718,6 +2718,14 @@ fn is_tpu_compatible_arch(
                     | "stable-diffusion"
                     | "flux"
                     | "dit"
+                    | "qwen3_5"
+                    | "qwen3_next"
+                    | "mamba"
+                    | "mamba2"
+                    | "falcon_mamba"
+                    | "jamba"
+                    | "rwkv"
+                    | "recurrentgemma"
             ) {
                 return false;
             }

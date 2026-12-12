@@ -75,9 +75,9 @@ pub enum Command {
         #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
         colab_endpoint: Option<String>,
         /// Target Google Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm","colab_tpu"])]
         colab_gpu: Option<String>,
-        /// Target Google Colab TPU accelerator (v5e1, v6e1). Takes precedence over --colab-gpu.
+        /// Target Google Colab TPU accelerator (v5e1, v6e1).
         #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
         colab_tpu: Option<String>,
         /// Request high-memory Google Colab VM variant where supported (cpu, t4, a100).
@@ -218,9 +218,9 @@ pub enum Command {
         #[arg(long)]
         model: Option<String>,
         /// Target Google Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tpu")]
         gpu: Option<String>,
-        /// Target Google Colab TPU accelerator (v5e1, v6e1). Takes precedence over --gpu.
+        /// Target Google Colab TPU accelerator (v5e1, v6e1).
         #[arg(long)]
         tpu: Option<String>,
         /// Request high-memory Google Colab VM variant where supported (cpu, t4, a100).
@@ -871,7 +871,14 @@ fn parse_colab_accelerator(
     tpu: Option<&str>,
 ) -> Result<crate::colab_cli::accelerators::ColabAccelerator> {
     use crate::colab_cli::accelerators::ColabAccelerator;
-    if let Some(raw) = tpu.map(str::trim).filter(|s| !s.is_empty()) {
+    let gpu = gpu.map(str::trim).filter(|s| !s.is_empty());
+    let tpu = tpu.map(str::trim).filter(|s| !s.is_empty());
+    if gpu.is_some() && tpu.is_some() {
+        return Err(failure(
+            "Cannot specify both GPU and TPU accelerators at the same time. Pass either --gpu/--colab-gpu or --tpu/--colab-tpu.",
+        ));
+    }
+    if let Some(raw) = tpu {
         let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
             failure(format!(
                 "Unknown Colab TPU '{raw}'. Supported TPUs: v5e1, v6e1."
@@ -884,7 +891,7 @@ fn parse_colab_accelerator(
         }
         return Ok(accel);
     }
-    if let Some(raw) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = gpu {
         let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
             failure(format!(
                 "Unknown Colab GPU '{raw}'. Supported GPUs: t4, l4, g4, a100, h100 (or cpu)."

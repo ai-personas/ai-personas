@@ -788,8 +788,9 @@ impl ColabLoginSession {
         }
 
         invalidate_auth_cache();
+        let auth_gen = AUTH_GENERATION.load(Ordering::Acquire);
         let probed = probe_auth_with_bin(&self.colab_bin, ColabAuthMode::OAuth2);
-        save_cached_auth(&self.colab_bin, ColabAuthMode::OAuth2, &probed);
+        save_cached_auth(&self.colab_bin, ColabAuthMode::OAuth2, &probed, auth_gen);
         if keyring_save_failed && !probed.is_signed_in() {
             return Err(
                 "Google sign-in succeeded, but `google-colab-cli` could not save the token to your OS keyring. Unlock/configure your OS keyring or switch to ADC (--auth adc)."
@@ -942,17 +943,27 @@ pub fn find_colab_binary(override_path: Option<&str>) -> Option<PathBuf> {
     }
 
     let mut fallback_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(uv_bin_dir) = std::env::var_os("UV_TOOL_BIN_DIR").filter(|v| !v.is_empty()) {
-        fallback_dirs.push(PathBuf::from(uv_bin_dir));
+    if let Some(uv_bin_dir) = env_abs_dir("UV_TOOL_BIN_DIR") {
+        fallback_dirs.push(uv_bin_dir);
     }
-    if let Some(uv_tool_dir) = std::env::var_os("UV_TOOL_DIR").filter(|v| !v.is_empty()) {
-        let tool_root = PathBuf::from(uv_tool_dir).join("google-colab-cli");
+    if let Some(xdg_bin_home) = env_abs_dir("XDG_BIN_HOME") {
+        fallback_dirs.push(xdg_bin_home);
+    }
+    if let Some(uv_tool_dir) = env_abs_dir("UV_TOOL_DIR") {
+        let tool_root = uv_tool_dir.join("google-colab-cli");
         fallback_dirs.push(tool_root.join("bin"));
         #[cfg(windows)]
         fallback_dirs.push(tool_root.join("Scripts"));
     }
-    if let Some(xdg_data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        let tool_root = PathBuf::from(xdg_data_home)
+    if let Some(xdg_data_home) = env_abs_dir("XDG_DATA_HOME") {
+        if let Some(xdg_sibling_bin) = xdg_data_home
+            .parent()
+            .map(|p| p.join("bin"))
+            .filter(|p| p.is_absolute())
+        {
+            fallback_dirs.push(xdg_sibling_bin);
+        }
+        let tool_root = xdg_data_home
             .join("uv")
             .join("tools")
             .join("google-colab-cli");
@@ -982,18 +993,18 @@ pub fn find_colab_binary(override_path: Option<&str>) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        if let Some(local_app_data) = env_abs_dir("LOCALAPPDATA") {
             fallback_dirs.push(
-                PathBuf::from(local_app_data)
+                local_app_data
                     .join("uv")
                     .join("tools")
                     .join("google-colab-cli")
                     .join("Scripts"),
             );
         }
-        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        if let Some(app_data) = env_abs_dir("APPDATA") {
             fallback_dirs.push(
-                PathBuf::from(app_data)
+                app_data
                     .join("uv")
                     .join("tools")
                     .join("google-colab-cli")
@@ -1046,12 +1057,12 @@ fn push_uv_tool_root_dirs(tool_root: PathBuf, dirs: &mut Vec<PathBuf>) {
 }
 
 fn push_uv_tool_dirs(dirs: &mut Vec<PathBuf>) {
-    if let Some(uv_tool_dir) = std::env::var_os("UV_TOOL_DIR").filter(|v| !v.is_empty()) {
-        push_uv_tool_root_dirs(PathBuf::from(uv_tool_dir).join("google-colab-cli"), dirs);
+    if let Some(uv_tool_dir) = env_abs_dir("UV_TOOL_DIR") {
+        push_uv_tool_root_dirs(uv_tool_dir.join("google-colab-cli"), dirs);
     }
-    if let Some(xdg_data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+    if let Some(xdg_data_home) = env_abs_dir("XDG_DATA_HOME") {
         push_uv_tool_root_dirs(
-            PathBuf::from(xdg_data_home)
+            xdg_data_home
                 .join("uv")
                 .join("tools")
                 .join("google-colab-cli"),
@@ -1060,18 +1071,18 @@ fn push_uv_tool_dirs(dirs: &mut Vec<PathBuf>) {
     }
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        if let Some(local_app_data) = env_abs_dir("LOCALAPPDATA") {
             push_uv_tool_root_dirs(
-                PathBuf::from(local_app_data)
+                local_app_data
                     .join("uv")
                     .join("tools")
                     .join("google-colab-cli"),
                 dirs,
             );
         }
-        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        if let Some(app_data) = env_abs_dir("APPDATA") {
             push_uv_tool_root_dirs(
-                PathBuf::from(app_data)
+                app_data
                     .join("uv")
                     .join("tools")
                     .join("google-colab-cli"),
@@ -1165,9 +1176,69 @@ pub fn find_colab_python(colab_bin: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Verify that OpenSSH client binaries (`ssh` and `ssh-keygen`) are available on `PATH`.
+/// Locate an OpenSSH client binary (e.g. `ssh` or `ssh-keygen`) from `PATH` or standard OS
+/// locations (`/usr/bin`, `/bin` on Unix; `%SystemRoot%\System32\OpenSSH` on Windows),
+/// rejecting `.cmd`/`.bat` shims and relative `PATH` entries.
+pub fn find_openssh_binary(name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return None;
+    }
+
+    #[cfg(windows)]
+    let file_name = if lower.ends_with(".exe") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.exe")
+    };
+    #[cfg(not(windows))]
+    let file_name = trimmed.to_owned();
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(&file_name);
+            if crate::platform::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        for dir in ["/usr/bin", "/bin"] {
+            let candidate = Path::new(dir).join(&file_name);
+            if crate::platform::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(sys_root) = env_abs_dir("SystemRoot").or_else(|| env_abs_dir("WINDIR")) {
+            let candidate = sys_root
+                .join("System32")
+                .join("OpenSSH")
+                .join(&file_name);
+            if crate::platform::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Verify that OpenSSH client binaries (`ssh` and `ssh-keygen`) are available.
 pub fn has_openssh_client() -> bool {
-    find_on_path("ssh").is_some() && find_on_path("ssh-keygen").is_some()
+    find_openssh_binary("ssh").is_some() && find_openssh_binary("ssh-keygen").is_some()
 }
 
 /// Run `colab version` (10s timeout, `Stdio::null()` stdin) and return the version string.
@@ -1212,6 +1283,9 @@ pub fn probe_cli_version(colab_bin: &Path) -> Option<String> {
 }
 
 const AUTH_CACHE_TTL_SECS: u64 = 15 * 60;
+const AUTH_CACHE_MAX_BYTES: u64 = 65_536;
+
+static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedAuthEntry {
@@ -1226,6 +1300,7 @@ fn auth_cache_path() -> Option<PathBuf> {
 }
 
 pub fn invalidate_auth_cache() {
+    AUTH_GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Some(path) = auth_cache_path() {
         let _ = std::fs::remove_file(path);
     }
@@ -1233,38 +1308,86 @@ pub fn invalidate_auth_cache() {
 
 fn load_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode) -> Option<ColabAuthStatus> {
     let path = auth_cache_path()?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    let entry: CachedAuthEntry = serde_json::from_str(&raw).ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if crate::platform::is_reparse_or_symlink(&meta)
+        || !meta.is_file()
+        || meta.len() > AUTH_CACHE_MAX_BYTES
+    {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.len() > AUTH_CACHE_MAX_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(AUTH_CACHE_MAX_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > AUTH_CACHE_MAX_BYTES {
+        return None;
+    }
+    let mut entry: CachedAuthEntry = serde_json::from_str(&raw).ok()?;
     if entry.auth_mode != auth_mode || entry.colab_bin != colab_bin.to_string_lossy() {
         return None;
     }
     let now = unix_now_secs();
     let age = now.checked_sub(entry.cached_at_unix)?;
     let max_ttl = match &entry.status {
-        ColabAuthStatus::SignedIn { expires_in_min: Some(mins), .. } => {
-            AUTH_CACHE_TTL_SECS.min(mins.saturating_mul(60).checked_sub(60)?)
-        }
+        ColabAuthStatus::SignedIn {
+            expires_in_min: Some(mins),
+            ..
+        } => AUTH_CACHE_TTL_SECS.min(mins.saturating_mul(60).checked_sub(60)?),
         ColabAuthStatus::SignedIn { .. } => AUTH_CACHE_TTL_SECS,
         _ => return None,
     };
     if max_ttl > 0 && age < max_ttl {
+        if let ColabAuthStatus::SignedIn {
+            expires_in_min: Some(mins),
+            ..
+        } = &mut entry.status
+        {
+            let elapsed_mins = age.saturating_add(59) / 60;
+            *mins = mins.saturating_sub(elapsed_mins);
+        }
         Some(entry.status)
     } else {
         None
     }
 }
 
-fn save_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode, status: &ColabAuthStatus) {
+fn save_cached_auth(
+    colab_bin: &Path,
+    auth_mode: ColabAuthMode,
+    status: &ColabAuthStatus,
+    expected_generation: u64,
+) {
+    if AUTH_GENERATION.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
     if !status.is_signed_in() {
+        invalidate_auth_cache();
         return;
     }
     let Some(path) = auth_cache_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
-        let _ = ensure_private_directory(parent);
+        if ensure_private_directory(parent).is_err() {
+            return;
+        }
     }
     if validate_regular_or_missing(&path, "Colab auth cache").is_err() {
+        return;
+    }
+    if AUTH_GENERATION.load(Ordering::Acquire) != expected_generation {
         return;
     }
     let entry = CachedAuthEntry {
@@ -1284,14 +1407,15 @@ fn save_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode, status: &ColabAu
 pub fn probe_auth(colab_bin_override: Option<&str>, auth_mode: ColabAuthMode) -> ColabAuthStatus {
     let Some(colab_bin) = find_colab_binary(colab_bin_override) else {
         return ColabAuthStatus::CliMissing {
-            install_hint: "Run `ai-personas colab install-cli` or `uv tool install --python 3.12 google-colab-cli`.".to_owned(),
+            install_hint: "Run `ai-personas colab install-cli` or `uv tool install --python 3.12 --with keyrings.alt google-colab-cli`.".to_owned(),
         };
     };
     if let Some(cached) = load_cached_auth(&colab_bin, auth_mode) {
         return cached;
     }
+    let auth_gen = AUTH_GENERATION.load(Ordering::Acquire);
     let status = probe_auth_with_bin(&colab_bin, auth_mode);
-    save_cached_auth(&colab_bin, auth_mode, &status);
+    save_cached_auth(&colab_bin, auth_mode, &status, auth_gen);
     status
 }
 
@@ -1516,8 +1640,26 @@ fn probe_auth_with_bin(colab_bin: &Path, auth_mode: ColabAuthMode) -> ColabAuthS
 /// Clear cached Google Colab OAuth2 credentials via `colab logout` (`Stdio::null()` stdin).
 pub fn logout(colab_bin_override: Option<&str>) -> Result<(), String> {
     invalidate_auth_cache();
-    let colab_bin = require_colab_binary(colab_bin_override)?;
+    let colab_bin = find_colab_binary(colab_bin_override).ok_or_else(|| {
+        if let Some(raw) = colab_bin_override.map(str::trim).filter(|s| !s.is_empty()) {
+            format!("Configured Google Colab CLI path '{raw}' was not found.")
+        } else {
+            "Google Colab CLI (`colab`) was not found. Install it with `ai-personas colab install-cli` or `uv tool install --python 3.12 --with keyrings.alt google-colab-cli` (or set `AI_PERSONAS_COLAB_BIN`).".to_owned()
+        }
+    })?;
+    let sessions_cfg = super::sessions_config_path().filter(|p| {
+        fs::symlink_metadata(p)
+            .is_ok_and(|m| !crate::platform::is_reparse_or_symlink(&m) && m.is_file())
+    });
+    if let Some(ref cfg) = sessions_cfg {
+        ensure_safe_config_path(cfg)?;
+    }
+    let _cfg_perms = sessions_cfg.as_deref().map(ConfigPermsGuard);
+
     let mut cmd = Command::new(&colab_bin);
+    if let Some(ref cfg) = sessions_cfg {
+        cmd.arg("--config").arg(cfg);
+    }
     cmd.arg("logout");
 
     let output = run_colab_command_or_err(
@@ -1579,6 +1721,7 @@ pub fn probe_usage(
     if is_keyring_locked_message(&combined)
         && (!output.status.success() || looks_like_auth_prompt(&stdout_text, &stderr_text))
     {
+        invalidate_auth_cache();
         return Err(classify_colab_error(
             "fetch Colab compute-unit usage",
             &stderr_text,
@@ -1591,6 +1734,7 @@ pub fn probe_usage(
     }
 
     if looks_like_auth_prompt(&stdout_text, &stderr_text) {
+        invalidate_auth_cache();
         return Err(auth_required_message(auth_mode));
     }
 
@@ -1689,6 +1833,7 @@ pub fn list_sessions(
     if is_keyring_locked_message(&combined)
         && (!output.status.success() || looks_like_auth_prompt(&stdout_text, &stderr_text))
     {
+        invalidate_auth_cache();
         return Err(classify_colab_error(
             "list Colab sessions",
             &stderr_text,
@@ -1701,6 +1846,7 @@ pub fn list_sessions(
     }
 
     if looks_like_auth_prompt(&stdout_text, &stderr_text) {
+        invalidate_auth_cache();
         return Err(auth_required_message(auth_mode));
     }
 
@@ -2480,6 +2626,20 @@ pub fn exec_python_streaming(
     Ok(stdout_clean)
 }
 
+static SSH_KEY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct TempSshKeyCleanup {
+    key_path: PathBuf,
+    pub_path: PathBuf,
+}
+
+impl Drop for TempSshKeyCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.key_path);
+        let _ = fs::remove_file(&self.pub_path);
+    }
+}
+
 /// Ensure a dedicated `ed25519` SSH keypair exists in `data_dir()` with `0o700` dir / `0o600` key.
 pub fn ensure_ssh_key() -> Result<PathBuf, String> {
     let dir = super::data_dir()
@@ -2488,11 +2648,17 @@ pub fn ensure_ssh_key() -> Result<PathBuf, String> {
         .ok_or_else(|| "Unable to determine AI Personas Colab SSH key path.".to_owned())?;
 
     ensure_private_directory(&dir)?;
-    if let Some(parent) = key_path.parent() {
-        if parent != dir {
-            ensure_private_directory(parent)?;
-        }
+    let key_parent = key_path.parent().unwrap_or(&dir);
+    if key_parent != dir {
+        ensure_private_directory(key_parent)?;
     }
+
+    let _inproc_guard = SSH_KEY_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = key_parent.join(".id_ed25519.lock");
+    let _file_lock = acquire_exclusive_file_lock(&lock_path, SSH_KEYGEN_TIMEOUT, "Colab SSH key")?;
 
     let pub_path = append_suffix(&key_path, ".pub");
 
@@ -2554,27 +2720,26 @@ pub fn ensure_ssh_key() -> Result<PathBuf, String> {
         return Ok(key_path);
     }
 
-    // Remove empty/stale key files so `ssh-keygen` never prompts for overwrite.
-    remove_regular_file_if_exists(&key_path).map_err(|err| {
-        format!(
-            "Failed to remove stale Colab SSH private key {}: {err}",
-            key_path.display()
-        )
-    })?;
-    remove_regular_file_if_exists(&pub_path).map_err(|err| {
-        format!(
-            "Failed to remove stale Colab SSH public key {}: {err}",
-            pub_path.display()
-        )
+    let ssh_keygen = find_openssh_binary("ssh-keygen").ok_or_else(|| {
+        "OpenSSH `ssh-keygen` was not found on PATH or standard OS locations. Install OpenSSH client or use the Jupyter kernel proxy fallback.".to_owned()
     })?;
 
-    let ssh_keygen = find_on_path("ssh-keygen").ok_or_else(|| {
-        "OpenSSH `ssh-keygen` was not found on PATH. Install OpenSSH client or use the Jupyter kernel proxy fallback.".to_owned()
-    })?;
+    static SSH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SSH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_key_path = key_parent.join(format!(
+        ".id_ed25519.tmp.{}.{}.{seq}",
+        std::process::id(),
+        unix_now_nanos()
+    ));
+    let tmp_pub_path = append_suffix(&tmp_key_path, ".pub");
+    let _tmp_cleanup = TempSshKeyCleanup {
+        key_path: tmp_key_path.clone(),
+        pub_path: tmp_pub_path.clone(),
+    };
 
     let mut cmd = Command::new(&ssh_keygen);
     cmd.args(["-t", "ed25519", "-N", "", "-C", "ai-personas-colab", "-f"])
-        .arg(&key_path);
+        .arg(&tmp_key_path);
 
     match run_command_guarded(
         &mut cmd,
@@ -2629,31 +2794,61 @@ pub fn ensure_ssh_key() -> Result<PathBuf, String> {
         }
     }
 
-    let created_meta = fs::symlink_metadata(&key_path).map_err(|err| {
+    let created_meta = fs::symlink_metadata(&tmp_key_path).map_err(|err| {
         format!(
             "`ssh-keygen` succeeded but private key {} was not created: {err}",
-            key_path.display()
+            tmp_key_path.display()
         )
     })?;
     if crate::platform::is_reparse_or_symlink(&created_meta) || !created_meta.is_file() {
         return Err(format!(
             "Generated SSH private key at {} is not a regular file.",
-            key_path.display()
+            tmp_key_path.display()
         ));
     }
 
-    let created_pub_meta = fs::symlink_metadata(&pub_path).map_err(|err| {
+    let created_pub_meta = fs::symlink_metadata(&tmp_pub_path).map_err(|err| {
         format!(
             "`ssh-keygen` succeeded but public key {} was not created: {err}",
-            pub_path.display()
+            tmp_pub_path.display()
         )
     })?;
     if crate::platform::is_reparse_or_symlink(&created_pub_meta) || !created_pub_meta.is_file() {
         return Err(format!(
             "Generated SSH public key at {} is not a regular file.",
-            pub_path.display()
+            tmp_pub_path.display()
         ));
     }
+
+    enforce_owner_only_file(&tmp_key_path)?;
+    enforce_owner_only_file(&tmp_pub_path)?;
+
+    // Remove empty/stale key files so rename succeeds cleanly on all platforms.
+    remove_regular_file_if_exists(&key_path).map_err(|err| {
+        format!(
+            "Failed to remove stale Colab SSH private key {}: {err}",
+            key_path.display()
+        )
+    })?;
+    remove_regular_file_if_exists(&pub_path).map_err(|err| {
+        format!(
+            "Failed to remove stale Colab SSH public key {}: {err}",
+            pub_path.display()
+        )
+    })?;
+
+    fs::rename(&tmp_pub_path, &pub_path).map_err(|err| {
+        format!(
+            "Failed to atomically place Colab SSH public key {}: {err}",
+            pub_path.display()
+        )
+    })?;
+    fs::rename(&tmp_key_path, &key_path).map_err(|err| {
+        format!(
+            "Failed to atomically place Colab SSH private key {}: {err}",
+            key_path.display()
+        )
+    })?;
 
     enforce_owner_only_file(&key_path)?;
     enforce_owner_only_file(&pub_path)?;
@@ -2686,6 +2881,7 @@ fn login_interactive_impl(
 ) -> Result<ColabAuthStatus, String> {
     let colab_bin = require_colab_binary(colab_bin_override)?;
     let mut cmd = Command::new(&colab_bin);
+    apply_headless_linux_keyring_env(&mut cmd);
     cmd.args(["--auth", auth_mode.cli_value(), "whoami"])
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -2699,8 +2895,9 @@ fn login_interactive_impl(
             )
         })?;
         invalidate_auth_cache();
+        let auth_gen = AUTH_GENERATION.load(Ordering::Acquire);
         let probed = probe_auth_with_bin(&colab_bin, auth_mode);
-        save_cached_auth(&colab_bin, auth_mode, &probed);
+        save_cached_auth(&colab_bin, auth_mode, &probed, auth_gen);
         return Ok(probed);
     }
 
@@ -2713,8 +2910,9 @@ fn login_interactive_impl(
             )
         })?;
         invalidate_auth_cache();
+        let auth_gen = AUTH_GENERATION.load(Ordering::Acquire);
         let probed = probe_auth_with_bin(&colab_bin, auth_mode);
-        save_cached_auth(&colab_bin, auth_mode, &probed);
+        save_cached_auth(&colab_bin, auth_mode, &probed, auth_gen);
         return Ok(probed);
     }
 
@@ -2786,8 +2984,9 @@ fn login_interactive_impl(
     }
 
     invalidate_auth_cache();
+    let auth_gen = AUTH_GENERATION.load(Ordering::Acquire);
     let probed = probe_auth_with_bin(&colab_bin, auth_mode);
-    save_cached_auth(&colab_bin, auth_mode, &probed);
+    save_cached_auth(&colab_bin, auth_mode, &probed, auth_gen);
     Ok(probed)
 }
 
@@ -2809,6 +3008,128 @@ fn duplicate_stderr_stdio() -> Option<Stdio> {
 
 static AUTO_INSTALL_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
+struct FileLockGuard {
+    file: File,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        crate::platform::unlock_file(&self.file);
+    }
+}
+
+fn acquire_exclusive_file_lock(
+    lock_path: &Path,
+    timeout: Duration,
+    label: &str,
+) -> Result<FileLockGuard, String> {
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_directory(parent)?;
+    }
+    validate_regular_or_missing(lock_path, label)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(lock_path).map_err(|err| {
+        format!(
+            "Failed to open {label} lock {}: {err}",
+            lock_path.display()
+        )
+    })?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match crate::platform::try_lock_exclusive(&file) {
+            Ok(true) => return Ok(FileLockGuard { file }),
+            Ok(false) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Timed out waiting for {label} lock ({}). Another process may still be running.",
+                        lock_path.display()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Failed to acquire {label} lock {}: {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
+struct InstallLockGuard {
+    _file_lock: Option<FileLockGuard>,
+    _inproc_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+fn acquire_install_locks() -> Result<InstallLockGuard, String> {
+    let lock = AUTO_INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let inproc_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let file_lock = if let Some(state_dir) = super::state_dir() {
+        Some(acquire_exclusive_file_lock(
+            &state_dir.join("colab-install.lock"),
+            UV_INSTALL_TIMEOUT,
+            "Colab CLI install",
+        )?)
+    } else {
+        None
+    };
+    Ok(InstallLockGuard {
+        _file_lock: file_lock,
+        _inproc_guard: inproc_guard,
+    })
+}
+
+fn check_uv_bootstrap_outcome(outcome: CmdRunOutcome) -> Result<(), String> {
+    match outcome {
+        CmdRunOutcome::Completed(out) if out.status.success() => Ok(()),
+        CmdRunOutcome::Completed(out) => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+            Err(format!(
+                "Failed to automatically install `uv`: {}",
+                summarize_cli_error(&stderr_text, &stdout_text, out.status.code())
+            ))
+        }
+        CmdRunOutcome::SpawnError(err) => Err(format!("Failed to launch `uv` installer: {err}")),
+        CmdRunOutcome::WaitError {
+            err,
+            stdout,
+            stderr,
+        } => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
+            let tail = summarize_cli_error(&stderr_text, &stdout_text, None);
+            if tail.is_empty() || tail == "command failed with no output" {
+                Err(format!("Failed waiting for `uv` installer: {err}"))
+            } else {
+                Err(format!("Failed waiting for `uv` installer: {err} ({tail})"))
+            }
+        }
+        CmdRunOutcome::TimedOut { stdout, stderr }
+        | CmdRunOutcome::TracebackHang { stdout, stderr } => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
+            let tail = summarize_cli_error(&stderr_text, &stdout_text, None);
+            let detail_suffix = if tail.is_empty() || tail == "command failed with no output" {
+                String::new()
+            } else {
+                format!(" ({tail})")
+            };
+            Err(format!(
+                "Timed out after 120s automatically installing `uv`{detail_suffix}."
+            ))
+        }
+        CmdRunOutcome::Cancelled => Err("Cancelled automatically installing `uv`.".to_owned()),
+    }
+}
+
 fn ensure_uv_binary() -> Result<PathBuf, String> {
     if let Some(uv) = find_uv_binary() {
         return Ok(uv);
@@ -2816,8 +3137,9 @@ fn ensure_uv_binary() -> Result<PathBuf, String> {
     #[cfg(unix)]
     {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"]);
-        let _ = run_command_guarded(
+        cmd.env("UV_NO_MODIFY_PATH", "1")
+            .args(["-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"]);
+        let outcome = run_command_guarded(
             &mut cmd,
             None,
             Duration::from_secs(120),
@@ -2825,18 +3147,19 @@ fn ensure_uv_binary() -> Result<PathBuf, String> {
             None,
             false,
         );
+        check_uv_bootstrap_outcome(outcome)?;
     }
     #[cfg(windows)]
     {
         let mut cmd = Command::new("powershell");
-        cmd.args([
+        cmd.env("UV_NO_MODIFY_PATH", "1").args([
             "-ExecutionPolicy",
             "ByPass",
             "-NoProfile",
             "-Command",
             "irm https://astral.sh/uv/install.ps1 | iex",
         ]);
-        let _ = run_command_guarded(
+        let outcome = run_command_guarded(
             &mut cmd,
             None,
             Duration::from_secs(120),
@@ -2844,6 +3167,7 @@ fn ensure_uv_binary() -> Result<PathBuf, String> {
             None,
             false,
         );
+        check_uv_bootstrap_outcome(outcome)?;
     }
     find_uv_binary().ok_or_else(|| {
         "Could not locate or automatically install `uv`. Install `uv` (https://docs.astral.sh/uv/) or install `google-colab-cli` via `pip install google-colab-cli`.".to_owned()
@@ -2862,29 +3186,47 @@ pub fn ensure_colab_binary(colab_bin_override: Option<&str>) -> Result<PathBuf, 
             colab_bin_override.unwrap_or_default().trim()
         ));
     }
-    let lock = AUTO_INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    if parse_env_bool("AI_PERSONAS_ALLOW_WINDOWS_COLAB_CLI") != Some(true) {
+        return Err(
+            "`google-colab-cli` currently supports Linux and macOS only. Run AI Personas inside WSL2 on Windows, or set `AI_PERSONAS_ALLOW_WINDOWS_COLAB_CLI=1` to override and attempt installation anyway."
+                .to_owned(),
+        );
+    }
+    let _locks = acquire_install_locks()?;
     if let Some(found) = find_colab_binary(None) {
         return Ok(found);
     }
-    install_colab_cli_via_uv()
+    install_colab_cli_via_uv_locked()
 }
 
 /// Install `google-colab-cli` in an isolated Python tool environment via `uv`
 /// (automatically bootstrapping `uv` if it is not yet installed).
 pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    if parse_env_bool("AI_PERSONAS_ALLOW_WINDOWS_COLAB_CLI") != Some(true) {
+        return Err(
+            "`google-colab-cli` currently supports Linux and macOS only. Run AI Personas inside WSL2 on Windows, or set `AI_PERSONAS_ALLOW_WINDOWS_COLAB_CLI=1` to override and attempt installation anyway."
+                .to_owned(),
+        );
+    }
+    let _locks = acquire_install_locks()?;
+    install_colab_cli_via_uv_locked()
+}
+
+fn install_colab_cli_via_uv_locked() -> Result<PathBuf, String> {
     let uv_bin = ensure_uv_binary()?;
 
-    let headless_linux = cfg!(target_os = "linux")
-        && (std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty())
-            || (std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
-                && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())));
     let mut cmd = Command::new(&uv_bin);
-    if headless_linux {
-        cmd.args(["tool", "install", "--with", "keyrings.alt", "google-colab-cli"]);
-    } else {
-        cmd.args(["tool", "install", "google-colab-cli"]);
-    }
+    cmd.args([
+        "tool",
+        "install",
+        "--python",
+        "3.12",
+        "--with",
+        "keyrings.alt",
+        "google-colab-cli",
+    ]);
 
     match run_command_guarded(
         &mut cmd,
@@ -2899,7 +3241,7 @@ pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
             let stderr_text = strip_ansi(&String::from_utf8_lossy(&out.stderr));
             return Err(format!(
-                "`uv tool install --python 3.12 google-colab-cli` failed: {}",
+                "`uv tool install --python 3.12 --with keyrings.alt google-colab-cli` failed: {}",
                 summarize_cli_error(&stderr_text, &stdout_text, out.status.code())
             ));
         }
@@ -2948,11 +3290,8 @@ pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
         }
     }
 
-    if headless_linux {
-        ensure_headless_linux_keyring_config();
-    }
     find_colab_binary(None).ok_or_else(|| {
-        "`uv tool install --python 3.12 google-colab-cli` succeeded, but the `colab` binary was not found on PATH or standard uv tool directories. Add `~/.local/bin` to PATH or set `AI_PERSONAS_COLAB_BIN`."
+        "`uv tool install --python 3.12 --with keyrings.alt google-colab-cli` succeeded, but the `colab` binary was not found on PATH or standard uv tool directories. Add `~/.local/bin` to PATH or set `AI_PERSONAS_COLAB_BIN`."
             .to_owned()
     })
 }
@@ -2982,14 +3321,37 @@ enum WaitOutcome {
     Error(String),
 }
 
+const GUARDED_TAIL_CAP: usize = 64 * 1024;
+
 struct GuardedPipeState {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stdout_tail: Vec<u8>,
+    stderr_tail: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
     stdout_done: bool,
     stderr_done: bool,
     stdin_done: bool,
     detached: bool,
     last_activity: Instant,
+}
+
+fn push_rolling_tail(tail: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
+    if chunk.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - max_bytes..]);
+        return;
+    }
+    let total = tail.len() + chunk.len();
+    if total > max_bytes {
+        let drop_n = total - max_bytes;
+        tail.drain(..drop_n);
+    }
+    tail.extend_from_slice(chunk);
 }
 
 fn drain_pipe_bounded(
@@ -3009,19 +3371,36 @@ fn drain_pipe_bounded(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.last_activity = Instant::now();
+                if guard.detached {
+                    captured = cap;
+                    continue;
+                }
+                let tail_target = if is_stderr {
+                    &mut guard.stderr_tail
+                } else {
+                    &mut guard.stdout_tail
+                };
+                push_rolling_tail(tail_target, &buf[..n], GUARDED_TAIL_CAP);
                 if captured < cap {
                     let keep = n.min(cap - captured);
-                    if guard.detached {
-                        captured = cap;
+                    let target = if is_stderr {
+                        &mut guard.stderr
                     } else {
-                        let target = if is_stderr {
-                            &mut guard.stderr
+                        &mut guard.stdout
+                    };
+                    target.extend_from_slice(&buf[..keep]);
+                    captured += keep;
+                    if keep < n {
+                        if is_stderr {
+                            guard.stderr_truncated = true;
                         } else {
-                            &mut guard.stdout
-                        };
-                        target.extend_from_slice(&buf[..keep]);
-                        captured += keep;
+                            guard.stdout_truncated = true;
+                        }
                     }
+                } else if is_stderr {
+                    guard.stderr_truncated = true;
+                } else {
+                    guard.stdout_truncated = true;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -3040,6 +3419,73 @@ fn drain_pipe_bounded(
     cvar.notify_all();
 }
 
+#[cfg(target_os = "linux")]
+fn is_dbus_session_bus_reachable() -> bool {
+    let Some(raw) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") else {
+        return false;
+    };
+    let addr = raw.to_string_lossy();
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for entry in trimmed.split(';') {
+        let entry = entry.trim();
+        if let Some(rest) = entry.strip_prefix("unix:") {
+            for kv in rest.split(',') {
+                if let Some(path) = kv.strip_prefix("path=") {
+                    if !path.is_empty()
+                        && std::os::unix::net::UnixStream::connect(path).is_ok()
+                    {
+                        return true;
+                    }
+                } else if kv == "runtime=yes" {
+                    if let Some(runtime_dir) = env_abs_dir("XDG_RUNTIME_DIR") {
+                        if std::os::unix::net::UnixStream::connect(runtime_dir.join("bus")).is_ok()
+                        {
+                            return true;
+                        }
+                    }
+                } else if kv.starts_with("abstract=") {
+                    return true;
+                }
+            }
+        } else if !entry.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_headless_linux_keyring_env(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let has_cmd_backend = cmd.get_envs().any(|(k, v)| {
+            k.to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("PYTHON_KEYRING_BACKEND"))
+                && v.is_some_and(|val| !val.to_string_lossy().trim().is_empty())
+        });
+        let has_env_backend = std::env::var_os("PYTHON_KEYRING_BACKEND")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        if has_cmd_backend || has_env_backend || is_dbus_session_bus_reachable() {
+            return;
+        }
+        let data_root = env_abs_dir("XDG_DATA_HOME")
+            .or_else(|| crate::platform::home_dir().map(|h| h.join(".local").join("share")));
+        if let Some(root) = data_root {
+            let _ = ensure_private_directory(&root.join("python_keyring"));
+        }
+        cmd.env(
+            "PYTHON_KEYRING_BACKEND",
+            "keyrings.alt.file.PlaintextKeyring",
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmd;
+    }
+}
+
 fn apply_noninteractive_env(cmd: &mut Command) {
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("PYTHONUTF8", "1")
@@ -3048,6 +3494,7 @@ fn apply_noninteractive_env(cmd: &mut Command) {
         .env("TERM", "dumb")
         .env_remove("FORCE_COLOR")
         .env_remove("CLICOLOR_FORCE");
+    apply_headless_linux_keyring_env(cmd);
     let has_explicit_req_timeout = cmd.get_envs().any(|(k, v)| {
         k.to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("COLAB_CLI_REQUEST_TIMEOUT"))
@@ -3272,6 +3719,10 @@ fn run_command_guarded_streaming(
         Mutex::new(GuardedPipeState {
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
             stdout_done: stdout_pipe.is_none(),
             stderr_done: stderr_pipe.is_none(),
             stdin_done: !has_stdin_writer,
@@ -3367,8 +3818,8 @@ fn run_command_guarded_streaming(
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let silent_for = now.saturating_duration_since(guard.last_activity);
-                        let stderr_tail = tail_utf8_lossy(&guard.stderr, 16 * 1024);
-                        let stdout_tail = tail_utf8_lossy(&guard.stdout, 16 * 1024);
+                        let stderr_tail = tail_utf8_lossy(&guard.stderr_tail, 16 * 1024);
+                        let stdout_tail = tail_utf8_lossy(&guard.stdout_tail, 16 * 1024);
                         let has_tb =
                             has_fatal_python_traceback_tail(&stderr_tail, &stdout_tail);
                         (has_tb, silent_for >= FATAL_TRACEBACK_HANG_GRACE)
@@ -3423,8 +3874,12 @@ fn run_command_guarded_streaming(
     let stdin_done = guard.stdin_done;
     let stdout_done = guard.stdout_done;
     let stderr_done = guard.stderr_done;
-    let stdout = std::mem::take(&mut guard.stdout);
-    let stderr = std::mem::take(&mut guard.stderr);
+    let mut stdout = std::mem::take(&mut guard.stdout);
+    let mut stderr = std::mem::take(&mut guard.stderr);
+    let stdout_tail = std::mem::take(&mut guard.stdout_tail);
+    let stderr_tail = std::mem::take(&mut guard.stderr_tail);
+    let stdout_truncated = guard.stdout_truncated;
+    let stderr_truncated = guard.stderr_truncated;
     drop(guard);
 
     if stdin_done {
@@ -3443,14 +3898,44 @@ fn run_command_guarded_streaming(
         }
     }
 
+    if let Some(cb) = on_stdout_line {
+        if stdout.len() > last_stdout_emitted_len {
+            let remaining = &stdout[last_stdout_emitted_len..];
+            for line in String::from_utf8_lossy(remaining)
+                .lines()
+                .map(|l| strip_ansi(l).trim().to_owned())
+                .filter(|l| !l.is_empty())
+            {
+                cb(&line);
+            }
+        }
+    }
+
+    if stderr_truncated && !stderr_tail.is_empty() {
+        stderr.extend_from_slice(b"\n...[truncated]...\n");
+        stderr.extend_from_slice(&stderr_tail);
+    }
+
     match wait_outcome {
         WaitOutcome::Exited(status) => CmdRunOutcome::Completed(Output {
             status,
             stdout,
             stderr,
         }),
-        WaitOutcome::TimedOut => CmdRunOutcome::TimedOut { stdout, stderr },
-        WaitOutcome::TracebackHang => CmdRunOutcome::TracebackHang { stdout, stderr },
+        WaitOutcome::TimedOut => {
+            if stdout_truncated && !stdout_tail.is_empty() {
+                stdout.extend_from_slice(b"\n...[truncated]...\n");
+                stdout.extend_from_slice(&stdout_tail);
+            }
+            CmdRunOutcome::TimedOut { stdout, stderr }
+        }
+        WaitOutcome::TracebackHang => {
+            if stdout_truncated && !stdout_tail.is_empty() {
+                stdout.extend_from_slice(b"\n...[truncated]...\n");
+                stdout.extend_from_slice(&stdout_tail);
+            }
+            CmdRunOutcome::TracebackHang { stdout, stderr }
+        }
         WaitOutcome::Cancelled => CmdRunOutcome::Cancelled,
         WaitOutcome::Error(err) => CmdRunOutcome::WaitError {
             err,
@@ -3550,12 +4035,14 @@ fn run_colab_command_or_err_streaming(
             let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
             let combined = format!("{stderr_text}\n{stdout_text}");
             if is_keyring_locked_message(&combined) {
+                invalidate_auth_cache();
                 return Err(format!(
                     "Timed out after {}s trying to {action} because the OS keyring is locked or unavailable. Unlock your keyring or switch to --auth adc.",
                     timeout.as_secs()
                 ));
             }
             if looks_like_auth_prompt(&stdout_text, &stderr_text) {
+                invalidate_auth_cache();
                 return Err(auth_required_message(auth_mode));
             }
             let tail = summarize_cli_error(&stderr_text, &stdout_text, None);
@@ -3602,30 +4089,21 @@ fn run_colab_command_or_err_streaming(
     }
 }
 
-fn ensure_headless_linux_keyring_config() {
-    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+fn env_abs_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| crate::platform::home_dir().map(|h| h.join(".config")));
-    let Some(root) = config_root else {
-        return;
-    };
-    let cfg_path = root.join("python_keyring").join("keyringrc.cfg");
-    if std::fs::symlink_metadata(&cfg_path).is_ok() {
-        return;
-    }
-    if let Some(parent) = cfg_path.parent() {
-        let _ = ensure_private_directory(parent);
-    }
-    let _ = write_private_file_nofollow(
-        &cfg_path,
-        b"[backend]\ndefault-keyring=keyrings.alt.file.PlaintextKeyring\n",
-    );
 }
 
 fn require_colab_binary(override_path: Option<&str>) -> Result<PathBuf, String> {
-    ensure_colab_binary(override_path)
+    find_colab_binary(override_path).ok_or_else(|| {
+        if let Some(raw) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+            format!("Configured Google Colab CLI path '{raw}' was not found.")
+        } else {
+            "Google Colab CLI (`colab`) was not found. Install it with `ai-personas colab install-cli` or `uv tool install --python 3.12 --with keyrings.alt google-colab-cli` (or set `AI_PERSONAS_COLAB_BIN`).".to_owned()
+        }
+    })
 }
 
 fn resolve_explicit_binary(raw: &str) -> Option<PathBuf> {
@@ -3663,7 +4141,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_env) {
-        if dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
         for candidate in crate::platform::executable_candidates(&dir, name) {
@@ -3680,6 +4158,21 @@ fn find_uv_binary() -> Option<PathBuf> {
         return Some(found);
     }
     let mut dirs = Vec::new();
+    if let Some(uv_install_dir) = env_abs_dir("UV_INSTALL_DIR") {
+        dirs.push(uv_install_dir);
+    }
+    if let Some(xdg_bin_home) = env_abs_dir("XDG_BIN_HOME") {
+        dirs.push(xdg_bin_home);
+    }
+    if let Some(xdg_data_home) = env_abs_dir("XDG_DATA_HOME") {
+        if let Some(xdg_sibling_bin) = xdg_data_home
+            .parent()
+            .map(|p| p.join("bin"))
+            .filter(|p| p.is_absolute())
+        {
+            dirs.push(xdg_sibling_bin);
+        }
+    }
     if let Some(home) = crate::platform::home_dir() {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
@@ -4125,6 +4618,7 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
     let lower = combined.to_ascii_lowercase();
 
     if is_keyring_locked_message(&combined) {
+        invalidate_auth_cache();
         let detail = summarize_cli_error(stderr, stdout, exit_code);
         return format!(
             "Failed to {action}: OS keyring is locked or unavailable ({detail}). Unlock your keyring or switch to --auth adc."
@@ -4145,6 +4639,17 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
         );
     }
 
+    let is_huggingface_error = (lower.contains("huggingface.co")
+        || lower.contains("gatedrepoerror")
+        || lower.contains("hf_token"))
+        && !lower.contains("colaboratory.googleapis.com")
+        && !lower.contains("colab.pa.googleapis.com")
+        && !lower.contains("invalid_grant")
+        && !lower.contains("token has been expired or revoked")
+        && !lower.contains("refresherror")
+        && !lower.contains("insufficient_scope")
+        && !lower.contains("access_token_scope_insufficient");
+
     if lower.contains("http 401")
         || lower.contains("status 401")
         || lower.contains("401 unauthorized")
@@ -4163,6 +4668,12 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
         || lower.contains("run 'colab test-public-api' or 'colab whoami'")
         || lower.contains("access denied")
     {
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        if is_huggingface_error {
+            return format!(
+                "Hugging Face authentication/access error while trying to {action} ({detail}). Verify your HF_TOKEN and accept any gated model terms on huggingface.co."
+            );
+        }
         invalidate_auth_cache();
         let hint = match auth_mode {
             ColabAuthMode::OAuth2 => {
@@ -4172,7 +4683,6 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
                 "Verify ADC includes `colaboratory` and `userinfo.email` scopes via `ai-personas colab auth --auth-mode adc`."
             }
         };
-        let detail = summarize_cli_error(stderr, stdout, exit_code);
         return format!("Google Colab authentication/authorization failed while trying to {action} ({detail}). {hint}");
     }
 
@@ -4223,7 +4733,10 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
         );
     }
 
-    let is_http_5xx = lower.contains("http 502")
+    let is_grpc_unavailable = lower.contains("service is currently unavailable")
+        || (lower.contains("[14,") && lower.contains("unavailable"));
+    let is_http_5xx = is_grpc_unavailable
+        || lower.contains("http 502")
         || lower.contains("status 502")
         || lower.contains("502 bad gateway")
         || lower.contains(": bad gateway")
@@ -4245,7 +4758,10 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
     if is_http_5xx || is_colab_tos {
         let code_tag = if lower.contains("502") || lower.contains(": bad gateway") {
             "502"
-        } else if lower.contains("503") || lower.contains(": service unavailable") {
+        } else if is_grpc_unavailable
+            || lower.contains("503")
+            || lower.contains(": service unavailable")
+        {
             "503"
         } else if lower.contains("504") || lower.contains(": gateway timeout") {
             "504"
@@ -4925,8 +5441,8 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn regenerate_public_key(key_path: &Path, pub_path: &Path) -> Result<(), String> {
-    let ssh_keygen = find_on_path("ssh-keygen").ok_or_else(|| {
-        "OpenSSH `ssh-keygen` was not found on PATH to regenerate missing public key.".to_owned()
+    let ssh_keygen = find_openssh_binary("ssh-keygen").ok_or_else(|| {
+        "OpenSSH `ssh-keygen` was not found on PATH or standard OS locations to regenerate missing public key.".to_owned()
     })?;
     let mut cmd = Command::new(&ssh_keygen);
     cmd.args(["-y", "-P", "", "-f"]).arg(key_path);

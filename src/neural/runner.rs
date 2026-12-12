@@ -1032,11 +1032,14 @@ fn build_colab_start_request(
     colab_norm: &crate::colab_cli::WorkspaceColabConfig,
     port: u16,
     model_id: &str,
-    hf_repo: &str,
+    hf_repo: Option<&str>,
 ) -> crate::colab_cli::runtime::ColabStartRequest {
     crate::colab_cli::runtime::ColabStartRequest {
         model_id: model_id.to_owned(),
-        hf_repo: Some(hf_repo.to_owned()),
+        hf_repo: hf_repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         hf_file: colab_norm
             .hf_file
             .as_deref()
@@ -1079,7 +1082,7 @@ fn colab_accepted_fallback() -> &'static std::sync::Mutex<Option<ColabAcceptedFa
     COLAB_ACCEPTED_FALLBACK.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn record_colab_accepted_fallback(
+pub(crate) fn record_colab_accepted_fallback(
     endpoint_base: &str,
     req: &crate::colab_cli::runtime::ColabStartRequest,
     live: &crate::colab_cli::ManagedColabState,
@@ -1141,11 +1144,22 @@ fn colab_state_satisfies_request(
     if crate::colab_cli::managed_state_matches_request(state, req) {
         return true;
     }
-    // Only accept a fallback runtime when this session explicitly recorded that
-    // fallback for the exact requested accelerator/model/session/endpoint (never
-    // let a pre-existing running GPU falsely satisfy an explicit TPU request;
-    // strict accelerator policy also rejects low-tier T4/CPU fallbacks above).
-    let accepted_fallback = colab_fallback_matches(state, req, endpoint_base);
+    // Accept a fallback runtime when this session explicitly recorded that
+    // fallback for the exact requested accelerator/model/session/endpoint, OR
+    // when a freshly booted detached fallback VM reports running with matching
+    // requested accelerator / fallback metadata (strict accelerator policy
+    // still rejects low-tier T4/CPU fallbacks above).
+    let live_fallback_matches = req.allow_low_tier_fallback
+        && state.status.eq_ignore_ascii_case("running")
+        && (state.requested_accelerator == Some(req.accelerator)
+            || (state
+                .fallback_note
+                .as_deref()
+                .is_some_and(|note| !note.trim().is_empty())
+                && state.endpoint_base.trim_end_matches('/') == endpoint_base.trim_end_matches('/')
+                && state.model_id.trim().eq_ignore_ascii_case(req.model_id.trim())));
+    let accepted_fallback =
+        colab_fallback_matches(state, req, endpoint_base) || live_fallback_matches;
     if accepted_fallback {
         let mut fallback_req = req.clone();
         fallback_req.accelerator = state.accelerator;
@@ -1186,19 +1200,20 @@ fn resolve_colab_target(
     colab_norm.normalize();
     let base = crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
         .map_err(ColabSetupFailure::plain)?;
-    let Some(hf_repo) = colab_norm
+    let model_id = settings.model.trim();
+    if model_id.is_empty() {
+        return Ok(None);
+    }
+    let hf_repo = colab_norm
         .hf_repo
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
-    };
+        .filter(|s| !s.is_empty());
     let port = url::Url::parse(&base)
         .ok()
         .and_then(|u| u.port_or_known_default())
         .unwrap_or(crate::colab_cli::DEFAULT_COLAB_CLI_PORT);
-    let req = build_colab_start_request(&colab_norm, port, &settings.model, hf_repo);
+    let req = build_colab_start_request(&colab_norm, port, model_id, hf_repo);
     Ok(Some((base, req)))
 }
 

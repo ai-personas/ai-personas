@@ -21,19 +21,20 @@ use crate::local_llm::{
         parse_hf_selector_quant, select_repo_quant, validate_hf_file, validate_hf_repo,
         LocalModelSpec,
     },
-    chat_completions_url_from_base, normalize_loopback_endpoint_base,
+    chat_completions_url_from_base,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
+    hash::{Hash, Hasher},
     io::{Read, Seek, SeekFrom, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -80,6 +81,8 @@ fn is_explicit_tpu_capacity_error(err: &str) -> bool {
     }
     lower.contains("503")
         || lower.contains("service unavailable")
+        || lower.contains("currently unavailable")
+        || lower.contains("[14,")
         || lower.contains("resource_exhausted")
         || lower.contains("resource exhausted")
         || lower.contains("no backends")
@@ -197,14 +200,8 @@ fn save_persisted_cooldowns(data: &PersistedAccelCooldowns) {
     let Some(path) = accel_cooldowns_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(bytes) = serde_json::to_vec(data) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = write_file_atomic_private(&path, &bytes);
     }
 }
 
@@ -325,11 +322,14 @@ pub fn request_remote_prefetch_blocking(
     };
     let base = norm.trim_end_matches('/').trim_end_matches("/v1");
     let url = format!("{base}/_ap/prefetch");
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model_id": model_id,
         "hf_repo": hf_repo,
         "hf_file": hf_file,
     });
+    if let Some(tok) = effective_hf_token() {
+        body["hf_token"] = Value::String(tok);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -663,7 +663,37 @@ pub fn normalize_colab_endpoint_base(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok(default_endpoint_base(DEFAULT_COLAB_CLI_PORT));
     }
-    normalize_loopback_endpoint_base(trimmed)
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        format!(
+            "Enter a valid local HTTP URL such as http://127.0.0.1:{DEFAULT_COLAB_CLI_PORT}/v1"
+        )
+    })?;
+    if parsed.scheme() != "http" {
+        return Err(
+            "Colab loopback endpoint must use http:// on IPv4 loopback (127.0.0.1 or localhost)."
+                .into(),
+        );
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return Err(format!(
+            "Colab loopback endpoint must use IPv4 loopback (127.0.0.1 or localhost), got host '{host}'."
+        ));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "Colab loopback endpoint must not include credentials, query, or fragment.".into(),
+        );
+    }
+    let port = parsed.port().unwrap_or(DEFAULT_COLAB_CLI_PORT);
+    let path = parsed.path().trim_end_matches('/');
+    let stripped = path.strip_suffix("/chat/completions").unwrap_or(path);
+    let base_path = if stripped.is_empty() { "/v1" } else { stripped };
+    Ok(format!("http://{host}:{port}{base_path}"))
 }
 
 fn health_url_from_base(normalized_base: &str) -> String {
@@ -689,6 +719,46 @@ fn server_key_path() -> Option<PathBuf> {
 
 fn bridge_log_path() -> Option<PathBuf> {
     super::state_dir().map(|d| d.join("bridge.log"))
+}
+
+fn pending_provision_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("pending_provision.json"))
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingProvisionRecord {
+    session_name: String,
+    #[serde(default)]
+    endpoint: Option<String>,
+    auth_mode: ColabAuthMode,
+    #[serde(default)]
+    colab_binary: String,
+    #[serde(default)]
+    started_unix: u64,
+    #[serde(default)]
+    owner_pid: Option<u32>,
+}
+
+fn save_pending_provision(record: &PendingProvisionRecord) {
+    let Some(path) = pending_provision_path() else {
+        return;
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(record) {
+        let _ = write_file_atomic_private(&path, &bytes);
+    }
+}
+
+fn load_pending_provision() -> Option<PendingProvisionRecord> {
+    let path = pending_provision_path()?;
+    let bytes = read_private_file_capped(&path, 64 * 1024, false).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn remove_pending_provision() {
+    if let Some(path) = pending_provision_path() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn now_unix() -> u64 {
@@ -939,7 +1009,7 @@ pub fn endpoint_matches_managed(state: &ManagedColabState, endpoint_base: &str) 
     if trimmed.is_empty() {
         return false;
     }
-    let Ok(normalized) = normalize_loopback_endpoint_base(trimmed) else {
+    let Ok(normalized) = normalize_colab_endpoint_base(trimmed) else {
         return false;
     };
     let Ok(parsed) = url::Url::parse(&normalized) else {
@@ -1594,28 +1664,34 @@ impl Drop for BridgeChildGuard {
 }
 
 struct StateCleanupGuard {
-    armed: bool,
+    armed_degraded: bool,
 }
 
 impl StateCleanupGuard {
     fn new() -> Self {
-        Self { armed: false }
+        Self {
+            armed_degraded: false,
+        }
     }
 
-    fn arm(&mut self) {
-        self.armed = true;
+    fn arm_degraded(&mut self) {
+        self.armed_degraded = true;
     }
 
     fn disarm(&mut self) {
-        self.armed = false;
+        self.armed_degraded = false;
     }
 }
 
 impl Drop for StateCleanupGuard {
     fn drop(&mut self) {
-        if self.armed {
-            remove_colab_state();
-            remove_server_key();
+        if self.armed_degraded {
+            let _ = stop_local_bridge_process_only();
+            if let Some(mut st) = load_colab_state() {
+                st.bridge_pid = 0;
+                st.status = "degraded".into();
+                let _ = save_colab_state(&st);
+            }
         }
     }
 }
@@ -1623,6 +1699,13 @@ impl Drop for StateCleanupGuard {
 /// Query `/health` and authenticated `/v1/models` on a Colab loopback endpoint,
 /// cross-referencing `load_live_colab_state()`.
 pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
+    probe_colab_server_inner(endpoint_base, false).await
+}
+
+async fn probe_colab_server_inner(
+    endpoint_base: &str,
+    force_live_probe: bool,
+) -> ColabServerStatus {
     let base = match normalize_colab_endpoint_base(endpoint_base) {
         Ok(b) => b,
         Err(detail) => {
@@ -1674,7 +1757,11 @@ pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
     };
 
     let mut health_ok = false;
-    if let Ok(resp) = client.get(&health_url).send().await {
+    let mut health_req = client.get(&health_url);
+    if force_live_probe {
+        health_req = health_req.header("X-Colab-Force-Live-Probe", "1");
+    }
+    if let Ok(resp) = health_req.send().await {
         health_ok = resp.status().is_success();
         if resp.status().as_u16() == 503 {
             return ColabServerStatus {
@@ -1695,6 +1782,9 @@ pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
     let mut served_models = Vec::new();
     let mut models_unauthorized = false;
     let mut models_req = client.get(&models_url);
+    if force_live_probe {
+        models_req = models_req.header("X-Colab-Force-Live-Probe", "1");
+    }
     if let Some(token) = bearer_token {
         models_req = models_req.bearer_auth(token);
     }
@@ -1932,174 +2022,218 @@ fn read_local_colab_session_names(config_path: &Path) -> Vec<String> {
 }
 
 fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, String> {
+    let _critical = crate::process_control::enter_critical_cleanup();
     let Some(mut state) = load_colab_state() else {
         remove_colab_state();
         remove_server_key();
+        let pending_provision = load_pending_provision();
         if stop_remote_vm {
             if let Some(config_path) = super::sessions_config_path() {
                 let config_exists = config_path.exists();
                 let cfg_opt = config_exists.then_some(config_path.as_path());
-                fn is_active_managed(s: &ColabSessionEntry) -> bool {
-                    !s.is_orphan && !s.name.trim().is_empty() && is_entry_status_active(s)
-                }
-                fn is_active_orphan(s: &ColabSessionEntry) -> bool {
-                    s.is_orphan && !s.endpoint.trim().is_empty() && is_entry_status_active(s)
-                }
-                let mut active_auth = ColabAuthMode::OAuth2;
-                let sessions_res = match cli_bridge::list_sessions(
-                    None,
-                    ColabAuthMode::OAuth2,
-                    cfg_opt,
-                ) {
-                    Ok(list)
-                        if list
-                            .iter()
-                            .any(|s| is_active_managed(s) || is_active_orphan(s)) =>
-                    {
-                        Ok(list)
-                    }
-                    oauth_res => match cli_bridge::list_sessions(
-                        None,
-                        ColabAuthMode::Adc,
-                        cfg_opt,
-                    ) {
-                        Ok(list)
-                            if list
-                                .iter()
-                                .any(|s| is_active_managed(s) || is_active_orphan(s)) =>
-                        {
-                            active_auth = ColabAuthMode::Adc;
-                            Ok(list)
-                        }
-                        Ok(adc_list) => match oauth_res {
-                            Ok(oauth_list) => Ok(oauth_list),
-                            Err(_) => {
-                                active_auth = ColabAuthMode::Adc;
-                                Ok(adc_list)
-                            }
-                        },
-                        Err(_) => oauth_res,
-                    },
+                let local_names = if config_exists {
+                    read_local_colab_session_names(&config_path)
+                } else {
+                    Vec::new()
                 };
-
-                let mut managed_names: Vec<String> = Vec::new();
-                let mut inactive_names: Vec<String> = Vec::new();
-                let mut active_orphans: Vec<ColabSessionEntry> = Vec::new();
-                if let Ok(sessions) = &sessions_res {
-                    for entry in sessions {
-                        if is_active_managed(entry) {
-                            if !managed_names.iter().any(|n| n == &entry.name) {
-                                managed_names.push(entry.name.clone());
-                            }
-                        } else if !entry.is_orphan && !entry.name.trim().is_empty() {
-                            inactive_names.push(entry.name.clone());
-                        } else if is_active_orphan(entry) {
-                            active_orphans.push(entry.clone());
-                        }
+                if config_exists || pending_provision.is_some() {
+                    fn is_active_managed(s: &ColabSessionEntry) -> bool {
+                        !s.is_orphan && !s.name.trim().is_empty() && is_entry_status_active(s)
                     }
-                }
-                if config_exists {
-                    for local_name in read_local_colab_session_names(&config_path) {
-                        let marked_inactive = inactive_names.iter().any(|n| n == &local_name);
-                        if !marked_inactive && !managed_names.iter().any(|n| n == &local_name) {
-                            managed_names.push(local_name);
-                        }
-                    }
-                }
-
-                let mut stopped_labels: Vec<String> = Vec::new();
-                let mut failures: Vec<String> = Vec::new();
-
-                if config_exists && !managed_names.is_empty() {
-                    let alt_auth = match active_auth {
+                    let preferred_auth = pending_provision
+                        .as_ref()
+                        .map_or(ColabAuthMode::OAuth2, |p| p.auth_mode);
+                    let secondary_auth = match preferred_auth {
                         ColabAuthMode::OAuth2 => ColabAuthMode::Adc,
                         ColabAuthMode::Adc => ColabAuthMode::OAuth2,
                     };
-                    for name in &managed_names {
-                        let stop_res = match cli_bridge::stop_session(
-                            None,
-                            active_auth,
-                            &config_path,
-                            name,
-                        ) {
-                            Ok(out) => Ok(out),
-                            Err(err)
-                                if sessions_res.is_err()
-                                    && !is_session_already_gone_error(&err) =>
-                            {
-                                match cli_bridge::stop_session(None, alt_auth, &config_path, name) {
-                                    Ok(out) => {
-                                        active_auth = alt_auth;
-                                        Ok(out)
-                                    }
-                                    Err(_) => Err(err),
-                                }
-                            }
-                            Err(err) => Err(err),
-                        };
-                        match stop_res {
-                            Ok(_) => stopped_labels.push(name.clone()),
-                            Err(err) if is_session_already_gone_error(&err) => {
-                                stopped_labels.push(name.clone());
-                            }
-                            Err(err) => failures.push(format!("'{name}': {err}")),
-                        }
-                    }
-                }
+                    let pending_bin_override = pending_provision
+                        .as_ref()
+                        .map(|p| p.colab_binary.trim())
+                        .filter(|b| !b.is_empty() && Path::new(b).exists());
+                    let pending_ep = pending_provision
+                        .as_ref()
+                        .and_then(|p| p.endpoint.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
 
-                if !active_orphans.is_empty() {
-                    if let Some(parent) = config_path.parent() {
-                        let _ = ensure_private_state_dir(parent);
-                    }
-                    const ORPHAN_CLEANUP_SESSION: &str = "colab-orphan-cleanup";
-                    for entry in &active_orphans {
-                        match cli_bridge::adopt_orphan_session(
-                            None,
-                            active_auth,
-                            &config_path,
-                            ORPHAN_CLEANUP_SESSION,
-                            &entry.endpoint,
-                            None,
+                    let mut active_auth = preferred_auth;
+                    let sessions_res = match cli_bridge::list_sessions(
+                        pending_bin_override,
+                        preferred_auth,
+                        cfg_opt,
+                    ) {
+                        Ok(list)
+                            if list.iter().any(|s| {
+                                is_active_managed(s)
+                                    || pending_ep.is_some_and(|ep| {
+                                        s.endpoint.trim() == ep && is_entry_status_active(s)
+                                    })
+                            }) =>
+                        {
+                            Ok(list)
+                        }
+                        first_res => match cli_bridge::list_sessions(
+                            pending_bin_override,
+                            secondary_auth,
+                            cfg_opt,
                         ) {
-                            Ok(_) => match cli_bridge::stop_session(
-                                None,
-                                active_auth,
-                                &config_path,
-                                ORPHAN_CLEANUP_SESSION,
-                            ) {
-                                Ok(_) => stopped_labels.push(entry.endpoint.clone()),
-                                Err(err) if is_session_already_gone_error(&err) => {
-                                    stopped_labels.push(entry.endpoint.clone());
-                                }
-                                Err(err) => {
-                                    failures.push(format!("'{}': {err}", entry.endpoint));
+                            Ok(list)
+                                if list.iter().any(|s| {
+                                    is_active_managed(s)
+                                        || pending_ep.is_some_and(|ep| {
+                                            s.endpoint.trim() == ep && is_entry_status_active(s)
+                                        })
+                                }) =>
+                            {
+                                active_auth = secondary_auth;
+                                Ok(list)
+                            }
+                            Ok(second_list) => match first_res {
+                                Ok(first_list) => Ok(first_list),
+                                Err(_) => {
+                                    active_auth = secondary_auth;
+                                    Ok(second_list)
                                 }
                             },
-                            Err(err) if is_session_already_gone_error(&err) => {
-                                stopped_labels.push(entry.endpoint.clone());
-                            }
-                            Err(err) => {
-                                failures.push(format!("'{}': {err}", entry.endpoint));
+                            Err(_) => first_res,
+                        },
+                    };
+
+                    let mut managed_names: Vec<String> = Vec::new();
+                    let mut inactive_names: Vec<String> = Vec::new();
+                    let mut tracked_endpoints: Vec<String> = Vec::new();
+                    if let Ok(sessions) = &sessions_res {
+                        for entry in sessions {
+                            if is_active_managed(entry) {
+                                if !managed_names.iter().any(|n| n == &entry.name) {
+                                    managed_names.push(entry.name.clone());
+                                }
+                                let ep = entry.endpoint.trim();
+                                if !ep.is_empty() {
+                                    tracked_endpoints.push(ep.to_owned());
+                                }
+                            } else if !entry.is_orphan && !entry.name.trim().is_empty() {
+                                inactive_names.push(entry.name.clone());
                             }
                         }
                     }
-                }
+                    if config_exists {
+                        for local_name in &local_names {
+                            let marked_inactive = inactive_names.iter().any(|n| n == local_name);
+                            if !marked_inactive && !managed_names.iter().any(|n| n == local_name) {
+                                managed_names.push(local_name.clone());
+                            }
+                        }
+                    }
 
-                if !failures.is_empty() {
-                    return Err(format!(
-                        "Failed terminating orphaned managed Colab session(s): {}",
-                        failures.join("; ")
-                    ));
-                }
-                if !stopped_labels.is_empty() {
-                    return Ok(ColabStopOutcome {
-                        stopped: true,
-                        remote_vm_stopped: true,
-                        message: format!(
-                            "Terminated active remote Colab session(s): {}.",
-                            stopped_labels.join(", ")
-                        ),
-                    });
+                    let mut stopped_labels: Vec<String> = Vec::new();
+                    let mut failures: Vec<String> = Vec::new();
+
+                    if config_exists && !managed_names.is_empty() {
+                        let alt_auth = match active_auth {
+                            ColabAuthMode::OAuth2 => ColabAuthMode::Adc,
+                            ColabAuthMode::Adc => ColabAuthMode::OAuth2,
+                        };
+                        for name in &managed_names {
+                            let stop_res = match cli_bridge::stop_session(
+                                pending_bin_override,
+                                active_auth,
+                                &config_path,
+                                name,
+                            ) {
+                                Ok(out) => Ok(out),
+                                Err(err)
+                                    if sessions_res.is_err()
+                                        && !is_session_already_gone_error(&err) =>
+                                {
+                                    match cli_bridge::stop_session(
+                                        pending_bin_override,
+                                        alt_auth,
+                                        &config_path,
+                                        name,
+                                    ) {
+                                        Ok(out) => {
+                                            active_auth = alt_auth;
+                                            Ok(out)
+                                        }
+                                        Err(_) => Err(err),
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            };
+                            match stop_res {
+                                Ok(_) => stopped_labels.push(name.clone()),
+                                Err(err) if is_session_already_gone_error(&err) => {
+                                    stopped_labels.push(name.clone());
+                                }
+                                Err(err) => failures.push(format!("'{name}': {err}")),
+                            }
+                        }
+                    }
+
+                    // Only adopt-and-stop an endpoint explicitly recorded by ai-personas in
+                    // private `pending_provision.json` (never sweep unrelated browser notebooks).
+                    if let Some(ep) = pending_ep {
+                        let already_covered = tracked_endpoints.iter().any(|t| t == ep);
+                        let is_still_active = sessions_res.as_ref().map_or(true, |list| {
+                            list.iter()
+                                .any(|s| s.endpoint.trim() == ep && is_entry_status_active(s))
+                        });
+                        if !already_covered && is_still_active {
+                            if let Some(parent) = config_path.parent() {
+                                let _ = ensure_private_state_dir(parent);
+                            }
+                            const PENDING_CLEANUP_SESSION: &str = "colab-pending-cleanup";
+                            match cli_bridge::adopt_orphan_session(
+                                pending_bin_override,
+                                active_auth,
+                                &config_path,
+                                PENDING_CLEANUP_SESSION,
+                                ep,
+                                None,
+                            ) {
+                                Ok(_) => match cli_bridge::stop_session(
+                                    pending_bin_override,
+                                    active_auth,
+                                    &config_path,
+                                    PENDING_CLEANUP_SESSION,
+                                ) {
+                                    Ok(_) => stopped_labels.push(ep.to_owned()),
+                                    Err(err) if is_session_already_gone_error(&err) => {
+                                        stopped_labels.push(ep.to_owned());
+                                    }
+                                    Err(err) => {
+                                        failures.push(format!("'{ep}': {err}"));
+                                    }
+                                },
+                                Err(err) if is_session_already_gone_error(&err) => {
+                                    stopped_labels.push(ep.to_owned());
+                                }
+                                Err(err) => {
+                                    failures.push(format!("'{ep}': {err}"));
+                                }
+                            }
+                        }
+                    }
+
+                    if !failures.is_empty() {
+                        return Err(format!(
+                            "Failed terminating orphaned managed Colab session(s): {}",
+                            failures.join("; ")
+                        ));
+                    }
+                    remove_pending_provision();
+                    if !stopped_labels.is_empty() {
+                        return Ok(ColabStopOutcome {
+                            stopped: true,
+                            remote_vm_stopped: true,
+                            message: format!(
+                                "Terminated active remote Colab session(s): {}.",
+                                stopped_labels.join(", ")
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -2123,6 +2257,28 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
         } else {
             PathBuf::from(&state.colab_config_path)
         };
+        let cleanup_staging_siblings = |primary_name: &str| {
+            if !config_path.exists() {
+                return;
+            }
+            let stem = strip_staging_session_suffix(primary_name);
+            let candidates = [
+                stem.to_owned(),
+                build_staged_session_name(stem, "-next"),
+                build_staged_session_name(stem, "-upgrade"),
+                build_staged_session_name(stem, "-next2"),
+            ];
+            for local_name in read_local_colab_session_names(&config_path) {
+                if local_name != primary_name && candidates.iter().any(|c| c == &local_name) {
+                    let _ = cli_bridge::stop_session(
+                        bin_override,
+                        state.auth_mode,
+                        &config_path,
+                        &local_name,
+                    );
+                }
+            }
+        };
         match cli_bridge::stop_session(
             bin_override,
             state.auth_mode,
@@ -2130,6 +2286,8 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
             &state.colab_session_name,
         ) {
             Ok(_) => {
+                cleanup_staging_siblings(&state.colab_session_name);
+                remove_pending_provision();
                 remove_colab_state();
                 Ok(ColabStopOutcome {
                     stopped: true,
@@ -2142,6 +2300,8 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                 })
             }
             Err(err) if is_session_already_gone_error(&err) => {
+                cleanup_staging_siblings(&state.colab_session_name);
+                remove_pending_provision();
                 remove_colab_state();
                 Ok(ColabStopOutcome {
                     stopped: stopped_bridge,
@@ -2181,7 +2341,13 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
 /// when `stop_remote_vm` is `true`) while holding the cross-process lock, returning
 /// structured stop outcome details.
 pub fn stop_colab_session_detailed(stop_remote_vm: bool) -> Result<ColabStopOutcome, String> {
-    let _lock = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(10)))?;
+    let signalled = cancel_in_flight_colab_boot();
+    let timeout = if signalled {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(10)
+    };
+    let _lock = CrossProcessLock::acquire_blocking(Some(timeout))?;
     stop_colab_session_locked(stop_remote_vm)
 }
 
@@ -2213,13 +2379,25 @@ pub fn update_live_auto_stop_on_exit(auto_stop_on_exit: bool) {
 /// ONLY when `session.json` records `owner_pid == Some(pid)`, preserving CLI
 /// background sessions owned by another process.
 pub fn stop_if_owned_by_pid(pid: u32) -> Result<bool, String> {
-    let Some(state) = load_colab_state() else {
-        return Ok(false);
+    let signalled = if pid == std::process::id() {
+        cancel_in_flight_colab_boot()
+    } else {
+        false
     };
-    if state.owner_pid != Some(pid) {
-        return Ok(false);
+    if !signalled {
+        let Some(state) = load_colab_state() else {
+            return Ok(false);
+        };
+        if state.owner_pid != Some(pid) {
+            return Ok(false);
+        }
     }
-    let _lock = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(5)))?;
+    let timeout = if signalled {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(5)
+    };
+    let _lock = CrossProcessLock::acquire_blocking(Some(timeout))?;
     let Some(current) = load_colab_state() else {
         return Ok(false);
     };
@@ -2780,6 +2958,7 @@ struct ResolvedColabLaunch {
     ctx_size: u32,
     parallel_slots: u32,
     resolved_preset: Option<ColabPresetModel>,
+    resolved_local_spec: Option<LocalModelSpec>,
 }
 
 fn compute_colab_ctx_and_slots(
@@ -2798,7 +2977,7 @@ fn compute_colab_ctx_and_slots(
     let effective_mem_gb = if uses_host_ram {
         accelerator.system_ram_gb(high_mem)
     } else {
-        accelerator.accelerator_memory_gb(high_mem)
+        accelerator.usable_accelerator_memory_gb(high_mem)
     };
 
     // Enable parallel slots scaled to available VRAM/RAM while preserving at least
@@ -2879,8 +3058,10 @@ fn compute_colab_ctx_and_slots(
             let f16_bpt = if spec.kv_bytes_per_token_f16 > 0 {
                 f64::from(spec.kv_bytes_per_token_f16)
             } else {
-                (28_000.0 + spec.total_params_b.max(0.5).sqrt() * 38_000.0)
-                    .clamp(28_672.0, 360_000.0)
+                crate::local_llm::hardware::estimate_fallback_kv_bytes_per_token_f16(
+                    spec.total_params_b,
+                    spec.active_params_b,
+                )
             };
             // Remote llama-server runs q8_0 KV cache (on GPU and CPU) with
             // `--cont-batching --kv-unified`, sharing one unified KV pool across all
@@ -2959,26 +3140,51 @@ fn compute_colab_ctx_and_slots(
     }
 
     // Non-GGUF / vLLM / SGLang / vLLM-TPU / SGLang-JAX / Ollama defaults scaled to
-    // accelerator memory and dynamic HF safetensors metadata when available.
-    let model_size = preset.map_or(8.0, |p| p.size_gb);
+    // usable accelerator memory and real KV cache headroom.
+    let model_size = preset.map_or(8.0, |p| p.size_gb).max(1.0);
+    let params_b = preset.map_or(7.0, |p| p.params_b);
+    let active_params_b = preset.map_or(0.0, |p| p.active_params_b);
+    let kv_bpt = crate::local_llm::hardware::estimate_fallback_kv_bytes_per_token_f16(
+        params_b,
+        active_params_b,
+    );
+    let runtime_overhead_gb = if accelerator.is_tpu() { 2.0 } else { 1.5 };
+    let kv_headroom_gb =
+        (effective_mem_gb * 0.90 - model_size * 1.08 - runtime_overhead_gb).max(0.25);
+    let max_kv_tokens = ((kv_headroom_gb * 1_073_741_824.0) / kv_bpt.max(1024.0)) as u64;
+    let kv_fit_ctx = (((max_kv_tokens / 4_096) * 4_096).clamp(4_096, 65_536)) as u32;
+
     let mut ctx_size: u32 = if matches!(
         engine,
         ColabServingEngine::VllmTpu | ColabServingEngine::SglangJax
     ) {
-        if accelerator == ColabAccelerator::TpuV6e1 {
-            if preset.is_some_and(|p| p.min_memory_gb > effective_mem_gb * 0.78 || p.size_gb > 18.0)
-            {
-                32_768
-            } else {
-                65_536
-            }
+        let tpu_cap: u32 = if accelerator == ColabAccelerator::TpuV6e1 {
+            32_768
         } else if preset
             .is_some_and(|p| p.min_memory_gb > effective_mem_gb * 0.85 || p.size_gb > 12.0)
         {
             24_576
         } else {
             32_768
-        }
+        };
+        kv_fit_ctx.min(tpu_cap)
+    } else if engine.is_vllm_or_sglang() {
+        let tier_cap: u32 = if effective_mem_gb >= 64.0 {
+            if model_size <= 25.0 {
+                65_536
+            } else {
+                32_768
+            }
+        } else if effective_mem_gb >= 36.0 {
+            32_768
+        } else if effective_mem_gb >= 20.0 {
+            24_576
+        } else if effective_mem_gb >= 13.0 {
+            16_384
+        } else {
+            8_192
+        };
+        kv_fit_ctx.min(tier_cap)
     } else if effective_mem_gb >= 64.0 {
         if model_size <= 25.0 {
             65_536
@@ -2989,7 +3195,7 @@ fn compute_colab_ctx_and_slots(
         32_768
     } else if effective_mem_gb >= 20.0 {
         24_576
-    } else if effective_mem_gb >= 15.0 {
+    } else if effective_mem_gb >= 13.0 {
         16_384
     } else {
         8_192
@@ -3223,13 +3429,14 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
             Ok(ResolvedColabLaunch {
                 engine: resolved_engine,
                 model_id,
-                hf_repo: resolved_spec.hf_repo,
-                hf_file: Some(resolved_spec.hf_file),
-                hf_extra_files: resolved_spec.hf_extra_files,
-                sha256: resolved_spec.sha256,
+                hf_repo: resolved_spec.hf_repo.clone(),
+                hf_file: Some(resolved_spec.hf_file.clone()),
+                hf_extra_files: resolved_spec.hf_extra_files.clone(),
+                sha256: resolved_spec.sha256.clone(),
                 ctx_size,
                 parallel_slots,
                 resolved_preset: None,
+                resolved_local_spec: Some(resolved_spec),
             })
         }
 
@@ -3402,6 +3609,7 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                 ctx_size,
                 parallel_slots,
                 resolved_preset: chosen_preset,
+                resolved_local_spec: None,
             })
         }
 
@@ -3437,6 +3645,7 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                 ctx_size,
                 parallel_slots,
                 resolved_preset: None,
+                resolved_local_spec: None,
             })
         }
 
@@ -3703,7 +3912,9 @@ fn spawn_ssh_tunnel(
 
     let null_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-    let mut cmd = Command::new("ssh");
+    let ssh_bin = super::cli_bridge::find_openssh_binary("ssh")
+        .ok_or_else(|| "OpenSSH client (`ssh`) binary not found.".to_owned())?;
+    let mut cmd = Command::new(ssh_bin);
     #[cfg(unix)]
     {
         cmd.env("SHELL", "/bin/sh");
@@ -3768,6 +3979,7 @@ fn spawn_kernel_proxy(
     log_path: &Path,
     append_log: bool,
     fresh_kernel: bool,
+    parent_pid: Option<u32>,
 ) -> Result<Child, String> {
     let banner = if append_log {
         Some("Jupyter kernel proxy fallback launch")
@@ -3801,8 +4013,13 @@ fn spawn_kernel_proxy(
         .arg(max_kernels.clamp(2, 12).to_string())
         .arg("--idle-timeout")
         .arg("900")
+        .arg("--exec-timeout")
+        .arg("1860")
         .arg("--colab-bin")
         .arg(colab_bin);
+    if let Some(ppid) = parent_pid {
+        cmd.arg("--parent-pid").arg(ppid.to_string());
+    }
     if !default_model.trim().is_empty() {
         cmd.arg("--default-model").arg(default_model.trim());
     }
@@ -4095,15 +4312,86 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
     false
 }
 
+fn parse_params_b_from_name(raw: &str) -> Option<f64> {
+    let lower = raw.to_ascii_lowercase();
+    let mut best: Option<f64> = None;
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        let Some(num_str) = tok.strip_suffix('b') else {
+            continue;
+        };
+        if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            continue;
+        }
+        if let Ok(val) = num_str.parse::<f64>() {
+            if (0.4..=2000.0).contains(&val) {
+                best = Some(best.map_or(val, |prev| prev.max(val)));
+            }
+        }
+    }
+    best
+}
+
+fn estimate_min_memory_gb_from_model_name(
+    model_id: &str,
+    hf_repo: &str,
+    is_gguf: bool,
+) -> f64 {
+    let combined = format!("{model_id} {hf_repo}").to_ascii_lowercase();
+    let Some(params_b) =
+        parse_params_b_from_name(model_id).or_else(|| parse_params_b_from_name(hf_repo))
+    else {
+        return if is_gguf { 12.0 } else { 14.0 };
+    };
+    let gb_per_b = if combined.contains("nvfp4")
+        || combined.contains("mxfp4")
+        || combined.contains("fp4")
+        || combined.contains("awq")
+        || combined.contains("gptq")
+        || combined.contains("int4")
+        || combined.contains("4bit")
+        || combined.contains("q4")
+        || combined.contains("iq4")
+    {
+        0.65
+    } else if combined.contains("fp8")
+        || combined.contains("int8")
+        || combined.contains("w8a8")
+        || combined.contains("q8")
+    {
+        1.15
+    } else if is_gguf {
+        0.68
+    } else {
+        2.15
+    };
+    (params_b * gb_per_b + 2.0).max(6.0)
+}
+
 fn candidate_fits_launch(
     cand_accel: ColabAccelerator,
     cand_hm: bool,
     launch: &ResolvedColabLaunch,
 ) -> bool {
     match launch.engine {
-        ColabServingEngine::Ollama | ColabServingEngine::Auto => true,
+        ColabServingEngine::Ollama | ColabServingEngine::Auto => {
+            let est_gb =
+                estimate_min_memory_gb_from_model_name(&launch.model_id, &launch.hf_repo, true);
+            if cand_accel.is_cpu() {
+                cand_accel.system_ram_gb(cand_hm) >= est_gb
+            } else if cand_accel.is_gpu() {
+                cand_accel.usable_accelerator_memory_gb(cand_hm)
+                    + cand_accel.system_ram_gb(cand_hm) * 0.5
+                    >= est_gb
+            } else {
+                cand_accel.usable_accelerator_memory_gb(cand_hm) >= est_gb
+            }
+        }
         ColabServingEngine::LlamaServer => {
-            if let Some(spec) = find_curated_model(&launch.model_id)
+            if let Some(spec) = launch
+                .resolved_local_spec
+                .as_ref()
+                .cloned()
+                .or_else(|| find_curated_model(&launch.model_id))
                 .or_else(|| find_curated_model(&launch.hf_repo))
             {
                 let mut hw = cand_accel.synthetic_hardware_profile(cand_hm);
@@ -4114,10 +4402,14 @@ fn candidate_fits_launch(
                     hw.accelerator = crate::local_llm::AcceleratorKind::Cpu;
                 }
                 hw.estimate_spec(&spec).fit.runnable()
-            } else if cand_accel.is_gpu() {
-                cand_accel.accelerator_memory_gb(cand_hm) >= 12.0
             } else {
-                cand_accel.system_ram_gb(cand_hm) >= 12.0
+                let est_gb =
+                    estimate_min_memory_gb_from_model_name(&launch.model_id, &launch.hf_repo, true);
+                if cand_accel.is_gpu() {
+                    cand_accel.usable_accelerator_memory_gb(cand_hm) >= est_gb
+                } else {
+                    cand_accel.system_ram_gb(cand_hm) >= est_gb
+                }
             }
         }
         ColabServingEngine::Vllm
@@ -4139,11 +4431,30 @@ fn candidate_fits_launch(
             {
                 return false;
             }
+            if (super::accelerators::model_looks_nvfp4(&launch.hf_repo)
+                || super::accelerators::model_looks_nvfp4(&launch.model_id)
+                || quant_hint.is_some_and(super::accelerators::model_looks_nvfp4))
+                && !cand_accel.supports_nvfp4()
+            {
+                return false;
+            }
+            if (super::accelerators::model_looks_mxfp4(&launch.hf_repo)
+                || super::accelerators::model_looks_mxfp4(&launch.model_id)
+                || quant_hint.is_some_and(super::accelerators::model_looks_mxfp4))
+                && !cand_accel.supports_mxfp4()
+            {
+                return false;
+            }
             if let Some(preset) = preset {
                 super::accelerators::preset_compatible_with_accelerator(&preset, cand_accel)
                     && cand_accel.accelerator_memory_gb(cand_hm) >= preset.min_memory_gb
             } else {
-                true
+                let est_gb = estimate_min_memory_gb_from_model_name(
+                    &launch.model_id,
+                    &launch.hf_repo,
+                    false,
+                );
+                cand_accel.usable_accelerator_memory_gb(cand_hm) >= est_gb
             }
         }
     }
@@ -4443,8 +4754,25 @@ where
         .await;
     }
 
+    struct ChildCancelOnDrop {
+        child_cancel: Arc<AtomicBool>,
+        poll_handle: Option<tokio::task::JoinHandle<Vec<ColabSessionEntry>>>,
+    }
+    impl Drop for ChildCancelOnDrop {
+        fn drop(&mut self) {
+            self.child_cancel.store(true, Ordering::Release);
+            if let Some(ph) = self.poll_handle.take() {
+                ph.abort();
+            }
+        }
+    }
+
     check_cancelled(cancel, action_desc)?;
     let child_cancel = Arc::new(AtomicBool::new(false));
+    let mut drop_guard = ChildCancelOnDrop {
+        child_cancel: Arc::clone(&child_cancel),
+        poll_handle: None,
+    };
     let child_cancel_for_create = Arc::clone(&child_cancel);
     let bin_for_create = bin_str.to_owned();
     let cfg_for_create = config_path.to_path_buf();
@@ -4463,15 +4791,14 @@ where
     let started = Instant::now();
     let mut last_poll_at: Option<Instant> = None;
     let mut last_progress_secs: u64 = 0;
-    let mut poll_handle: Option<tokio::task::JoinHandle<Vec<ColabSessionEntry>>> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut user_cancel_seen_at: Option<Instant> = None;
 
     loop {
-        let maybe_poll_done = if let Some(ref mut ph) = poll_handle {
+        let maybe_poll_done = if let Some(ref mut ph) = drop_guard.poll_handle {
             if ph.is_finished() {
-                let finished = poll_handle.take().unwrap();
+                let finished = drop_guard.poll_handle.take().unwrap();
                 Some(finished.await.unwrap_or_default())
             } else {
                 None
@@ -4488,6 +4815,14 @@ where
                     && session_matches_request(s, budget.accelerator, budget.high_mem, true)
             }) {
                 let found_ep = found.endpoint.trim().to_owned();
+                save_pending_provision(&PendingProvisionRecord {
+                    session_name: session_name.to_owned(),
+                    endpoint: Some(found_ep.clone()),
+                    auth_mode,
+                    colab_binary: bin_str.to_owned(),
+                    started_unix: now_unix(),
+                    owner_pid: Some(std::process::id()),
+                });
                 let elapsed_s = started.elapsed().as_secs();
                 emit_progress(
                     on_progress,
@@ -4500,8 +4835,8 @@ where
                     Some((progress_pct + 0.04).min(0.33)),
                     None,
                 );
-                child_cancel.store(true, Ordering::Release);
                 if found.name == session_name && !found.is_orphan {
+                    child_cancel.store(true, Ordering::Release);
                     let _ = tokio::time::timeout(Duration::from_secs(3), &mut create_handle).await;
                     return Ok(Ok(found_ep));
                 }
@@ -4525,6 +4860,7 @@ where
                 )
                 .await
                 {
+                    child_cancel.store(true, Ordering::Release);
                     let _ = tokio::time::timeout(Duration::from_secs(3), &mut create_handle).await;
                     return Ok(Ok(adopted_ep));
                 }
@@ -4534,7 +4870,7 @@ where
         tokio::select! {
             biased;
             res = &mut create_handle => {
-                if let Some(ph) = poll_handle.take() {
+                if let Some(ph) = drop_guard.poll_handle.take() {
                     ph.abort();
                 }
                 check_cancelled(cancel, action_desc)?;
@@ -4543,7 +4879,7 @@ where
             _ = tick.tick() => {
                 if cancel.load(Ordering::Acquire) {
                     child_cancel.store(true, Ordering::Release);
-                    if let Some(ph) = poll_handle.take() {
+                    if let Some(ph) = drop_guard.poll_handle.take() {
                         ph.abort();
                     }
                     let seen = *user_cancel_seen_at.get_or_insert_with(Instant::now);
@@ -4569,13 +4905,13 @@ where
                     );
                 }
                 if elapsed_s >= 4
-                    && poll_handle.is_none()
+                    && drop_guard.poll_handle.is_none()
                     && last_poll_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
                 {
                     last_poll_at = Some(Instant::now());
                     let bin_poll = bin_str.to_owned();
                     let cfg_poll = config_path.to_path_buf();
-                    poll_handle = Some(tokio::task::spawn_blocking(move || {
+                    drop_guard.poll_handle = Some(tokio::task::spawn_blocking(move || {
                         cli_bridge::list_sessions(
                             Some(bin_poll.as_str()),
                             auth_mode,
@@ -4649,30 +4985,153 @@ struct InFlightBootKey {
     high_mem: bool,
     engine: ColabServingEngine,
     model_id_lower: String,
+    hf_repo_lower: String,
+    hf_file_lower: String,
+    session_stem: String,
+    auth_mode: ColabAuthMode,
+    colab_binary: String,
+    allow_low_tier_fallback: bool,
+    hf_token_hash: u64,
     port: u16,
 }
 
 struct InFlightBootEntry {
     id: u64,
     key: InFlightBootKey,
+    cancel: Arc<AtomicBool>,
+    active_waiters: Arc<AtomicUsize>,
     progress_rx: tokio::sync::watch::Receiver<Option<ColabProgress>>,
     result_rx: tokio::sync::watch::Receiver<Option<Result<ManagedColabState, String>>>,
 }
 
-static IN_FLIGHT_BOOT: OnceLock<std::sync::Mutex<Option<InFlightBootEntry>>> = OnceLock::new();
+static IN_FLIGHT_BOOT: OnceLock<std::sync::Mutex<HashMap<InFlightBootKey, InFlightBootEntry>>> =
+    OnceLock::new();
 static IN_FLIGHT_BOOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ACTIVE_BOOT_CANCEL: OnceLock<std::sync::Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+
+fn hash_optional_hf_token(token: Option<&str>) -> u64 {
+    let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    0xA1_B2_C3_D4_u64.hash(&mut hasher);
+    tok.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Signal cancellation to any in-flight in-process Colab boot so teardown paths
+/// (`stop_colab_session_detailed`, `stop_if_owned_by_pid`, exit handlers) do not
+/// block waiting for a long provisioning/bootstrap loop to finish.
+pub fn cancel_in_flight_colab_boot() -> bool {
+    let mut signalled = false;
+    if let Some(lock) = ACTIVE_BOOT_CANCEL.get() {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::Release);
+            signalled = true;
+        }
+    }
+    if let Some(lock) = IN_FLIGHT_BOOT.get() {
+        let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values() {
+            entry.cancel.store(true, Ordering::Release);
+            signalled = true;
+        }
+    }
+    signalled
+}
+
+/// Return the accelerator, high-mem flag, and latest progress snapshot of the
+/// most recent active (non-cancelling) in-flight Colab boot in this process.
+pub fn in_flight_colab_boot_status() -> Option<(ColabAccelerator, bool, Option<ColabProgress>)> {
+    let lock = IN_FLIGHT_BOOT.get()?;
+    let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.values()
+        .filter(|e| !e.cancel.load(Ordering::Acquire))
+        .max_by_key(|e| e.id)
+        .map(|e| (e.key.accelerator, e.key.high_mem, e.progress_rx.borrow().clone()))
+}
+
+struct ActiveBootCancelGuard {
+    cancel: Arc<AtomicBool>,
+}
+
+impl ActiveBootCancelGuard {
+    fn install(cancel: Arc<AtomicBool>) -> Self {
+        let lock = ACTIVE_BOOT_CANCEL.get_or_init(|| std::sync::Mutex::new(None));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Arc::clone(&cancel));
+        Self { cancel }
+    }
+}
+
+impl Drop for ActiveBootCancelGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = ACTIVE_BOOT_CANCEL.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+            {
+                *guard = None;
+            }
+        }
+    }
+}
 
 struct InFlightBootGuard {
     id: u64,
+    key: InFlightBootKey,
 }
 impl Drop for InFlightBootGuard {
     fn drop(&mut self) {
         if let Some(lock) = IN_FLIGHT_BOOT.get() {
-            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().is_some_and(|e| e.id == self.id) {
-                *slot = None;
+            let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.key).is_some_and(|e| e.id == self.id) {
+                map.remove(&self.key);
             }
         }
+    }
+}
+
+struct BootWaiterGuard {
+    active_waiters: Arc<AtomicUsize>,
+    shared_cancel: Arc<AtomicBool>,
+    decremented: bool,
+    cancel_if_last: bool,
+}
+impl BootWaiterGuard {
+    fn new(active_waiters: Arc<AtomicUsize>, shared_cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            active_waiters,
+            shared_cancel,
+            decremented: false,
+            cancel_if_last: false,
+        }
+    }
+    fn mark_cancelled(&mut self) {
+        self.cancel_if_last = true;
+    }
+    fn release(&mut self) {
+        if !self.decremented {
+            self.decremented = true;
+            let prev = self.active_waiters.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 && self.cancel_if_last {
+                self.shared_cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+impl Drop for BootWaiterGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct AbortTaskOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -4698,51 +5157,113 @@ where
         high_mem: req.high_mem && req.accelerator.supports_high_mem(),
         engine: req.engine,
         model_id_lower: req.model_id.trim().to_ascii_lowercase(),
+        hf_repo_lower: req
+            .hf_repo
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default(),
+        hf_file_lower: req
+            .hf_file
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default(),
+        session_stem: strip_staging_session_suffix(req.session_name.trim()).to_owned(),
+        auth_mode: req.auth_mode,
+        colab_binary: req
+            .colab_binary
+            .as_deref()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default(),
+        allow_low_tier_fallback: req.allow_low_tier_fallback,
+        hf_token_hash: hash_optional_hf_token(effective_hf_token().as_deref()),
         port: coalesce_port,
     };
 
     let boot_slot = {
-        let lock = IN_FLIGHT_BOOT.get_or_init(|| std::sync::Mutex::new(None));
-        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot.as_ref().filter(|e| e.key == boot_key) {
-            Err((existing.progress_rx.clone(), existing.result_rx.clone()))
+        let lock = IN_FLIGHT_BOOT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map
+            .get(&boot_key)
+            .filter(|e| !e.cancel.load(Ordering::Acquire))
+        {
+            existing.active_waiters.fetch_add(1, Ordering::AcqRel);
+            Err((
+                existing.progress_rx.clone(),
+                existing.result_rx.clone(),
+                Arc::clone(&existing.cancel),
+                Arc::clone(&existing.active_waiters),
+            ))
         } else {
             let (prog_tx, prog_rx) = tokio::sync::watch::channel::<Option<ColabProgress>>(None);
             let (res_tx, res_rx) =
                 tokio::sync::watch::channel::<Option<Result<ManagedColabState, String>>>(None);
             let id = IN_FLIGHT_BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
-            *slot = Some(InFlightBootEntry {
-                id,
-                key: boot_key,
-                progress_rx: prog_rx,
-                result_rx: res_rx,
-            });
-            Ok((prog_tx, res_tx, id))
+            let shared_cancel = Arc::new(AtomicBool::new(false));
+            let active_waiters = Arc::new(AtomicUsize::new(1));
+            map.insert(
+                boot_key.clone(),
+                InFlightBootEntry {
+                    id,
+                    key: boot_key.clone(),
+                    cancel: Arc::clone(&shared_cancel),
+                    active_waiters: Arc::clone(&active_waiters),
+                    progress_rx: prog_rx,
+                    result_rx: res_rx,
+                },
+            );
+            Ok((prog_tx, res_tx, id, shared_cancel, active_waiters))
         }
     };
-    let (prog_tx, res_tx, boot_id) = match boot_slot {
+    let (prog_tx, res_tx, boot_id, shared_cancel, active_waiters) = match boot_slot {
         Ok(leader) => leader,
-        Err((mut prog_rx, mut res_rx)) => {
+        Err((mut prog_rx, mut res_rx, shared_cancel, active_waiters)) => {
+            let mut waiter_guard = BootWaiterGuard::new(active_waiters, shared_cancel);
             if let Some(latest) = prog_rx.borrow().clone() {
                 on_progress(latest);
             }
             let mut tick = tokio::time::interval(Duration::from_millis(200));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if let Some(final_res) = res_rx.borrow().clone() {
                     return final_res;
                 }
                 if cancel.load(Ordering::Acquire) {
+                    waiter_guard.mark_cancelled();
                     return Err("Cancelled waiting for Google Colab runtime.".into());
                 }
                 tokio::select! {
-                    Ok(()) = prog_rx.changed() => {
-                        if let Some(p) = prog_rx.borrow().clone() {
-                            on_progress(p);
+                    changed = prog_rx.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                if let Some(p) = prog_rx.borrow().clone() {
+                                    on_progress(p);
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(final_res) = res_rx.borrow().clone() {
+                                    return final_res;
+                                }
+                                return Err(
+                                    "Active Google Colab boot terminated unexpectedly.".into(),
+                                );
+                            }
                         }
                     }
-                    Ok(()) = res_rx.changed() => {
-                        if let Some(final_res) = res_rx.borrow().clone() {
-                            return final_res;
+                    changed = res_rx.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                if let Some(final_res) = res_rx.borrow().clone() {
+                                    return final_res;
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(final_res) = res_rx.borrow().clone() {
+                                    return final_res;
+                                }
+                                return Err(
+                                    "Active Google Colab boot terminated unexpectedly.".into(),
+                                );
+                            }
                         }
                     }
                     _ = tick.tick() => {}
@@ -4750,7 +5271,35 @@ where
             }
         }
     };
-    let _in_flight_guard = InFlightBootGuard { id: boot_id };
+    let _in_flight_guard = InFlightBootGuard {
+        id: boot_id,
+        key: boot_key,
+    };
+    let leader_released = Arc::new(AtomicBool::new(false));
+    let leader_cancel_monitor = {
+        let caller_cancel = Arc::clone(&cancel);
+        let shared_cancel_mon = Arc::clone(&shared_cancel);
+        let waiters_mon = Arc::clone(&active_waiters);
+        let released_mon = Arc::clone(&leader_released);
+        AbortTaskOnDrop(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if caller_cancel.load(Ordering::Acquire) {
+                    if !released_mon.swap(true, Ordering::AcqRel)
+                        && waiters_mon.fetch_sub(1, Ordering::AcqRel) == 1
+                    {
+                        shared_cancel_mon.store(true, Ordering::Release);
+                    }
+                    break;
+                }
+                if shared_cancel_mon.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        }))
+    };
     let prog_tx_clone = prog_tx.clone();
     let res = ensure_colab_running_inner(
         req,
@@ -4758,9 +5307,16 @@ where
             let _ = prog_tx_clone.send(Some(p.clone()));
             on_progress(p);
         },
-        cancel,
+        Arc::clone(&shared_cancel),
     )
     .await;
+    drop(leader_cancel_monitor);
+    if !leader_released.swap(true, Ordering::AcqRel) {
+        let prev = active_waiters.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && cancel.load(Ordering::Acquire) {
+            shared_cancel.store(true, Ordering::Release);
+        }
+    }
     let _ = res_tx.send(Some(res.clone()));
     res
 }
@@ -4784,6 +5340,7 @@ where
     // 1. Acquire in-process mutex (cancellable) and cross-process flock on state_dir()/server.lock.
     let _in_proc_guard = acquire_in_proc_lock(&cancel).await?;
     let _cross_proc_guard = CrossProcessLock::acquire(Some(&cancel)).await?;
+    let _active_boot_cancel = ActiveBootCancelGuard::install(Arc::clone(&cancel));
     check_cancelled(&cancel, "starting Google Colab runtime")?;
 
     // 2. Fast-path reuse if already healthy, managed, and matching requested config.
@@ -5206,7 +5763,15 @@ where
                 tpu_in_cooldown,
                 req.allow_low_tier_fallback,
             );
-            let mut primary_res = create_session_with_tpu_parallel_poll(
+            save_pending_provision(&PendingProvisionRecord {
+                session_name: provision_session_name.clone(),
+                endpoint: None,
+                auth_mode,
+                colab_binary: bin_str.clone(),
+                started_unix: now_unix(),
+                owner_pid: Some(std::process::id()),
+            });
+            let mut primary_res = match create_session_with_tpu_parallel_poll(
                 &bin_str,
                 auth_mode,
                 &config_path,
@@ -5219,7 +5784,35 @@ where
                 &cancel,
                 &mut on_progress,
             )
-            .await?;
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let keep_alive = (!old_vm_stopped)
+                        .then(|| preserved_old_vm.as_ref().map(|(n, _, _)| n.as_str()))
+                        .flatten();
+                    if let Some(ref stg) = staging_name_if_any {
+                        cleanup_partial_staging_session(
+                            &bin_str,
+                            auth_mode,
+                            &config_path,
+                            stg,
+                            keep_alive,
+                        )
+                        .await;
+                    }
+                    cleanup_partial_staging_session(
+                        &bin_str,
+                        auth_mode,
+                        &config_path,
+                        &provision_session_name,
+                        keep_alive,
+                    )
+                    .await;
+                    remove_pending_provision();
+                    return Err(err);
+                }
+            };
 
             // If we kept the previous VM alive and Google rejected the staging
             // allocation with HTTP 412 (active session limit), stop the old VM
@@ -5269,7 +5862,15 @@ where
                     }
                     old_vm_stopped = true;
                     provision_session_name = session_name.clone();
-                    primary_res = create_session_with_tpu_parallel_poll(
+                    save_pending_provision(&PendingProvisionRecord {
+                        session_name: provision_session_name.clone(),
+                        endpoint: None,
+                        auth_mode,
+                        colab_binary: bin_str.clone(),
+                        started_unix: now_unix(),
+                        owner_pid: Some(std::process::id()),
+                    });
+                    primary_res = match create_session_with_tpu_parallel_poll(
                         &bin_str,
                         auth_mode,
                         &config_path,
@@ -5282,7 +5883,22 @@ where
                         &cancel,
                         &mut on_progress,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            cleanup_partial_staging_session(
+                                &bin_str,
+                                auth_mode,
+                                &config_path,
+                                &provision_session_name,
+                                None,
+                            )
+                            .await;
+                            remove_pending_provision();
+                            return Err(err);
+                        }
+                    };
                 }
             }
 
@@ -5474,7 +6090,10 @@ where
                                 let non_cooled: Vec<(ColabAccelerator, bool)> = effective_fallbacks
                                     .iter()
                                     .copied()
-                                    .filter(|&(a, hm)| !is_gpu_in_fallback_cooldown(a, hm))
+                                    .filter(|&(a, hm)| {
+                                        !is_gpu_in_fallback_cooldown(a, hm)
+                                            && !is_tpu_in_capacity_cooldown(a)
+                                    })
                                     .collect();
                                 let fallback_order = if non_cooled.is_empty() {
                                     effective_fallbacks.clone()
@@ -5522,7 +6141,15 @@ where
                                         cand_hm,
                                         req.allow_low_tier_fallback,
                                     );
-                                    let mut fb_res = create_session_with_tpu_parallel_poll(
+                                    save_pending_provision(&PendingProvisionRecord {
+                                        session_name: provision_session_name.clone(),
+                                        endpoint: None,
+                                        auth_mode,
+                                        colab_binary: bin_str.clone(),
+                                        started_unix: now_unix(),
+                                        owner_pid: Some(std::process::id()),
+                                    });
+                                    let mut fb_res = match create_session_with_tpu_parallel_poll(
                                         &bin_str,
                                         auth_mode,
                                         &config_path,
@@ -5535,7 +6162,39 @@ where
                                         &cancel,
                                         &mut on_progress,
                                     )
-                                    .await?;
+                                    .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(err) => {
+                                            let keep_alive = (!old_vm_stopped)
+                                                .then(|| {
+                                                    preserved_old_vm
+                                                        .as_ref()
+                                                        .map(|(n, _, _)| n.as_str())
+                                                })
+                                                .flatten();
+                                            if let Some(ref stg) = staging_name_if_any {
+                                                cleanup_partial_staging_session(
+                                                    &bin_str,
+                                                    auth_mode,
+                                                    &config_path,
+                                                    stg,
+                                                    keep_alive,
+                                                )
+                                                .await;
+                                            }
+                                            cleanup_partial_staging_session(
+                                                &bin_str,
+                                                auth_mode,
+                                                &config_path,
+                                                &provision_session_name,
+                                                keep_alive,
+                                            )
+                                            .await;
+                                            remove_pending_provision();
+                                            return Err(err);
+                                        }
+                                    };
 
                                     let fb_412_err = match &fb_res {
                                         Err(err)
@@ -5590,7 +6249,15 @@ where
                                             }
                                             old_vm_stopped = true;
                                             provision_session_name = session_name.clone();
-                                            fb_res = create_session_with_tpu_parallel_poll(
+                                            save_pending_provision(&PendingProvisionRecord {
+                                                session_name: provision_session_name.clone(),
+                                                endpoint: None,
+                                                auth_mode,
+                                                colab_binary: bin_str.clone(),
+                                                started_unix: now_unix(),
+                                                owner_pid: Some(std::process::id()),
+                                            });
+                                            fb_res = match create_session_with_tpu_parallel_poll(
                                                 &bin_str,
                                                 auth_mode,
                                                 &config_path,
@@ -5603,7 +6270,22 @@ where
                                                 &cancel,
                                                 &mut on_progress,
                                             )
-                                            .await?;
+                                            .await
+                                            {
+                                                Ok(res) => res,
+                                                Err(err) => {
+                                                    cleanup_partial_staging_session(
+                                                        &bin_str,
+                                                        auth_mode,
+                                                        &config_path,
+                                                        &provision_session_name,
+                                                        None,
+                                                    )
+                                                    .await;
+                                                    remove_pending_provision();
+                                                    return Err(err);
+                                                }
+                                            };
                                         }
                                     }
 
@@ -5648,6 +6330,40 @@ where
                                                         .into(),
                                                 );
                                             }
+                                            let fb_err_low = fb_err.to_ascii_lowercase();
+                                            let fb_timed_out = fb_err_low.contains("timed out")
+                                                || fb_err_low.contains("readtimeout");
+                                            if fb_timed_out {
+                                                if let Some(late_ep) =
+                                                    find_or_adopt_timed_out_assignment(
+                                                        &bin_str,
+                                                        auth_mode,
+                                                        &config_path,
+                                                        &provision_session_name,
+                                                        (cand_accel, cand_hm),
+                                                        &cancel,
+                                                    )
+                                                    .await?
+                                                {
+                                                    clear_tpu_capacity_cooldown(cand_accel);
+                                                    clear_gpu_fallback_cooldown(
+                                                        cand_accel, cand_hm,
+                                                    );
+                                                    actual_accel = cand_accel;
+                                                    actual_high_mem = cand_hm;
+                                                    accel_fallback_note =
+                                                        Some(format_accel_fallback_note(
+                                                            req.accelerator,
+                                                            high_mem,
+                                                            cand_accel,
+                                                            cand_hm,
+                                                            primary_timed_out,
+                                                            false,
+                                                        ));
+                                                    provisioned_out = Some(late_ep);
+                                                    break;
+                                                }
+                                            }
                                             if !cli_bridge::is_assign_capacity_or_timeout_error(
                                                 &fb_err,
                                             ) {
@@ -5663,6 +6379,7 @@ where
                                                     )
                                                     .await;
                                                 }
+                                                remove_pending_provision();
                                                 return Err(fb_err);
                                             }
                                             if cand_accel.is_tpu()
@@ -5707,6 +6424,7 @@ where
                                 )
                                 .await;
                             }
+                            remove_pending_provision();
                             let preserved_desc = if !old_vm_stopped {
                                 preserved_old_vm
                                     .as_ref()
@@ -5843,6 +6561,100 @@ where
 
     clear_tpu_capacity_cooldown(actual_accel);
 
+    struct ProvisionedVmRollbackGuard {
+        armed: bool,
+        colab_bin: String,
+        auth_mode: ColabAuthMode,
+        config_path: PathBuf,
+        session_name: String,
+    }
+    impl ProvisionedVmRollbackGuard {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for ProvisionedVmRollbackGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let _critical = crate::process_control::enter_critical_cleanup();
+            let stop_ok = match cli_bridge::stop_session(
+                Some(self.colab_bin.as_str()),
+                self.auth_mode,
+                &self.config_path,
+                &self.session_name,
+            ) {
+                Ok(_) => true,
+                Err(err) => is_session_already_gone_error(&err),
+            };
+            if stop_ok {
+                remove_colab_state();
+                remove_server_key();
+            } else if let Some(mut st) = load_colab_state() {
+                if st.colab_session_name == self.session_name {
+                    st.bridge_pid = 0;
+                    st.status = "rollback_failed".into();
+                    let _ = save_colab_state(&st);
+                }
+            }
+        }
+    }
+
+    let mut vm_rollback = ProvisionedVmRollbackGuard {
+        armed: !reused_existing_session,
+        colab_bin: bin_str.clone(),
+        auth_mode,
+        config_path: config_path.clone(),
+        session_name: active_session_name.clone(),
+    };
+    if !reused_existing_session {
+        let assign_unix = now_unix();
+        let bootstrapping_state = ManagedColabState {
+            bridge_pid: 0,
+            bridge_kind: ColabBridgeKind::KernelProxy,
+            colab_session_name: active_session_name.clone(),
+            colab_endpoint_id: colab_endpoint_id.clone(),
+            colab_config_path: config_path.to_string_lossy().into_owned(),
+            colab_binary: bin_str.clone(),
+            auth_mode,
+            accelerator: actual_accel,
+            high_mem: actual_high_mem,
+            engine: launch.engine,
+            host: "127.0.0.1".into(),
+            port,
+            remote_port: DEFAULT_COLAB_REMOTE_PORT,
+            endpoint_base: endpoint_base.clone(),
+            chat_completions_url: chat_completions_url_from_base(&endpoint_base),
+            model_id: launch.model_id.clone(),
+            hf_repo: launch.hf_repo.clone(),
+            hf_file: launch.hf_file.clone(),
+            ctx_size: launch.ctx_size,
+            parallel_slots: launch.parallel_slots,
+            started_unix: assign_unix,
+            vm_started_unix: Some(assign_unix),
+            auth_enabled: true,
+            status: "bootstrapping".into(),
+            owner_pid: Some(std::process::id()),
+            auto_stop_on_exit: req.auto_stop_on_exit,
+            account_email: account_email.clone(),
+            cu_rate_hourly,
+            cu_rate_is_live,
+            cu_balance_snapshot,
+            remote_gpu_name: None,
+            remote_vram_gb: None,
+            requested_accelerator: (actual_accel != req.accelerator || actual_high_mem != high_mem)
+                .then_some(req.accelerator),
+            requested_high_mem: (actual_accel != req.accelerator || actual_high_mem != high_mem)
+                .then_some(high_mem),
+            fallback_note: accel_fallback_note.clone(),
+            prefix_caching: None,
+            kv_cache_dtype: None,
+        };
+        let _ = save_colab_state(&bootstrapping_state);
+        remove_pending_provision();
+    }
+
     // If we fell back to a different accelerator (e.g., TPU v6e-1 -> L4 or T4),
     // re-resolve serving engine, context window, and parallel slots for the ACTUAL
     // assigned hardware so we never launch TPU settings on a T4 or OOM the fallback GPU.
@@ -5885,10 +6697,24 @@ where
                     prior.engine,
                     prior.fallback_note.as_deref(),
                 );
+            let same_hf_repo = prior
+                .hf_repo
+                .trim()
+                .eq_ignore_ascii_case(launch.hf_repo.trim());
+            let same_hf_file = match (
+                prior.hf_file.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                launch.hf_file.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            };
             let same_runtime = prior.accelerator == actual_accel
                 && prior.high_mem == actual_high_mem
                 && same_engine
-                && prior.model_id.eq_ignore_ascii_case(&launch.model_id);
+                && prior.model_id.eq_ignore_ascii_case(&launch.model_id)
+                && same_hf_repo
+                && same_hf_file;
             if same_endpoint && same_runtime {
                 if let (Some(existing_key), Some(existing_key_path)) =
                     (load_server_key(), server_key_path())
@@ -5971,6 +6797,7 @@ where
     }
 
     let mut state_cleanup = StateCleanupGuard::new();
+    let mut did_preserve_old_bridge = false;
     let RemoteLaunchOutcome {
         api_key,
         key_path,
@@ -5985,7 +6812,7 @@ where
         prefix_caching,
         kv_cache_dtype,
     } = if let Some(reattached) = reattached_report {
-        state_cleanup.arm();
+        state_cleanup.arm_degraded();
         reattached
     } else {
         // 7. On same-VM non-TPU model swaps with a live local bridge, preserve the existing
@@ -6008,6 +6835,8 @@ where
                 (load_server_key(), server_key_path())
             {
                 if let Ok(abs_key) = absolutize_path(&existing_key_path) {
+                    did_preserve_old_bridge = true;
+                    state_cleanup.arm_degraded();
                     (existing_key, abs_key)
                 } else {
                     let _ = run_blocking_cancellable(
@@ -6018,7 +6847,9 @@ where
                     .await?;
                     let k = generate_colab_api_key()?;
                     let kp = absolutize_path(&save_server_key(&k)?)?;
-                    state_cleanup.arm();
+                    if reused_existing_session {
+                        state_cleanup.arm_degraded();
+                    }
                     (k, kp)
                 }
             } else {
@@ -6030,7 +6861,9 @@ where
                 .await?;
                 let k = generate_colab_api_key()?;
                 let kp = absolutize_path(&save_server_key(&k)?)?;
-                state_cleanup.arm();
+                if reused_existing_session {
+                    state_cleanup.arm_degraded();
+                }
                 (k, kp)
             }
         } else {
@@ -6040,7 +6873,9 @@ where
             .await?;
             let k = generate_colab_api_key()?;
             let kp = absolutize_path(&save_server_key(&k)?)?;
-            state_cleanup.arm();
+            if reused_existing_session {
+                state_cleanup.arm_degraded();
+            }
             (k, kp)
         };
 
@@ -6335,18 +7170,19 @@ where
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                if preserved_bridge_info.is_none() {
-                    // Preserved bridge didn't pick up the new model; stop it cleanly before respawning.
-                    let _ = run_blocking_cancellable(
-                        &cancel,
-                        "stopping stale local Colab bridge",
-                        || Ok(stop_local_bridge_process_only()),
-                    )
-                    .await?;
-                    state_cleanup.arm();
-                }
             }
         }
+    }
+    if did_preserve_old_bridge && preserved_bridge_info.is_none() {
+        // Preserved bridge was not reused (model mismatch, engine/port change, or stale);
+        // always tear it down before binding the port so we never hit AddrInUse.
+        let _ = run_blocking_cancellable(
+            &cancel,
+            "stopping stale local Colab bridge",
+            || Ok(stop_local_bridge_process_only()),
+        )
+        .await?;
+        state_cleanup.arm_degraded();
     }
     if preserved_bridge_info.is_none() {
         wait_for_port_available(port, Some(&cancel)).await?;
@@ -6553,6 +7389,7 @@ where
             &log_path,
             tried_ssh,
             true,
+            req.auto_stop_on_exit.then(std::process::id),
         )?;
         kernel_proxy_paths = Some((colab_python, proxy_script));
         active_bridge = Some((BridgeChildGuard::new(proxy_child), ColabBridgeKind::KernelProxy, false));
@@ -6577,28 +7414,7 @@ where
         .filter(|t| *t > 0 && *t <= started_unix)
         .unwrap_or(started_unix);
 
-    // Refresh live CU/hr burn and balance asynchronously off the critical path so the
-    // user can start chatting immediately once the bridge is verified.
-    if !cu_rate_is_live {
-        let bin_for_usage = colab_bin.to_string_lossy().into_owned();
-        let expected_ep = colab_endpoint_id.clone();
-        std::thread::spawn(move || {
-            if let Ok(fresh) = cli_bridge::probe_usage(Some(bin_for_usage.as_str()), auth_mode) {
-                let fresh_rate = Some(fresh.consumption_rate_hourly)
-                    .filter(|r| r.is_finite() && *r > 0.0);
-                if let Some(mut live) = load_live_colab_state() {
-                    if live.colab_endpoint_id == expected_ep {
-                        if let Some(rate) = fresh_rate {
-                            live.cu_rate_hourly = Some(rate);
-                            live.cu_rate_is_live = true;
-                        }
-                        live.cu_balance_snapshot = Some(fresh.balance_compute_units);
-                        let _ = save_colab_state(&live);
-                    }
-                }
-            }
-        });
-    }
+    // Background CU/hr probe is spawned after `state.status = "running"` is persisted.
 
     let combined_fallback_note = match (accel_fallback_note, report_fallback_note) {
         (Some(a), Some(b)) if a != b => Some(format!("{a}; {b}")),
@@ -6714,6 +7530,7 @@ where
                     &log_path,
                     true,
                     true,
+                    req.auto_stop_on_exit.then(std::process::id),
                 )
                 .map_err(|e| {
                     format!(
@@ -6863,6 +7680,34 @@ where
 
     let maybe_child = child_guard_opt.and_then(|cg| cg.disarm());
     state_cleanup.disarm();
+    vm_rollback.disarm();
+
+    // Refresh live CU/hr burn and balance asynchronously off the critical path AFTER
+    // `running` state is persisted, holding `CrossProcessLock` during read-modify-write.
+    if !cu_rate_is_live {
+        let bin_for_usage = colab_bin.to_string_lossy().into_owned();
+        let expected_ep = state.colab_endpoint_id.clone();
+        std::thread::spawn(move || {
+            if let Ok(fresh) = cli_bridge::probe_usage(Some(bin_for_usage.as_str()), auth_mode) {
+                let fresh_rate = Some(fresh.consumption_rate_hourly)
+                    .filter(|r| r.is_finite() && *r > 0.0);
+                let Ok(_lock) = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(5)))
+                else {
+                    return;
+                };
+                if let Some(mut live) = load_live_colab_state() {
+                    if live.colab_endpoint_id == expected_ep {
+                        if let Some(rate) = fresh_rate {
+                            live.cu_rate_hourly = Some(rate);
+                            live.cu_rate_is_live = true;
+                        }
+                        live.cu_balance_snapshot = Some(fresh.balance_compute_units);
+                        let _ = save_colab_state(&live);
+                    }
+                }
+            }
+        });
+    }
 
     // Reap the detached bridge child when it eventually exits so it never becomes a zombie.
     if let Some(mut child) = maybe_child {
@@ -6910,7 +7755,7 @@ pub(crate) async fn recover_colab_bridge_if_degraded(
         Ok(b) => b,
         Err(_) => return false,
     };
-    let status = probe_colab_server(&normalized).await;
+    let status = probe_colab_server_inner(&normalized, true).await;
     if status.healthy {
         return true;
     }

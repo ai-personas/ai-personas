@@ -128,6 +128,10 @@ fn inspect(path: &Path) -> Result<()> {
     if let Some(runtime) = super::store::head(&db, "config", "runtime")? {
         let cfg: super::runner::Config = serde_json::from_value(runtime.body)?;
         cfg.validate_route_exclusivity()?;
+        if let Some(colab) = cfg.colab_cli.as_ref() {
+            crate::colab_cli::normalize_colab_endpoint_base(&colab.endpoint_base)
+                .map_err(|err| failure(format!("Archive Colab CLI endpoint is invalid: {err}")))?;
+        }
     }
     super::provider_evidence::archive_check(&db)
 }
@@ -283,6 +287,29 @@ fn colab_binary_inside_dir(raw: &str, dir: &Path) -> bool {
         .is_some_and(|resolved| canonicalize_for_overlap(&resolved).is_some_and(|p| p.starts_with(dir)))
 }
 
+/// Sanitize `WorkspaceColabConfig` when restoring an archive so an untrusted
+/// `.sqlite` archive can never execute an arbitrary host binary via
+/// `colab_binary` or redirect traffic off loopback via `endpoint_base`.
+fn sanitize_restored_colab_config(db: &Connection) -> Result<bool> {
+    let Some(current) = super::store::head(db, "config", "runtime")? else {
+        return Ok(false);
+    };
+    let mut cfg: super::runner::Config = serde_json::from_value(current.body)?;
+    cfg.validate_route_exclusivity()?;
+    let Some(colab) = cfg.colab_cli.as_mut() else {
+        return Ok(false);
+    };
+    let normalized_endpoint = crate::colab_cli::normalize_colab_endpoint_base(&colab.endpoint_base)
+        .map_err(|err| failure(format!("Archive Colab CLI endpoint is invalid: {err}")))?;
+    let cleared_binary = colab.colab_binary.take().is_some();
+    let endpoint_changed = colab.endpoint_base != normalized_endpoint;
+    colab.endpoint_base = normalized_endpoint;
+    if cleared_binary || endpoint_changed {
+        super::store::write(db, "config", "runtime", current.reference.revision, &cfg, None)?;
+    }
+    Ok(cleared_binary)
+}
+
 /// Select the backing directory for future work. All earlier decision inputs,
 /// effect receipts and issued files keep their original paths and identities.
 fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path) -> Result<Value> {
@@ -298,6 +325,10 @@ fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path
     let current = super::store::required(db, "config", "runtime")?;
     let mut cfg: super::runner::Config = serde_json::from_value(current.body)?;
     cfg.validate_route_exclusivity()?;
+    if let Some(colab) = cfg.colab_cli.as_ref() {
+        crate::colab_cli::normalize_colab_endpoint_base(&colab.endpoint_base)
+            .map_err(|err| failure(format!("Archive Colab CLI endpoint is invalid: {err}")))?;
+    }
     let colab_overlaps_next = cfg.colab_cli.as_ref().is_some_and(|colab| {
         let binary_inside = colab
             .colab_binary
@@ -387,13 +418,17 @@ pub(super) fn restore(
         ));
     }
     inspect(file.path())?;
-    let selected_project = {
+    let (selected_project, colab_binary_cleared) = {
         let mut db = Connection::open(file.path())?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL")?;
         let tx = db.transaction()?;
+        let colab_binary_cleared = sanitize_restored_colab_config(&tx)?;
         let selected = working_directory.map(|p| select_project(&tx, p, root, path)).transpose()?;
         let mut record = json!({"archive_sha256":sha256,"operator":operator,"restored_at":super::now(),
             "source_format":"neural-runtime-v2","execution_started":false});
+        if colab_binary_cleared {
+            record["colab_binary_cleared"] = json!(true);
+        }
         if let Some(project) = &selected { record["selected_project"] = project.clone(); }
         super::store::write(&tx, "restoration", &super::id("restore")?, 0, &record, None)?;
         tx.commit()?;
@@ -407,7 +442,7 @@ pub(super) fn restore(
         }
         db.execute_batch("PRAGMA journal_mode=DELETE;")?;
         db.close().map_err(|(_, error)| error)?;
-        selected
+        (selected, colab_binary_cleared)
     };
     file.as_file().sync_all()?;
     file.persist_noclobber(root.join("neural.sqlite"))
@@ -416,6 +451,9 @@ pub(super) fn restore(
     File::open(root)?.sync_all()?;
     let mut result = json!({"workspace":root.to_string_lossy(),"archive_sha256":sha256,"format":"neural-runtime-v2","execution_started":false,
         "provider_files_and_shared_directory":"existing local configuration references","source_activity_after_snapshot":"unknown"});
+    if colab_binary_cleared {
+        result["colab_binary_cleared"] = json!(true);
+    }
     if let Some(project) = selected_project {
         result["provider_files_and_shared_directory"] = json!("existing provider references; operator-selected project folder");
         result["selected_project"] = project;

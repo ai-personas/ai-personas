@@ -169,7 +169,6 @@ pub(in crate::desktop::neural) struct Form {
     colab: ColabPanel,
     colab_active: bool,
     colab_edited: bool,
-    pending_apply_after_colab: bool,
     pending_colab_drain_switch: bool,
     resume_workspace_after_colab: bool,
     workspace_colab_model: Option<String>,
@@ -207,7 +206,6 @@ impl Drop for Form {
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
         }
-        self.pending_apply_after_colab = false;
         self.pending_colab_drain_switch = false;
         self.resume_workspace_after_colab = false;
         if self.colab.is_starting() {
@@ -253,7 +251,6 @@ impl Form {
     }
 
     pub(in crate::desktop::neural) fn cancel_colab_start(&mut self) {
-        self.pending_apply_after_colab = false;
         self.pending_colab_drain_switch = false;
         self.resume_workspace_after_colab = false;
         if self.colab.is_starting() {
@@ -277,7 +274,7 @@ impl Form {
         !self.local_llm.busy_pulling
             && !self.pending_apply_after_local_llm
             && !self.colab.is_busy()
-            && !self.pending_apply_after_colab
+            && !self.pending_colab_drain_switch
             && self.key_save_rx.is_none()
             && self.file_picker.is_none()
             && !self.key_file_edited
@@ -399,7 +396,6 @@ impl Form {
             colab,
             colab_active,
             colab_edited: false,
-            pending_apply_after_colab: false,
             pending_colab_drain_switch: false,
             resume_workspace_after_colab: false,
             workspace_colab_model,
@@ -486,7 +482,7 @@ impl Form {
             let _ = self.local_llm.poll(ctx);
         }
         if (self.active_tab != SettingsTab::Connection || self.choice != Some(Choice::Colab))
-            && (self.colab.is_busy() || self.pending_apply_after_colab)
+            && self.colab.is_busy()
         {
             let _ = self.colab.poll(ctx);
         }
@@ -516,7 +512,6 @@ impl Form {
                 self.pending_colab_drain_switch = false;
                 if self.choice == Some(Choice::Colab) {
                     self.local_error = None;
-                    self.pending_apply_after_colab = false;
                     self.colab.commit_start_detached(ctx);
                     app.pending_connection_override = None;
                     return Some(self.build_connect_colab_command(false));
@@ -524,18 +519,6 @@ impl Form {
                     self.resume_workspace_after_colab = false;
                 }
             }
-        }
-        if self.pending_apply_after_colab && !self.colab.is_starting() {
-            self.pending_apply_after_colab = false;
-            if self.choice == Some(Choice::Colab)
-                && !self.colab.has_error()
-                && self.colab.is_selected_running()
-            {
-                self.local_error = None;
-                app.pending_connection_override = None;
-                return Some(self.build_connect_colab_command(false));
-            }
-            self.resume_workspace_after_colab = false;
         }
         None
     }
@@ -969,6 +952,7 @@ impl Form {
             || self.key_save_rx.is_some()
             || self.colab.is_starting()
             || self.colab.is_stopping()
+            || self.pending_colab_drain_switch
         {
             return None;
         }
@@ -1040,6 +1024,7 @@ impl Form {
             }
             Some(Choice::Colab) => {
                 if self.colab.is_stopping()
+                    || self.colab.is_cancelling()
                     || self.pending_colab_drain_switch
                     || self.colab_probing()
                     || self.colab.action_required_summary().is_some()
@@ -1066,9 +1051,7 @@ impl Form {
                     return None;
                 }
                 self.local_error = None;
-                self.pending_apply_after_colab = false;
                 self.colab.commit_start_detached(ctx);
-                self.local_error = None;
                 app.pending_connection_override = None;
                 Some(self.build_connect_colab_command(false))
             }
@@ -1157,8 +1140,12 @@ impl Form {
         app: &mut App,
     ) -> SettingsBodyOutcome {
         let async_cmd = self.poll_async(ctx, app);
+        let start_workspace = async_cmd
+            .as_ref()
+            .is_some_and(|c| matches!(c, Command::ConnectColab { .. }))
+            && self.take_resume_workspace_after_colab();
         let backup_path = self.picked_backup.take();
-        match self.active_tab {
+        let mut outcome = match self.active_tab {
             SettingsTab::Connection => {
                 self.show_connection_tab(ui, ctx, app, async_cmd, backup_path)
             }
@@ -1171,7 +1158,9 @@ impl Form {
             SettingsTab::Workspace => {
                 self.show_workspace_tab(ui, ctx, app, async_cmd, backup_path)
             }
-        }
+        };
+        outcome.start_workspace = start_workspace;
+        outcome
     }
 
     fn show_connection_tab(
@@ -1232,7 +1221,8 @@ impl Form {
         let ready = !run_active
             && app.can_start_run()
             && self.key_save_rx.is_none()
-            && !self.colab.is_stopping();
+            && !self.colab.is_stopping()
+            && !self.colab.is_cancelling();
         let editable = !app.busy && self.key_save_rx.is_none() && !self.pending_colab_drain_switch;
         let personas_snapshot = app.records("personas");
         let workspace_route = detect_workspace_route(personas_snapshot);
@@ -1296,7 +1286,6 @@ impl Form {
         if tab_changed && self.choice != prev_choice {
             self.local_error = None;
             self.pending_apply_after_local_llm = false;
-            self.pending_apply_after_colab = false;
             self.pending_colab_drain_switch = false;
             self.resume_workspace_after_colab = false;
             if prev_choice == Some(Choice::LocalLlm) && self.local_llm.busy_pulling {
@@ -1385,6 +1374,7 @@ impl Form {
             }
             Some(Choice::Colab) => {
                 let was_stopping = self.colab.is_stopping();
+                self.colab.set_defer_lifecycle_actions(run_active);
                 let _ = self.colab.show(ui, ctx, editable, None, false);
                 if run_active && self.colab.is_stopping() && !was_stopping {
                     app.request_finish_active_run(ctx);
@@ -1429,6 +1419,8 @@ impl Form {
                 let action_needed = colab_action_required.is_some() || self.colab.has_error();
                 primary_label = Some(if self.pending_colab_drain_switch {
                     "Finishing active turn…".to_owned()
+                } else if self.colab.is_cancelling() {
+                    "Cancelling Colab…".to_owned()
                 } else if self.colab.is_stopping() {
                     "Stopping Colab…".to_owned()
                 } else if probing {
@@ -1459,7 +1451,10 @@ impl Form {
                     "Start & Use Google Colab".to_owned()
                 });
                 let colab_ready = if run_active {
-                    !app.busy && self.key_save_rx.is_none() && !self.colab.is_stopping()
+                    !app.busy
+                        && self.key_save_rx.is_none()
+                        && !self.colab.is_stopping()
+                        && !self.colab.is_cancelling()
                 } else {
                     ready
                 };
@@ -1470,7 +1465,8 @@ impl Form {
                     && endpoint_ok
                     && auth_ok
                     && !action_needed
-                    && !self.colab.is_stopping();
+                    && !self.colab.is_stopping()
+                    && !self.colab.is_cancelling();
                 let (cu_rate, cu_live) = if running_matches {
                     self.colab
                         .active_cu_rate()
@@ -1564,6 +1560,8 @@ impl Form {
                 primary_hover = Some(hover);
                 primary_disabled_hover = if self.pending_colab_drain_switch {
                     Some("Finishing the active turn before switching Google Colab…".to_owned())
+                } else if self.colab.is_cancelling() {
+                    Some("Cancelling Google Colab startup…".to_owned())
                 } else if self.colab.is_stopping() {
                     Some("Google Colab VM release is still in progress.".to_owned())
                 } else if probing {
@@ -1857,13 +1855,9 @@ impl Form {
             }
         }
 
-        let start_workspace = async_cmd
-            .as_ref()
-            .is_some_and(|c| matches!(c, Command::ConnectColab { .. }))
-            && self.take_resume_workspace_after_colab();
         SettingsBodyOutcome {
             immediate_command: async_cmd,
-            start_workspace,
+            start_workspace: false,
             primary_label,
             primary_enabled,
             primary_hover,
@@ -1899,7 +1893,9 @@ impl Form {
             ui.add_space(8.0_f32);
         }
 
-        let colab_busy_transition = self.colab.is_starting() || self.colab.is_stopping();
+        let colab_busy_transition = self.colab.is_starting()
+            || self.colab.is_stopping()
+            || self.pending_colab_drain_switch;
         let ready = !running
             && app.can_start_run()
             && self.key_save_rx.is_none()
@@ -2206,7 +2202,9 @@ impl Form {
             && !self.edit_model.trim().is_empty()
             && !self.edit_effort.trim().is_empty();
 
-        let primary_disabled_hover = if self.colab.is_starting() {
+        let primary_disabled_hover = if self.pending_colab_drain_switch {
+            Some("Finishing the active turn before switching Google Colab…".to_owned())
+        } else if self.colab.is_starting() {
             Some("Google Colab runtime provisioning is still in progress.".to_owned())
         } else if self.colab.is_stopping() {
             Some("Google Colab VM release is still in progress.".to_owned())

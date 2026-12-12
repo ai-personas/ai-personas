@@ -13,16 +13,16 @@ use std::path::PathBuf;
 pub use accelerators::{
     curated_tpu_vllm_models, default_preset_for_accelerator, looks_like_gguf_selector,
     looks_like_ollama_tag, merge_colab_presets, model_looks_fp8, model_looks_likely_gated,
-    preset_compatible_with_accelerator, preset_from_hf_safetensors, rank_models_for_colab,
-    rank_models_for_colab_with_running, ColabAccelerator, ColabAuthMode, ColabBridgeKind,
-    ColabPresetModel, ColabServingEngine,
+    model_looks_mxfp4, model_looks_nvfp4, preset_compatible_with_accelerator,
+    preset_from_hf_safetensors, rank_models_for_colab, rank_models_for_colab_with_running,
+    ColabAccelerator, ColabAuthMode, ColabBridgeKind, ColabPresetModel, ColabServingEngine,
 };
 pub use cli_bridge::{
     adopt_orphan_session, configure_public_api_quota_project, create_session,
     create_session_cancellable, ensure_colab_binary, ensure_ssh_key, exec_python,
-    exec_python_cancellable,
-    find_colab_binary, find_colab_python, has_openssh_client, install_colab_cli_via_uv,
-    list_sessions, login_interactive, login_interactive_to_stderr, logout, probe_auth,
+    exec_python_cancellable, find_colab_binary, find_colab_python, find_openssh_binary,
+    has_openssh_client, install_colab_cli_via_uv, invalidate_auth_cache, list_sessions,
+    login_interactive, login_interactive_to_stderr, logout, probe_auth, probe_auth_fresh,
     probe_cli_version, probe_public_api_status, probe_usage, restart_kernel, stop_session,
     validate_session_name, ColabAuthStatus, ColabLoginPrompt, ColabLoginSession,
     ColabPublicApiStatus, ColabSessionEntry, ColabUsageInfo,
@@ -33,7 +33,8 @@ pub use remote_server::{
     RemoteServerLaunchSpec, KERNEL_PROXY_PY,
 };
 pub use runtime::{
-    default_endpoint_base, endpoint_matches_managed, ensure_colab_running, has_effective_hf_token,
+    cancel_in_flight_colab_boot, default_endpoint_base, endpoint_matches_managed,
+    ensure_colab_running, has_effective_hf_token, in_flight_colab_boot_status,
     is_llama_cpp_endpoint, live_receipt_metadata, load_colab_state, load_live_colab_state,
     managed_state_matches_request, normalize_colab_endpoint_base, probe_colab_server,
     probe_colab_server_blocking, resolve_colab_api_key, set_session_hf_token, stop_colab_session,
@@ -159,12 +160,24 @@ fn windows_local_app_data_base() -> Option<PathBuf> {
         .or_else(|| env_abs_path("APPDATA"))
 }
 
+#[cfg(target_os = "windows")]
+fn windows_colab_subdir(base: PathBuf, subdir: &str, legacy_markers: &[&str]) -> PathBuf {
+    let legacy = base.join("ai-personas").join("colab-cli");
+    let separated = legacy.join(subdir);
+    if !separated.exists() && legacy_markers.iter().any(|name| legacy.join(name).exists()) {
+        return legacy;
+    }
+    separated
+}
+
 pub fn data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        env_abs_path("XDG_DATA_HOME")
-            .or_else(windows_local_app_data_base)
-            .map(|b| b.join("ai-personas").join("colab-cli"))
+        if let Some(xdg) = env_abs_path("XDG_DATA_HOME") {
+            return Some(xdg.join("ai-personas").join("colab-cli"));
+        }
+        windows_local_app_data_base()
+            .map(|b| windows_colab_subdir(b, "data", &["id_ed25519", "id_ed25519.pub"]))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -177,9 +190,25 @@ pub fn data_dir() -> Option<PathBuf> {
 pub fn state_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        env_abs_path("XDG_STATE_HOME")
-            .or_else(windows_local_app_data_base)
-            .map(|b| b.join("ai-personas").join("colab-cli"))
+        if let Some(xdg) = env_abs_path("XDG_STATE_HOME") {
+            return Some(xdg.join("ai-personas").join("colab-cli"));
+        }
+        windows_local_app_data_base().map(|b| {
+            windows_colab_subdir(
+                b,
+                "state",
+                &[
+                    "colab-sessions.json",
+                    "session.json",
+                    "server.key",
+                    "public-api.json",
+                    "auth-cache.json",
+                    "benchmarks.json",
+                    "accel-cooldowns.json",
+                    "ssh-blacklist.json",
+                ],
+            )
+        })
     }
     #[cfg(not(target_os = "windows"))]
     {

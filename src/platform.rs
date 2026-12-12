@@ -53,13 +53,21 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(home));
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Some(home);
     }
     #[cfg(windows)]
     {
-        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(profile));
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Some(profile);
         }
         if let (Some(drive), Some(path)) = (
             std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
@@ -67,7 +75,10 @@ pub fn home_dir() -> Option<PathBuf> {
         ) {
             let mut joined = drive;
             joined.push(path);
-            return Some(PathBuf::from(joined));
+            let candidate = PathBuf::from(joined);
+            if candidate.is_absolute() {
+                return Some(candidate);
+            }
         }
     }
     None
