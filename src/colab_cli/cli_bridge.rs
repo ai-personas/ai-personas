@@ -787,7 +787,9 @@ impl ColabLoginSession {
             ));
         }
 
+        invalidate_auth_cache();
         let probed = probe_auth_with_bin(&self.colab_bin, ColabAuthMode::OAuth2);
+        save_cached_auth(&self.colab_bin, ColabAuthMode::OAuth2, &probed);
         if keyring_save_failed && !probed.is_signed_in() {
             return Err(
                 "Google sign-in succeeded, but `google-colab-cli` could not save the token to your OS keyring. Unlock/configure your OS keyring or switch to ADC (--auth adc)."
@@ -1237,15 +1239,15 @@ fn load_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode) -> Option<ColabA
         return None;
     }
     let now = unix_now_secs();
-    let age = now.saturating_sub(entry.cached_at_unix);
+    let age = now.checked_sub(entry.cached_at_unix)?;
     let max_ttl = match &entry.status {
         ColabAuthStatus::SignedIn { expires_in_min: Some(mins), .. } => {
-            AUTH_CACHE_TTL_SECS.min(mins.saturating_mul(60).saturating_sub(60))
+            AUTH_CACHE_TTL_SECS.min(mins.saturating_mul(60).checked_sub(60)?)
         }
         ColabAuthStatus::SignedIn { .. } => AUTH_CACHE_TTL_SECS,
         _ => return None,
     };
-    if age <= max_ttl {
+    if max_ttl > 0 && age < max_ttl {
         Some(entry.status)
     } else {
         None
@@ -1260,7 +1262,10 @@ fn save_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode, status: &ColabAu
         return;
     };
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = ensure_private_directory(parent);
+    }
+    if validate_regular_or_missing(&path, "Colab auth cache").is_err() {
+        return;
     }
     let entry = CachedAuthEntry {
         colab_bin: colab_bin.to_string_lossy().into_owned(),
@@ -1269,10 +1274,7 @@ fn save_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode, status: &ColabAu
         status: status.clone(),
     };
     if let Ok(bytes) = serde_json::to_vec(&entry) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = write_private_file_nofollow(&path, &bytes);
     }
 }
 
@@ -1513,6 +1515,7 @@ fn probe_auth_with_bin(colab_bin: &Path, auth_mode: ColabAuthMode) -> ColabAuthS
 
 /// Clear cached Google Colab OAuth2 credentials via `colab logout` (`Stdio::null()` stdin).
 pub fn logout(colab_bin_override: Option<&str>) -> Result<(), String> {
+    invalidate_auth_cache();
     let colab_bin = require_colab_binary(colab_bin_override)?;
     let mut cmd = Command::new(&colab_bin);
     cmd.arg("logout");
@@ -1529,6 +1532,7 @@ pub fn logout(colab_bin_override: Option<&str>) -> Result<(), String> {
         None,
     )?;
 
+    invalidate_auth_cache();
     if !output.status.success() {
         let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
         let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
@@ -2694,7 +2698,10 @@ fn login_interactive_impl(
                 colab_bin.display()
             )
         })?;
-        return Ok(probe_auth_with_bin(&colab_bin, auth_mode));
+        invalidate_auth_cache();
+        let probed = probe_auth_with_bin(&colab_bin, auth_mode);
+        save_cached_auth(&colab_bin, auth_mode, &probed);
+        return Ok(probed);
     }
 
     if let Some(stderr_stdio) = duplicate_stderr_stdio() {
@@ -2705,7 +2712,10 @@ fn login_interactive_impl(
                 colab_bin.display()
             )
         })?;
-        return Ok(probe_auth_with_bin(&colab_bin, auth_mode));
+        invalidate_auth_cache();
+        let probed = probe_auth_with_bin(&colab_bin, auth_mode);
+        save_cached_auth(&colab_bin, auth_mode, &probed);
+        return Ok(probed);
     }
 
     cmd.stdout(Stdio::piped()).env("PYTHONUNBUFFERED", "1");
@@ -2775,7 +2785,10 @@ fn login_interactive_impl(
         }
     }
 
-    Ok(probe_auth_with_bin(&colab_bin, auth_mode))
+    invalidate_auth_cache();
+    let probed = probe_auth_with_bin(&colab_bin, auth_mode);
+    save_cached_auth(&colab_bin, auth_mode, &probed);
+    Ok(probed)
 }
 
 fn duplicate_stderr_stdio() -> Option<Stdio> {
@@ -2862,8 +2875,16 @@ pub fn ensure_colab_binary(colab_bin_override: Option<&str>) -> Result<PathBuf, 
 pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
     let uv_bin = ensure_uv_binary()?;
 
+    let headless_linux = cfg!(target_os = "linux")
+        && (std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty())
+            || (std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
+                && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())));
     let mut cmd = Command::new(&uv_bin);
-    cmd.args(["tool", "install", "google-colab-cli"]);
+    if headless_linux {
+        cmd.args(["tool", "install", "--with", "keyrings.alt", "google-colab-cli"]);
+    } else {
+        cmd.args(["tool", "install", "google-colab-cli"]);
+    }
 
     match run_command_guarded(
         &mut cmd,
@@ -2927,6 +2948,9 @@ pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
         }
     }
 
+    if headless_linux {
+        ensure_headless_linux_keyring_config();
+    }
     find_colab_binary(None).ok_or_else(|| {
         "`uv tool install --python 3.12 google-colab-cli` succeeded, but the `colab` binary was not found on PATH or standard uv tool directories. Add `~/.local/bin` to PATH or set `AI_PERSONAS_COLAB_BIN`."
             .to_owned()
@@ -3578,10 +3602,30 @@ fn run_colab_command_or_err_streaming(
     }
 }
 
+fn ensure_headless_linux_keyring_config() {
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| crate::platform::home_dir().map(|h| h.join(".config")));
+    let Some(root) = config_root else {
+        return;
+    };
+    let cfg_path = root.join("python_keyring").join("keyringrc.cfg");
+    if std::fs::symlink_metadata(&cfg_path).is_ok() {
+        return;
+    }
+    if let Some(parent) = cfg_path.parent() {
+        let _ = ensure_private_directory(parent);
+    }
+    let _ = write_private_file_nofollow(
+        &cfg_path,
+        b"[backend]\ndefault-keyring=keyrings.alt.file.PlaintextKeyring\n",
+    );
+}
+
 fn require_colab_binary(override_path: Option<&str>) -> Result<PathBuf, String> {
-    find_colab_binary(override_path).ok_or_else(|| {
-        "Google Colab CLI (`colab`) not found. Install it with `ai-personas colab install-cli` or `uv tool install --python 3.12 google-colab-cli`.".to_owned()
-    })
+    ensure_colab_binary(override_path)
 }
 
 fn resolve_explicit_binary(raw: &str) -> Option<PathBuf> {
@@ -3842,8 +3886,11 @@ fn compute_missing_scopes(scopes: &[String]) -> Vec<String> {
 
 fn parse_expires_in_minutes(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if s.is_empty() || s.starts_with('<') {
+    if s.is_empty() {
         return None;
+    }
+    if s.starts_with('<') {
+        return Some(0);
     }
     if let Some(mins) = s.strip_suffix('m').and_then(|v| v.trim().parse::<u64>().ok()) {
         return Some(mins);
@@ -4085,6 +4132,7 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
     }
 
     if looks_like_auth_prompt(stdout, stderr) {
+        invalidate_auth_cache();
         return auth_required_message(auth_mode);
     }
 
@@ -4115,6 +4163,7 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
         || lower.contains("run 'colab test-public-api' or 'colab whoami'")
         || lower.contains("access denied")
     {
+        invalidate_auth_cache();
         let hint = match auth_mode {
             ColabAuthMode::OAuth2 => {
                 "Re-authenticate with `ai-personas colab login` and verify scopes with `ai-personas colab auth`."

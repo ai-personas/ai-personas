@@ -830,9 +830,20 @@ def _terminate_pid(pid, wait_secs=4.0):
             os.kill(pid, signal.SIGTERM)
         except OSError:
             return
+    def _group_alive():
+        if _pid_alive(pid):
+            return True
+        if pgid and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except OSError:
+                return False
+        return False
+
     deadline = time.monotonic() + wait_secs
     while time.monotonic() < deadline:
-        if not _pid_alive(pid):
+        if not _group_alive():
             return
         time.sleep(0.15)
     try:
@@ -1084,8 +1095,8 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
                 r_req = urllib.request.Request(url, headers=r_headers)
                 try:
                     with _URL_OPENER.open(r_req, timeout=60) as resp:
-                        if getattr(resp, "status", 200) not in (200, 206):
-                            raise RuntimeError(f"HTTP {getattr(resp, 'status', 0)}")
+                        if getattr(resp, "status", 0) != 206:
+                            raise RuntimeError(f"Expected HTTP 206 for range request, got {getattr(resp, 'status', 0)}")
                         offset = start
                         with open(part_path, "r+b") as fh:
                             fh.seek(offset)
@@ -3421,6 +3432,25 @@ def _build_ctx_candidates(ctx_size):
     return candidates
 
 
+def _prefetch_hf_snapshot(hf_repo, hf_token=None):
+    if not hf_repo or not isinstance(hf_repo, str) or "/" not in hf_repo:
+        return
+    try:
+        from huggingface_hub import snapshot_download
+    except Exception:
+        return
+    try:
+        _log(f"Pre-downloading Hugging Face weights for {hf_repo} in parallel before switching listener...")
+        snapshot_download(
+            repo_id=hf_repo,
+            token=hf_token or None,
+            max_workers=8,
+        )
+        _log(f"Pre-download complete for {hf_repo}.")
+    except Exception as exc:
+        _log(f"Non-fatal HF snapshot pre-download note for {hf_repo}: {exc}")
+
+
 def _launch_vllm(hw):
     if not hw.get("gpu_name"):
         raise RuntimeError("vLLM GPU engine requires an NVIDIA GPU, but none was detected on this Colab VM.")
@@ -3571,6 +3601,8 @@ def _launch_vllm(hw):
     retried_without_speculative = False
     bumped_gpu_mem_util = False
 
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _stop_prior_listener(port)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -4209,6 +4241,8 @@ def _launch_sglang(hw):
     retried_triton_backend = False
     retried_without_cuda_graph = False
 
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _stop_prior_listener(port)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -4544,7 +4578,6 @@ def _launch_vllm_tpu(hw):
         raise RuntimeError(
             "vLLM TPU engine requires a Google Cloud TPU, but no TPU hardware was detected on this Colab VM."
         )
-    _release_tpu_lock(include_vfio=True)
 
     xla_cache, jax_cache = _resolve_tpu_cache_dirs()
 
@@ -4702,6 +4735,9 @@ def _launch_vllm_tpu(hw):
     use_optional_flags = True
     retried_without_optional_flags = False
 
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _stop_prior_listener(port)
+    _release_tpu_lock(include_vfio=True)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -5034,7 +5070,6 @@ def _launch_sglang_jax(hw):
         raise RuntimeError(
             "SGLang-JAX engine requires a Google Cloud TPU, but no TPU hardware was detected on this Colab VM."
         )
-    _release_tpu_lock(include_vfio=True)
 
     xla_cache, jax_cache = _resolve_tpu_cache_dirs()
 
@@ -5120,6 +5155,7 @@ def _launch_sglang_jax(hw):
     env = os.environ.copy()
     env["JAX_COMPILATION_CACHE_DIR"] = jax_cache
     env["VLLM_XLA_CACHE_PATH"] = xla_cache
+    env["HF_XET_HIGH_PERFORMANCE"] = "1"
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
@@ -5138,6 +5174,9 @@ def _launch_sglang_jax(hw):
     use_optional_flags = True
     retried_without_optional_flags = False
 
+    _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"))
+    _stop_prior_listener(port)
+    _release_tpu_lock(include_vfio=True)
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -5435,14 +5474,27 @@ def _launch_ollama(hw):
     env["OLLAMA_NUM_PARALLEL"] = str(parallel_slots)
     env["OLLAMA_CONTEXT_LENGTH"] = str(ctx_size)
     env["OLLAMA_KEEP_ALIVE"] = "-1"
+    if _SPEC.get("hf_token"):
+        env["HF_TOKEN"] = _SPEC["hf_token"]
+        env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
 
     reused_ollama_pid = None
     existing_status, _ = _http_get_json(port, "/api/tags", timeout=2.0)
     if existing_status is not None and 200 <= existing_status < 300:
         _log(f"Reusing warm Ollama daemon on 127.0.0.1:{port}...")
-        reused_ollama_pid = _read_pid_file() or os.getpid()
+        if os.path.isfile(PID_FILE):
+            try:
+                cand_pid = int(open(PID_FILE, encoding="utf-8").read().strip())
+                if _pid_alive(cand_pid):
+                    reused_ollama_pid = cand_pid
+            except Exception:
+                pass
+        if not reused_ollama_pid:
+            listeners = _find_pids_listening_on_port(port)
+            reused_ollama_pid = listeners[0] if listeners else 0
         proc = None
     else:
+        _stop_prior_listener(port)
         _log(f"Starting Ollama daemon on 127.0.0.1:{port} (ctx={ctx_size})...")
         proc = _spawn_detached([ollama_bin, "serve"], env=env)
 
@@ -5528,14 +5580,9 @@ def _main():
     _write_key_atomic(_SPEC["api_key"])
     engine = _SPEC["engine"]
     remote_port = int(_SPEC["remote_port"])
-    # Download-before-kill: for llama_server, keep the active listener serving while GGUF weights
-    # download, and only stop it right before binding the new llama-server. For Ollama, keep the
-    # warm daemon alive when it is already serving on remote_port.
-    if engine == "ollama":
-        st_ol, _ = _http_get_json(remote_port, "/api/tags", timeout=1.5)
-        if not (st_ol is not None and 200 <= st_ol < 300):
-            _stop_prior_listener(remote_port)
-    elif engine != "llama_server":
+    # Download-before-kill: all engines keep the prior listener alive while installing/downloading
+    # weights and stop the prior listener right before binding remote_port.
+    if engine not in ("llama_server", "vllm", "sglang", "vllm_tpu", "sglang_jax", "ollama"):
         _stop_prior_listener(remote_port)
     model_id = _SPEC["model_id"]
     fallback_note = None
@@ -5644,6 +5691,8 @@ def _has_tpu_hardware():
     if glob.glob("/dev/nvidia[0-9]*"):
         return False
     if glob.glob("/dev/accel*"):
+        return True
+    if any(os.path.basename(p) != "vfio" for p in glob.glob("/dev/vfio/*")):
         return True
     if (
         os.environ.get("TPU_NAME")

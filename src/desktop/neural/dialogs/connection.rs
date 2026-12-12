@@ -515,14 +515,9 @@ impl Form {
             } else {
                 self.pending_colab_drain_switch = false;
                 if self.choice == Some(Choice::Colab) {
-                    if self.colab.is_selected_running() {
-                        self.local_error = None;
-                        app.pending_connection_override = None;
-                        return Some(self.build_connect_colab_command(false));
-                    }
                     self.local_error = None;
                     self.pending_apply_after_colab = false;
-                    self.colab.trigger_start(ctx);
+                    self.colab.commit_start_detached(ctx);
                     app.pending_connection_override = None;
                     return Some(self.build_connect_colab_command(false));
                 } else {
@@ -1070,12 +1065,9 @@ impl Form {
                     ctx.request_repaint_after(std::time::Duration::from_millis(150));
                     return None;
                 }
-                let will_auto_start = !self.colab.is_selected_running();
-                if will_auto_start {
-                    self.local_error = None;
-                    self.pending_apply_after_colab = false;
-                    self.colab.trigger_start(ctx);
-                }
+                self.local_error = None;
+                self.pending_apply_after_colab = false;
+                self.colab.commit_start_detached(ctx);
                 self.local_error = None;
                 app.pending_connection_override = None;
                 Some(self.build_connect_colab_command(false))
@@ -1437,8 +1429,6 @@ impl Form {
                 let action_needed = colab_action_required.is_some() || self.colab.has_error();
                 primary_label = Some(if self.pending_colab_drain_switch {
                     "Finishing active turn…".to_owned()
-                } else if self.colab.is_starting() {
-                    format!("Save & Switch to {target_hw}")
                 } else if self.colab.is_stopping() {
                     "Stopping Colab…".to_owned()
                 } else if probing {
@@ -1450,6 +1440,12 @@ impl Form {
                         format!("Finish Turn & Switch to {target_hw}")
                     } else {
                         format!("Finish Turn & Start {target_hw}")
+                    }
+                } else if self.colab.is_starting() {
+                    if self.colab.is_starting_selected_target() {
+                        format!("Save & Use {target_hw}")
+                    } else {
+                        format!("Save & Switch to {target_hw}")
                     }
                 } else if running_matches {
                     if let Some(hw) = running_hw.as_deref() {
@@ -1566,8 +1562,8 @@ impl Form {
                     }
                 }
                 primary_hover = Some(hover);
-                primary_disabled_hover = if self.colab.is_starting() {
-                    Some("Google Colab runtime provisioning is still in progress.".to_owned())
+                primary_disabled_hover = if self.pending_colab_drain_switch {
+                    Some("Finishing the active turn before switching Google Colab…".to_owned())
                 } else if self.colab.is_stopping() {
                     Some("Google Colab VM release is still in progress.".to_owned())
                 } else if probing {

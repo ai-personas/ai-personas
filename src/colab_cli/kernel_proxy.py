@@ -1595,8 +1595,9 @@ class _ColabKernelPool:
 
     def _acquire_slot(
         self,
-        is_health_probe: bool,
+        is_health_probe: bool = False,
         is_models_probe: bool = False,
+        is_background_task: bool = False,
     ) -> Optional[_KernelSlot]:
         if self._closed:
             return None
@@ -1614,7 +1615,7 @@ class _ColabKernelPool:
         # If all kernel slots are currently busy executing live inference/prefill,
         # immediately let lightweight /health and /v1/models probes fast-path instead
         # of blocking behind 60-150s streams or spawning extra kernels.
-        if is_lightweight_probe and self.is_actively_serving():
+        if (is_lightweight_probe and not is_background_task) and self.is_actively_serving():
             return None
 
         with self._active_streams_lock:
@@ -1732,6 +1733,7 @@ class _ColabKernelPool:
         is_models_probe: bool = False,
         get_cached_models: Optional[Callable[[], Optional[Tuple[bytes, str]]]] = None,
         on_heartbeat: Optional[Callable[[], None]] = None,
+        is_background_task: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         """Execute forwarder snippet in a pooled Colab kernel (or `colab exec`
         fallback). Returns (meta_was_sent, error_message_if_any)."""
@@ -1753,6 +1755,7 @@ class _ColabKernelPool:
         slot = self._acquire_slot(
             is_health_probe=is_health_probe,
             is_models_probe=is_models_probe,
+            is_background_task=is_background_task,
         )
         if slot is None:
             if self._closed:
@@ -1776,7 +1779,7 @@ class _ColabKernelPool:
         marked_healthy = [False]
         marked_in_flight = [False]
         current_attempt = [0]
-        is_inference_req = not is_health_probe and not is_models_probe
+        is_inference_req = not is_health_probe and not is_models_probe and not is_background_task
         exec_timeout = (
             min(PROBE_KERNEL_TIMEOUT_SECS, self.idle_timeout)
             if not is_inference_req
@@ -1804,7 +1807,7 @@ class _ColabKernelPool:
                     f"Kernel slot #{slot.slot_index} remote HTTP {status} "
                     f"({meta.get('reason') or 'server error'})."
                 )
-            if 200 <= status < 300:
+            if 200 <= status < 300 and not is_background_task:
                 self._mark_ever_succeeded(slot)
                 if is_inference_req and not marked_healthy[0]:
                     marked_healthy[0] = True
@@ -2892,7 +2895,129 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._handle_proxy_request()
 
+    def _send_prefetch_json(self, status: int, obj: Dict[str, Any]) -> None:
+        resp = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(resp)
+        self.wfile.flush()
+
+    def _handle_prefetch_request(self) -> None:
+        self.close_connection = True
+        if not self._check_local_auth():
+            self._send_json_error(
+                401,
+                "Invalid or missing bearer token",
+                "authentication_error",
+            )
+            return
+        body = self._read_request_body()
+        if body is None:
+            return
+        if len(body) > 16384:
+            self._send_json_error(413, "Prefetch payload too large", "invalid_request_error")
+            return
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            self._send_json_error(400, "Invalid JSON body", "invalid_request_error")
+            return
+        if not isinstance(payload, dict):
+            self._send_json_error(400, "JSON object expected", "invalid_request_error")
+            return
+        raw_repo = payload.get("hf_repo")
+        raw_file = payload.get("hf_file")
+        raw_model = payload.get("model_id")
+        hf_repo = raw_repo.strip() if isinstance(raw_repo, str) else ""
+        hf_file = raw_file.strip() if isinstance(raw_file, str) and raw_file.strip() else None
+        model_id = raw_model.strip() if isinstance(raw_model, str) else ""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", hf_repo) or len(hf_repo) > 256:
+            self._send_prefetch_json(200, {"queued": False, "reason": "no_hf_repo"})
+            return
+        if hf_file is not None and (
+            len(hf_file) > 512
+            or hf_file.startswith("/")
+            or ".." in hf_file.split("/")
+            or "\\" in hf_file
+            or any(ord(c) < 32 or ord(c) == 127 for c in hf_file)
+        ):
+            self._send_json_error(400, "Invalid hf_file path", "invalid_request_error")
+            return
+
+        if getattr(self.server.pool, "_closed", False):
+            self._send_prefetch_json(200, {"queued": False, "reason": "shutting_down"})
+            return
+
+        lock = getattr(self.server, "_prefetch_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self.server._prefetch_lock = lock
+            self.server._prefetch_active = set()
+        key = (hf_repo, hf_file or "")
+        with lock:
+            if key in self.server._prefetch_active:
+                self._send_prefetch_json(200, {"queued": False, "reason": "duplicate"})
+                return
+            if len(self.server._prefetch_active) >= 2:
+                self._send_prefetch_json(200, {"queued": False, "reason": "rate_limited"})
+                return
+            self.server._prefetch_active.add(key)
+
+        child_code = (
+            "import os, sys\n"
+            "os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')\n"
+            "from huggingface_hub import hf_hub_download, snapshot_download\n"
+            "repo = sys.argv[1]\n"
+            "fname = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None\n"
+            "tok = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN') or None\n"
+            "if fname:\n"
+            "    hf_hub_download(repo_id=repo, filename=fname, token=tok)\n"
+            "else:\n"
+            "    snapshot_download(repo_id=repo, token=tok, max_workers=8)\n"
+        )
+        remote_code = (
+            "def _ap_run_prefetch():\n"
+            "    import json, subprocess, sys\n"
+            "    try:\n"
+            f"        subprocess.Popen([sys.executable, '-c', {child_code!r}, {hf_repo!r}, {hf_file or ''!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            f"    print({META_PREFIX!r} + json.dumps({{'status': 202, 'headers': [['Content-Type', 'application/json']]}}), flush=True)\n"
+            f"    print({END_MARKER!r}, flush=True)\n"
+            "try:\n"
+            "    _ap_run_prefetch()\n"
+            "finally:\n"
+            "    del _ap_run_prefetch\n"
+        )
+
+        def _bg_prefetch() -> None:
+            try:
+                self.server.pool.execute_forward(
+                    remote_code,
+                    on_meta=lambda _m: None,
+                    on_chunk=lambda _c: None,
+                    on_error=lambda err: _log(f"Prefetch dispatch note for {hf_repo}: {_redact_secrets(err)}"),
+                    is_background_task=True,
+                )
+            except Exception as exc:
+                _log(f"Prefetch background thread error for {hf_repo}: {_redact_secrets(str(exc))}")
+            finally:
+                with lock:
+                    self.server._prefetch_active.discard(key)
+
+        threading.Thread(target=_bg_prefetch, name="ap-prefetch", daemon=True).start()
+        self._send_prefetch_json(
+            202,
+            {"queued": True, "hf_repo": hf_repo, "hf_file": hf_file, "model_id": model_id},
+        )
+
     def do_POST(self) -> None:
+        if self.path.split("?", 1)[0].rstrip("/") == "/_ap/prefetch":
+            self._handle_prefetch_request()
+            return
         self._handle_proxy_request()
 
     def do_HEAD(self) -> None:

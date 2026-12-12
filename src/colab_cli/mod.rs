@@ -19,7 +19,8 @@ pub use accelerators::{
 };
 pub use cli_bridge::{
     adopt_orphan_session, configure_public_api_quota_project, create_session,
-    create_session_cancellable, ensure_ssh_key, exec_python, exec_python_cancellable,
+    create_session_cancellable, ensure_colab_binary, ensure_ssh_key, exec_python,
+    exec_python_cancellable,
     find_colab_binary, find_colab_python, has_openssh_client, install_colab_cli_via_uv,
     list_sessions, login_interactive, login_interactive_to_stderr, logout, probe_auth,
     probe_cli_version, probe_public_api_status, probe_usage, restart_kernel, stop_session,

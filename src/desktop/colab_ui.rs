@@ -240,6 +240,7 @@ pub struct ColabPanel {
     login_seq: u64,
     start_gen: u64,
     pending_restart_after_cancel: bool,
+    started_target: Option<(ColabAccelerator, bool, ColabServingEngine, String)>,
 
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMsg>,
@@ -392,6 +393,7 @@ impl ColabPanel {
             login_seq: 0,
             start_gen: 0,
             pending_restart_after_cancel: false,
+            started_target: None,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
@@ -2057,14 +2059,16 @@ impl ColabPanel {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let Some(colab_bin) = cli_bridge::find_colab_binary(bin_override.as_deref()) else {
-                let _ = tx.send(WorkerMsg::LoginPromptFailed {
-                    seq: login_seq,
-                    error: "Google Colab CLI (`colab`) not found. Click 'Install Colab CLI' first."
-                        .into(),
-                });
-                ctx.request_repaint();
-                return;
+            let colab_bin = match cli_bridge::ensure_colab_binary(bin_override.as_deref()) {
+                Ok(bin) => bin,
+                Err(error) => {
+                    let _ = tx.send(WorkerMsg::LoginPromptFailed {
+                        seq: login_seq,
+                        error,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
             };
             if needs_logout {
                 if let Err(err) = cli_bridge::logout(bin_override.as_deref()) {
@@ -2500,6 +2504,7 @@ impl ColabPanel {
 
         self.busy_starting = true;
         self.pending_restart_after_cancel = false;
+        self.started_target = Some((self.accelerator, self.high_mem, self.engine, model_id.clone()));
         self.start_gen = self.start_gen.wrapping_add(1);
         let start_gen = self.start_gen;
         self.error = None;
@@ -2545,6 +2550,9 @@ impl ColabPanel {
     pub fn trigger_stop(&mut self, ctx: &egui::Context) {
         if self.busy_stopping {
             return;
+        }
+        if self.busy_starting {
+            self.cancel_start();
         }
         self.busy_stopping = true;
         if !self
@@ -2663,7 +2671,58 @@ impl ColabPanel {
         });
     }
 
+    pub fn is_starting_selected_target(&self) -> bool {
+        self.busy_starting
+            && !self.cancel.load(Ordering::Acquire)
+            && self.started_target.as_ref().is_some_and(|(a, hm, eng, m)| {
+                *a == self.accelerator
+                    && *hm == self.high_mem
+                    && *eng == self.engine
+                    && m.eq_ignore_ascii_case(self.selected_model_id.trim())
+            })
+    }
+
+    /// Ensure provisioning for the currently selected target is running in the
+    /// background and detached from this panel's `Drop` guard so closing Settings
+    /// or leaving Create Workspace after commit never cancels or drops the boot.
+    pub fn commit_start_detached(&mut self, ctx: &egui::Context) {
+        if self.is_selected_running() {
+            self.detach_start_on_commit();
+            return;
+        }
+        if self.is_starting_selected_target() {
+            self.detach_start_on_commit();
+            return;
+        }
+        if self.busy_starting {
+            // Target changed (or already cancelling): cancel the stale boot and
+            // immediately spawn the replacement (serialized by COLAB_OP_LOCK).
+            self.cancel.store(true, Ordering::Release);
+            self.busy_starting = false;
+            self.pending_restart_after_cancel = false;
+            self.started_target = None;
+        }
+        self.trigger_start(ctx);
+        self.detach_start_on_commit();
+    }
+
+    /// Detach an in-flight background `ensure_colab_running` worker so dropping
+    /// this panel (e.g. closing Studio Settings or leaving Create Workspace after
+    /// committing a Colab connection) lets provisioning finish in the background
+    /// instead of cancelling it.
+    pub fn detach_start_on_commit(&mut self) {
+        if self.busy_starting {
+            self.cancel = Arc::new(AtomicBool::new(false));
+            self.busy_starting = false;
+            self.pending_restart_after_cancel = false;
+            self.started_target = None;
+            self.start_gen = self.start_gen.wrapping_add(1);
+            self.progress = None;
+        }
+    }
+
     pub fn cancel_start(&mut self) {
+        self.pending_restart_after_cancel = false;
         self.cancel.store(true, Ordering::Release);
         if self.busy_starting {
             if let Some(prog) = self.progress.as_mut() {
@@ -3188,12 +3247,20 @@ impl ColabPanel {
                         continue;
                     }
                     self.busy_starting = false;
+                    let launched_target = self.started_target.take();
                     if std::mem::take(&mut self.pending_restart_after_cancel) {
                         self.trigger_start(ctx);
                         continue;
                     }
                     match res {
                         Ok(state) => {
+                            let user_edited_during_start =
+                                launched_target.as_ref().is_some_and(|(a, hm, eng, m)| {
+                                    *a != self.accelerator
+                                        || *hm != self.high_mem
+                                        || *eng != self.engine
+                                        || !m.eq_ignore_ascii_case(self.selected_model_id.trim())
+                                });
                             let fell_back = state.requested_accelerator.is_some_and(|ra| {
                                 ra != state.accelerator
                                     || (ra.supports_high_mem()
@@ -3209,38 +3276,40 @@ impl ColabPanel {
                                 self.last_requested_high_mem = false;
                             }
                             self.endpoint_base = state.endpoint_base.clone();
-                            // Sync to the actually running accelerator so `is_selected_running()`
-                            // stays true for active dialog connection flows; when a fallback
-                            // occurred, `last_requested_accelerator` surfaces a prominent amber
-                            // banner with a 1-click "Retry {requested}" upgrade button.
-                            self.accelerator = state.accelerator;
-                            self.high_mem = state.high_mem;
-                            if self.engine != ColabServingEngine::Auto
-                                || !state.engine.supports_accelerator(state.accelerator)
-                            {
-                                self.engine = state.engine;
-                            }
                             self.auth_mode = state.auth_mode;
                             self.session_name = state.colab_session_name.clone();
                             self.auto_stop_on_exit = state.auto_stop_on_exit;
-                            self.selected_model_id = state.model_id.clone();
-                            let valid_repo = Some(state.hf_repo.trim())
-                                .filter(|r| !r.is_empty() && local_llm::validate_hf_repo(r).is_ok())
-                                .map(ToOwned::to_owned);
-                            self.selected_hf_file = valid_repo.as_ref().and_then(|_| {
-                                state
-                                    .hf_file
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|f| !f.is_empty())
-                                    .map(ToOwned::to_owned)
-                            });
-                            self.selected_hf_repo = valid_repo;
                             self.ensure_live_model_in_extra_models(&state);
-                            if self.is_known_catalog_model(&self.selected_model_id) {
-                                self.custom_model_input.clear();
-                            } else if self.custom_model_input.trim().is_empty() {
-                                self.custom_model_input = self.selected_model_id.clone();
+                            if !user_edited_during_start {
+                                // Sync to the actually running accelerator so `is_selected_running()`
+                                // stays true for active dialog connection flows; when a fallback
+                                // occurred, `last_requested_accelerator` surfaces a prominent amber
+                                // banner with a 1-click "Retry {requested}" upgrade button.
+                                self.accelerator = state.accelerator;
+                                self.high_mem = state.high_mem;
+                                if self.engine != ColabServingEngine::Auto
+                                    || !state.engine.supports_accelerator(state.accelerator)
+                                {
+                                    self.engine = state.engine;
+                                }
+                                self.selected_model_id = state.model_id.clone();
+                                let valid_repo = Some(state.hf_repo.trim())
+                                    .filter(|r| !r.is_empty() && local_llm::validate_hf_repo(r).is_ok())
+                                    .map(ToOwned::to_owned);
+                                self.selected_hf_file = valid_repo.as_ref().and_then(|_| {
+                                    state
+                                        .hf_file
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|f| !f.is_empty())
+                                        .map(ToOwned::to_owned)
+                                });
+                                self.selected_hf_repo = valid_repo;
+                                if self.is_known_catalog_model(&self.selected_model_id) {
+                                    self.custom_model_input.clear();
+                                } else if self.custom_model_input.trim().is_empty() {
+                                    self.custom_model_input = self.selected_model_id.clone();
+                                }
                             }
                             self.progress = None;
                             self.error = None;
@@ -6307,9 +6376,25 @@ impl ColabPanel {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
                 let already_running = self.is_selected_running();
                 let probing = self.is_probing();
-                let btn_label = if self.busy_starting {
-                    if self.cancel.load(Ordering::Acquire) {
+                let target_changed_during_start = self.busy_starting
+                    && self.started_target.as_ref().is_some_and(|(a, hm, eng, m)| {
+                        *a != self.accelerator
+                            || *hm != self.high_mem
+                            || *eng != self.engine
+                            || !m.eq_ignore_ascii_case(self.selected_model_id.trim())
+                    });
+                let switch_btn_label = format!(
+                    "Switch to {}",
+                    self.accelerator.short_label(self.high_mem)
+                );
+                let cancelling = self.cancel.load(Ordering::Acquire);
+                let btn_label: &str = if self.busy_starting {
+                    if self.pending_restart_after_cancel {
+                        "Switching…"
+                    } else if cancelling {
                         "Cancelling…"
+                    } else if target_changed_during_start {
+                        &switch_btn_label
                     } else {
                         "Provisioning Colab…"
                     }
@@ -6327,7 +6412,8 @@ impl ColabPanel {
                     && self.is_signed_in()
                     && !self.selected_model_id.trim().is_empty()
                     && !already_running
-                    && endpoint_ok;
+                    && endpoint_ok
+                    && (!self.busy_starting || (target_changed_during_start && !cancelling));
                 let hover_hint = if probing {
                     "Checking Google Colab CLI authentication and loopback bridge status…"
                 } else if !self.is_signed_in() {

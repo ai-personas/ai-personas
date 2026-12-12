@@ -85,11 +85,6 @@ fn is_explicit_tpu_capacity_error(err: &str) -> bool {
         || lower.contains("no backends")
         || lower.contains("quota")
         || lower.contains("cannot connect to tpu")
-        || lower.contains("too many assignments")
-        || lower.contains("toomanyassignments")
-        || lower.contains("too many active sessions")
-        || lower.contains("http 412")
-        || lower.contains("412 precondition")
         || lower.contains("http 429")
         || lower.contains("entitlement")
 }
@@ -324,9 +319,12 @@ pub fn request_remote_prefetch_blocking(
     hf_repo: Option<&str>,
     hf_file: Option<&str>,
 ) -> Result<(), String> {
-    let base = endpoint_base.trim_end_matches('/').trim_end_matches("/v1");
+    let norm = normalize_colab_endpoint_base(endpoint_base)?;
+    let ResolvedColabApiKey::Managed(api_key) = resolve_colab_api_key(&norm) else {
+        return Ok(());
+    };
+    let base = norm.trim_end_matches('/').trim_end_matches("/v1");
     let url = format!("{base}/_ap/prefetch");
-    let api_key = load_server_key().unwrap_or_default();
     let body = serde_json::json!({
         "model_id": model_id,
         "hf_repo": hf_repo,
@@ -2450,7 +2448,12 @@ fn choose_staging_session_name(
             return cand;
         }
     }
-    build_staged_session_name(stem, "-upgrade")
+    let fallback = build_staged_session_name(stem, "-upgrade");
+    if fallback == keep_alive_name {
+        build_staged_session_name(stem, "-next2")
+    } else {
+        fallback
+    }
 }
 
 fn session_matches_request(
@@ -4138,7 +4141,7 @@ fn candidate_fits_launch(
             }
             if let Some(preset) = preset {
                 super::accelerators::preset_compatible_with_accelerator(&preset, cand_accel)
-                    && cand_accel.accelerator_memory_gb(cand_hm) >= preset.min_memory_gb * 0.85
+                    && cand_accel.accelerator_memory_gb(cand_hm) >= preset.min_memory_gb
             } else {
                 true
             }
@@ -4650,19 +4653,25 @@ struct InFlightBootKey {
 }
 
 struct InFlightBootEntry {
+    id: u64,
     key: InFlightBootKey,
     progress_rx: tokio::sync::watch::Receiver<Option<ColabProgress>>,
     result_rx: tokio::sync::watch::Receiver<Option<Result<ManagedColabState, String>>>,
 }
 
 static IN_FLIGHT_BOOT: OnceLock<std::sync::Mutex<Option<InFlightBootEntry>>> = OnceLock::new();
+static IN_FLIGHT_BOOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-struct InFlightBootGuard;
+struct InFlightBootGuard {
+    id: u64,
+}
 impl Drop for InFlightBootGuard {
     fn drop(&mut self) {
         if let Some(lock) = IN_FLIGHT_BOOT.get() {
             let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = None;
+            if slot.as_ref().is_some_and(|e| e.id == self.id) {
+                *slot = None;
+            }
         }
     }
 }
@@ -4692,55 +4701,56 @@ where
         port: coalesce_port,
     };
 
-    let joined = {
-        let lock = IN_FLIGHT_BOOT.get_or_init(|| std::sync::Mutex::new(None));
-        let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref()
-            .filter(|e| e.key == boot_key)
-            .map(|e| (e.progress_rx.clone(), e.result_rx.clone()))
-    };
-
-    if let Some((mut prog_rx, mut res_rx)) = joined {
-        if let Some(latest) = prog_rx.borrow().clone() {
-            on_progress(latest);
-        }
-        let mut tick = tokio::time::interval(Duration::from_millis(200));
-        loop {
-            if let Some(final_res) = res_rx.borrow().clone() {
-                return final_res;
-            }
-            if cancel.load(Ordering::Acquire) {
-                return Err("Cancelled waiting for Google Colab runtime.".into());
-            }
-            tokio::select! {
-                Ok(()) = prog_rx.changed() => {
-                    if let Some(p) = prog_rx.borrow().clone() {
-                        on_progress(p);
-                    }
-                }
-                Ok(()) = res_rx.changed() => {
-                    if let Some(final_res) = res_rx.borrow().clone() {
-                        return final_res;
-                    }
-                }
-                _ = tick.tick() => {}
-            }
-        }
-    }
-
-    let (prog_tx, prog_rx) = tokio::sync::watch::channel::<Option<ColabProgress>>(None);
-    let (res_tx, res_rx) =
-        tokio::sync::watch::channel::<Option<Result<ManagedColabState, String>>>(None);
-    {
+    let boot_slot = {
         let lock = IN_FLIGHT_BOOT.get_or_init(|| std::sync::Mutex::new(None));
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(InFlightBootEntry {
-            key: boot_key,
-            progress_rx: prog_rx,
-            result_rx: res_rx,
-        });
-    }
-    let _in_flight_guard = InFlightBootGuard;
+        if let Some(existing) = slot.as_ref().filter(|e| e.key == boot_key) {
+            Err((existing.progress_rx.clone(), existing.result_rx.clone()))
+        } else {
+            let (prog_tx, prog_rx) = tokio::sync::watch::channel::<Option<ColabProgress>>(None);
+            let (res_tx, res_rx) =
+                tokio::sync::watch::channel::<Option<Result<ManagedColabState, String>>>(None);
+            let id = IN_FLIGHT_BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            *slot = Some(InFlightBootEntry {
+                id,
+                key: boot_key,
+                progress_rx: prog_rx,
+                result_rx: res_rx,
+            });
+            Ok((prog_tx, res_tx, id))
+        }
+    };
+    let (prog_tx, res_tx, boot_id) = match boot_slot {
+        Ok(leader) => leader,
+        Err((mut prog_rx, mut res_rx)) => {
+            if let Some(latest) = prog_rx.borrow().clone() {
+                on_progress(latest);
+            }
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                if let Some(final_res) = res_rx.borrow().clone() {
+                    return final_res;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Cancelled waiting for Google Colab runtime.".into());
+                }
+                tokio::select! {
+                    Ok(()) = prog_rx.changed() => {
+                        if let Some(p) = prog_rx.borrow().clone() {
+                            on_progress(p);
+                        }
+                    }
+                    Ok(()) = res_rx.changed() => {
+                        if let Some(final_res) = res_rx.borrow().clone() {
+                            return final_res;
+                        }
+                    }
+                    _ = tick.tick() => {}
+                }
+            }
+        }
+    };
+    let _in_flight_guard = InFlightBootGuard { id: boot_id };
     let prog_tx_clone = prog_tx.clone();
     let res = ensure_colab_running_inner(
         req,
@@ -4825,19 +4835,26 @@ where
                 ColabAuthStatus::CliMissing { install_hint } => {
                     Err(format!("Google Colab CLI is missing. {install_hint}"))
                 }
-                ColabAuthStatus::SignedOut { hint, .. } => Err(format!(
-                    "Not signed in to Google Colab ({}). {hint}",
-                    auth_mode.label()
-                )),
+                ColabAuthStatus::SignedOut { hint, .. } => {
+                    cli_bridge::invalidate_auth_cache();
+                    Err(format!(
+                        "Not signed in to Google Colab ({}). {hint}",
+                        auth_mode.label()
+                    ))
+                }
                 ColabAuthStatus::ScopeIncomplete {
                     missing_scopes,
                     hint,
                     ..
-                } => Err(format!(
-                    "Google Colab credentials are missing required scopes ({}). {hint}",
-                    missing_scopes.join(", ")
-                )),
+                } => {
+                    cli_bridge::invalidate_auth_cache();
+                    Err(format!(
+                        "Google Colab credentials are missing required scopes ({}). {hint}",
+                        missing_scopes.join(", ")
+                    ))
+                }
                 ColabAuthStatus::Error { detail, .. } => {
+                    cli_bridge::invalidate_auth_cache();
                     Err(format!("Google Colab authentication check failed: {detail}"))
                 }
             }
@@ -6265,9 +6282,7 @@ where
         }
     };
 
-    // 10. Wait for local port availability and start the authenticated loopback bridge.
-    wait_for_port_available(port, Some(&cancel)).await?;
-
+    // 10. Verify any preserved local bridge or wait for local port availability before spawning.
     let log_path = bridge_log_path().ok_or("Could not resolve colab-cli bridge log path.")?;
     let health_url = format!("http://127.0.0.1:{port}/health");
     let models_url = format!("http://127.0.0.1:{port}/v1/models");
@@ -6328,10 +6343,13 @@ where
                         || Ok(stop_local_bridge_process_only()),
                     )
                     .await?;
-                    wait_for_port_available(port, Some(&cancel)).await?;
+                    state_cleanup.arm();
                 }
             }
         }
+    }
+    if preserved_bridge_info.is_none() {
+        wait_for_port_available(port, Some(&cancel)).await?;
     }
 
     // Remote `ollama serve` does not enforce Bearer tokens; route Ollama through the

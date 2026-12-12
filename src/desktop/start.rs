@@ -1817,10 +1817,10 @@ impl App {
         if route_is_colab && self.colab.is_stopping() {
             return;
         }
-        if route_is_colab && !self.colab.is_selected_running() {
+        if route_is_colab {
             self.error = None;
             self.pending_create_after_colab = false;
-            self.colab.trigger_start(ctx);
+            self.colab.commit_start_detached(ctx);
         }
         self.create_now(ctx, false);
     }

@@ -125,6 +125,12 @@ enum ColabCommand {
         #[arg(long)]
         colab_bin: Option<String>,
     },
+    /// Sign out of Google Colab OAuth2 and clear cached credentials.
+    Logout {
+        /// Optional explicit path to the `colab` CLI binary.
+        #[arg(long)]
+        colab_bin: Option<String>,
+    },
     /// Install `google-colab-cli` using `uv`.
     InstallCli,
     /// Query live Google Colab Compute Units balance, hourly burn rate, and active assignments.
@@ -3247,8 +3253,14 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
                 let (auth, bin_path, ssh_available) = tokio::task::spawn_blocking(move || {
-                    let auth = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode);
-                    let bin_path = cli_bridge::find_colab_binary(bin_override.as_deref());
+                    let ensured_bin = cli_bridge::ensure_colab_binary(bin_override.as_deref()).ok();
+                    let effective_override = ensured_bin
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .or(bin_override.as_deref());
+                    let auth = cli_bridge::probe_auth(effective_override, auth_mode);
+                    let bin_path =
+                        ensured_bin.or_else(|| cli_bridge::find_colab_binary(bin_override.as_deref()));
                     let ssh_available = cli_bridge::has_openssh_client();
                     (auth, bin_path, ssh_available)
                 })
@@ -3313,6 +3325,22 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     "{}",
                     format_colab_auth_human(&status, bin_path.as_deref(), ssh_available)
                 );
+                return Ok(());
+            }
+            ColabCommand::Logout { colab_bin } => {
+                let bin_override = colab_bin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                tokio::task::spawn_blocking(move || cli_bridge::logout(bin_override.as_deref()))
+                    .await
+                    .map_err(|e| runtime::RuntimeError::Invalid(format!("colab logout failed: {e}")))?
+                    .map_err(runtime::RuntimeError::Invalid)?;
+                if json {
+                    return emit(&serde_json::json!({ "signed_out": true }));
+                }
+                println!("Signed out of Google Colab and cleared cached credentials.");
                 return Ok(());
             }
             ColabCommand::InstallCli => {
@@ -3921,7 +3949,12 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                         .map(ToOwned::to_owned)
                 });
                 let auth = tokio::task::spawn_blocking(move || {
-                    cli_bridge::probe_auth(effective_bin.as_deref(), effective_auth_mode)
+                    let ensured = cli_bridge::ensure_colab_binary(effective_bin.as_deref()).ok();
+                    let bin_arg = ensured
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .or(effective_bin.as_deref());
+                    cli_bridge::probe_auth(bin_arg, effective_auth_mode)
                 })
                 .await
                 .map_err(|e| {
