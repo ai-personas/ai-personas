@@ -218,8 +218,7 @@ fn consider(
                 // profile/file units. They cannot accept responsibility or
                 // change shared work. Existing accepted participants can make
                 // those changes, so a mixed work retains its serial boundary.
-                let initial_character = state.personas[&actor.0].character.is_none()
-                    && current.acceptances.is_empty();
+                let initial_character = state.personas[&actor.0].character.is_none();
                 selected = Some(Candidate {
                     work: work.clone(), persona: actor.0.clone(),
                     exclusivity: if state.personas[&actor.0].focus[work].repair_trigger.is_some() {

@@ -28,9 +28,17 @@ pub(super) fn parse_json(bytes: &[u8]) -> Result<serde_json::Value, p::Failure> 
     crate::files::parse_json_unique(bytes).map_err(|_| p::Failure::InvalidCredential)
 }
 
+struct CachedCodexBundle {
+    fetched_at: std::time::Instant,
+    token: p::Secret,
+    account_id: p::Secret,
+    expires_at_unix: u64,
+}
+
 pub(crate) struct CodexCredentialSource<S> {
     source: S,
     expected_account_sha256: String,
+    cached: std::sync::Mutex<Option<CachedCodexBundle>>,
 }
 
 impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
@@ -42,7 +50,11 @@ impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
         {
             return Err(p::Failure::Configuration);
         }
-        Ok(Self { source, expected_account_sha256 })
+        Ok(Self {
+            source,
+            expected_account_sha256,
+            cached: std::sync::Mutex::new(None),
+        })
     }
 }
 
@@ -450,6 +462,28 @@ pub fn configure_codex_cancellable(
 
 impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
     fn acquire_bundle(&self) -> Result<p::CredentialBundle, p::Failure> {
+        if let Ok(now_unix) = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+        {
+            let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.as_ref() {
+                if hit.fetched_at.elapsed() <= std::time::Duration::from_secs(45)
+                    && hit.expires_at_unix > now_unix.saturating_add(120)
+                {
+                    let account = hit.account_id.clone();
+                    return Ok(p::CredentialBundle {
+                        credential: p::Credential::OAuth {
+                            grant: p::OAuthGrant::TraditionalChatgpt,
+                            bearer: hit.token.clone(),
+                            account: account.clone(),
+                            expires_at_unix: hit.expires_at_unix,
+                        },
+                        evidence_account: account,
+                    });
+                }
+            }
+        }
         let status = self.source.acquire()?;
         if status.auth_method != Some(CodexAuthMethod::Chatgpt) {
             return Err(p::Failure::GrantMismatch);
@@ -459,11 +493,21 @@ impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
         if account_digest(&account_id) != self.expected_account_sha256 {
             return Err(p::Failure::AccountMismatch);
         }
+        let bearer = p::Secret::new(token);
         let account = p::Secret::new(account_id);
+        {
+            let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(CachedCodexBundle {
+                fetched_at: std::time::Instant::now(),
+                token: bearer.clone(),
+                account_id: account.clone(),
+                expires_at_unix,
+            });
+        }
         Ok(p::CredentialBundle {
             credential: p::Credential::OAuth {
                 grant: p::OAuthGrant::TraditionalChatgpt,
-                bearer: p::Secret::new(token),
+                bearer,
                 account: account.clone(),
                 expires_at_unix,
             },

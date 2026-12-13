@@ -13,6 +13,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 mod tool_run;
 pub mod read_observations;
@@ -715,8 +716,8 @@ fn render_data_with_split(snapshot: &Snapshot) -> Result<(String, Option<usize>)
         .as_object()
         .ok_or_else(|| failure("snapshot data is not an object"))?;
     let mut remaining: BTreeSet<_> = fields.keys().map(String::as_str).collect();
-    let mut out = String::with_capacity(4096);
-    out.push('{');
+    let mut out: Vec<u8> = Vec::with_capacity(65_536);
+    out.push(b'{');
     let mut split_offset: Option<usize> = None;
     for (idx, name) in snapshot.data_order.iter().enumerate() {
         if !remaining.remove(name.as_str()) {
@@ -725,7 +726,7 @@ fn render_data_with_split(snapshot: &Snapshot) -> Result<(String, Option<usize>)
             ));
         }
         if idx > 0 {
-            out.push(',');
+            out.push(b',');
         }
         if split_offset.is_none()
             && (CHECKPOINT_SPLIT_KEYS.contains(&name.as_str())
@@ -734,15 +735,17 @@ fn render_data_with_split(snapshot: &Snapshot) -> Result<(String, Option<usize>)
         {
             split_offset = Some(out.len());
         }
-        out.push_str(&serde_json::to_string(name)?);
-        out.push(':');
-        out.push_str(&serde_json::to_string(&fields[name])?);
+        serde_json::to_writer(&mut out, name)?;
+        out.push(b':');
+        serde_json::to_writer(&mut out, &fields[name])?;
     }
     if !remaining.is_empty() {
         return Err(failure("snapshot data order omits fields"));
     }
-    out.push('}');
-    Ok((out, split_offset))
+    out.push(b'}');
+    let rendered =
+        String::from_utf8(out).map_err(|_| failure("rendered snapshot JSON invalid UTF-8"))?;
+    Ok((rendered, split_offset))
 }
 
 fn render_data(snapshot: &Snapshot) -> Result<String> {
@@ -752,12 +755,17 @@ fn render_data(snapshot: &Snapshot) -> Result<String> {
 /// A persona's current accepted commitment is an attributed event, independent
 /// of another persona's proposals and of the immutable original request.
 pub fn commitment(db: &rusqlite::Connection, work: &str, actor: &str) -> Result<Option<Value>> {
-    let row: Option<(String,String)> = db.query_row(
-        "SELECT kind,digest FROM events WHERE work=?1 AND actor=?2
-        AND kind IN ('invitation_response','commitment_changed','participation_left')
-        AND seq>(SELECT COALESCE(MAX(seq),0) FROM events WHERE work=?1
-            AND ((target=?2 AND kind='invitation') OR kind='activity_dissolved'))
-        ORDER BY seq DESC LIMIT 1",params![work,actor],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let row: Option<(String, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT kind,digest FROM events WHERE work=?1 AND actor=?2
+            AND kind IN ('invitation_response','commitment_changed','participation_left')
+            AND seq>(SELECT COALESCE(MAX(seq),0) FROM events WHERE work=?1
+                AND ((target=?2 AND kind='invitation') OR kind='activity_dissolved'))
+            ORDER BY seq DESC LIMIT 1",
+        )?;
+        stmt.query_row(params![work, actor], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+    };
     let Some((kind,digest))=row else{return Ok(None)};
     if kind=="participation_left" {return Ok(None);}
     let body:Value=store::object(db,&digest)?;
@@ -809,29 +817,32 @@ fn user_reply_activity(
     target_actor: &str,
     last_reply_seq: i64,
 ) -> Result<(bool, u64)> {
-    let latest_incoming_user_seq: i64 = db.query_row(
-        "SELECT COALESCE(MAX(e.seq), 0)
-         FROM events e
-         JOIN objects o ON o.digest = e.digest
-         WHERE e.work=?1
-           AND (
-               ((e.target=?2 OR e.target='*')
-                 AND e.kind IN ('user_message','requirements_amended','user_acceptance','explicit_resume'))
-               OR (e.kind='user_message'
-                 AND e.invocation IS NULL
-                 AND json_extract(CAST(o.bytes AS TEXT), '$.human_request') IS NULL)
-           )",
-        params![work, target_actor],
-        |r| r.get(0),
-    )?;
+    let latest_incoming_user_seq: i64 = {
+        let mut stmt = db.prepare_cached(
+            "SELECT COALESCE(MAX(e.seq), 0)
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work=?1
+               AND (
+                   ((e.target=?2 OR e.target='*')
+                     AND e.kind IN ('user_message','requirements_amended','user_acceptance','explicit_resume'))
+                   OR (e.kind='user_message'
+                     AND e.invocation IS NULL
+                     AND json_extract(CAST(o.bytes AS TEXT), '$.human_request') IS NULL)
+               )",
+        )?;
+        stmt.query_row(params![work, target_actor], |r| r.get(0))?
+    };
     let user_replied_since = latest_incoming_user_seq > last_reply_seq;
     let consecutive_unanswered_replies: u64 = if user_replied_since {
         0
     } else {
-        db.query_row(
+        let mut stmt = db.prepare_cached(
             "SELECT COUNT(*) FROM events
              WHERE work=?1 AND actor=?2 AND target='user'
                AND kind IN ('reply','message') AND seq>?3",
+        )?;
+        stmt.query_row(
             params![work, target_actor, latest_incoming_user_seq],
             |r| r.get::<_, i64>(0),
         )?
@@ -841,8 +852,8 @@ fn user_reply_activity(
 }
 
 fn latest_room_user_message(db: &rusqlite::Connection, work: &str) -> Result<Option<Value>> {
-    let row: Option<(i64, String, String, String, i64)> = db
-        .query_row(
+    let row: Option<(i64, String, String, String, i64)> = {
+        let mut stmt = db.prepare_cached(
             "SELECT e.seq, e.actor, e.target, e.digest, e.created
              FROM events e
              JOIN objects o ON o.digest = e.digest
@@ -852,10 +863,12 @@ fn latest_room_user_message(db: &rusqlite::Connection, work: &str) -> Result<Opt
                AND json_extract(CAST(o.bytes AS TEXT), '$.human_request') IS NULL
              ORDER BY e.seq DESC
              LIMIT 1",
-            [work],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
+        )?;
+        stmt.query_row([work], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?
+    };
     row.map(|(seq, sender, addressed_to, digest, created)| {
         let body: Value = store::object(db, &digest)?;
         let text = body["text"].as_str().unwrap_or("");
@@ -883,25 +896,28 @@ fn peer_recent_activity(
     work: &str,
     peer: &str,
 ) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare(
-        "SELECT seq, target, kind, digest, created
-         FROM events
-         WHERE work = ?1 AND actor = ?2
-           AND kind IN ('tool_result', 'reply', 'message', 'delivery')
-         ORDER BY seq DESC
-         LIMIT 24",
-    )?;
-    let rows = stmt
-        .query_map(params![work, peer], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let rows = {
+        let mut stmt = db.prepare_cached(
+            "SELECT seq, target, kind, digest, created
+             FROM events
+             WHERE work = ?1 AND actor = ?2
+               AND kind IN ('tool_result', 'reply', 'message', 'delivery')
+             ORDER BY seq DESC
+             LIMIT 24",
+        )?;
+        let out = stmt
+            .query_map(params![work, peer], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
 
     let mut items = Vec::new();
     let mut seen_deliveries = BTreeSet::new();
@@ -1069,10 +1085,15 @@ fn latest_user_communication(
     include_full: bool,
     peers_with_unanswered: Option<&[String]>,
 ) -> Result<Option<Value>> {
-    let row: Option<(i64, String, String, i64, Option<String>)> = db.query_row(
-        "SELECT seq,digest,kind,created,invocation FROM events WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message') ORDER BY seq DESC LIMIT 1",
-        params![work, actor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
-    ).optional()?;
+    let row: Option<(i64, String, String, i64, Option<String>)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT seq,digest,kind,created,invocation FROM events WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message') ORDER BY seq DESC LIMIT 1",
+        )?;
+        stmt.query_row(params![work, actor], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .optional()?
+    };
     row.map(|(event,digest,kind,created,invocation)| {
         let record: Value = store::object(db, &digest)?;
         let (user_replied_since, consecutive_unanswered_replies) =
@@ -1154,7 +1175,7 @@ fn salient_encounters(
 ) -> Result<Vec<Value>> {
     let mut candidates: BTreeMap<i64, (String, String)> = BTreeMap::new();
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT seq, kind, digest FROM events
              WHERE work = ?1 AND target IN (?2, '*') AND seq <= ?3
                AND kind IN ('package_review', 'delivery_check', 'message', 'user_message', 'reply', 'requester_message', 'explicit_resume')
@@ -1174,16 +1195,19 @@ fn salient_encounters(
         }
     }
     {
-        let mut inv_stmt = db.prepare(
-            "SELECT id, response FROM invocations
-             WHERE work = ?1 AND actor = ?2 AND state = 'accepted' AND response IS NOT NULL
-             ORDER BY rowid DESC LIMIT 20",
-        )?;
-        let inv_rows = inv_stmt
-            .query_map(params![work, actor], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let inv_rows = {
+            let mut inv_stmt = db.prepare_cached(
+                "SELECT id, response FROM invocations
+                 WHERE work = ?1 AND actor = ?2 AND state = 'accepted' AND response IS NOT NULL
+                 ORDER BY rowid DESC LIMIT 20",
+            )?;
+            let out = inv_stmt
+                .query_map(params![work, actor], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
         for (call_id, resp_digest) in inv_rows {
             let Ok(resp) = store::object::<Value>(db, &resp_digest) else {
                 continue;
@@ -1193,20 +1217,23 @@ fn salient_encounters(
             if !has_forecast {
                 continue;
             }
-            let mut ev_stmt = db.prepare(
-                "SELECT seq, kind, digest FROM events
-                 WHERE invocation = ?1 AND work = ?2 AND kind = 'tool_result' AND seq <= ?3
-                 ORDER BY seq DESC LIMIT 4",
-            )?;
-            let ev_rows = ev_stmt
-                .query_map(params![call_id, work, max_seq], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let ev_rows = {
+                let mut ev_stmt = db.prepare_cached(
+                    "SELECT seq, kind, digest FROM events
+                     WHERE invocation = ?1 AND work = ?2 AND kind = 'tool_result' AND seq <= ?3
+                     ORDER BY seq DESC LIMIT 4",
+                )?;
+                let out = ev_stmt
+                    .query_map(params![call_id, work, max_seq], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                out
+            };
             for (seq, kind, digest) in ev_rows {
                 candidates.entry(seq).or_insert((kind, digest));
             }
@@ -1234,16 +1261,19 @@ fn salient_encounters(
                 continue;
             };
             let Ok(Some(call_id)) = db
-                .query_row(
+                .prepare_cached(
                     "SELECT v.invocation FROM versions v
                      JOIN invocations i ON i.id = v.invocation
                      WHERE v.kind = 'participation' AND v.id = ?1 AND v.revision <= ?2
                        AND i.actor = ?3 AND i.work = ?4 AND i.state = 'accepted'
                      ORDER BY v.revision DESC LIMIT 1",
-                    params![part_id, rev, actor, work],
-                    |r| r.get::<_, String>(0),
                 )
-                .optional()
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![part_id, rev, actor, work], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()
+                })
             else {
                 continue;
             };
@@ -1350,10 +1380,15 @@ fn decision_continuity(
     bootstrap: bool,
     recovering: bool,
 ) -> Result<Value> {
-    let row: Option<(String,String,String,i64,i64)> = db.query_row(
-        "SELECT id,snapshot,response,created,updated FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' AND response IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        params![work,actor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
-    ).optional()?;
+    let row: Option<(String, String, String, i64, i64)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id,snapshot,response,created,updated FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' AND response IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        )?;
+        stmt.query_row(params![work, actor], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .optional()?
+    };
     let mut view = json!({"accepted_decisions":accepted,"meaning":"Observed activity including initialization, not a quality score or limit.","previous_work_decision":null});
     if let Some((invocation, snapshot, response, created, completed)) = row {
         let prior: Value = store::object(db, &snapshot)?;
@@ -1380,14 +1415,17 @@ fn decision_continuity(
     }
     if !bootstrap {
         let mut recent = Vec::new();
-        let mut stmt = db.prepare(
-            "SELECT id,snapshot,response FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' AND response IS NOT NULL ORDER BY rowid DESC LIMIT 4 OFFSET 1",
-        )?;
-        let rows = stmt
-            .query_map(params![work, actor], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let rows = {
+            let mut stmt = db.prepare_cached(
+                "SELECT id,snapshot,response FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' AND response IS NOT NULL ORDER BY rowid DESC LIMIT 4 OFFSET 1",
+            )?;
+            let out = stmt
+                .query_map(params![work, actor], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
         for (call_id, snap_digest, resp_digest) in rows {
             let snap: Value = store::object(db, &snap_digest)?;
             if snap["model"].is_null() {
@@ -1435,26 +1473,31 @@ fn decision_continuity(
 /// A compact activity-local observation, not a claim that the requested
 /// deliverable exists or that an empty library means the host tree is empty.
 fn file_progress(db: &rusqlite::Connection, work: &str) -> Result<Value> {
-    let from = "FROM versions v JOIN invocations i ON i.id=v.invocation
-                WHERE v.kind='asset' AND i.work=?1 AND i.state='accepted'";
-    let (editions, files): (i64, i64) = db.query_row(
-        &format!("SELECT count(*),count(DISTINCT v.id) {from}"), [work],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let mut stmt = db.prepare(&format!(
-        "SELECT v.id,v.revision,v.digest,i.actor,i.id {from} ORDER BY v.rowid DESC LIMIT 30"
-    ))?;
-    let rows = stmt
-        .query_map([work], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let (editions, files): (i64, i64) = {
+        let mut stmt = db.prepare_cached(
+            "SELECT count(*),count(DISTINCT v.id) FROM versions v JOIN invocations i ON i.id=v.invocation
+                WHERE v.kind='asset' AND i.work=?1 AND i.state='accepted'",
+        )?;
+        stmt.query_row([work], |r| Ok((r.get(0)?, r.get(1)?)))?
+    };
+    let rows = {
+        let mut stmt = db.prepare_cached(
+            "SELECT v.id,v.revision,v.digest,i.actor,i.id FROM versions v JOIN invocations i ON i.id=v.invocation
+                WHERE v.kind='asset' AND i.work=?1 AND i.state='accepted' ORDER BY v.rowid DESC LIMIT 30",
+        )?;
+        let out = stmt
+            .query_map([work], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
     let mut seen_ids = BTreeSet::new();
     let mut recent_changes = Vec::new();
     for (id, revision, digest, actor, call) in rows {
@@ -1489,26 +1532,36 @@ pub fn execution_status(
     actor: &str,
     background_jobs: &[Value],
 ) -> Result<Value> {
-    let mut statement = db.prepare(
-        "SELECT id,work,state,snapshot,receipt,created,updated FROM invocations
-         WHERE actor=?1 AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')
-         ORDER BY rowid",
-    )?;
-    let inference = statement.query_map([actor], |r| {
-        Ok(json!({"invocation":r.get::<_,String>(0)?,"work":r.get::<_,String>(1)?,
-            "state":r.get::<_,String>(2)?,"request":format!("object:{}",r.get::<_,String>(3)?),
-            "provider_record":r.get::<_,Option<String>>(4)?.map(|digest|format!("object:{digest}")),
-            "created":r.get::<_,i64>(5)?,"updated":r.get::<_,i64>(6)?}))
-    })?.collect::<std::result::Result<Vec<_>,_>>()?;
-    let mut statement = db.prepare(
-        "SELECT o.id,o.work,o.state,o.operation,o.invocation,o.ordinal,i.created
-         FROM outbox o JOIN invocations i ON i.id=o.invocation
-         WHERE o.actor=?1 AND o.state IN ('pending','dispatched','uncertain') ORDER BY o.rowid",
-    )?;
-    let effects = statement.query_map([actor], |r| {
-        Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))
-    })?.collect::<std::result::Result<Vec<_>,_>>()?;
+    let inference = {
+        let mut statement = db.prepare_cached(
+            "SELECT id,work,state,snapshot,receipt,created,updated FROM invocations
+             WHERE actor=?1 AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')
+             ORDER BY rowid",
+        )?;
+        let out = statement
+            .query_map([actor], |r| {
+                Ok(json!({"invocation":r.get::<_,String>(0)?,"work":r.get::<_,String>(1)?,
+                    "state":r.get::<_,String>(2)?,"request":format!("object:{}",r.get::<_,String>(3)?),
+                    "provider_record":r.get::<_,Option<String>>(4)?.map(|digest|format!("object:{digest}")),
+                    "created":r.get::<_,i64>(5)?,"updated":r.get::<_,i64>(6)?}))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    let effects = {
+        let mut statement = db.prepare_cached(
+            "SELECT o.id,o.work,o.state,o.operation,o.invocation,o.ordinal,i.created
+             FROM outbox o JOIN invocations i ON i.id=o.invocation
+             WHERE o.actor=?1 AND o.state IN ('pending','dispatched','uncertain') ORDER BY o.rowid",
+        )?;
+        let out = statement
+            .query_map([actor], |r| {
+                Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                    r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
     let effects = effects.into_iter().map(|(effect,work,state,digest,invocation,ordinal,created)| {
         let operation: Value = store::object(db, &digest)?;
         Ok(json!({"effect":effect,"work":work,"state":state,"tool":operation["tool"],
@@ -1528,12 +1581,17 @@ pub fn pending_context_recovery(
     work: &str,
     actor: &str,
 ) -> Result<Option<Value>> {
-    let row: Option<(String, String, String)> = db.query_row(
-        "SELECT id,snapshot,receipt FROM invocations i WHERE work=?1 AND actor=?2 AND state='provider_failed' AND response IS NULL AND receipt IS NOT NULL AND i.id NOT LIKE 'appr-%' AND i.id NOT LIKE 'probe-%' AND rowid>COALESCE((SELECT MAX(rowid) FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted'),0)
-         AND NOT EXISTS(SELECT 1 FROM events e WHERE e.invocation=i.id AND e.kind='inference_recovery_scheduled')
-         ORDER BY rowid DESC LIMIT 1",
-        params![work, actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).optional()?;
+    let row: Option<(String, String, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id,snapshot,receipt FROM invocations i WHERE work=?1 AND actor=?2 AND state='provider_failed' AND response IS NULL AND receipt IS NOT NULL AND i.id NOT LIKE 'appr-%' AND i.id NOT LIKE 'probe-%' AND rowid>COALESCE((SELECT MAX(rowid) FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted'),0)
+             AND NOT EXISTS(SELECT 1 FROM events e WHERE e.invocation=i.id AND e.kind='inference_recovery_scheduled')
+             ORDER BY rowid DESC LIMIT 1",
+        )?;
+        stmt.query_row(params![work, actor], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?
+    };
     let Some((invocation, snapshot, receipt)) = row else {
         return Ok(None);
     };
@@ -1554,8 +1612,13 @@ pub fn pending_context_recovery(
         if prior.get("contract_object").is_none() || !prior["data"]["output_recovery"].is_null() {
             return Ok(None);
         }
-        let untouched: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
-            AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)", [&invocation], |r| r.get(0))?;
+        let untouched: bool = {
+            let mut stmt = db.prepare_cached(
+                "SELECT NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
+                 AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)",
+            )?;
+            stmt.query_row([&invocation], |r| r.get(0))?
+        };
         if !untouched {return Ok(None);}
         if max_output_tokens {
             return Ok(Some(json!({"cause":"max_output_tokens","failed_invocation":invocation,
@@ -1643,11 +1706,11 @@ pub(super) fn reference_metadata(db: &rusqlite::Connection, reference: &str) -> 
             record.reference.digest
         }
     };
-    let (bytes, media): (i64, String) = db.query_row(
-        "SELECT length(bytes),media FROM objects WHERE digest=?1",
-        [&digest],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (bytes, media): (i64, String) = {
+        let mut stmt =
+            db.prepare_cached("SELECT length(bytes),media FROM objects WHERE digest=?1")?;
+        stmt.query_row([&digest], |r| Ok((r.get(0)?, r.get(1)?)))?
+    };
     Ok(
         json!({"reference":reference,"content_object":format!("object:{digest}"),"bytes":bytes,"media":media,"body_not_supplied":true}),
     )
@@ -1869,15 +1932,15 @@ fn read_resource(
         (record.body, blob)
     };
     let roster = read_scope::object(db, actor, &blob, reference)?;
-    let bytes = store::bytes(db, &blob)?;
+    let bytes = store::bytes_arc(db, &blob)?;
     if let Some(public) = super::provider_evidence::historical_view(db, &blob, &bytes)? {
         if start.is_some() || end.is_some() {return Err(failure("Historical provider receipts are read as whole metadata records"));}
         return Ok(json!({"reference":reference,"source":format!("object:{blob}"),"view":"provider_receipt_metadata","record":public}));
     }
-    let media: String =
-        db.query_row("SELECT media FROM objects WHERE digest=?1", [&blob], |r| {
-            r.get(0)
-        })?;
+    let media: String = {
+        let mut stmt = db.prepare_cached("SELECT media FROM objects WHERE digest=?1")?;
+        stmt.query_row([&blob], |r| r.get(0))?
+    };
     let max_unranged_read_bytes = max_unranged_bytes.max(1024);
     let unranged = start.is_none() && end.is_none();
     let start = start.unwrap_or(0);
@@ -1961,7 +2024,7 @@ pub fn reference_exists(db: &rusqlite::Connection, reference: &str) -> Result<()
         return super::experience::read(db, None, reference).map(|_| ());
     }
     if let Some(digest) = reference.strip_prefix("object:") {
-        store::bytes(db, digest)?;
+        store::bytes_arc(db, digest)?;
     } else {
         store::exact(db, reference)?;
     }
@@ -1989,8 +2052,8 @@ pub fn appraisal_provenance(
     reference: &str,
     accepted_decisions: u64,
 ) -> Result<Option<Value>> {
-    let row: Option<(i64, String, String, i64, String, String, i64)> = db
-        .query_row(
+    let row: Option<(i64, String, String, i64, String, String, i64)> = {
+        let mut stmt = db.prepare_cached(
             "SELECT e.seq,e.digest,e.invocation,e.created,i.snapshot,i.response,
                 coalesce(json_extract(CAST(input.bytes AS TEXT),'$.observation_through'),json_extract(CAST(input.bytes AS TEXT),'$.cursor'))
          FROM events e JOIN objects eo ON eo.digest=e.digest
@@ -2003,20 +2066,20 @@ pub fn appraisal_provenance(
            AND json_extract(CAST(ro.bytes AS TEXT),'$.evaluation')=?3
            AND i.state IN ('accepted','probe_complete') AND i.work=?1 AND i.actor=?2
          ORDER BY e.seq DESC LIMIT 1",
-            params![work, actor, reference],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![work, actor, reference], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .optional()?
+    };
     let Some((event, digest, invocation, recorded, snapshot, response, through)) = row else {
         return Ok(None);
     };
@@ -2031,10 +2094,12 @@ pub fn appraisal_provenance(
             "appraisal provenance does not match its retained result",
         ));
     }
-    let participation_digest: String = db.query_row(
-        "SELECT digest FROM versions WHERE kind='participation' AND id=?1 AND invocation=?2 ORDER BY revision DESC LIMIT 1",
-        params![format!("{work}/{actor}"), invocation], |r| r.get(0),
-    )?;
+    let participation_digest: String = {
+        let mut stmt = db.prepare_cached(
+            "SELECT digest FROM versions WHERE kind='participation' AND id=?1 AND invocation=?2 ORDER BY revision DESC LIMIT 1",
+        )?;
+        stmt.query_row(params![format!("{work}/{actor}"), invocation], |r| r.get(0))?
+    };
     let participation: Participation = store::object(db, &participation_digest)?;
     if participation.work != work
         || participation.persona != actor
@@ -2047,10 +2112,11 @@ pub fn appraisal_provenance(
     let subsequent = accepted_decisions
         .checked_sub(participation.turn)
         .ok_or_else(|| failure("appraisal provenance is newer than the current participation"))?;
-    let recorded_utc: Option<String> = db.query_row(
-        "SELECT strftime('%Y-%m-%d %H:%M:%S UTC',?1,'unixepoch')",
-        [recorded], |r| r.get(0),
-    )?;
+    let recorded_utc: Option<String> = {
+        let mut stmt =
+            db.prepare_cached("SELECT strftime('%Y-%m-%d %H:%M:%S UTC',?1,'unixepoch')")?;
+        stmt.query_row([recorded], |r| r.get(0))?
+    };
     Ok(Some(json!({
         "event":event,"record":format!("object:{digest}"),"invocation":invocation,
         "method":receipt.get("method").unwrap_or(&receipt["tool"]),"operation":receipt["operation"],"request":format!("object:{snapshot}"),
@@ -2062,10 +2128,15 @@ pub fn appraisal_provenance(
 /// Compare arrivals with the request that chose the appraisal. A message may
 /// arrive while that request is in flight, before its response is adopted.
 pub fn appraisal_correspondence(db:&rusqlite::Connection, work:&str, actor:&str, selection:&AppraisalUse)->Result<Value> {
-    let (digest,through):(String,i64)=db.query_row(
-        "SELECT i.snapshot,coalesce(json_extract(CAST(o.bytes AS TEXT),'$.observation_through'),json_extract(CAST(o.bytes AS TEXT),'$.cursor'))
-         FROM invocations i JOIN objects o ON o.digest=i.snapshot WHERE i.id=?1 AND i.work=?2 AND i.actor=?3 AND i.state IN ('accepted','probe_complete')",
-        params![selection.decision,work,actor],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (digest, through): (String, i64) = {
+        let mut stmt = db.prepare_cached(
+            "SELECT i.snapshot,coalesce(json_extract(CAST(o.bytes AS TEXT),'$.observation_through'),json_extract(CAST(o.bytes AS TEXT),'$.cursor'))
+             FROM invocations i JOIN objects o ON o.digest=i.snapshot WHERE i.id=?1 AND i.work=?2 AND i.actor=?3 AND i.state IN ('accepted','probe_complete')",
+        )?;
+        stmt.query_row(params![selection.decision, work, actor], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+    };
     let arrivals=super::experience::reply_targets_since(db,actor,work,through)?;
     Ok(json!({"selection_decision":format!("experience:{}@1",selection.decision),"selection_input":format!("object:{digest}"),
         "input_through_event":through,"latest_later_exchanges_by_correspondent":arrivals}))
@@ -2083,11 +2154,12 @@ pub fn appraisal_context(db:&rusqlite::Connection, part:&Participation)->Result<
 
 pub fn bootstrap_reference(db: &rusqlite::Connection, actor: &str, reference: &str) -> Result<()> {
     let owned = if let Some(digest) = reference.strip_prefix("object:") {
-        let own_response: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM invocations WHERE actor=?1 AND response=?2)",
-            params![actor, digest],
-            |r| r.get(0),
-        )?;
+        let own_response: bool = {
+            let mut stmt = db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM invocations WHERE actor=?1 AND response=?2)",
+            )?;
+            stmt.query_row(params![actor, digest], |r| r.get(0))?
+        };
         if own_response {
             true
         } else {
@@ -2097,11 +2169,16 @@ pub fn bootstrap_reference(db: &rusqlite::Connection, actor: &str, reference: &s
             if !own_model {
                 // These exact receipts were already eligible for bootstrap supply.
                 // Ownership comes from the retained event, not fields in the payload.
-                let mut statement = db.prepare(
-                    "SELECT digest FROM events WHERE actor=?1 AND target=?1 AND kind='tool_result'",
-                )?;
-                for row in statement.query_map([actor], |r| r.get::<_, String>(0))? {
-                    let event_digest = row?;
+                let event_digests = {
+                    let mut statement = db.prepare_cached(
+                        "SELECT digest FROM events WHERE actor=?1 AND target=?1 AND kind='tool_result'",
+                    )?;
+                    let out = statement
+                        .query_map([actor], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    out
+                };
+                for event_digest in event_digests {
                     let event: Value = store::object(db, &event_digest)?;
                     if event["bootstrap"] == true
                         && (event_digest == digest || event["result"] == reference)
@@ -2380,14 +2457,15 @@ pub(super) fn prepare_when(
         };
         let active_rejection_indices: Vec<usize> = if !rejection_indices.is_empty() {
             let operator_seq = recovery::operator_reset_seq(db, work_id, actor)?;
-            let last_accepted_rowid: i64 = db.query_row(
-                "SELECT COALESCE(MAX(rowid), 0) FROM invocations
-                 WHERE work=?1 AND actor=?2 AND state='accepted'
-                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
-                   AND state NOT GLOB 'probe_*'",
-                params![work_id, actor],
-                |r| r.get(0),
-            )?;
+            let last_accepted_rowid: i64 = {
+                let mut stmt = db.prepare_cached(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM invocations
+                     WHERE work=?1 AND actor=?2 AND state='accepted'
+                       AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                       AND state NOT GLOB 'probe_*'",
+                )?;
+                stmt.query_row(params![work_id, actor], |r| r.get(0))?
+            };
             rejection_indices
                 .iter()
                 .copied()
@@ -2404,10 +2482,10 @@ pub(super) fn prepare_when(
                         .or_else(|| events[idx]["invocation"].as_str());
                     match call_id {
                         Some(cid) => db
-                            .query_row("SELECT rowid FROM invocations WHERE id=?1", [cid], |r| {
-                                r.get::<_, i64>(0)
+                            .prepare_cached("SELECT rowid FROM invocations WHERE id=?1")
+                            .and_then(|mut stmt| {
+                                stmt.query_row([cid], |r| r.get::<_, i64>(0)).optional()
                             })
-                            .optional()
                             .ok()
                             .flatten()
                             .is_none_or(|rowid| rowid > last_accepted_rowid),
@@ -2724,10 +2802,13 @@ pub(super) fn prepare_when(
             .map(|ev| evaluation_view(db, &format!("object:{}", store::put(db, ev)?)))
             .transpose()?;
         let previous_eval: Option<Evaluation> = if !bootstrap {
-            let prev_snap: Option<String> = db.query_row(
-                "SELECT snapshot FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' ORDER BY rowid DESC LIMIT 1",
-                params![work_id, actor], |r| r.get(0),
-            ).optional()?;
+            let prev_snap: Option<String> = {
+                let mut stmt = db.prepare_cached(
+                    "SELECT snapshot FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' ORDER BY rowid DESC LIMIT 1",
+                )?;
+                stmt.query_row(params![work_id, actor], |r| r.get(0))
+                    .optional()?
+            };
             prev_snap.and_then(|digest| {
                 let snap: Value = store::object(db, &digest).ok()?;
                 if snap["model"].is_null() {
@@ -2861,7 +2942,7 @@ pub(super) fn prepare_when(
         }
         let mut outcome_order = BTreeMap::<String, i64>::new();
         {
-            let mut q = db.prepare("SELECT id, MAX(rowid) FROM versions WHERE kind='outcome' GROUP BY id")?;
+            let mut q = db.prepare_cached("SELECT id, MAX(rowid) FROM versions WHERE kind='outcome' GROUP BY id")?;
             for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (oid, rowid) = row?;
                 outcome_order.insert(oid, rowid);
@@ -2934,7 +3015,7 @@ pub(super) fn prepare_when(
         let checks = if bootstrap { BTreeMap::new() } else { super::commands::local::latest_receiving_checks(db, work_id)? };
         let mut delivery_order = BTreeMap::<String, i64>::new();
         {
-            let mut q = db.prepare("SELECT id, MAX(rowid) FROM versions WHERE kind='delivery' GROUP BY id")?;
+            let mut q = db.prepare_cached("SELECT id, MAX(rowid) FROM versions WHERE kind='delivery' GROUP BY id")?;
             for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (did, rowid) = row?;
                 delivery_order.insert(did, rowid);
@@ -3063,7 +3144,7 @@ pub(super) fn prepare_when(
                 };
             let mut agreement_order = BTreeMap::<String, i64>::new();
             {
-                let mut q = db.prepare(
+                let mut q = db.prepare_cached(
                     "SELECT id, MAX(rowid) FROM versions WHERE kind='agreement' GROUP BY id",
                 )?;
                 for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
@@ -3301,30 +3382,33 @@ pub(super) fn prepare_when(
                     follow_through_gap_outcomes += 1;
                 }
             }
-            let latest_delivery_seq: Option<i64> = db.query_row(
-                "SELECT MAX(seq) FROM events WHERE work=?1 AND kind='delivery'",
-                [work_id],
-                |r| r.get(0),
-            )?;
+            let latest_delivery_seq: Option<i64> = {
+                let mut stmt =
+                    db.prepare_cached("SELECT MAX(seq) FROM events WHERE work=?1 AND kind='delivery'")?;
+                stmt.query_row([work_id], |r| r.get(0))?
+            };
             let post_delivery_operator_activity = match latest_delivery_seq {
-                Some(seq) => db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE work=?1 AND seq>?2 AND kind IN ('user_message','requirements_amended','explicit_resume'))",
-                    params![work_id, seq],
-                    |r| r.get(0),
-                )?,
+                Some(seq) => {
+                    let mut stmt = db.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE work=?1 AND seq>?2 AND kind IN ('user_message','requirements_amended','explicit_resume'))",
+                    )?;
+                    stmt.query_row(params![work_id, seq], |r| r.get(0))?
+                }
                 None => false,
             };
-            let latest_complete_delivery_seq: Option<i64> = db.query_row(
-                "SELECT MAX(e.seq) FROM events e JOIN objects o ON o.digest = e.digest WHERE e.work=?1 AND e.kind='delivery' AND json_extract(o.bytes, '$.scope') = 'claimed_complete'",
-                [work_id],
-                |r| r.get(0),
-            )?;
+            let latest_complete_delivery_seq: Option<i64> = {
+                let mut stmt = db.prepare_cached(
+                    "SELECT MAX(e.seq) FROM events e JOIN objects o ON o.digest = e.digest WHERE e.work=?1 AND e.kind='delivery' AND json_extract(o.bytes, '$.scope') = 'claimed_complete'",
+                )?;
+                stmt.query_row([work_id], |r| r.get(0))?
+            };
             let post_complete_delivery_operator_activity = match latest_complete_delivery_seq {
-                Some(seq) => db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE work=?1 AND seq>?2 AND kind IN ('user_message','requirements_amended','explicit_resume'))",
-                    params![work_id, seq],
-                    |r| r.get(0),
-                )?,
+                Some(seq) => {
+                    let mut stmt = db.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE work=?1 AND seq>?2 AND kind IN ('user_message','requirements_amended','explicit_resume'))",
+                    )?;
+                    stmt.query_row(params![work_id, seq], |r| r.get(0))?
+                }
                 None => false,
             };
             let original_need_satisfied_delivery_exists =
@@ -3636,16 +3720,32 @@ pub(super) fn prepare_when(
             serde_json::to_string(&definitions)?
         );
         let contract_object=store::put_bytes(db,"text/plain; charset=utf-8",prefix.as_bytes())?;
+        let observation_through: i64 = {
+            let mut stmt = db.prepare_cached("SELECT COALESCE(MAX(seq),0) FROM events")?;
+            stmt.query_row([], |r| r.get(0))?
+        };
         let mut snapshot=Snapshot{contract_object,invocation:invocation.clone(),persona_revision:p.reference.revision,participation_revision:part.reference.revision,
             work:work_id.into(),actor:actor.into(),epoch:persona.epoch,model:persona.model,cursor,
-            observation_through:Some(db.query_row("SELECT COALESCE(MAX(seq),0) FROM events",[],|r|r.get(0))?),data,
+            observation_through:Some(observation_through),data,
             development_version:21,data_order:vec![],supplied_references:vec![],tool_names,image_blobs};
         super::development::distinguish_prior_citations(&mut snapshot);
         let data=&mut snapshot.data;
         let component_bytes=data.as_object().expect("snapshot is an object").iter().map(|(name,value)|Ok((name.clone(),serde_json::to_vec(value)?.len()))).collect::<Result<std::collections::BTreeMap<_,_>>>()?;
         let resource_bytes=data["selected_resources"].as_array().expect("resources is an array").iter().map(|value|Ok(json!({"reference":value["reference"],"range":value["range"],"serialized_bytes":serde_json::to_vec(value)?.len()}))).collect::<Result<Vec<_>>>()?;
         let previous = super::accounting::previous_usage(db, actor)?;
-        let image_bytes=snapshot.image_blobs.iter().map(|(blob,mime)|{let bytes:i64=db.query_row("SELECT length(bytes) FROM objects WHERE digest=?1",[blob],|r|r.get(0))?;Ok(json!({"reference":format!("object:{blob}"),"mime":mime,"bytes":bytes}))}).collect::<Result<Vec<_>>>()?;
+        let image_bytes = {
+            let mut len_stmt =
+                db.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?;
+            let out = snapshot
+                .image_blobs
+                .iter()
+                .map(|(blob, mime)| {
+                    let bytes: i64 = len_stmt.query_row([blob], |r| r.get(0))?;
+                    Ok(json!({"reference":format!("object:{blob}"),"mime":mime,"bytes":bytes}))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            out
+        };
         let components_total_bytes: usize = component_bytes.values().copied().sum();
         let estimated_prompt_bytes = prefix.len().saturating_add(components_total_bytes);
         let mut accounting = json!({
@@ -3679,7 +3779,8 @@ pub(super) fn prepare_when(
 }
 
 pub(super) fn prompt(db: &rusqlite::Connection, snapshot: &Snapshot) -> Result<String> {
-    let prefix = String::from_utf8(store::bytes(db, &snapshot.contract_object)?)?;
+    let prefix_arc = store::bytes_arc(db, &snapshot.contract_object)?;
+    let prefix = std::str::from_utf8(&prefix_arc)?;
     Ok(format!("{prefix}\n{}", render_data(snapshot)?))
 }
 
@@ -3690,16 +3791,84 @@ pub(super) fn image_inputs(
     retained_images(db,&snapshot.image_blobs)
 }
 
+const RETAINED_IMAGE_CACHE_MAX_ENTRIES: usize = 32;
+const RETAINED_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+static RETAINED_IMAGE_DATA_URL_CACHE: OnceLock<Mutex<VecDeque<((String, String), String)>>> =
+    OnceLock::new();
+
 pub(super) fn retained_images(
-    db:&rusqlite::Connection, blobs:&[(String,String)],
+    db: &rusqlite::Connection,
+    blobs: &[(String, String)],
 ) -> Result<Vec<provider::ImageInput>> {
-    let mut images = Vec::new();
+    let cache = RETAINED_IMAGE_DATA_URL_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(RETAINED_IMAGE_CACHE_MAX_ENTRIES)));
+    let mut images = Vec::with_capacity(blobs.len());
     for (blob, mime) in blobs {
+        let raw = store::bytes_arc(db, blob)?;
+        let encoded_len = (raw.len() / 3) * 4 + if raw.len() % 3 == 0 { 0 } else { 4 };
+        let expected_url_len = 13usize
+            .saturating_add(mime.len())
+            .saturating_add(encoded_len);
+        let cached_url = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard
+                .iter()
+                .position(|((d, m), url)| d == blob && m == mime && url.len() == expected_url_len)
+            {
+                if pos + 1 < guard.len() {
+                    let entry = guard.remove(pos).expect("verified cache position");
+                    let url = entry.1.clone();
+                    guard.push_back(entry);
+                    Some(url)
+                } else {
+                    Some(guard[pos].1.clone())
+                }
+            } else {
+                None
+            }
+        };
+        let image_url = match cached_url {
+            Some(url) => url,
+            None => {
+                let mut url = String::with_capacity(expected_url_len);
+                url.push_str("data:");
+                url.push_str(mime);
+                url.push_str(";base64,");
+                base64::engine::general_purpose::STANDARD.encode_string(&*raw, &mut url);
+                let entry_bytes = blob
+                    .len()
+                    .saturating_add(mime.len())
+                    .saturating_add(url.len());
+                if entry_bytes <= RETAINED_IMAGE_CACHE_MAX_BYTES {
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = guard.iter().position(|((d, m), _)| d == blob && m == mime) {
+                        guard.remove(pos);
+                    }
+                    let mut total_bytes: usize = guard
+                        .iter()
+                        .map(|((d, m), u)| d.len().saturating_add(m.len()).saturating_add(u.len()))
+                        .sum();
+                    while !guard.is_empty()
+                        && (guard.len() >= RETAINED_IMAGE_CACHE_MAX_ENTRIES
+                            || total_bytes.saturating_add(entry_bytes)
+                                > RETAINED_IMAGE_CACHE_MAX_BYTES)
+                    {
+                        if let Some(((ed, em), eu)) = guard.pop_front() {
+                            let evicted_bytes = ed
+                                .len()
+                                .saturating_add(em.len())
+                                .saturating_add(eu.len());
+                            total_bytes = total_bytes.saturating_sub(evicted_bytes);
+                        }
+                    }
+                    guard.push_back(((blob.clone(), mime.clone()), url.clone()));
+                }
+                url
+            }
+        };
         images.push(provider::ImageInput {
-            image_url: format!(
-                "data:{mime};base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(store::bytes(db, blob)?)
-            ),
+            image_url,
             detail: provider::ImageDetail::Original,
         });
     }
@@ -3904,7 +4073,8 @@ pub fn request_for_mode(
     snapshot: &Snapshot,
     mode: Option<provider::AccessMode>,
 ) -> Result<provider::ProviderRequest> {
-    let prefix = String::from_utf8(store::bytes(db, &snapshot.contract_object)?)?;
+    let prefix_arc = store::bytes_arc(db, &snapshot.contract_object)?;
+    let prefix = std::str::from_utf8(&prefix_arc)?;
     let images = image_inputs(db, snapshot)?;
     let (rendered_data, data_volatile_split) = render_data_with_split(snapshot)?;
     let prompt = format!("{prefix}\n{rendered_data}");
@@ -3919,7 +4089,7 @@ pub fn request_for_mode(
         mode,
         Some(provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli)
     ) {
-        let contract = FeatureContract::standard();
+        let contract = FeatureContract::standard_ref();
         let contract_digest = contract.digest().map_err(failure)?;
         let active = snapshot.model.is_some();
         let accepted = snapshot
@@ -3997,35 +4167,40 @@ pub fn request_for_mode(
                 .cloned()
                 .collect();
             if refs.is_empty() {
-                if let Ok(mut stmt) = db.prepare(
-                    "SELECT id, revision, digest FROM heads WHERE kind='candidate' ORDER BY id",
-                ) {
-                    if let Ok(rows) = stmt.query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    }) {
-                        for row in rows.flatten() {
-                            let handle = format!("candidate:{}@{}", row.0, row.1);
-                            if let Ok(body) = store::object::<Value>(db, &row.2) {
-                                if body["owner"] == snapshot.actor
-                                    && body["predecessor"].is_null()
-                                    && (super::character::saw_record(
-                                        snapshot,
-                                        &handle,
-                                        "candidate",
-                                    ) || super::character::observed_input(
-                                        db, snapshot, &handle, "candidate",
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .is_some())
-                                {
-                                    refs.push(handle);
-                                }
-                            }
+                let candidate_rows = {
+                    let mut out = Vec::new();
+                    if let Ok(mut stmt) = db.prepare_cached(
+                        "SELECT id, revision, digest FROM heads WHERE kind='candidate' ORDER BY id",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        }) {
+                            out.extend(rows.flatten());
+                        }
+                    }
+                    out
+                };
+                for row in candidate_rows {
+                    let handle = format!("candidate:{}@{}", row.0, row.1);
+                    if let Ok(body) = store::object::<Value>(db, &row.2) {
+                        if body["owner"] == snapshot.actor
+                            && body["predecessor"].is_null()
+                            && (super::character::saw_record(
+                                snapshot,
+                                &handle,
+                                "candidate",
+                            ) || super::character::observed_input(
+                                db, snapshot, &handle, "candidate",
+                            )
+                            .ok()
+                            .flatten()
+                            .is_some())
+                        {
+                            refs.push(handle);
                         }
                     }
                 }
@@ -4172,7 +4347,14 @@ pub fn request_for_mode(
             Vec::new()
         };
 
-        let activatable_candidates: Vec<String> = if active && accepted && !context_recovery {
+        let activatable_candidates: Vec<String> = if active
+            && accepted
+            && !context_recovery
+            && snapshot
+                .supplied_references
+                .iter()
+                .any(|r| r.starts_with("candidate:"))
+        {
             let assessments = store::list(db, "assessment").unwrap_or_default();
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
@@ -4281,7 +4463,7 @@ pub fn request_for_mode(
             .any(|t| tools::Channel::PersonaMaintenance.applicable(t));
 
         let (legal_leading_axes, legal_restrained_axes) =
-            character_stance_constraints(snapshot, &contract);
+            character_stance_constraints(snapshot, contract);
 
         let (eligible_settled_refs, eligible_pub_peers) = eligible_peer_waits(snapshot);
         let open_human_request_refs = eligible_human_requests(db, snapshot);

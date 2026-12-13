@@ -26,8 +26,31 @@ pub struct FeatureContract {
     pub outputs: Vec<Axis>,
 }
 
+static STANDARD_FEATURE_CONTRACT: std::sync::OnceLock<(FeatureContract, String)> =
+    std::sync::OnceLock::new();
+
 impl FeatureContract {
+    fn standard_cached() -> &'static (Self, String) {
+        STANDARD_FEATURE_CONTRACT.get_or_init(|| {
+            let c = Self::build_standard();
+            let d = digest(&c).expect("standard FeatureContract digest");
+            (c, d)
+        })
+    }
+
+    pub fn standard_ref() -> &'static Self {
+        &Self::standard_cached().0
+    }
+
+    pub fn standard_digest() -> &'static str {
+        &Self::standard_cached().1
+    }
+
     pub fn standard() -> Self {
+        Self::standard_ref().clone()
+    }
+
+    fn build_standard() -> Self {
         let inputs = [
             (
                 "uncertainty",
@@ -170,6 +193,9 @@ impl FeatureContract {
     }
 
     pub fn digest(&self) -> Result<String> {
+        if self == Self::standard_ref() {
+            return Ok(Self::standard_digest().to_owned());
+        }
         digest(self)
     }
 }

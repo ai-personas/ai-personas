@@ -106,6 +106,11 @@ pub(crate) fn capture(
                     .into_string()
                     .map_err(|_| failure(format!("Non-UTF-8 member under {name:?}")))?;
                 let child = format!("{name}/{part}");
+                if (part.starts_with(".personas-tmp-") || part.starts_with(".personas-init-"))
+                    && !explicit_paths.contains(&child)
+                {
+                    continue;
+                }
                 if part == "__pycache__" && entry.kind.is_dir() {
                     let child_path = Path::new(&child);
                     exclusions.retain(|excluded| {

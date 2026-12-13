@@ -1762,6 +1762,16 @@ pub fn default_preset_for_accelerator(
     }
 
     let mem_gb = accelerator.usable_accelerator_memory_gb(high_mem);
+    // Account for vLLM/SGLang's --gpu-memory-utilization (0.90 on >=38 GiB, 0.85 on T4/L4)
+    // plus ~1.8 GiB KV/CUDA-graph multi-sequence headroom so default presets batch 4-12
+    // concurrent personas without OOM step-downs to max_num_seqs=1.
+    let multi_seq_weight_cap = if accelerator.is_gpu() {
+        let util = if mem_gb >= 38.0 { 0.90 } else { 0.85 };
+        (mem_gb * util - 1.8).max(1.0)
+    } else {
+        (mem_gb * 0.92 - 1.8).max(1.0)
+    };
+    let fits_multi_seq = |p: &ColabPresetModel| p.size_gb <= multi_seq_weight_cap;
     let presets = curated_tpu_vllm_models();
     presets
         .into_iter()
@@ -1772,6 +1782,7 @@ pub fn default_preset_for_accelerator(
         .max_by(|(ia, a), (ib, b)| {
             (!is_gated_preset(a))
                 .cmp(&!is_gated_preset(b))
+                .then_with(|| fits_multi_seq(a).cmp(&fits_multi_seq(b)))
                 .then_with(|| {
                     a.min_memory_gb
                         .partial_cmp(&b.min_memory_gb)

@@ -3,16 +3,282 @@ use super::*;
 use crate::desktop::renderers::{
     self, FileProbe, ProbeConfidence, RenderInput, RenderProfile, RendererGroup, RendererRegistry,
 };
+use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, Write};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ARCHIVE_LIST_ENTRIES: usize = 100_000;
+const ARTIFACT_CACHE_MAX_ENTRIES: usize = 32;
+const ARTIFACT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
-pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArtifactCacheKey {
+    /// Immutable content-addressed payload keyed by verified lowercase SHA-256 hex digest
+    /// (SQLite `objects.bytes` blobs and verified `Source::Snapshot` payloads).
+    ObjectDigest(String),
+    /// Regular local filesystem file keyed by `(canonical_path, mtime, size)`.
+    FileStat {
+        canonical_path: PathBuf,
+        modified: SystemTime,
+        size: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedSnapshotStat {
+    canonical_path: PathBuf,
+    modified: SystemTime,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Default)]
+struct ArtifactBlobCache {
+    entries: VecDeque<(ArtifactCacheKey, Arc<[u8]>)>,
+    total_bytes: usize,
+    verified_snapshots: VecDeque<VerifiedSnapshotStat>,
+}
+
+impl ArtifactBlobCache {
+    fn get(&mut self, key: &ArtifactCacheKey) -> Option<Arc<[u8]>> {
+        let rev_pos = self.entries.iter().rev().position(|(k, _)| k == key)?;
+        let pos = self.entries.len() - 1 - rev_pos;
+        if pos + 1 == self.entries.len() {
+            return Some(Arc::clone(&self.entries[pos].1));
+        }
+        let entry = self.entries.remove(pos)?;
+        let shared = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(shared)
+    }
+
+    fn insert(&mut self, key: ArtifactCacheKey, bytes: Arc<[u8]>) {
+        let byte_len = bytes.len();
+        if byte_len > ARTIFACT_CACHE_MAX_BYTES || ARTIFACT_CACHE_MAX_ENTRIES == 0 {
+            return;
+        }
+        if let Some(rev_pos) = self.entries.iter().rev().position(|(k, _)| k == &key) {
+            let pos = self.entries.len() - 1 - rev_pos;
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= ARTIFACT_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(byte_len) > ARTIFACT_CACHE_MAX_BYTES)
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.entries.push_back((key, bytes));
+    }
+
+    fn intern_digest(&mut self, lowercase_sha256: String, bytes: Vec<u8>) -> Arc<[u8]> {
+        let key = ArtifactCacheKey::ObjectDigest(lowercase_sha256);
+        if let Some(existing) = self.get(&key) {
+            if existing.len() == bytes.len() {
+                return existing;
+            }
+        }
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        self.insert(key, Arc::clone(&shared));
+        shared
+    }
+
+    fn get_verified_snapshot(
+        &mut self,
+        canonical_path: &Path,
+        modified: SystemTime,
+        size: u64,
+        lowercase_sha256: &str,
+    ) -> Option<Arc<[u8]>> {
+        let rev_pos = self.verified_snapshots.iter().rev().position(|s| {
+            s.size == size
+                && s.modified == modified
+                && s.sha256 == lowercase_sha256
+                && s.canonical_path == canonical_path
+        })?;
+        let pos = self.verified_snapshots.len() - 1 - rev_pos;
+        if pos + 1 < self.verified_snapshots.len() {
+            if let Some(stat) = self.verified_snapshots.remove(pos) {
+                self.verified_snapshots.push_back(stat);
+            }
+        }
+        let key = ArtifactCacheKey::ObjectDigest(lowercase_sha256.to_owned());
+        let shared = self.get(&key)?;
+        (shared.len() as u64 == size).then_some(shared)
+    }
+
+    fn mark_verified_snapshot(&mut self, stat: VerifiedSnapshotStat) {
+        if let Some(rev_pos) = self.verified_snapshots.iter().rev().position(|s| s == &stat) {
+            let pos = self.verified_snapshots.len() - 1 - rev_pos;
+            if pos + 1 < self.verified_snapshots.len() {
+                if let Some(existing) = self.verified_snapshots.remove(pos) {
+                    self.verified_snapshots.push_back(existing);
+                }
+            }
+            return;
+        }
+        while self.verified_snapshots.len() >= ARTIFACT_CACHE_MAX_ENTRIES {
+            self.verified_snapshots.pop_front();
+        }
+        self.verified_snapshots.push_back(stat);
+    }
+}
+
+static ARTIFACT_BLOB_CACHE: OnceLock<Mutex<ArtifactBlobCache>> = OnceLock::new();
+
+fn with_artifact_cache<R>(f: impl FnOnce(&mut ArtifactBlobCache) -> R) -> R {
+    let mutex = ARTIFACT_BLOB_CACHE.get_or_init(|| Mutex::new(ArtifactBlobCache::default()));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn canonicalize_cache_path(path: &Path) -> Option<PathBuf> {
+    ai_personas::platform::canonicalize(path)
+        .or_else(|_| std::fs::canonicalize(path))
+        .ok()
+}
+
+fn file_cache_key(path: &Path, meta: &std::fs::Metadata) -> Option<ArtifactCacheKey> {
+    let modified = meta.modified().ok()?;
+    let canonical_path = canonicalize_cache_path(path)?;
+    Some(ArtifactCacheKey::FileStat {
+        canonical_path,
+        modified,
+        size: meta.len(),
+    })
+}
+
+fn file_stat_unchanged(file: &File, expected_modified: SystemTime, expected_size: u64) -> bool {
+    file.metadata().ok().is_some_and(|after| {
+        after.len() == expected_size && after.modified().ok() == Some(expected_modified)
+    })
+}
+
+fn normalize_sha256_digest(digest: &str) -> Option<String> {
+    let bare = digest.strip_prefix("object:").unwrap_or(digest).trim();
+    if bare.len() != 64 || !bare.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(bare.to_ascii_lowercase())
+}
+
+fn decompress_zstd_slice_capped(compressed: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+    let mut decoder = zstd::stream::Decoder::new(Cursor::new(compressed))
+        .map_err(|e| format!("Could not initialize Zstandard decoder: {e}"))?;
+    read_capped(&mut decoder, limit)
+}
+
+fn decode_verified_sqlite_object_bytes(
+    raw: Vec<u8>,
+    expected_digest: &str,
+) -> Result<Vec<u8>, String> {
+    if sha256_hex(&raw) == expected_digest {
+        return Ok(raw);
+    }
+    // Support transparent Zstandard compression in `neural.sqlite` `objects.bytes`
+    // (either a raw Zstandard frame or a short magic envelope header followed by a frame).
+    let header_window = &raw[..raw.len().min(28)];
+    if let Some(frame_offset) = header_window
+        .windows(4)
+        .position(|w| w == ZSTD_FRAME_MAGIC)
+    {
+        if let Ok(decompressed) =
+            decompress_zstd_slice_capped(&raw[frame_offset..], MAX_DECODE_BYTES)
+        {
+            if sha256_hex(&decompressed) == expected_digest {
+                return Ok(decompressed);
+            }
+        }
+    }
+    Err("Retained object digest mismatch.".into())
+}
+
+/// Read an immutable content-addressed `objects.bytes` payload from SQLite by SHA-256
+/// digest (or `object:<sha256>` reference), using `prepare_cached`, transparent Zstandard
+/// decompression, SHA-256 verification, and the bounded 32-entry / 32 MiB LRU cache.
+#[allow(dead_code)]
+pub(crate) fn read_sqlite_object_shared(
+    db: &rusqlite::Connection,
+    digest: &str,
+) -> Result<Arc<[u8]>, String> {
+    let normalized = normalize_sha256_digest(digest)
+        .ok_or_else(|| format!("Invalid SQLite object digest: {digest}"))?;
+    let key = ArtifactCacheKey::ObjectDigest(normalized.clone());
+    if let Some(cached) = with_artifact_cache(|cache| cache.get(&key)) {
+        let mut exists_stmt = db
+            .prepare_cached("SELECT 1 FROM objects WHERE digest = ?1")
+            .map_err(|e| e.to_string())?;
+        if exists_stmt
+            .exists([normalized.as_str()])
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(cached);
+        }
+    }
+    let raw_len: i64 = {
+        let mut len_stmt = db
+            .prepare_cached("SELECT length(bytes) FROM objects WHERE digest = ?1")
+            .map_err(|e| e.to_string())?;
+        len_stmt
+            .query_row([normalized.as_str()], |row| row.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Missing retained object: object:{normalized}"))?
+    };
+    let raw_len_u64 =
+        u64::try_from(raw_len).map_err(|_| "Invalid negative SQLite object size.".to_owned())?;
+    if raw_len_u64 > MAX_DECODE_BYTES {
+        return Err(format!(
+            "File ({}) exceeds the {} preview memory limit.",
+            size_label(raw_len_u64),
+            size_label(MAX_DECODE_BYTES)
+        ));
+    }
+    let raw: Vec<u8> = {
+        let mut blob_stmt = db
+            .prepare_cached("SELECT bytes FROM objects WHERE digest = ?1")
+            .map_err(|e| e.to_string())?;
+        blob_stmt
+            .query_row([normalized.as_str()], |row| row.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Missing retained object: object:{normalized}"))?
+    };
+    let decoded = decode_verified_sqlite_object_bytes(raw, &normalized)?;
+    Ok(with_artifact_cache(|cache| {
+        cache.intern_digest(normalized, decoded)
+    }))
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_sqlite_object(
+    db: &rusqlite::Connection,
+    digest: &str,
+) -> Result<Vec<u8>, String> {
+    Ok(read_sqlite_object_shared(db, digest)?.as_ref().to_vec())
+}
+
+fn open_regular_local_file(
+    path: &Path,
+    not_regular_msg: &'static str,
+) -> Result<(File, std::fs::Metadata), String> {
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
@@ -21,11 +287,17 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
             .map_err(|e| e.to_string())?
     };
     #[cfg(not(unix))]
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let file = File::open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
-        return Err("This path is not a regular file.".into());
+        return Err(not_regular_msg.into());
     }
+    Ok((file, meta))
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_file_shared(path: &Path) -> Result<Arc<[u8]>, String> {
+    let (mut file, meta) = open_regular_local_file(path, "This path is not a regular file.")?;
     if meta.len() > MAX_DECODE_BYTES {
         return Err(format!(
             "File ({}) exceeds the {} preview memory limit.",
@@ -33,11 +305,89 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
             size_label(MAX_DECODE_BYTES)
         ));
     }
-    read_all(&mut file)
+    let cache_key = file_cache_key(path, &meta);
+    if let Some(ref key) = cache_key {
+        if let Some(cached) = with_artifact_cache(|cache| cache.get(key)) {
+            return Ok(cached);
+        }
+    }
+    let bytes = read_capped_with_hint(&mut file, MAX_DECODE_BYTES, Some(meta.len()))?;
+    let shared: Arc<[u8]> = Arc::from(bytes);
+    if shared.len() <= ARTIFACT_CACHE_MAX_BYTES {
+        if let Some(ArtifactCacheKey::FileStat {
+            canonical_path,
+            modified,
+            size,
+        }) = cache_key
+        {
+            if shared.len() as u64 == size && file_stat_unchanged(&file, modified, size) {
+                with_artifact_cache(|cache| {
+                    cache.insert(
+                        ArtifactCacheKey::FileStat {
+                            canonical_path,
+                            modified,
+                            size,
+                        },
+                        Arc::clone(&shared),
+                    );
+                });
+            }
+        }
+    }
+    Ok(shared)
 }
 
-fn read_capped(reader: &mut impl Read, limit: u64) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
+pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    let (mut file, meta) = open_regular_local_file(path, "This path is not a regular file.")?;
+    if meta.len() > MAX_DECODE_BYTES {
+        return Err(format!(
+            "File ({}) exceeds the {} preview memory limit.",
+            size_label(meta.len()),
+            size_label(MAX_DECODE_BYTES)
+        ));
+    }
+    let cache_key = file_cache_key(path, &meta);
+    if let Some(ref key) = cache_key {
+        if let Some(cached) = with_artifact_cache(|cache| cache.get(key)) {
+            return Ok(cached.as_ref().to_vec());
+        }
+    }
+    let bytes = read_capped_with_hint(&mut file, MAX_DECODE_BYTES, Some(meta.len()))?;
+    if bytes.len() <= ARTIFACT_CACHE_MAX_BYTES {
+        if let Some(ArtifactCacheKey::FileStat {
+            canonical_path,
+            modified,
+            size,
+        }) = cache_key
+        {
+            if bytes.len() as u64 == size && file_stat_unchanged(&file, modified, size) {
+                let shared: Arc<[u8]> = Arc::from(bytes.as_slice());
+                with_artifact_cache(|cache| {
+                    cache.insert(
+                        ArtifactCacheKey::FileStat {
+                            canonical_path,
+                            modified,
+                            size,
+                        },
+                        shared,
+                    );
+                });
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn read_capped_with_hint(
+    reader: &mut impl Read,
+    limit: u64,
+    size_hint: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let reserve = size_hint
+        .unwrap_or(0)
+        .min(limit)
+        .min(ARTIFACT_CACHE_MAX_BYTES as u64) as usize;
+    let mut bytes = Vec::with_capacity(reserve);
     reader
         .by_ref()
         .take(limit.saturating_add(1))
@@ -52,8 +402,69 @@ fn read_capped(reader: &mut impl Read, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn read_capped(reader: &mut impl Read, limit: u64) -> Result<Vec<u8>, String> {
+    read_capped_with_hint(reader, limit, None)
+}
+
+#[allow(dead_code)]
 fn read_all(reader: &mut impl Read) -> Result<Vec<u8>, String> {
     read_capped(reader, MAX_DECODE_BYTES)
+}
+
+struct OpenedInput {
+    file: File,
+    len: u64,
+    cached: Option<Arc<[u8]>>,
+    cache_key: Option<ArtifactCacheKey>,
+}
+
+impl OpenedInput {
+    fn prefix(&self) -> Result<Cow<'_, [u8]>, String> {
+        match &self.cached {
+            Some(bytes) => Ok(Cow::Borrowed(&bytes[..bytes.len().min(8192)])),
+            None => Ok(Cow::Owned(input::read_at(&self.file, 0, 8192)?)),
+        }
+    }
+
+    fn load_shared_capped(&mut self, limit: u64) -> Result<Arc<[u8]>, String> {
+        if let Some(ref shared) = self.cached {
+            if shared.len() as u64 > limit {
+                return Err(format!(
+                    "File exceeds the {} preview memory limit.",
+                    size_label(limit)
+                ));
+            }
+            return Ok(Arc::clone(shared));
+        }
+        self.file.rewind().map_err(|e| e.to_string())?;
+        let bytes = read_capped_with_hint(&mut self.file, limit, Some(self.len))?;
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        if shared.len() <= ARTIFACT_CACHE_MAX_BYTES && shared.len() as u64 == self.len {
+            match &self.cache_key {
+                Some(ArtifactCacheKey::FileStat {
+                    canonical_path,
+                    modified,
+                    size,
+                }) => {
+                    if *size == self.len && file_stat_unchanged(&self.file, *modified, *size) {
+                        let key = ArtifactCacheKey::FileStat {
+                            canonical_path: canonical_path.clone(),
+                            modified: *modified,
+                            size: *size,
+                        };
+                        with_artifact_cache(|cache| cache.insert(key, Arc::clone(&shared)));
+                    }
+                }
+                Some(ArtifactCacheKey::ObjectDigest(digest)) => {
+                    let key = ArtifactCacheKey::ObjectDigest(digest.clone());
+                    with_artifact_cache(|cache| cache.insert(key, Arc::clone(&shared)));
+                }
+                None => {}
+            }
+            self.cached = Some(Arc::clone(&shared));
+        }
+        Ok(shared)
+    }
 }
 
 fn svg(source: &Source, bytes: &[u8], maximum_upscale: f32) -> Result<Body, String> {
@@ -79,7 +490,8 @@ pub(super) fn native_drawing(
     }
     // Small physical drawing dimensions must not cap the readable page resolution.
     // Reuse the SVG renderer; the derived page still has a 2400-pixel longest side.
-    let body = svg(source, &source.bytes(cancel)?, f32::INFINITY)?;
+    let bytes = source.shared_bytes(cancel)?;
+    let body = svg(source, bytes.as_ref(), f32::INFINITY)?;
     if cancel.is_cancelled() {
         return Err("Preview request cancelled.".into());
     }
@@ -110,53 +522,218 @@ impl Source {
             } => format!("{} / {name}", container.label()),
         }
     }
-    pub(super) fn bytes(&self, cancel: &native_preview::Cancellation) -> Result<Vec<u8>, String> {
-        let mut file = self.open_input(cancel)?;
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
-        if len > MAX_DECODE_BYTES {
+
+    fn open_input_cached(
+        &self,
+        cancel: &native_preview::Cancellation,
+    ) -> Result<OpenedInput, String> {
+        if cancel.is_cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        match self {
+            Self::File(path) => {
+                let file =
+                    ai_personas::platform::open_nonblocking_read(path).map_err(|e| e.to_string())?;
+                let meta = file.metadata().map_err(|e| e.to_string())?;
+                if !meta.is_file() {
+                    return Err("Select a regular file.".into());
+                }
+                let len = meta.len();
+                let cache_key = file_cache_key(path, &meta);
+                let cached = cache_key.as_ref().and_then(|key| {
+                    with_artifact_cache(|cache| cache.get(key))
+                        .filter(|arc| arc.len() as u64 == len)
+                });
+                Ok(OpenedInput {
+                    file,
+                    len,
+                    cached,
+                    cache_key,
+                })
+            }
+            Self::Snapshot { path, sha256, .. } => {
+                let mut file =
+                    ai_personas::platform::open_nonblocking_read(path).map_err(|e| e.to_string())?;
+                let meta = file.metadata().map_err(|e| e.to_string())?;
+                if !meta.is_file() {
+                    return Err("Select a regular file.".into());
+                }
+                let expected = sha256.to_ascii_lowercase();
+                let stat_info = meta.modified().ok().and_then(|modified| {
+                    canonicalize_cache_path(path)
+                        .map(|canonical_path| (canonical_path, modified, meta.len()))
+                });
+                if let Some((ref canonical_path, modified, size)) = stat_info {
+                    if let Some(cached) = with_artifact_cache(|cache| {
+                        cache.get_verified_snapshot(canonical_path, modified, size, &expected)
+                    }) {
+                        return Ok(OpenedInput {
+                            file,
+                            len: size,
+                            cached: Some(cached),
+                            cache_key: Some(ArtifactCacheKey::ObjectDigest(expected)),
+                        });
+                    }
+                }
+                let mut hash = Sha256::new();
+                if meta.len() <= ARTIFACT_CACHE_MAX_BYTES as u64 {
+                    let hint = (meta.len() as usize).min(ARTIFACT_CACHE_MAX_BYTES);
+                    let mut buf = Vec::with_capacity(hint);
+                    let mut chunk = [0u8; 64 * 1024];
+                    let mut exceeded_cache = false;
+                    loop {
+                        if cancel.is_cancelled() {
+                            return Err("Preview cancelled.".into());
+                        }
+                        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                        hash.update(&chunk[..n]);
+                        if !exceeded_cache {
+                            if buf.len().saturating_add(n) <= ARTIFACT_CACHE_MAX_BYTES {
+                                buf.extend_from_slice(&chunk[..n]);
+                            } else {
+                                exceeded_cache = true;
+                                buf.clear();
+                                buf.shrink_to_fit();
+                            }
+                        }
+                    }
+                    if hex::encode(hash.finalize()) != expected {
+                        return Err(
+                            "The recorded file changed after export. Refresh the recorded files."
+                                .into(),
+                        );
+                    }
+                    file.rewind().map_err(|e| e.to_string())?;
+                    if !exceeded_cache {
+                        let actual_len = buf.len() as u64;
+                        let shared = with_artifact_cache(|cache| {
+                            let arc = cache.intern_digest(expected.clone(), buf);
+                            if let Some((canonical_path, modified, size)) = stat_info {
+                                if actual_len == size && file_stat_unchanged(&file, modified, size)
+                                {
+                                    cache.mark_verified_snapshot(VerifiedSnapshotStat {
+                                        canonical_path,
+                                        modified,
+                                        size,
+                                        sha256: expected.clone(),
+                                    });
+                                }
+                            }
+                            arc
+                        });
+                        return Ok(OpenedInput {
+                            file,
+                            len: actual_len,
+                            cached: Some(shared),
+                            cache_key: Some(ArtifactCacheKey::ObjectDigest(expected)),
+                        });
+                    }
+                    let actual_len = file.metadata().map_err(|e| e.to_string())?.len();
+                    return Ok(OpenedInput {
+                        file,
+                        len: actual_len,
+                        cached: None,
+                        cache_key: None,
+                    });
+                }
+                input::copy(&mut file, &mut hash, cancel)?;
+                if hex::encode(hash.finalize()) != expected {
+                    return Err(
+                        "The recorded file changed after export. Refresh the recorded files."
+                            .into(),
+                    );
+                }
+                file.rewind().map_err(|e| e.to_string())?;
+                let actual_len = file.metadata().map_err(|e| e.to_string())?.len();
+                Ok(OpenedInput {
+                    file,
+                    len: actual_len,
+                    cached: None,
+                    cache_key: None,
+                })
+            }
+            Self::Member { .. } => {
+                let file = self.open_input(cancel)?;
+                let len = file.metadata().map_err(|e| e.to_string())?.len();
+                Ok(OpenedInput {
+                    file,
+                    len,
+                    cached: None,
+                    cache_key: None,
+                })
+            }
+        }
+    }
+
+    fn shared_bytes(&self, cancel: &native_preview::Cancellation) -> Result<Arc<[u8]>, String> {
+        let mut opened = self.open_input_cached(cancel)?;
+        if opened.len > MAX_DECODE_BYTES {
             return Err(format!(
                 "File ({}) exceeds the {} preview memory limit.",
-                size_label(len),
+                size_label(opened.len),
                 size_label(MAX_DECODE_BYTES)
             ));
         }
-        read_all(&mut file)
+        opened.load_shared_capped(MAX_DECODE_BYTES)
     }
+
+    #[allow(dead_code)]
+    pub(super) fn bytes(&self, cancel: &native_preview::Cancellation) -> Result<Vec<u8>, String> {
+        let mut opened = self.open_input_cached(cancel)?;
+        if opened.len > MAX_DECODE_BYTES {
+            return Err(format!(
+                "File ({}) exceeds the {} preview memory limit.",
+                size_label(opened.len),
+                size_label(MAX_DECODE_BYTES)
+            ));
+        }
+        if opened.cached.is_some() || opened.len <= ARTIFACT_CACHE_MAX_BYTES as u64 {
+            return Ok(opened.load_shared_capped(MAX_DECODE_BYTES)?.as_ref().to_vec());
+        }
+        opened.file.rewind().map_err(|e| e.to_string())?;
+        read_capped_with_hint(&mut opened.file, MAX_DECODE_BYTES, Some(opened.len))
+    }
+
     fn companion(&self, cancel: &native_preview::Cancellation) -> Option<Self> {
-        for extension in ["stl", "glb", "obj", "3mf"] {
-            match self {
-                Self::File(p) => {
-                    let p = p.with_extension(extension);
-                    if p.is_file() {
-                        return Some(Self::File(p));
+        match self {
+            Self::File(p) => {
+                for extension in ["stl", "glb", "obj", "3mf"] {
+                    let candidate = p.with_extension(extension);
+                    if candidate.is_file() {
+                        return Some(Self::File(candidate));
                     }
                 }
-                Self::Member {
-                    container,
-                    format,
-                    name,
-                    ..
-                } => {
-                    let name = Path::new(name)
+            }
+            Self::Member {
+                container,
+                format,
+                name,
+                ..
+            } => {
+                let mut opened = container.open_input_cached(cancel).ok()?;
+                let entries = format.entries(&mut opened.file, cancel).ok()?;
+                for extension in ["stl", "glb", "obj", "3mf"] {
+                    let candidate_name = Path::new(name)
                         .with_extension(extension)
                         .to_string_lossy()
                         .into_owned();
-                    let mut file = container.open_input(cancel).ok()?;
-                    let entries = format.entries(&mut file, cancel).ok()?;
                     if let Some(entry) = entries
                         .iter()
-                        .find(|entry| entry.name == name && entry.note.is_none())
+                        .find(|entry| entry.name == candidate_name && entry.note.is_none())
                     {
                         return Some(Self::Member {
                             container: container.clone(),
                             format: *format,
-                            name,
+                            name: candidate_name,
                             index: entry.index,
                         });
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
         None
     }
@@ -321,18 +898,24 @@ pub(super) fn recorded(source: super::super::helpers::ResultFiles) -> Result<Cat
     let manifest = exported["files"]
         .as_array()
         .ok_or("Exported file metadata is missing.")?;
-    let read_record = |path: &Path| -> Result<serde_json::Value, String> {
+    let mut parsed_records: HashMap<PathBuf, serde_json::Value> = HashMap::new();
+    let mut read_record = |path: &Path| -> Result<serde_json::Value, String> {
+        if let Some(cached) = parsed_records.get(path) {
+            return Ok(cached.clone());
+        }
         let entry = manifest
             .iter()
             .find(|entry| entry["path"].as_str().is_some_and(|p| Path::new(p) == path))
             .ok_or("The preview source record is missing from its export.")?;
-        let bytes = read_file(path)?;
+        let bytes = read_file_shared(path)?;
         require(
             entry["sha256"] == digest(&bytes)
                 && entry["bytes"].as_u64() == Some(bytes.len() as u64),
             "The preview source record changed after export.",
         )?;
-        decode(&bytes)
+        let value = decode(&bytes)?;
+        parsed_records.insert(path.to_path_buf(), value.clone());
+        Ok(value)
     };
     let context = read_record(&root.join("export-context.json"))?;
     let mut files = Vec::new();
@@ -661,30 +1244,33 @@ pub(super) fn raw(
     source: &Source,
     cancel: &native_preview::Cancellation,
 ) -> Result<Decoded, String> {
-    let file = source.open_input(cancel)?;
+    let opened = source.open_input_cached(cancel)?;
     let name = source.name();
     let named = extension(Path::new(&name));
-    let prefix = input::read_at(&file, 0, 8192)?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let format = formats::identify(&prefix, &named, &file);
-    let meta = build_meta(source, &name, &prefix, len, &format);
-    raw_input(file, String::new(), Some(meta))
+    let meta = {
+        let prefix = opened.prefix()?;
+        let format = formats::identify(&prefix, &named, &opened.file);
+        build_meta(source, &name, &prefix, opened.len, &format)
+    };
+    raw_input(opened.file, String::new(), Some(meta))
 }
 
 pub(super) fn source_text(
     source: &Source,
     cancel: &native_preview::Cancellation,
 ) -> Result<Decoded, String> {
-    let mut file = source.open_input(cancel)?;
+    let mut opened = source.open_input_cached(cancel)?;
     let name = source.name();
     let named = extension(Path::new(&name));
-    let prefix = input::read_at(&file, 0, 8192)?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let format = formats::identify(&prefix, &named, &file);
-    let meta = build_meta(source, &name, &prefix, len, &format);
+    let len = opened.len;
+    let meta = {
+        let prefix = opened.prefix()?;
+        let format = formats::identify(&prefix, &named, &opened.file);
+        build_meta(source, &name, &prefix, len, &format)
+    };
     if len > MAX_DECODE_BYTES {
         let mut decoded = raw_input(
-            file,
+            opened.file,
             format!(
                 "Large file ({}) · showing paged text inspection.",
                 size_label(len)
@@ -698,13 +1284,12 @@ pub(super) fn source_text(
     }
     if !meta.is_text {
         return raw_input(
-            file,
+            opened.file,
             "Binary content · showing paged bytes.".into(),
             Some(meta),
         );
     }
-    file.rewind().map_err(|e| e.to_string())?;
-    let bytes = read_capped(&mut file, MAX_DECODE_BYTES)?;
+    let bytes = opened.load_shared_capped(MAX_DECODE_BYTES)?;
     if cancel.is_cancelled() {
         return Err("Preview cancelled.".into());
     }
@@ -715,7 +1300,7 @@ pub(super) fn source_text(
             meta: Some(meta),
         }),
         None => raw_input(
-            file,
+            opened.file,
             "Could not decode as UTF-8/UTF-16 text · showing paged bytes.".into(),
             Some(meta),
         ),
@@ -727,13 +1312,17 @@ pub(super) fn render_registry(
     renderer_id: &str,
     cancel: &native_preview::Cancellation,
 ) -> Result<Decoded, String> {
-    let mut file = source.open_input(cancel)?;
+    let mut opened = source.open_input_cached(cancel)?;
     let name = source.name();
     let named = extension(Path::new(&name));
-    let prefix = input::read_at(&file, 0, 8192)?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let format = formats::identify(&prefix, &named, &file);
-    let meta = build_meta(source, &name, &prefix, len, &format);
+    let len = opened.len;
+    let (format, meta) = {
+        let prefix = opened.prefix()?;
+        let format = formats::identify(&prefix, &named, &opened.file);
+        let meta = build_meta(source, &name, &prefix, len, &format);
+        (format, meta)
+    };
+    let ext = format.as_str();
     let bytes = if matches!(source, Source::Member { .. }) {
         if len > MAX_DECODE_BYTES {
             return Err(format!(
@@ -742,8 +1331,14 @@ pub(super) fn render_registry(
                 size_label(MAX_DECODE_BYTES)
             ));
         }
-        file.rewind().map_err(|e| e.to_string())?;
-        Some(Arc::from(read_capped(&mut file, MAX_DECODE_BYTES)?))
+        Some(opened.load_shared_capped(MAX_DECODE_BYTES)?)
+    } else if opened.cached.is_some() {
+        opened.cached.clone()
+    } else if len <= ARTIFACT_CACHE_MAX_BYTES as u64
+        && ext != "sqlite"
+        && !is_video_container_format(ext, meta.probe.format_id.as_str())
+    {
+        opened.load_shared_capped(MAX_DECODE_BYTES).ok()
     } else {
         None
     };
@@ -951,19 +1546,23 @@ fn decode_with_depth(
     cancel: &native_preview::Cancellation,
     depth: u8,
 ) -> Result<Decoded, String> {
-    let mut file = source.open_input(cancel)?;
+    let mut opened = source.open_input_cached(cancel)?;
     let name = source.name();
     let named = extension(Path::new(&name));
-    let prefix = input::read_at(&file, 0, 8192)?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let format = formats::identify(&prefix, &named, &file);
+    let len = opened.len;
+    let (prefix_looks_text, format, mut meta) = {
+        let prefix = opened.prefix()?;
+        let looks_text = formats::looks_text(&prefix);
+        let format = formats::identify(&prefix, &named, &opened.file);
+        let meta = build_meta(source, &name, &prefix, len, format.as_str());
+        (looks_text, format, meta)
+    };
     let ext = format.as_str();
-    let mut meta = build_meta(source, &name, &prefix, len, ext);
     let mut reason = String::new();
 
     // Native Rust Zstandard decompression (no Python / libarchive shell-out).
     if (ext == "zst" || named == "tzst") && depth < 2 {
-        match decompress_zstd(&mut file, &name, cancel) {
+        match decompress_zstd(&mut opened.file, &name, cancel) {
             Ok((inner_source, decompressed_len, inner_name)) => {
                 match decode_with_depth(&inner_source, cancel, depth + 1) {
                     Ok(mut inner_decoded) => {
@@ -996,21 +1595,20 @@ fn decode_with_depth(
                     }
                     Err(err) if cancel.is_cancelled() => return Err(err),
                     Err(err) => {
-                        return raw_input(file, err, Some(meta));
+                        return raw_input(opened.file, err, Some(meta));
                     }
                 }
             }
             Err(err) if cancel.is_cancelled() => return Err(err),
             Err(err) => {
-                return raw_input(file, err, Some(meta));
+                return raw_input(opened.file, err, Some(meta));
             }
         }
     }
 
     if ext == "vcd" {
         if len <= logic_trace::MAX_BYTES as u64 {
-            file.rewind().map_err(|e| e.to_string())?;
-            let bytes = read_capped(&mut file, logic_trace::MAX_BYTES as u64);
+            let bytes = opened.load_shared_capped(logic_trace::MAX_BYTES as u64);
             // A local file can grow after stat. Never present a bounded
             // prefix as a complete source file or compute timings from it.
             if let Ok(bytes) = bytes {
@@ -1027,33 +1625,32 @@ fn decode_with_depth(
                             note,
                             meta: Some(meta),
                         }),
-                        None => raw_input(file, note, Some(meta)),
+                        None => raw_input(opened.file, note, Some(meta)),
                     },
                 };
             }
         }
         let mut view = raw_input(
-            file,
+            opened.file,
             "VCD timing preview limit: 8 MiB. Showing paged source bytes.".into(),
             Some(meta),
         )?;
         if let Body::Bytes(page) = &mut view.body {
-            page.prefer_text = formats::looks_text(&prefix);
+            page.prefer_text = prefix_looks_text;
         }
         return Ok(view);
     }
     if ext == "dst" {
         if len > stitch::MAX_BYTES as u64 {
             return raw_input(
-                file,
+                opened.file,
                 "Design exceeds the stitch preview limit · paged bytes".into(),
                 Some(meta),
             );
         }
-        file.rewind().map_err(|e| e.to_string())?;
-        let bytes = match read_capped(&mut file, stitch::MAX_BYTES as u64) {
+        let bytes = match opened.load_shared_capped(stitch::MAX_BYTES as u64) {
             Ok(b) => b,
-            Err(note) => return raw_input(file, note, Some(meta)),
+            Err(note) => return raw_input(opened.file, note, Some(meta)),
         };
         return match stitch::Plan::read(&bytes, &name, cancel) {
             Ok(plan) => Ok(Decoded {
@@ -1061,11 +1658,11 @@ fn decode_with_depth(
                 note: String::new(),
                 meta: Some(meta),
             }),
-            Err(reason) => raw_input(file, reason, Some(meta)),
+            Err(reason) => raw_input(opened.file, reason, Some(meta)),
         };
     }
     if ext == "sqlite" {
-        match database::Page::open(source, &mut file, cancel) {
+        match database::Page::open(source, &mut opened.file, cancel) {
             Ok(page) => {
                 return Ok(Decoded {
                     body: Body::Database(page),
@@ -1073,13 +1670,13 @@ fn decode_with_depth(
                     meta: Some(meta),
                 })
             }
-            Err(error) => return raw_input(file, error, Some(meta)),
+            Err(error) => return raw_input(opened.file, error, Some(meta)),
         }
     }
     if matches!(ext, "xlsx" | "xls" | "xlsb" | "xlsm" | "xlam" | "ods") {
         if len > MAX_DECODE_BYTES {
             return raw_input(
-                file,
+                opened.file,
                 format!(
                     "Workbook ({}) exceeds the {} preview limit · showing paged bytes.",
                     size_label(len),
@@ -1088,10 +1685,9 @@ fn decode_with_depth(
                 Some(meta),
             );
         }
-        file.rewind().map_err(|e| e.to_string())?;
-        let bytes = match read_capped(&mut file, MAX_DECODE_BYTES) {
+        let bytes = match opened.load_shared_capped(MAX_DECODE_BYTES) {
             Ok(b) => b,
-            Err(error) => return raw_input(file, error, Some(meta)),
+            Err(error) => return raw_input(opened.file, error, Some(meta)),
         };
         // A failed stored-cell read is not permission to load the workbook in
         // an office calculation engine. Keep the exact bytes available instead.
@@ -1102,7 +1698,7 @@ fn decode_with_depth(
                 meta: Some(meta),
             }),
             Err(error) => raw_input(
-                file,
+                opened.file,
                 format!(
                     "Cannot read stored workbook cells: {error}. Showing bytes without recalculation."
                 ),
@@ -1111,8 +1707,8 @@ fn decode_with_depth(
         };
     }
     if ext == "wav" {
-        file.rewind().map_err(|e| e.to_string())?;
-        if let Ok(wave) = sound::Wave::read(std::io::BufReader::new(&mut file), cancel) {
+        opened.file.rewind().map_err(|e| e.to_string())?;
+        if let Ok(wave) = sound::Wave::read(std::io::BufReader::new(&mut opened.file), cancel) {
             return Ok(Decoded {
                 body: Body::Wave(wave),
                 note: String::new(),
@@ -1160,7 +1756,7 @@ fn decode_with_depth(
 
     if !prefer_registry_over_native {
         if let Some(route) = native_preview::route(ext) {
-            match native_preview::prepare(source, &mut file, ext, route, cancel) {
+            match native_preview::prepare(source, &mut opened.file, ext, route, cancel) {
                 Ok(document) => {
                     let note = document.summary.clone();
                     return Ok(Decoded {
@@ -1221,9 +1817,8 @@ fn decode_with_depth(
         if !rich_offers.is_empty() {
             let member_bytes: Option<Arc<[u8]>> = if matches!(source, Source::Member { .. }) {
                 if len <= MAX_DECODE_BYTES {
-                    file.rewind().map_err(|e| e.to_string())?;
-                    match read_capped(&mut file, MAX_DECODE_BYTES) {
-                        Ok(bytes) => Some(Arc::from(bytes)),
+                    match opened.load_shared_capped(MAX_DECODE_BYTES) {
+                        Ok(bytes) => Some(bytes),
                         Err(err) => {
                             reason = append_reason(reason, err);
                             None
@@ -1233,7 +1828,7 @@ fn decode_with_depth(
                     None
                 }
             } else {
-                None
+                opened.cached.clone()
             };
             if !matches!(source, Source::Member { .. }) || member_bytes.is_some() {
                 rich_offers_tried = true;
@@ -1262,7 +1857,7 @@ fn decode_with_depth(
                 }
             }
         }
-        match archive.entries(&mut file, cancel) {
+        match archive.entries(&mut opened.file, cancel) {
             Ok(entries) => {
                 return Ok(Decoded {
                     body: Body::Archive(archive, entries, None),
@@ -1313,21 +1908,22 @@ fn decode_with_depth(
                 size_label(MAX_DECODE_BYTES)
             );
         }
-        let mut decoded = raw_input(file, reason, Some(meta))?;
+        let mut decoded = raw_input(opened.file, reason, Some(meta))?;
         if let Body::Bytes(page) = &mut decoded.body {
             page.prefer_text = textual;
         }
         return Ok(decoded);
     }
     if !known && !textual && !allow_rich_registry {
-        let mut decoded = raw_input(file, reason, Some(meta))?;
+        let mut decoded = raw_input(opened.file, reason, Some(meta))?;
         if let Body::Bytes(page) = &mut decoded.body {
             page.prefer_text = textual;
         }
         return Ok(decoded);
     }
     if !known && !textual && allow_rich_registry && !matches!(source, Source::Member { .. }) {
-        let render_input = build_render_input(source, &name, meta.probe.clone(), None);
+        let render_input =
+            build_render_input(source, &name, meta.probe.clone(), opened.cached.clone());
         let registry = RendererRegistry::standard();
         match try_render_rich_offers(&registry, &render_input, &rich_offers, cancel) {
             Ok(Some((view, fallback_note))) => {
@@ -1349,20 +1945,18 @@ fn decode_with_depth(
                 reason = append_reason(reason, err);
             }
         }
-        return raw_input(file, reason, Some(meta));
+        return raw_input(opened.file, reason, Some(meta));
     }
-    file.rewind().map_err(|e| e.to_string())?;
-    let bytes = match read_capped(&mut file, MAX_DECODE_BYTES) {
+    let shared_bytes = match opened.load_shared_capped(MAX_DECODE_BYTES) {
         Ok(b) => b,
         Err(cap_err) => {
-            let mut decoded = raw_input(file, cap_err, Some(meta))?;
+            let mut decoded = raw_input(opened.file, cap_err, Some(meta))?;
             if let Body::Bytes(page) = &mut decoded.body {
                 page.prefer_text = textual;
             }
             return Ok(decoded);
         }
     };
-    let shared_bytes: Arc<[u8]> = Arc::from(bytes);
     let prefer_registry_over_structured = allow_rich_registry
         && !is_native_derived_hdf5_json(source, ext)
         && matches!(ext, "csv" | "tsv" | "json" | "html" | "htm" | "xhtml");
@@ -1455,7 +2049,7 @@ fn decode_with_depth(
             meta: Some(meta),
         });
     }
-    raw_input(file, reason, Some(meta))
+    raw_input(opened.file, reason, Some(meta))
 }
 
 fn structured(

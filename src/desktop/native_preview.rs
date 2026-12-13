@@ -805,8 +805,8 @@ fn python_module_available(module: &str) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(&true) = guard.get(module) {
-            return true;
+        if let Some(&available) = guard.get(module) {
+            return available;
         }
     }
     let Some(python) = executable("python3") else {

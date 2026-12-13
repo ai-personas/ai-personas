@@ -1,12 +1,13 @@
 //! Run local production tools in a scratch tree or a continuing shared project.
 //! The accepted outbox operation owns dispatch. Receipts keep output bytes
 //! separate from their later registration, qualification and delivery.
-use super::{check_run_paths, content, store_output_bytes, Origin};
+use super::{check_run_paths, Origin};
 use crate::neural::{failure, now, store, workspace, Result};
+#[allow(dead_code)]
 mod receiving;
 mod launch;
 pub use receiving::Receiving;
-pub(in crate::neural) use receiving::{latest as latest_receiving_checks, publish as publish_receiving_check};
+pub(in crate::neural) use receiving::publish as publish_receiving_check;
 pub(in crate::neural) use receiving::notice as receiving_notice;
 pub(in crate::neural) use launch::receiving_launcher;
 use rusqlite::Connection;
@@ -15,12 +16,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::{Duration, Instant},
 };
 #[cfg(unix)]
@@ -68,13 +71,50 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Str
     if !meta.is_file() || meta.len() > max_bytes as u64 {
         return None;
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((meta.len() as usize).saturating_add(32));
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit).read_to_end(&mut bytes).ok()?;
     if bytes.len() > max_bytes {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+/// A small pointer for rediscovery. Do not replay commands, file lists or
+/// streams into every decision after a package has been checked.
+pub(in crate::neural) fn latest_receiving_checks(
+    db: &Connection,
+    work: &str,
+) -> Result<BTreeMap<String, Value>> {
+    let mut statement = db.prepare_cached(
+        "SELECT seq,actor,digest FROM (
+            SELECT e.seq,e.actor,e.digest,row_number() OVER (
+                PARTITION BY json_extract(CAST(o.bytes AS TEXT),'$.delivery') ORDER BY e.seq DESC
+            ) AS recency FROM events e JOIN objects o ON o.digest=e.digest
+            WHERE e.work=?1 AND e.kind='delivery_check'
+        ) WHERE recency=1",
+    )?;
+    let mut rows = statement.query([work])?;
+    let mut checks = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let digest = row.get_ref(2)?.as_str()?;
+        let body: Value = store::object(db, digest)?;
+        let edition = body["delivery"]
+            .as_str()
+            .ok_or_else(|| failure("Receiving event has no edition"))?;
+        let sequence: i64 = row.get(0)?;
+        let actor: String = row.get(1)?;
+        let mut view = json!({
+            "event":format!("experience:event-{sequence}@1"), "actor":actor,
+            "receipt":body["receipt"], "dispatch":body["dispatch"],
+            "process_started":body["process_started"], "exit_code":body["exit_code"], "run_succeeded":body["success"]
+        });
+        if let Some(route) = body.get("receiving_environment") {
+            view["receiving_environment"] = route.clone();
+        }
+        checks.insert(edition.to_owned(), view);
+    }
+    Ok(checks)
 }
 
 fn is_executable_path(path: &Path) -> bool {
@@ -357,6 +397,13 @@ fn collect_workspace_lib_dirs(workspace_root: &Path) -> Vec<PathBuf> {
         let mut dir_other = Vec::new();
         let mut dir_walk = Vec::new();
         for entry in entries.filter_map(|entry| entry.ok()) {
+            #[cfg(unix)]
+            if entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_dir() && !ft.is_symlink())
+            {
+                continue;
+            }
             let file_name = entry.file_name();
             if file_name.to_str().is_some_and(skip_lib_subdir) {
                 continue;
@@ -394,6 +441,13 @@ fn collect_workspace_lib_dirs(workspace_root: &Path) -> Vec<PathBuf> {
         };
         let mut dir_sub = Vec::new();
         for entry in entries.filter_map(|entry| entry.ok()) {
+            #[cfg(unix)]
+            if entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_dir() && !ft.is_symlink())
+            {
+                continue;
+            }
             let file_name = entry.file_name();
             if file_name.to_str().is_some_and(skip_lib_subdir) {
                 continue;
@@ -837,27 +891,8 @@ fn append_env_path_if_missing(
     key: &str,
     suffix: &Path,
 ) {
-    let mut paths: Vec<PathBuf> = environment
-        .iter()
-        .find(|(k, _)| env_key_matches(k, key))
-        .map(|(_, v)| v.as_os_str())
-        .filter(|current| !current.is_empty())
-        .map(|current| std::env::split_paths(current).collect())
-        .unwrap_or_default();
-    let canonical_suffix = crate::platform::canonicalize(suffix).ok();
-    let already_present = paths.iter().any(|existing| {
-        existing.as_path() == suffix
-            || canonical_suffix.as_ref().is_some_and(|canon| {
-                crate::platform::canonicalize(existing).ok().as_ref() == Some(canon)
-            })
-    });
-    if already_present {
-        return;
-    }
-    paths.push(suffix.to_path_buf());
-    if let Ok(new_value) = std::env::join_paths(paths) {
-        set_env_var(environment, key, new_value);
-    }
+    let single = suffix.to_path_buf();
+    append_env_paths(environment, key, std::slice::from_ref(&single));
 }
 
 fn append_env_paths(
@@ -865,8 +900,56 @@ fn append_env_paths(
     key: &str,
     suffix: &[PathBuf],
 ) {
-    for path in suffix {
-        append_env_path_if_missing(environment, key, path);
+    if suffix.is_empty() {
+        return;
+    }
+    let mut paths: Vec<PathBuf> = environment
+        .iter()
+        .find(|(k, _)| env_key_matches(k, key))
+        .map(|(_, v)| v.as_os_str())
+        .filter(|current| !current.is_empty())
+        .map(|current| std::env::split_paths(current).collect())
+        .unwrap_or_default();
+    let mut canonical_existing: Vec<Option<PathBuf>> = paths
+        .iter()
+        .map(|p| crate::platform::canonicalize(p).ok())
+        .collect();
+    let mut changed = false;
+    for candidate in suffix {
+        let canonical_suffix = crate::platform::canonicalize(candidate).ok();
+        let already_present = paths
+            .iter()
+            .zip(&canonical_existing)
+            .any(|(existing, existing_canon)| {
+                existing.as_path() == candidate.as_path()
+                    || (canonical_suffix.is_some() && existing_canon == &canonical_suffix)
+            });
+        if !already_present {
+            paths.push(candidate.clone());
+            canonical_existing.push(canonical_suffix);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(new_value) = std::env::join_paths(paths) {
+            set_env_var(environment, key, new_value);
+        }
+    }
+}
+
+fn decimal_len_usize(n: usize) -> usize {
+    if n == 0 {
+        1
+    } else {
+        (n.ilog10() as usize) + 1
+    }
+}
+
+fn decimal_len_u64(n: u64) -> usize {
+    if n == 0 {
+        1
+    } else {
+        (n.ilog10() as usize) + 1
     }
 }
 
@@ -893,18 +976,18 @@ struct TruncatedText {
     omitted_bytes: usize,
 }
 
-fn collapse_cr_overwrites(text: &str) -> String {
-    if !text.contains('\r') {
-        return text.to_owned();
+fn collapse_cr_overwrites(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(64 * 1024));
     for segment in text.split_inclusive('\n') {
         let (body, newline) = match segment.strip_suffix('\n') {
             Some(stripped) => (stripped, "\n"),
             None => (segment, ""),
         };
         let body = body.strip_suffix('\r').unwrap_or(body);
-        let cleaned = if body.contains('\r') {
+        let cleaned = if body.as_bytes().contains(&b'\r') {
             body.rsplit('\r')
                 .find(|part| !part.is_empty())
                 .unwrap_or("")
@@ -914,21 +997,17 @@ fn collapse_cr_overwrites(text: &str) -> String {
         out.push_str(cleaned);
         out.push_str(newline);
     }
-    out
+    Cow::Owned(out)
 }
 
 fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<TruncatedText> {
+    use std::fmt::Write as _;
+
     if text.len() <= max_bytes {
         return None;
     }
-    let max_marker_len = format!(
-        "\n... [truncated {} bytes, ~{} lines; bytes {}..{}] ...\n",
-        text.len(),
-        text.len(),
-        text.len(),
-        text.len()
-    )
-    .len();
+    const FIXED_MARKER_LEN: usize = "\n... [truncated  bytes, ~ lines; bytes ..] ...\n".len();
+    let max_marker_len = FIXED_MARKER_LEN + 4 * decimal_len_usize(text.len());
     let content_budget = max_bytes.saturating_sub(max_marker_len);
     let head_budget = content_budget / 4;
     let tail_budget = content_budget.saturating_sub(head_budget);
@@ -946,18 +1025,19 @@ fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<TruncatedText> {
         }
     }
     let omitted_bytes = tail_start.saturating_sub(head_end);
-    let omitted_lines = text[head_end..tail_start]
-        .bytes()
-        .filter(|&b| b == b'\n')
+    let omitted_lines = text.as_bytes()[head_end..tail_start]
+        .iter()
+        .filter(|&&b| b == b'\n')
         .count();
-    let marker = format!(
-        "\n... [truncated {omitted_bytes} bytes, ~{omitted_lines} lines; bytes {head_end}..{tail_start}] ...\n"
-    );
     let head_display = collapse_cr_overwrites(&text[..head_end]);
     let tail_display = collapse_cr_overwrites(&text[tail_start..]);
-    let mut out = String::with_capacity(head_display.len() + marker.len() + tail_display.len());
+    let mut out =
+        String::with_capacity(head_display.len() + max_marker_len + tail_display.len());
     out.push_str(&head_display);
-    out.push_str(&marker);
+    let _ = write!(
+        out,
+        "\n... [truncated {omitted_bytes} bytes, ~{omitted_lines} lines; bytes {head_end}..{tail_start}] ...\n"
+    );
     out.push_str(&tail_display);
     Some(TruncatedText {
         text: out,
@@ -1109,14 +1189,15 @@ fn shell_command_program_error(program: &str, arguments: &[String]) -> String {
     }
 }
 
-fn output_diagnostic_sample(bytes: &[u8]) -> String {
+fn push_diagnostic_sample(out: &mut String, bytes: &[u8]) {
     const MAX_HALF: usize = 8 * 1024;
     if bytes.len() <= MAX_HALF * 2 {
-        return String::from_utf8_lossy(bytes).into_owned();
+        out.push_str(&String::from_utf8_lossy(bytes));
+    } else {
+        out.push_str(&String::from_utf8_lossy(&bytes[..MAX_HALF]));
+        out.push('\n');
+        out.push_str(&String::from_utf8_lossy(&bytes[bytes.len() - MAX_HALF..]));
     }
-    let head = String::from_utf8_lossy(&bytes[..MAX_HALF]);
-    let tail = String::from_utf8_lossy(&bytes[bytes.len() - MAX_HALF..]);
-    format!("{head}\n{tail}")
 }
 
 fn build_failure_hint(
@@ -1130,32 +1211,38 @@ fn build_failure_hint(
     stderr: &[u8],
 ) -> Option<String> {
     let failed_exit = process_started && exit.is_some_and(|code| code != 0);
-    let mut hints = Vec::new();
-    let combined = if failed_exit {
-        format!(
-            "{}\n{}",
-            output_diagnostic_sample(stderr),
-            output_diagnostic_sample(stdout)
-        )
-    } else {
-        String::new()
-    };
-    let combined_lower = if failed_exit {
-        combined.to_ascii_lowercase()
-    } else {
-        String::new()
-    };
+    let is_plain_scratch = input.directory == Directory::Scratch && input.receiving.is_none();
+    let check_stdin_args = failed_exit && input.arguments.is_empty() && input.stdin_text.is_some();
+    if !failed_exit {
+        if is_plain_scratch
+            && !process_started
+            && error.is_some_and(|msg| msg.contains("was not found"))
+        {
+            return Some(
+                "Command ran in isolated 'scratch' directory (without shared workspace files or workspace .local packages). Pass directory: \"workspace\" to access project files and installed packages.".to_owned(),
+            );
+        }
+        return None;
+    }
+    if !is_plain_scratch && !check_stdin_args {
+        return None;
+    }
 
-    if input.directory == Directory::Scratch && input.receiving.is_none() {
-        let scratch_launch_miss =
-            !process_started && error.is_some_and(|msg| msg.contains("was not found"));
-        let scratch_runtime_miss = failed_exit
-            && (combined.contains("ModuleNotFoundError")
-                || combined.contains("FileNotFoundError")
-                || combined.contains("No module named")
-                || combined_lower.contains("no such file")
-                || combined_lower.contains("command not found"));
-        if scratch_launch_miss || scratch_runtime_miss {
+    let mut hints = Vec::new();
+    let sample_cap = stderr.len().min(16 * 1024 + 1) + stdout.len().min(16 * 1024 + 1) + 2;
+    let mut combined = String::with_capacity(sample_cap);
+    push_diagnostic_sample(&mut combined, stderr);
+    combined.push('\n');
+    push_diagnostic_sample(&mut combined, stdout);
+    let combined_lower = combined.to_ascii_lowercase();
+
+    if is_plain_scratch {
+        let scratch_runtime_miss = combined.contains("ModuleNotFoundError")
+            || combined.contains("FileNotFoundError")
+            || combined.contains("No module named")
+            || combined_lower.contains("no such file")
+            || combined_lower.contains("command not found");
+        if scratch_runtime_miss {
             hints.push(
                 "Command ran in isolated 'scratch' directory (without shared workspace files or workspace .local packages). Pass directory: \"workspace\" to access project files and installed packages.".to_owned(),
             );
@@ -1256,7 +1343,10 @@ impl Run {
         }
     }
 
-    pub(crate) fn validated_inputs(&self, db: &Connection) -> Result<BTreeMap<String, String>> {
+    fn validated_inputs_with_digests(
+        &self,
+        db: &Connection,
+    ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
         self.validate_program()?;
         if self.timeout_seconds == Some(0) {
             return Err(failure(
@@ -1267,25 +1357,61 @@ impl Run {
             return Err(failure("Specify either stdin or stdin_text, not both"));
         }
         let files = self.project_inputs(db)?;
-        let all_outputs: Vec<String> = self
-            .outputs
-            .iter()
-            .chain(&self.outputs_optional)
-            .cloned()
-            .collect();
+        let mut all_outputs =
+            Vec::with_capacity(self.outputs.len() + self.outputs_optional.len());
+        all_outputs.extend_from_slice(&self.outputs);
+        all_outputs.extend_from_slice(&self.outputs_optional);
         check_run_paths(&self.arguments, &files, &all_outputs)?;
+        let mut digests = BTreeMap::new();
         for reference in files.values().chain(&self.stdin) {
-            workspace::byte_digest(db, reference)?;
+            if !digests.contains_key(reference.as_str()) {
+                let digest = resolve_byte_digest(db, reference)?;
+                digests.insert(reference.clone(), digest);
+            }
         }
-        Ok(files)
+        Ok((files, digests))
     }
+
+    pub(crate) fn validated_inputs(&self, db: &Connection) -> Result<BTreeMap<String, String>> {
+        Ok(self.validated_inputs_with_digests(db)?.0)
+    }
+}
+
+fn resolve_byte_digest(db: &Connection, reference: &str) -> Result<String> {
+    if let Some(digest) = reference.strip_prefix("object:") {
+        let mut stmt = db.prepare_cached("SELECT 1 FROM objects WHERE digest=?1")?;
+        if stmt.exists([digest])? {
+            return Ok(digest.to_owned());
+        }
+        return Err(failure("Unknown byte object"));
+    }
+    let record = store::exact(db, reference)?;
+    if record.reference.kind != "asset" || record.reference.handle() != reference {
+        return Err(failure("Use an exact asset revision or byte object"));
+    }
+    record.body["blob"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| failure("Asset has no content"))
+}
+
+fn load_verified_resource_bytes(db: &Connection, digest: &str) -> Result<Arc<[u8]>> {
+    let bytes = store::bytes_arc(db, digest)?;
+    if crate::neural::provider_evidence::historical_view(db, digest, &bytes)?.is_some() {
+        return Err(failure(
+            "Use asset.read to inspect the public metadata of this historical provider receipt",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn read_stream(mut file: File) -> Result<Vec<u8>> {
     let end = file.metadata()?.len();
     file.rewind()?;
     if end <= MAX_CAPTURED_STREAM_BYTES {
-        let mut bytes = Vec::with_capacity(end as usize);
+        // Reserve spare capacity beyond `end` so `Take::read_to_end`'s final
+        // EOF probe does not trigger amortized capacity doubling on multi-MB outputs.
+        let mut bytes = Vec::with_capacity((end as usize).saturating_add(64));
         file.take(end).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != end {
             return Err(failure("Output changed while capturing the observed range"));
@@ -1293,75 +1419,152 @@ fn read_stream(mut file: File) -> Result<Vec<u8>> {
         return Ok(bytes);
     }
     // Bound captured output to prevent OOM on runaway stdout/stderr while
-    // retaining both head and tail slices and an explicit omission marker.
+    // retaining both head and tail slices and an explicit omission marker
+    // inside a single pre-allocated buffer (avoiding separate multi-MB head/tail buffers).
     let max = MAX_CAPTURED_STREAM_BYTES as usize;
     let head_len = max / 4;
-    let mut head = Vec::with_capacity(head_len);
+    let mut bytes = Vec::with_capacity(max + 64);
     std::io::Read::by_ref(&mut file)
         .take(head_len as u64)
-        .read_to_end(&mut head)?;
+        .read_to_end(&mut bytes)?;
     // Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence.
     let mut trim = 0usize;
-    while trim < 3 && !head.is_empty() {
-        let check_start = head.len().saturating_sub(4);
-        if std::str::from_utf8(&head[check_start..]).is_ok() {
+    while trim < 3 && !bytes.is_empty() {
+        let check_start = bytes.len().saturating_sub(4);
+        if std::str::from_utf8(&bytes[check_start..]).is_ok() {
             break;
         }
-        head.pop();
+        bytes.pop();
         trim += 1;
     }
-    let max_marker_len = format!(
-        "\n... [stream output exceeded {} MiB capture limit; omitted {} of {} total bytes] ...\n",
-        MAX_CAPTURED_STREAM_BYTES / (1024 * 1024),
-        end,
-        end
-    )
-    .len();
+    let head_actual_len = bytes.len();
+    const STREAM_MARKER_FIXED_LEN: usize =
+        "\n... [stream output exceeded  MiB capture limit; omitted  of  total bytes] ...\n".len();
+    let max_marker_len = STREAM_MARKER_FIXED_LEN
+        + decimal_len_u64(MAX_CAPTURED_STREAM_BYTES / (1024 * 1024))
+        + 2 * decimal_len_u64(end);
     let tail_budget = max
-        .saturating_sub(head.len())
+        .saturating_sub(head_actual_len)
         .saturating_sub(max_marker_len);
     let tail_start = end.saturating_sub(tail_budget as u64);
-    let mut tail = Vec::with_capacity(tail_budget);
     file.seek(SeekFrom::Start(tail_start))?;
-    file.take(tail_budget as u64).read_to_end(&mut tail)?;
-    // Skip up to 3 leading UTF-8 continuation bytes at the start of tail.
+    // Probe up to 3 leading bytes of tail to skip UTF-8 continuation bytes
+    // before streaming the marker and remaining tail directly into `bytes`.
+    let probe_limit = tail_budget.min(3);
+    let mut prefix = [0u8; 3];
+    let mut probe_n = 0usize;
+    while probe_n < probe_limit {
+        match file.read(&mut prefix[probe_n..probe_limit]) {
+            Ok(0) => break,
+            Ok(n) => probe_n += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     let mut skip = 0usize;
-    while skip < 3 && skip < tail.len() && (tail[skip] & 0xC0) == 0x80 {
+    while skip < probe_n && (prefix[skip] & 0xC0) == 0x80 {
         skip += 1;
     }
-    let tail_slice = &tail[skip..];
     let actual_omitted = tail_start
         .saturating_add(skip as u64)
-        .saturating_sub(head.len() as u64);
-    let marker = format!(
+        .saturating_sub(head_actual_len as u64);
+    write!(
+        bytes,
         "\n... [stream output exceeded {} MiB capture limit; omitted {} of {} total bytes] ...\n",
         MAX_CAPTURED_STREAM_BYTES / (1024 * 1024),
         actual_omitted,
         end
-    );
-    let mut bytes = Vec::with_capacity(head.len() + marker.len() + tail_slice.len());
-    bytes.extend_from_slice(&head);
-    bytes.extend_from_slice(marker.as_bytes());
-    bytes.extend_from_slice(tail_slice);
+    )?;
+    bytes.extend_from_slice(&prefix[skip..probe_n]);
+    let remaining_tail = (tail_budget - probe_n) as u64;
+    if remaining_tail > 0 {
+        file.take(remaining_tail).read_to_end(&mut bytes)?;
+    }
     Ok(bytes)
 }
 
-fn stream(db: &Connection, bytes: &[u8]) -> Result<Value> {
-    let mut v = store_output_bytes(db, bytes)?;
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let display = collapse_cr_overwrites(text);
-        match truncate_head_tail(&display, DEFAULT_EXCERPT_BYTES) {
-            Some(truncated) => {
-                v["excerpt"] = json!(truncated.text);
-                v["excerpt_complete"] = json!(false);
-            }
-            None => {
-                v["excerpt"] = json!(display);
-                v["excerpt_complete"] = json!(true);
-            }
+const INLINE_CACHE_BLOB_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+struct PreparedBlob<'a> {
+    bytes: &'a [u8],
+    media: &'static str,
+    precomputed_digest: Option<String>,
+}
+
+impl<'a> PreparedBlob<'a> {
+    fn from_bytes(bytes: &'a [u8]) -> Self {
+        Self::with_utf8(bytes, std::str::from_utf8(bytes).is_ok())
+    }
+
+    fn with_utf8(bytes: &'a [u8], is_utf8: bool) -> Self {
+        let media = if is_utf8 {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+        let precomputed_digest = (bytes.len() > INLINE_CACHE_BLOB_MAX_BYTES)
+            .then(|| crate::store::sha256_bytes(bytes));
+        Self {
+            bytes,
+            media,
+            precomputed_digest,
         }
     }
-    Ok(v)
+
+    fn store_value(&self, db: &Connection) -> Result<Value> {
+        let digest = if let Some(digest) = &self.precomputed_digest {
+            let mut exists_stmt = db.prepare_cached("SELECT 1 FROM objects WHERE digest=?1")?;
+            if !exists_stmt.exists([digest.as_str()])? {
+                let mut insert_stmt = db.prepare_cached(
+                    "INSERT INTO objects(digest,media,bytes) VALUES(?1,?2,?3) ON CONFLICT(digest) DO NOTHING",
+                )?;
+                insert_stmt.execute(rusqlite::params![digest, self.media, self.bytes])?;
+            }
+            digest.clone()
+        } else {
+            store::put_bytes(db, self.media, self.bytes)?
+        };
+        Ok(json!({
+            "object": format!("object:{digest}"),
+            "bytes": self.bytes.len(),
+        }))
+    }
+}
+
+struct PreparedStream<'a> {
+    blob: PreparedBlob<'a>,
+    excerpt: Option<(String, bool)>,
+}
+
+impl<'a> PreparedStream<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                let display = collapse_cr_overwrites(text);
+                let excerpt = match truncate_head_tail(&display, DEFAULT_EXCERPT_BYTES) {
+                    Some(truncated) => (truncated.text, false),
+                    None => (display.into_owned(), true),
+                };
+                Self {
+                    blob: PreparedBlob::with_utf8(bytes, true),
+                    excerpt: Some(excerpt),
+                }
+            }
+            Err(_) => Self {
+                blob: PreparedBlob::with_utf8(bytes, false),
+                excerpt: None,
+            },
+        }
+    }
+
+    fn store_value(self, db: &Connection) -> Result<Value> {
+        let mut v = self.blob.store_value(db)?;
+        if let Some((excerpt, complete)) = self.excerpt {
+            v["excerpt"] = Value::String(excerpt);
+            v["excerpt_complete"] = Value::Bool(complete);
+        }
+        Ok(v)
+    }
 }
 
 /// Render only the actor's selected streams into the *following input*. The
@@ -1374,7 +1577,7 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
     }
     let selected: BTreeSet<Stream> = run["intent"]
         .get("return_text")
-        .map(|v| serde_json::from_value(v.clone()))
+        .map(BTreeSet::<Stream>::deserialize)
         .transpose()?
         .unwrap_or_default();
     for mode in selected {
@@ -1390,15 +1593,15 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
         let reference = object_ref
             .strip_prefix("object:")
             .ok_or_else(|| failure("Missing local stream reference"))?;
-        let bytes = store::bytes(db, reference)?;
+        let bytes = store::bytes_arc(db, reference)?;
         let length = bytes.len();
         if observed["bytes"].as_u64() != Some(length as u64) {
             return Err(failure(
                 "Local stream length differs from the execution receipt",
             ));
         }
-        match String::from_utf8(bytes) {
-            Ok(text) => match truncate_head_tail(&text, MAX_INLINE_STREAM_BYTES) {
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => match truncate_head_tail(text, MAX_INLINE_STREAM_BYTES) {
                 Some(truncated) => {
                     *observed = json!({
                         "object": object_ref,
@@ -1463,7 +1666,7 @@ pub(crate) fn run(
     // At dispatch even a same-decision issue is committed. Resolve names and
     // verify the issuing decision, writing decisions and bytes in one snapshot.
     let db = store::open_inspection(root)?;
-    let inputs = input.validated_inputs(&db)?;
+    let (inputs, input_digests) = input.validated_inputs_with_digests(&db)?;
     let edition = input.receiving.as_ref().map(|s| crate::neural::issued_files::Edition::open(&db, &s.delivery)).transpose()?;
     let scratch = input
         .directory
@@ -1477,10 +1680,15 @@ pub(crate) fn run(
     let project = scratch
         .as_ref()
         .map_or(shared_directory, tempfile::TempDir::path);
+    let canonical_project = crate::platform::canonicalize(project).ok();
     let mut files = BTreeMap::new();
     let mut stdin = tempfile::tempfile()?;
     let stdin_source = if let Some(reference) = &input.stdin {
-        let (digest, bytes) = content(&db, reference)?;
+        let digest = match input_digests.get(reference.as_str()) {
+            Some(d) => d.as_str(),
+            None => return Err(failure("Missing validated stdin digest")),
+        };
+        let bytes = load_verified_resource_bytes(&db, digest)?;
         stdin.write_all(&bytes)?;
         stdin.rewind()?;
         json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len()})
@@ -1655,7 +1863,7 @@ pub(crate) fn run(
             "PIP_DISABLE_PIP_VERSION_CHECK",
             OsString::from("1"),
         );
-        if let Ok(workspace_root) = crate::platform::canonicalize(project) {
+        if let Some(workspace_root) = canonical_project.clone() {
             let usable_venv = canonical_workspace_dir(&workspace_root, ".venv")
                 .filter(|venv_dir| is_usable_venv(venv_dir));
             let workspace_writable = is_dir_writable(&workspace_root);
@@ -1830,13 +2038,22 @@ pub(crate) fn run(
             let project_root = workspace::open_root_dir(project)?;
             for (path, reference) in &inputs {
                 if stop() { cancelled = true; return Err(failure("Stopped before staging all inputs")); }
-                let (digest, bytes) = if let Some(issue) = &edition {
+                if let Some(issue) = &edition {
                     let (source, bytes) = issue.read(reference, None)?;
-                    (source.sha256, bytes)
-                } else { content(&db, reference)? };
-                let state = workspace::stage::input(&project_root, path, &digest, &bytes)
-                    .map_err(|e| failure(format!("Cannot stage {path:?}: {e}")))?;
-                files.insert(path, json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len(),"staging":state}));
+                    let digest = source.sha256;
+                    let state = workspace::stage::input(&project_root, path, &digest, &bytes)
+                        .map_err(|e| failure(format!("Cannot stage {path:?}: {e}")))?;
+                    files.insert(path, json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len(),"staging":state}));
+                } else {
+                    let digest = match input_digests.get(reference.as_str()) {
+                        Some(d) => d.as_str(),
+                        None => return Err(failure("Missing validated input digest")),
+                    };
+                    let bytes = load_verified_resource_bytes(&db, digest)?;
+                    let state = workspace::stage::input(&project_root, path, digest, &bytes)
+                        .map_err(|e| failure(format!("Cannot stage {path:?}: {e}")))?;
+                    files.insert(path, json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len(),"staging":state}));
+                }
             }
         }
         Ok(())
@@ -1860,11 +2077,10 @@ pub(crate) fn run(
             cancelled = true;
             return Err(failure("Stopped before launch"));
         }
-        let command_cwd =
-            crate::platform::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        let command_cwd = canonical_project.unwrap_or_else(|| project.to_path_buf());
         command
             .env_clear()
-            .envs(environment.iter().cloned())
+            .envs(environment)
             .args(&input.arguments)
             .current_dir(&command_cwd)
             .stdin(stdin)
@@ -1889,18 +2105,27 @@ pub(crate) fn run(
             })?;
         process_started = true;
         let launched = Instant::now();
+        let mut poll_interval = Duration::from_millis(1);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Ok(status),
                 outcome => {
                     if outcome.is_ok() {
                         cancelled = stop();
+                        let elapsed = launched.elapsed();
                         timed_out = !cancelled
                             && input
                                 .timeout_seconds
-                                .is_some_and(|s| launched.elapsed().as_secs() >= s);
+                                .is_some_and(|s| elapsed.as_secs() >= s);
                         if !cancelled && !timed_out {
-                            std::thread::sleep(Duration::from_millis(80));
+                            let sleep_for = match input.timeout_seconds {
+                                Some(s) => poll_interval
+                                    .min(Duration::from_secs(s).saturating_sub(elapsed))
+                                    .max(Duration::from_millis(1)),
+                                None => poll_interval,
+                            };
+                            std::thread::sleep(sleep_for);
+                            poll_interval = (poll_interval * 2).min(Duration::from_millis(80));
                             continue;
                         }
                     }
@@ -1976,25 +2201,47 @@ pub(crate) fn run(
         &stdout,
         &stderr,
     );
+    // Perform UTF-8 validation, CR-collapsed excerpt building, and multi-MB SHA-256
+    // hashing outside the SQLite IMMEDIATE write transaction to minimize lock hold time.
+    let prepared_stdout = PreparedStream::new(&stdout);
+    let prepared_stderr = PreparedStream::new(&stderr);
+    let prepared_outputs: Vec<(&String, PreparedBlob<'_>)> = outputs
+        .iter()
+        .map(|(name, bytes)| (*name, PreparedBlob::from_bytes(bytes)))
+        .collect();
+    let prepared_stdin_text = if input.stdin.is_none() {
+        input
+            .stdin_text
+            .as_deref()
+            .map(|text| PreparedBlob::with_utf8(text.as_bytes(), true))
+    } else {
+        None
+    };
+    let id = {
+        let mut hasher = Sha256::new();
+        serde_json::to_writer(&mut hasher, &origin)?;
+        format!("local-{}", hex::encode(hasher.finalize()))
+    };
     workspace.transaction(|db| {
-        let outputs = outputs.iter().map(|(name, bytes)| Ok((name, store_output_bytes(db, bytes)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut stored_outputs = BTreeMap::new();
+        for (name, blob) in &prepared_outputs {
+            stored_outputs.insert(*name, blob.store_value(db)?);
+        }
+        let stdout_val = prepared_stdout.store_value(db)?;
+        let stderr_val = prepared_stderr.store_value(db)?;
         let ok = process_started && exit == Some(0) && error.is_none() && !cancelled;
-        let id = format!("local-{}", crate::store::sha256_bytes(&serde_json::to_vec(&origin)?));
         let mut body = json!({"format":"local-project-run-v1","engine":"local","origin":"persona","actor":origin.actor,
             "work":origin.work,"invocation":origin.invocation,"operation":origin.operation,"intent":input,
             "argv0":input.program,"arguments":input.arguments,"files_supplied":files,"stdin":stdin_source,"host":host,
             "process_started":process_started,"process_succeeded":ok,"exit_code":exit,"signal":signal,"cancelled":cancelled,"timed_out":timed_out,
-            "error":error,"outputs":outputs,"missing_outputs":missing,"file_errors":file_errors,
-            "stdout":stream(db,&stdout)?,"stderr":stream(db,&stderr)?,"started":started,"finished":now(),
+            "error":error,"outputs":stored_outputs,"missing_outputs":missing,"file_errors":file_errors,
+            "stdout":stdout_val,"stderr":stderr_val,"started":started,"finished":now(),
             "outputs_complete":missing.is_empty(),"success":ok && missing.is_empty()});
         if let Some(hint) = &hint {
             body["hint"] = json!(hint);
         }
-        if let Some(text) = &input.stdin_text {
-            if input.stdin.is_none() {
-                body["stdin_text"] = store_output_bytes(db, text.as_bytes())?;
-            }
+        if let Some(blob) = &prepared_stdin_text {
+            body["stdin_text"] = blob.store_value(db)?;
         }
         if let Some(subject) = &input.receiving {
             body["receiving"] = json!(subject);

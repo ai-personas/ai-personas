@@ -1,7 +1,7 @@
 //! Lossless storage of file bytes and repeated typed host exposure manifests.
 //! The in-memory State and file-revision identity inputs remain expanded.
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod atoms;
 mod borrowed;
@@ -210,7 +210,8 @@ fn exposure_references(value: &Value) -> serde_json::Result<Option<HashMap<usize
     if entries.is_empty() {
         return Err(invalid_storage("empty retained exposure pool"));
     }
-    let mut used = BTreeSet::new();
+    references.reserve(entries.len());
+    let mut used: HashSet<&str> = HashSet::with_capacity(entries.len());
     manifests::visit(
         value,
         u32::try_from(version)
@@ -221,10 +222,10 @@ fn exposure_references(value: &Value) -> serde_json::Result<Option<HashMap<usize
                     .as_str()
                     .filter(|_| exposure.as_object().is_some_and(|o| o.len() == 1))
                     .ok_or_else(|| invalid_storage("invalid retained exposure reference"))?;
-                let retained = entries
-                    .get(key)
+                let (retained_key, retained) = entries
+                    .get_key_value(key)
                     .ok_or_else(|| invalid_storage("retained exposure absent"))?;
-                used.insert(key.to_owned());
+                used.insert(retained_key.as_str());
                 references.insert(borrowed::location(exposure), borrowed::Replacement::Manifest(retained));
             }
             Ok(())

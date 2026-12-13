@@ -5,8 +5,89 @@ use super::{
     Usage,
 };
 use crate::files::{parse_json_unique, JsonProfileError};
+use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Zero-allocation sentinel accepting only `[]` so non-empty `logprobs` arrays
+/// fall back to `parse_json_unique` for recursive duplicate-key validation.
+struct EmptyArray;
+
+impl<'de> Deserialize<'de> for EmptyArray {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct EmptySeqVisitor;
+        impl<'de> serde::de::Visitor<'de> for EmptySeqVisitor {
+            type Value = EmptyArray;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an empty JSON array")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<EmptyArray, A::Error> {
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(1, &"an empty array"));
+                }
+                Ok(EmptyArray)
+            }
+        }
+        deserializer.deserialize_seq(EmptySeqVisitor)
+    }
+}
+
+/// Strict borrowed fast-path envelope for `response.output_text.delta`.
+/// `#[serde(deny_unknown_fields)]` guarantees any extra/unknown field or duplicate
+/// key fails deserialization before mutating `Collector` and falls back to `parse_json_unique`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastOutputTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(default)]
+    sequence_number: Option<u64>,
+    #[serde(default)]
+    response_id: Option<&'a str>,
+    #[serde(default)]
+    model: Option<&'a str>,
+    item_id: &'a str,
+    output_index: u64,
+    content_index: u64,
+    #[serde(borrow)]
+    delta: Cow<'a, str>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    logprobs: Option<EmptyArray>,
+    #[allow(dead_code)]
+    #[allow(dead_code)]
+    #[serde(default)]
+    obfuscation: Option<&'a str>,
+}
+
+/// Strict borrowed fast-path envelope for `response.custom_tool_call_input.delta`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastCustomToolCallInputDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(default)]
+    sequence_number: Option<u64>,
+    #[serde(default)]
+    response_id: Option<&'a str>,
+    #[serde(default)]
+    model: Option<&'a str>,
+    item_id: &'a str,
+    output_index: u64,
+    #[serde(borrow)]
+    delta: Cow<'a, str>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    obfuscation: Option<&'a str>,
+}
 
 /// Defensive local ceiling on a single carrier text payload.
 /// Far above any valid decision JSON, while stopping runaway output or
@@ -629,11 +710,24 @@ impl Collector {
         self.observed = self.frame.observed_bytes();
         observed_res.map_err(|err| self.map_frame_error(err))?;
         let mut remaining = bytes;
-        while let Some(event) = self
-            .frame
-            .next_event(&mut remaining)
-            .map_err(|err| self.map_frame_error(err))?
-        {
+        loop {
+            if let Some(data) = self
+                .frame
+                .try_next_direct_data(&mut remaining)
+                .map_err(|err| self.map_frame_error(err))?
+            {
+                self.event_frame(None, data)?;
+                self.observe_public_reply();
+                self.reset_frame_diagnostic();
+                continue;
+            }
+            let Some(event) = self
+                .frame
+                .next_event(&mut remaining)
+                .map_err(|err| self.map_frame_error(err))?
+            else {
+                break;
+            };
             self.event(event)?;
             self.observe_public_reply();
             self.reset_frame_diagnostic();
@@ -659,17 +753,157 @@ impl Collector {
         }
         self.response.take().ok_or(protocol("eof_missing_carrier"))
     }
+    fn observe_sequence_opt(&mut self, sequence: Option<u64>) -> Result<()> {
+        if let Some(sequence) = sequence {
+            if self.last_sequence.is_some_and(|old| sequence <= old) {
+                return Err(protocol("sequence_not_increasing"));
+            }
+            self.thin_lifecycle &= self
+                .last_sequence
+                .map_or(sequence == 0, |old| old.checked_add(1) == Some(sequence));
+            self.last_sequence = Some(sequence);
+        } else {
+            self.thin_lifecycle = false;
+        }
+        Ok(())
+    }
+    fn apply_fast_delta_preamble(
+        &mut self,
+        frame_event: Option<&str>,
+        kind: &'static str,
+        sequence_number: Option<u64>,
+        model: Option<&str>,
+        response_id: Option<&str>,
+    ) -> Result<()> {
+        self.event_label(kind);
+        if self.completed {
+            return Err(protocol("event_after_completion"));
+        }
+        if frame_event.is_some_and(|name| name != kind) {
+            return Err(protocol("event_name_mismatch"));
+        }
+        self.observe_sequence_opt(sequence_number)?;
+        if let Some(reported) = model {
+            self.observe_model_str(reported)?;
+        }
+        if self.response_id.is_none() {
+            return Err(protocol("event_before_created"));
+        }
+        if let Some(id) = response_id {
+            if Some(id) != self.response_id.as_deref() {
+                return Err(protocol("event_response_id_mismatch"));
+            }
+        }
+        Ok(())
+    }
+    fn try_fast_delta(&mut self, frame_event: Option<&str>, data: &str) -> Result<bool> {
+        let is_output_text = match frame_event {
+            Some("response.output_text.delta") => true,
+            Some("response.custom_tool_call_input.delta") => false,
+            Some(_) => return Ok(false),
+            None => {
+                if data.contains("\"response.output_text.delta\"") {
+                    true
+                } else if data.contains("\"response.custom_tool_call_input.delta\"") {
+                    false
+                } else {
+                    return Ok(false);
+                }
+            }
+        };
+        if is_output_text {
+            let Ok(parsed) = serde_json::from_str::<FastOutputTextDelta<'_>>(data) else {
+                return Ok(false);
+            };
+            let FastOutputTextDelta {
+                kind,
+                sequence_number,
+                response_id,
+                model,
+                item_id,
+                output_index,
+                content_index,
+                delta,
+                logprobs: _,
+                obfuscation: _,
+            } = parsed;
+            if kind != "response.output_text.delta" {
+                return Ok(false);
+            }
+            self.apply_fast_delta_preamble(
+                frame_event,
+                "response.output_text.delta",
+                sequence_number,
+                model,
+                response_id,
+            )?;
+            if u64_to_index(content_index, "content_index")? != 0 {
+                return Err(protocol("message_content_index"));
+            }
+            let out_idx = u64_to_index(output_index, "output_index")?;
+            let item_id = check_wire_id(item_id, "item_id")?;
+            let item = self.track(out_idx, item_id, Kind::Message)?;
+            if item.done {
+                return Err(protocol("content_after_item_done"));
+            }
+            if item.text_done || item.part_done {
+                return Err(protocol("delta_after_text_done"));
+            }
+            item.push_delta(&delta)?;
+            self.substantive_events = self.substantive_events.saturating_add(1);
+            Ok(true)
+        } else {
+            let Ok(parsed) = serde_json::from_str::<FastCustomToolCallInputDelta<'_>>(data) else {
+                return Ok(false);
+            };
+            let FastCustomToolCallInputDelta {
+                kind,
+                sequence_number,
+                response_id,
+                model,
+                item_id,
+                output_index,
+                delta,
+                obfuscation: _,
+            } = parsed;
+            if kind != "response.custom_tool_call_input.delta" {
+                return Ok(false);
+            }
+            self.apply_fast_delta_preamble(
+                frame_event,
+                "response.custom_tool_call_input.delta",
+                sequence_number,
+                model,
+                response_id,
+            )?;
+            if !self.decision_carrier {
+                return Err(protocol("unexpected_decision_carrier"));
+            }
+            let out_idx = u64_to_index(output_index, "output_index")?;
+            let item_id = check_wire_id(item_id, "item_id")?;
+            let item = self.track(out_idx, item_id, Kind::Decision)?;
+            if item.done || item.text_done {
+                return Err(protocol("decision_input_after_done"));
+            }
+            item.push_delta(&delta)?;
+            self.substantive_events = self.substantive_events.saturating_add(1);
+            Ok(true)
+        }
+    }
     fn event(&mut self, frame: SseEvent) -> Result<()> {
+        self.event_frame(frame.event.as_deref(), &frame.data)
+    }
+    fn event_frame(&mut self, frame_event: Option<&str>, frame_data: &str) -> Result<()> {
         self.stage = "event";
         self.last_item_status = None;
-        if let Some(name) = frame.event.as_deref() {
+        if let Some(name) = frame_event {
             self.event_label(name);
         }
-        let bytes = frame.data.as_bytes();
+        let bytes = frame_data.as_bytes();
         if self.saw_done_sentinel {
             return Err(protocol("event_after_completion"));
         }
-        if frame.data.trim() == "[DONE]" {
+        if frame_data.trim() == "[DONE]" {
             if !self.completed {
                 return Err(protocol("event_json_invalid"));
             }
@@ -678,6 +912,9 @@ impl Collector {
         }
         self.events += 1;
         self.event_index = Some(self.events as u64);
+        if self.try_fast_delta(frame_event, frame_data)? {
+            return Ok(());
+        }
         let event = parse_json_unique(bytes).map_err(|error| {
             protocol(match error {
                 JsonProfileError::InvalidJson => "event_json_invalid",
@@ -700,21 +937,14 @@ impl Collector {
         if self.completed {
             return Err(protocol("event_after_completion"));
         }
-        if frame.event.as_deref().is_some_and(|name| name != kind) {
+        if frame_event.is_some_and(|name| name != kind) {
             return Err(protocol("event_name_mismatch"));
         }
-        if let Some(sequence) = event.get("sequence_number").filter(|v| !v.is_null()) {
-            let sequence = sequence.as_u64().ok_or(protocol("sequence_invalid"))?;
-            if self.last_sequence.is_some_and(|old| sequence <= old) {
-                return Err(protocol("sequence_not_increasing"));
-            }
-            self.thin_lifecycle &= self
-                .last_sequence
-                .map_or(sequence == 0, |old| old.checked_add(1) == Some(sequence));
-            self.last_sequence = Some(sequence);
-        } else {
-            self.thin_lifecycle = false;
-        }
+        let sequence = match event.get("sequence_number").filter(|v| !v.is_null()) {
+            Some(v) => Some(v.as_u64().ok_or(protocol("sequence_invalid"))?),
+            None => None,
+        };
+        self.observe_sequence_opt(sequence)?;
         if let Some(model) = event.get("model").filter(|v| !v.is_null()) {
             self.observe_model_value(model)?;
         }
@@ -1291,7 +1521,13 @@ impl Collector {
         let index = *carrier.candidates.first().unwrap();
         let item = &self.items[&index];
         let bound = match item.kind {
-            Kind::Message => !self.decision_carrier && item.phase == Some(Phase::FinalAnswer),
+            // Allow unphased (`None`) message items on standard OpenAI/OpenRouter Responses
+            // streams while still excluding `Phase::Commentary`; `PublicReply` strictly
+            // verifies `{"version":4,"invocation":"<expected>",...,"reply":"..."}`.
+            Kind::Message => {
+                !self.decision_carrier
+                    && matches!(item.phase, Some(Phase::FinalAnswer) | None)
+            }
             Kind::Decision => self.decision_carrier && item.call_id.is_some(),
             Kind::Reasoning | Kind::WebSearch => false,
         };
@@ -1404,7 +1640,11 @@ impl Collector {
             part_done: false,
             text_done: false,
             saw_delta: false,
-            deltas: String::new(),
+            deltas: if matches!(kind, Kind::Message | Kind::Decision) {
+                String::with_capacity(2048)
+            } else {
+                String::new()
+            },
             final_text: None,
             added_complete_text: None,
             completed_snapshot: None,
@@ -1447,12 +1687,14 @@ fn string<'a>(value: &'a Value, key: &'static str) -> Result<&'a str> {
         .and_then(Value::as_str)
         .ok_or(protocol("field_string").at_field(key))
 }
-fn wire_id<'a>(value: &'a Value, key: &'static str) -> Result<&'a str> {
-    let id = string(value, key)?;
+fn check_wire_id<'a>(id: &'a str, key: &'static str) -> Result<&'a str> {
     if id.is_empty() || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(protocol("wire_id_invalid").at_field(key));
     }
     Ok(id)
+}
+fn wire_id<'a>(value: &'a Value, key: &'static str) -> Result<&'a str> {
+    check_wire_id(string(value, key)?, key)
 }
 fn array<'a>(value: &'a Value, key: &'static str) -> Result<&'a Vec<Value>> {
     value
@@ -1460,14 +1702,17 @@ fn array<'a>(value: &'a Value, key: &'static str) -> Result<&'a Vec<Value>> {
         .and_then(Value::as_array)
         .ok_or(protocol("field_array").at_field(key))
 }
+fn u64_to_index(raw: u64, key: &'static str) -> Result<usize> {
+    usize::try_from(raw).map_err(|_| protocol("index_out_of_range").at_field(key))
+}
 fn index(value: &Value, key: &'static str) -> Result<usize> {
-    usize::try_from(
+    u64_to_index(
         value
             .get(key)
             .and_then(Value::as_u64)
             .ok_or(protocol("field_unsigned_index").at_field(key))?,
+        key,
     )
-    .map_err(|_| protocol("index_out_of_range").at_field(key))
 }
 fn item_kind(value: &Value) -> Result<Kind> {
     match string(value, "type")? {
@@ -1724,5 +1969,178 @@ fn safe_event_type(name: &str) -> &'static str {
         "response.web_search_call.searching" => "response.web_search_call.searching",
         "response.web_search_call.completed" => "response.web_search_call.completed",
         _ => "unrecognized",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_output_text_delta_preserves_lifecycle_escapes_and_unknown_field_fallback() {
+        let mut c = Collector::new("gpt-5").with_mode(super::super::AccessMode::SiwcOAuth);
+        let frames = [
+            (
+                Some("response.created"),
+                r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","model":"gpt-5","status":"in_progress","output":[]}}"#,
+            ),
+            (
+                Some("response.output_item.added"),
+                r#"{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"in_progress","content":[]}}"#,
+            ),
+            (
+                Some("response.content_part.added"),
+                r#"{"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}"#,
+            ),
+            (
+                Some("response.output_text.delta"),
+                r#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"{\"v\":","logprobs":[]}"#,
+            ),
+            (
+                Some("response.output_text.delta"),
+                r#"{"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"4","extra_unknown":{"nested":true}}"#,
+            ),
+            (
+                None,
+                r#"{"type":"response.output_text.delta","sequence_number":5,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"}","obfuscation":"pad123"}"#,
+            ),
+            (
+                Some("response.output_text.done"),
+                r#"{"type":"response.output_text.done","sequence_number":6,"item_id":"msg_1","output_index":0,"content_index":0,"text":"{\"v\":4}"}"#,
+            ),
+            (
+                Some("response.content_part.done"),
+                r#"{"type":"response.content_part.done","sequence_number":7,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"{\"v\":4}","annotations":[]}}"#,
+            ),
+            (
+                Some("response.output_item.done"),
+                r#"{"type":"response.output_item.done","sequence_number":8,"output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"v\":4}","annotations":[]}]}}"#,
+            ),
+            (
+                Some("response.completed"),
+                r#"{"type":"response.completed","sequence_number":9,"response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[]}}"#,
+            ),
+        ];
+        for (ev, data) in frames {
+            let wire = match ev {
+                Some(name) => format!("event: {name}\ndata: {data}\n\n"),
+                None => format!("data: {data}\n\n"),
+            };
+            c.push(wire.as_bytes()).expect("valid SSE frame");
+        }
+        assert!(c.items[&0].deltas.capacity() >= 2048);
+        assert_eq!(c.finish().expect("thin completion succeeds"), "{\"v\":4}");
+    }
+
+    #[test]
+    fn fast_delta_enforces_duplicate_keys_event_mismatch_sequence_and_content_index() {
+        let init = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        );
+
+        let mut c1 = Collector::new("gpt-5");
+        c1.push(init.as_bytes()).unwrap();
+        let dup = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"a\",\"delta\":\"b\"}\n\n",
+        );
+        assert_eq!(c1.push(dup.as_bytes()), Err(Failure::Protocol));
+        assert_eq!(c1.diagnostic.as_ref().unwrap().rule, "event_json_duplicate_key");
+
+        let mut c2 = Collector::new("gpt-5");
+        c2.push(init.as_bytes()).unwrap();
+        let mismatch = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.custom_tool_call_input.delta\",\"sequence_number\":1,\"item_id\":\"ctc_1\",\"output_index\":0,\"delta\":\"{\"}\n\n",
+        );
+        assert_eq!(c2.push(mismatch.as_bytes()), Err(Failure::Protocol));
+        assert_eq!(c2.diagnostic.as_ref().unwrap().rule, "event_name_mismatch");
+        assert_eq!(
+            c2.diagnostic.as_ref().unwrap().event_type,
+            Some("response.custom_tool_call_input.delta")
+        );
+
+        let mut c3 = Collector::new("gpt-5");
+        c3.push(init.as_bytes()).unwrap();
+        let seq_bad = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"a\"}\n\n",
+        );
+        assert_eq!(c3.push(seq_bad.as_bytes()), Err(Failure::Protocol));
+        assert_eq!(c3.diagnostic.as_ref().unwrap().rule, "sequence_not_increasing");
+
+        let mut c4 = Collector::new("gpt-5");
+        c4.push(init.as_bytes()).unwrap();
+        let cidx_bad = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":1,\"delta\":\"a\"}\n\n",
+        );
+        assert_eq!(c4.push(cidx_bad.as_bytes()), Err(Failure::Protocol));
+        assert_eq!(c4.diagnostic.as_ref().unwrap().rule, "message_content_index");
+    }
+
+    #[test]
+    fn fast_custom_tool_call_input_delta_tracks_decision_carrier() {
+        let mut c = Collector::new("gpt-5").with_decision_carrier(true);
+        let tool = super::super::decision_grammar::TOOL;
+        let frames = [
+            format!(
+                "event: response.created\ndata: {}\n\n",
+                serde_json::json!({
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {"id": "resp_1", "model": "gpt-5", "status": "in_progress", "output": []}
+                })
+            ),
+            format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                serde_json::json!({
+                    "type": "response.output_item.added",
+                    "sequence_number": 1,
+                    "output_index": 0,
+                    "item": {"id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": tool, "status": "in_progress", "input": ""}
+                })
+            ),
+            "data: {\"type\":\"response.custom_tool_call_input.delta\",\"sequence_number\":2,\"item_id\":\"ctc_1\",\"output_index\":0,\"delta\":\"{\\\"ok\\\":\"}\n\n".to_owned(),
+            "event: response.custom_tool_call_input.delta\ndata: {\"type\":\"response.custom_tool_call_input.delta\",\"sequence_number\":3,\"item_id\":\"ctc_1\",\"output_index\":0,\"delta\":\"true}\"}\n\n".to_owned(),
+            format!(
+                "event: response.custom_tool_call_input.done\ndata: {}\n\n",
+                serde_json::json!({
+                    "type": "response.custom_tool_call_input.done",
+                    "sequence_number": 4,
+                    "item_id": "ctc_1",
+                    "output_index": 0,
+                    "input": "{\"ok\":true}"
+                })
+            ),
+            format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                serde_json::json!({
+                    "type": "response.output_item.done",
+                    "sequence_number": 5,
+                    "output_index": 0,
+                    "item": {"id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": tool, "status": "completed", "input": "{\"ok\":true}"}
+                })
+            ),
+            format!(
+                "event: response.completed\ndata: {}\n\n",
+                serde_json::json!({
+                    "type": "response.completed",
+                    "sequence_number": 6,
+                    "response": {
+                        "id": "resp_1",
+                        "model": "gpt-5",
+                        "status": "completed",
+                        "output": [{"id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": tool, "status": "completed", "input": "{\"ok\":true}"}]
+                    }
+                })
+            ),
+        ];
+        for frame in frames {
+            c.push(frame.as_bytes()).expect("valid decision frame");
+        }
+        assert!(c.items[&0].deltas.capacity() >= 2048);
+        assert_eq!(c.finish().expect("decision carrier completes"), "{\"ok\":true}");
     }
 }

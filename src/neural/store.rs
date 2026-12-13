@@ -92,7 +92,7 @@ impl Store {
         )?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch(
-            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;",
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;",
         )?;
         let format: String =
             db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
@@ -190,7 +190,7 @@ impl Store {
 pub fn open_inspection(root: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(root.join("neural.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; BEGIN DEFERRED;")?;
+    db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 268435456; BEGIN DEFERRED;")?;
     let format: String = db.query_row("SELECT value FROM metadata WHERE key='format'", [], |row| row.get(0))?;
     if format != "neural-runtime-v2" { return Err(failure("Unsupported workspace format")); }
     Ok(db)
@@ -449,38 +449,242 @@ pub fn delivery_package_reviews(
         .collect())
 }
 
+const BLOB_CACHE_SHARDS: usize = 16;
+const BLOB_SHARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct VerifiedBlobShard {
+    entries: std::collections::VecDeque<(String, std::sync::Arc<[u8]>)>,
+    total_bytes: usize,
+}
+
+impl VerifiedBlobShard {
+    fn get(&mut self, digest: &str) -> Option<std::sync::Arc<[u8]>> {
+        let pos = self.entries.iter().position(|(d, _)| d == digest)?;
+        if pos + 1 < self.entries.len() {
+            let entry = self.entries.remove(pos)?;
+            let arc = std::sync::Arc::clone(&entry.1);
+            self.entries.push_back(entry);
+            Some(arc)
+        } else {
+            Some(std::sync::Arc::clone(&self.entries[pos].1))
+        }
+    }
+
+    fn insert(&mut self, digest: String, data: std::sync::Arc<[u8]>) {
+        if data.len() > BLOB_SHARD_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(d, _)| d == &digest) {
+            let entry = self.entries.remove(pos).unwrap();
+            self.entries.push_back(entry);
+            return;
+        }
+        while self.total_bytes + data.len() > BLOB_SHARD_MAX_BYTES && !self.entries.is_empty() {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes += data.len();
+        self.entries.push_back((digest, data));
+    }
+}
+
+static VERIFIED_BLOB_CACHE: std::sync::OnceLock<[std::sync::Mutex<VerifiedBlobShard>; BLOB_CACHE_SHARDS]> =
+    std::sync::OnceLock::new();
+
+fn blob_cache_shard(digest: &str) -> &'static std::sync::Mutex<VerifiedBlobShard> {
+    let shards = VERIFIED_BLOB_CACHE.get_or_init(|| {
+        std::array::from_fn(|_| std::sync::Mutex::new(VerifiedBlobShard::default()))
+    });
+    let first = digest.as_bytes().first().copied().unwrap_or(0);
+    let nibble = match first {
+        b'0'..=b'9' => (first - b'0') as usize,
+        b'a'..=b'f' => (first - b'a' + 10) as usize,
+        b'A'..=b'F' => (first - b'A' + 10) as usize,
+        _ => (first as usize) & 0x0f,
+    };
+    &shards[nibble & (BLOB_CACHE_SHARDS - 1)]
+}
+
 pub fn put_bytes(db: &Connection, media: &str, bytes: &[u8]) -> Result<String> {
     let digest = crate::store::sha256_bytes(bytes);
     insert_bytes(db, &digest, media, bytes)?;
+    if bytes.len() <= BLOB_SHARD_MAX_BYTES {
+        let mut shard = blob_cache_shard(&digest)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.insert(digest.clone(), std::sync::Arc::<[u8]>::from(bytes));
+    }
     Ok(digest)
 }
 
 pub(super) fn insert_bytes(db: &Connection, digest: &str, media: &str, bytes: &[u8]) -> Result<bool> {
-    Ok(db.execute(
+    let mut stmt = db.prepare_cached(
         "INSERT INTO objects(digest,media,bytes) VALUES(?1,?2,?3) ON CONFLICT(digest) DO NOTHING",
-        params![digest, media, bytes],
-    )? == 1)
+    )?;
+    Ok(stmt.execute(params![digest, media, bytes])? == 1)
 }
+
+fn is_snapshot_envelope(root: &Value) -> bool {
+    let Some(obj) = root.as_object() else {
+        return false;
+    };
+    obj.get("contract_object").is_some_and(Value::is_string)
+        && obj.get("invocation").is_some_and(Value::is_string)
+        && obj.get("participation_revision").is_some_and(Value::is_i64)
+        && obj.get("supplied_references").is_some_and(Value::is_array)
+        && obj.get("tool_names").is_some_and(Value::is_array)
+        && obj.get("data").is_some_and(Value::is_object)
+}
+
+fn is_snapshot_json(root: &Value) -> bool {
+    is_snapshot_envelope(root) && root.get("data_refs").is_none()
+}
+
 pub fn put<T: Serialize>(db: &Connection, value: &T) -> Result<String> {
-    put_bytes(db, "application/json", &serde_json::to_vec(value)?)
+    let raw = serde_json::to_vec(value)?;
+    if raw.len() >= 1024 && raw.windows(18).any(|w| w == br#""contract_object":"#) {
+        if let Ok(mut root) = serde_json::from_slice::<Value>(&raw) {
+            if is_snapshot_json(&root) {
+                let mut data_refs = serde_json::Map::new();
+                let mut keys_to_remove: Vec<String> = Vec::new();
+                let mut stubs: Vec<(String, Value)> = Vec::new();
+                if let Some(data_map) = root.get("data").and_then(Value::as_object) {
+                    for (k, v) in data_map {
+                        // Allowlist only large, repeated snapshot.data fields that are never
+                        // scanned by SQL `instr`/`json_extract`/`json_each` queries (or keep
+                        // minimal inline stubs for the exact SQL paths queried across the repo).
+                        let inline_stub = match k.as_str() {
+                            "work" => Some(json!({
+                                "reference": v.get("reference").cloned().unwrap_or(Value::Null)
+                            })),
+                            "identity" => Some(json!({
+                                "id": v.get("id").cloned().unwrap_or(Value::Null),
+                                "active_model": v.get("active_model").cloned().unwrap_or(Value::Null)
+                            })),
+                            "baseline_character" => Some(json!({
+                                "reference": v.get("reference").cloned().unwrap_or(Value::Null)
+                            })),
+                            "available_tools"
+                            | "available_tool_names"
+                            | "workspace_installed_tools"
+                            | "workspace_recent_files"
+                            | "peers"
+                            | "context_accounting"
+                            | "active_character_cue"
+                            | "outcomes"
+                            | "outcomes_summary"
+                            | "deliveries_summary" => None,
+                            _ => continue,
+                        };
+                        let field_bytes = serde_json::to_vec(v)?;
+                        if field_bytes.len() < 256 {
+                            continue;
+                        }
+                        let ref_digest = put_bytes(
+                            db,
+                            "application/vnd.ap.snap-field+json",
+                            &field_bytes,
+                        )?;
+                        data_refs.insert(k.clone(), Value::String(ref_digest));
+                        if let Some(stub) = inline_stub {
+                            stubs.push((k.clone(), stub));
+                        } else {
+                            keys_to_remove.push(k.clone());
+                        }
+                    }
+                }
+                if !data_refs.is_empty() {
+                    if let Some(data_map) = root.get_mut("data").and_then(Value::as_object_mut) {
+                        for k in keys_to_remove {
+                            data_map.remove(&k);
+                        }
+                        for (k, stub) in stubs {
+                            data_map.insert(k, stub);
+                        }
+                    }
+                    if let Some(obj) = root.as_object_mut() {
+                        obj.insert("data_refs".into(), Value::Object(data_refs));
+                    }
+                    return put_bytes(db, "application/json", &serde_json::to_vec(&root)?);
+                }
+            }
+        }
+    }
+    put_bytes(db, "application/json", &raw)
 }
+
 /// Check the length of the retained file without loading it into a preview.
 /// A missing row is not a zero-byte file. Other database errors keep their cause.
 pub(super) fn file_size(db: &Connection, path: &str, digest: &str) -> Result<u64> {
-    let length: i64 = db.query_row("SELECT length(bytes) FROM objects WHERE digest=?1", [digest], |r| r.get(0))
-        .optional()?.ok_or_else(|| failure(format!("Missing retained file bytes for {path} (object:{digest})")))?;
+    let mut stmt = db.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?;
+    let length: i64 = stmt
+        .query_row([digest], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| failure(format!("Missing retained file bytes for {path} (object:{digest})")))?;
     Ok(length.try_into()?)
 }
-pub fn bytes(db: &Connection, digest: &str) -> Result<Vec<u8>> {
-    let bytes: Vec<u8> = db.query_row("SELECT bytes FROM objects WHERE digest=?1", [digest], |r| r.get(0))
-        .optional()?.ok_or_else(|| failure(format!("Missing retained object: object:{digest}")))?;
-    if crate::store::sha256_bytes(&bytes) != digest {
+
+pub fn bytes_arc(db: &Connection, digest: &str) -> Result<std::sync::Arc<[u8]>> {
+    let cached = {
+        let mut shard = blob_cache_shard(digest)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.get(digest)
+    };
+    if let Some(arc) = cached {
+        let mut exists_stmt =
+            db.prepare_cached("SELECT 1 FROM objects WHERE digest=?1")?;
+        if exists_stmt.exists([digest])? {
+            return Ok(arc);
+        }
+    }
+    let mut stmt = db.prepare_cached("SELECT bytes FROM objects WHERE digest=?1")?;
+    let raw: Vec<u8> = stmt
+        .query_row([digest], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| failure(format!("Missing retained object: object:{digest}")))?;
+    if crate::store::sha256_bytes(&raw) != digest {
         return Err(failure("retained object digest mismatch"));
     }
-    Ok(bytes)
+    let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(raw);
+    if arc.len() <= BLOB_SHARD_MAX_BYTES {
+        let mut shard = blob_cache_shard(digest)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.insert(digest.to_owned(), std::sync::Arc::clone(&arc));
+    }
+    Ok(arc)
 }
+
+pub fn bytes(db: &Connection, digest: &str) -> Result<Vec<u8>> {
+    Ok(bytes_arc(db, digest)?.to_vec())
+}
+
 pub fn object<T: serde::de::DeserializeOwned>(db: &Connection, digest: &str) -> Result<T> {
-    Ok(serde_json::from_slice(&bytes(db, digest)?)?)
+    let raw = bytes_arc(db, digest)?;
+    if raw.windows(12).any(|w| w == br#""data_refs":"#) {
+        let mut val: Value = serde_json::from_slice(&raw)?;
+        if is_snapshot_envelope(&val) {
+            if let Some(Value::Object(refs)) =
+                val.as_object_mut().and_then(|m| m.remove("data_refs"))
+            {
+                if let Some(data_map) = val.get_mut("data").and_then(Value::as_object_mut) {
+                    for (k, ref_val) in refs {
+                        let ref_digest = ref_val
+                            .as_str()
+                            .ok_or_else(|| failure("invalid snapshot data_ref digest"))?;
+                        let field_raw = bytes_arc(db, ref_digest)?;
+                        let field_val: Value = serde_json::from_slice(&field_raw)?;
+                        data_map.insert(k, field_val);
+                    }
+                }
+                return Ok(serde_json::from_value(val)?);
+            }
+        }
+    }
+    Ok(serde_json::from_slice(&raw)?)
 }
 
 /// Compare an invocation's retained objects to the record written when the
@@ -502,12 +706,10 @@ pub(super) fn verify_completion(
     Ok(())
 }
 pub fn head(db: &Connection, kind: &str, id: &str) -> Result<Option<Record>> {
-    let row: Option<(i64, String)> = db
-        .query_row(
-            "SELECT revision,digest FROM heads WHERE kind=?1 AND id=?2",
-            params![kind, id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let mut stmt =
+        db.prepare_cached("SELECT revision,digest FROM heads WHERE kind=?1 AND id=?2")?;
+    let row: Option<(i64, String)> = stmt
+        .query_row(params![kind, id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     row.map(|(revision, digest)| {
         Ok(Record {
@@ -545,11 +747,17 @@ pub fn exact(db: &Connection, handle: &str) -> Result<Record> {
         .rsplit_once('@')
         .ok_or_else(|| failure("reference requires an exact revision"))?;
     let revision: i64 = revision.parse()?;
-    let digest: String = db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT digest FROM versions WHERE kind=?1 AND id=?2 AND revision=?3",
-        params![kind, id, revision],
-        |r| r.get(0),
-    ).optional()?.ok_or_else(||failure(format!("No retained version matches exact reference {handle}; copy its observed handle or search its path/cues")))?;
+    )?;
+    let digest: String = stmt
+        .query_row(params![kind, id, revision], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| {
+            failure(format!(
+                "No retained version matches exact reference {handle}; copy its observed handle or search its path/cues"
+            ))
+        })?;
     Ok(Record {
         body: object(db, &digest)?,
         reference: Reference {

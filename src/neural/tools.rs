@@ -578,7 +578,28 @@ pub(super) fn summary(name: &str, purpose: &str) -> Value {
     tool
 }
 
+static TOOL_DESCRIPTOR_CACHE: std::sync::OnceLock<std::collections::HashMap<&'static str, Value>> =
+    std::sync::OnceLock::new();
+
+pub fn describe_cached_ref(name: &str) -> Result<&'static Value> {
+    let map = TOOL_DESCRIPTOR_CACHE.get_or_init(|| {
+        let mut m = std::collections::HashMap::with_capacity(NAMES.len());
+        for &(n, _) in NAMES {
+            if let Ok(v) = describe_uncached(n) {
+                m.insert(n, v);
+            }
+        }
+        m
+    });
+    map.get(name)
+        .ok_or_else(|| failure(format!("unknown tool {name}")))
+}
+
 pub fn describe(name: &str) -> Result<Value> {
+    describe_cached_ref(name).cloned()
+}
+
+fn describe_uncached(name: &str) -> Result<Value> {
     let purpose = NAMES
         .iter()
         .find(|(n, _)| *n == name)

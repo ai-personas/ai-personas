@@ -5294,6 +5294,10 @@ def _launch_vllm_tpu(hw):
                     raise RuntimeError(
                         f"Package {pkg} installed without providing {vllm_bin}"
                     )
+                try:
+                    _install_venv_package(uv_bin, py_bin, "llguidance", timeout=180)
+                except Exception as _lg_exc:
+                    _log(f"Optional llguidance install on TPU venv skipped: {_lg_exc}")
                 installed_pkg = pkg
                 if idx > 0:
                     fallback_note = _append_note(
@@ -5347,8 +5351,11 @@ def _launch_vllm_tpu(hw):
     # Keep max_num_seqs = 1 on vllm-tpu for 100% reliable JSON-schema persona runs (55-90 tok/s
     # with ~80% prefix caching); allow batched max_num_seqs = 2 only on vllm-torchtpu.
     so_backend = vllm_flags.get("structured_outputs_backend")
+    req_slots = max(1, int(_SPEC.get("parallel_slots") or (4 if accel == "V6E1" else 2)))
     if is_torchtpu and so_backend == "guidance":
-        max_num_seqs = 2
+        max_num_seqs = min(req_slots, 4 if accel == "V6E1" else 2)
+    elif so_backend == "guidance":
+        max_num_seqs = min(req_slots, 2)
     else:
         max_num_seqs = 1
     initial_max_num_seqs = max_num_seqs

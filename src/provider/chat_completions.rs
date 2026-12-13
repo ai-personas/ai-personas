@@ -276,9 +276,219 @@ fn sanitize_schema_node(node: &mut Value) {
     }
 }
 
+const INVOCATION_CACHE_SENTINEL: &str = "__AP_ORDERED_SCHEMA_INV_SENTINEL_9f3a2c__";
+const INVOCATION_CACHE_SENTINEL_JSON: &[u8] = b"\"__AP_ORDERED_SCHEMA_INV_SENTINEL_9f3a2c__\"";
+const SCHEMA_CACHE_CAP: usize = 16;
+
+fn sanitized_schema_cache(
+) -> &'static std::sync::Mutex<std::collections::VecDeque<(Value, Value)>> {
+    static SANITIZED_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(Value, Value)>>,
+    > = std::sync::OnceLock::new();
+    SANITIZED_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SCHEMA_CACHE_CAP))
+    })
+}
+
+fn ordered_schema_cache(
+) -> &'static std::sync::Mutex<std::collections::VecDeque<(Value, Arc<[u8]>)>> {
+    static ORDERED_SCHEMA_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(Value, Arc<[u8]>)>>,
+    > = std::sync::OnceLock::new();
+    ORDERED_SCHEMA_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SCHEMA_CACHE_CAP))
+    })
+}
+
+fn value_contains_str(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        Value::String(s) => s.len() >= needle.len() && s.contains(needle),
+        Value::Array(items) => items.iter().any(|item| value_contains_str(item, needle)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            (k.len() >= needle.len() && k.contains(needle)) || value_contains_str(v, needle)
+        }),
+    }
+}
+
+fn extract_object_invocation_const(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<&str>, ()> {
+    let Some(props_val) = obj.get("properties") else {
+        return Ok(None);
+    };
+    let props = props_val.as_object().ok_or(())?;
+    let Some(inv_val) = props.get("invocation") else {
+        return Ok(None);
+    };
+    let inv_obj = inv_val.as_object().ok_or(())?;
+    let Some(const_str) = inv_obj.get("const").and_then(Value::as_str) else {
+        return Err(());
+    };
+    let only_safe_keys = inv_obj.iter().all(|(k, v)| {
+        k == "const"
+            || (matches!(
+                k.as_str(),
+                "type" | "description" | "title" | "$comment"
+            ) && v.is_string())
+    });
+    if !only_safe_keys {
+        return Err(());
+    }
+    Ok(Some(const_str))
+}
+
+fn extract_normalizable_invocation(schema: &Value) -> Option<&str> {
+    let root = schema.as_object()?;
+    let mut found = extract_object_invocation_const(root).ok()?;
+    if let Some(one_of_val) = root.get("oneOf") {
+        let branches = one_of_val.as_array()?;
+        for branch in branches {
+            let branch_obj = branch.as_object()?;
+            if let Some(branch_inv) = extract_object_invocation_const(branch_obj).ok()? {
+                match found {
+                    Some(prev) if prev != branch_inv => return None,
+                    None => found = Some(branch_inv),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    let inv = found?;
+    if value_contains_str(schema, INVOCATION_CACHE_SENTINEL) {
+        return None;
+    }
+    Some(inv)
+}
+
+fn patch_object_invocation_const(obj: &mut serde_json::Map<String, Value>, replacement: &str) {
+    if let Some(const_slot) = obj
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|props| props.get_mut("invocation"))
+        .and_then(Value::as_object_mut)
+        .and_then(|inv| inv.get_mut("const"))
+    {
+        *const_slot = Value::String(replacement.to_owned());
+    }
+}
+
+fn patch_schema_invocation_const(schema: &mut Value, replacement: &str) {
+    let Some(root) = schema.as_object_mut() else {
+        return;
+    };
+    patch_object_invocation_const(root, replacement);
+    if let Some(branches) = root.get_mut("oneOf").and_then(Value::as_array_mut) {
+        for branch in branches {
+            if let Some(branch_obj) = branch.as_object_mut() {
+                patch_object_invocation_const(branch_obj, replacement);
+            }
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let second = needle.get(1).copied();
+    let max_start = haystack.len() - needle.len();
+    let mut idx = 0;
+    while idx <= max_start {
+        let Some(off) = haystack[idx..=max_start].iter().position(|&b| b == first) else {
+            return None;
+        };
+        let pos = idx + off;
+        if second.is_none_or(|b1| haystack[pos + 1] == b1) && haystack[pos..].starts_with(needle) {
+            return Some(pos);
+        }
+        idx = pos + 1;
+    }
+    None
+}
+
+fn extend_replacing_bytes(
+    out: &mut Vec<u8>,
+    haystack: &[u8],
+    needle: &[u8],
+    replacement: &[u8],
+) {
+    if needle.is_empty() {
+        out.extend_from_slice(haystack);
+        return;
+    }
+    let mut cursor = 0;
+    while let Some(rel) = find_subslice(&haystack[cursor..], needle) {
+        let match_start = cursor + rel;
+        out.extend_from_slice(&haystack[cursor..match_start]);
+        out.extend_from_slice(replacement);
+        cursor = match_start + needle.len();
+    }
+    out.extend_from_slice(&haystack[cursor..]);
+}
+
 pub(super) fn sanitize_schema_for_gbnf(schema: &Value) -> Value {
+    let cache = sanitized_schema_cache();
+    if let Some(inv_str) = extract_normalizable_invocation(schema) {
+        let mut normalized_raw = schema.clone();
+        patch_schema_invocation_const(&mut normalized_raw, INVOCATION_CACHE_SENTINEL);
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().rposition(|(raw, _)| raw == &normalized_raw) {
+                let mut cleaned = guard[pos].1.clone();
+                if pos + 1 < guard.len() {
+                    if let Some(entry) = guard.remove(pos) {
+                        guard.push_back(entry);
+                    }
+                }
+                drop(guard);
+                patch_schema_invocation_const(&mut cleaned, inv_str);
+                return cleaned;
+            }
+        }
+        let mut cleaned_tpl = normalized_raw.clone();
+        sanitize_schema_node(&mut cleaned_tpl);
+        let mut cleaned = cleaned_tpl.clone();
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|(raw, _)| raw == &normalized_raw) {
+                if guard.len() >= SCHEMA_CACHE_CAP {
+                    guard.pop_front();
+                }
+                guard.push_back((normalized_raw, cleaned_tpl));
+            }
+        }
+        patch_schema_invocation_const(&mut cleaned, inv_str);
+        return cleaned;
+    }
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().rposition(|(raw, _)| raw == schema) {
+            let cleaned = guard[pos].1.clone();
+            if pos + 1 < guard.len() {
+                if let Some(entry) = guard.remove(pos) {
+                    guard.push_back(entry);
+                }
+            }
+            return cleaned;
+        }
+    }
     let mut cleaned = schema.clone();
     sanitize_schema_node(&mut cleaned);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|(raw, _)| raw == schema) {
+            if guard.len() >= SCHEMA_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((schema.clone(), cleaned.clone()));
+        }
+    }
     cleaned
 }
 
@@ -379,9 +589,10 @@ fn schema_property_rank(key: &str) -> usize {
         "tools" => 57,
         "references" => 58,
         "working_note" => 59,
-        // Reply -> ReplyTo -> Examining -> Behavior -> Continuation LAST
-        "reply" => 60,
-        "reply_to" => 61,
+        // Reply -> ReplyTo early (right after `work` => 15, before `operations` => 20)
+        // so live persona drafts stream immediately during tool-heavy turns!
+        "reply" => 17,
+        "reply_to" => 18,
         "examining" => 62,
         "behavior" => 63,
         "continuation" => 65,
@@ -406,45 +617,95 @@ fn schema_property_rank(key: &str) -> usize {
     }
 }
 
-fn write_json_ordered(
+fn schema_property_rank_legacy60(key: &str) -> usize {
+    match key {
+        "reply" => 60,
+        "reply_to" => 61,
+        other => schema_property_rank(other),
+    }
+}
+
+fn write_json_ordered_with_ranker(
     out: &mut Vec<u8>,
     value: &Value,
     in_schema: bool,
     order_keys: bool,
+    allow_schema_cache: bool,
+    rank_fn: fn(&str) -> usize,
 ) -> Result<(), Failure> {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
             serde_json::to_writer(&mut *out, value).map_err(|_| Failure::Configuration)?;
         }
         Value::Array(items) => {
+            if !in_schema {
+                serde_json::to_writer(&mut *out, value).map_err(|_| Failure::Configuration)?;
+                return Ok(());
+            }
             out.push(b'[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push(b',');
                 }
-                write_json_ordered(out, item, in_schema, false)?;
+                write_json_ordered_with_ranker(
+                    out,
+                    item,
+                    in_schema,
+                    false,
+                    allow_schema_cache,
+                    rank_fn,
+                )?;
             }
             out.push(b']');
         }
         Value::Object(map) => {
             out.push(b'{');
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             if in_schema && order_keys {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
                 entries.sort_by(|(a, _), (b, _)| {
-                    schema_property_rank(a)
-                        .cmp(&schema_property_rank(b))
-                        .then_with(|| a.cmp(b))
+                    rank_fn(a).cmp(&rank_fn(b)).then_with(|| a.cmp(b))
                 });
-            }
-            for (idx, (k, v)) in entries.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
+                for (idx, (k, v)) in entries.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k).map_err(|_| Failure::Configuration)?;
+                    out.push(b':');
+                    let child_in_schema = in_schema || k == "schema";
+                    let child_order_keys = child_in_schema && k == "properties";
+                    write_json_ordered_with_ranker(
+                        out,
+                        v,
+                        child_in_schema,
+                        child_order_keys,
+                        allow_schema_cache,
+                        rank_fn,
+                    )?;
                 }
-                serde_json::to_writer(&mut *out, k).map_err(|_| Failure::Configuration)?;
-                out.push(b':');
-                let child_in_schema = in_schema || k == "schema";
-                let child_order_keys = child_in_schema && k == "properties";
-                write_json_ordered(out, v, child_in_schema, child_order_keys)?;
+            } else {
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k).map_err(|_| Failure::Configuration)?;
+                    out.push(b':');
+                    if !in_schema && k == "messages" {
+                        write_messages_fast(&mut *out, v)?;
+                    } else if !in_schema && k == "schema" && allow_schema_cache {
+                        write_cached_ordered_schema(&mut *out, v)?;
+                    } else {
+                        let child_in_schema = in_schema || k == "schema";
+                        let child_order_keys = child_in_schema && k == "properties";
+                        write_json_ordered_with_ranker(
+                            out,
+                            v,
+                            child_in_schema,
+                            child_order_keys,
+                            allow_schema_cache,
+                            rank_fn,
+                        )?;
+                    }
+                }
             }
             out.push(b'}');
         }
@@ -452,11 +713,217 @@ fn write_json_ordered(
     Ok(())
 }
 
+fn write_cached_ordered_schema(out: &mut Vec<u8>, schema: &Value) -> Result<(), Failure> {
+    let cache = ordered_schema_cache();
+    if let Some(inv_str) = extract_normalizable_invocation(schema) {
+        let mut normalized = schema.clone();
+        patch_schema_invocation_const(&mut normalized, INVOCATION_CACHE_SENTINEL);
+        let inv_json = serde_json::to_vec(&inv_str).map_err(|_| Failure::Configuration)?;
+        let cached_tpl = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().rposition(|(s, _)| s == &normalized) {
+                let bytes = Arc::clone(&guard[pos].1);
+                if pos + 1 < guard.len() {
+                    if let Some(entry) = guard.remove(pos) {
+                        guard.push_back(entry);
+                    }
+                }
+                Some(bytes)
+            } else {
+                None
+            }
+        };
+        let tpl_bytes = if let Some(bytes) = cached_tpl {
+            bytes
+        } else {
+            let mut buf = Vec::with_capacity(40_960);
+            write_json_ordered_with_ranker(
+                &mut buf,
+                &normalized,
+                true,
+                false,
+                false,
+                schema_property_rank,
+            )?;
+            let arc: Arc<[u8]> = Arc::from(buf);
+            {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.iter().any(|(s, _)| s == &normalized) {
+                    if guard.len() >= SCHEMA_CACHE_CAP {
+                        guard.pop_front();
+                    }
+                    guard.push_back((normalized, Arc::clone(&arc)));
+                }
+            }
+            arc
+        };
+        out.reserve(tpl_bytes.len());
+        extend_replacing_bytes(out, &tpl_bytes, INVOCATION_CACHE_SENTINEL_JSON, &inv_json);
+        return Ok(());
+    }
+
+    let cached = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().rposition(|(s, _)| s == schema) {
+            let bytes = Arc::clone(&guard[pos].1);
+            if pos + 1 < guard.len() {
+                if let Some(entry) = guard.remove(pos) {
+                    guard.push_back(entry);
+                }
+            }
+            Some(bytes)
+        } else {
+            None
+        }
+    };
+    if let Some(bytes) = cached {
+        out.extend_from_slice(&bytes);
+        return Ok(());
+    }
+    let mut buf = Vec::with_capacity(40_960);
+    write_json_ordered_with_ranker(&mut buf, schema, true, false, false, schema_property_rank)?;
+    out.extend_from_slice(&buf);
+    let arc: Arc<[u8]> = Arc::from(buf);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|(s, _)| s == schema) {
+            if guard.len() >= SCHEMA_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((schema.clone(), arc));
+        }
+    }
+    Ok(())
+}
+
+/// Fast serializer for Chat Completions `messages`: emits byte-identical output
+/// to `serde_json::to_writer`, while writing already-validated RFC-4648 data:image
+/// Base64 URLs (`[A-Za-z0-9+/=:,;]`, zero characters needing JSON escaping) via
+/// bulk `extend_from_slice` instead of byte-by-byte escape scanning.
+fn write_messages_fast(out: &mut Vec<u8>, messages: &Value) -> Result<(), Failure> {
+    let Some(arr) = messages.as_array() else {
+        return serde_json::to_writer(out, messages).map_err(|_| Failure::Configuration);
+    };
+    let has_safe_large_image = arr.iter().any(|m| {
+        m.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p.get("image_url")
+                        .and_then(|iu| iu.get("url"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.len() >= 4096 && super::is_known_safe_data_image_url(u))
+                })
+            })
+    });
+    if !has_safe_large_image {
+        return serde_json::to_writer(out, messages).map_err(|_| Failure::Configuration);
+    }
+    out.push(b'[');
+    for (m_idx, msg) in arr.iter().enumerate() {
+        if m_idx > 0 {
+            out.push(b',');
+        }
+        let Some(m_obj) = msg.as_object() else {
+            serde_json::to_writer(&mut *out, msg).map_err(|_| Failure::Configuration)?;
+            continue;
+        };
+        out.push(b'{');
+        for (k_idx, (k, v)) in m_obj.iter().enumerate() {
+            if k_idx > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut *out, k).map_err(|_| Failure::Configuration)?;
+            out.push(b':');
+            if k == "content" {
+                if let Some(parts) = v.as_array() {
+                    out.push(b'[');
+                    for (p_idx, part) in parts.iter().enumerate() {
+                        if p_idx > 0 {
+                            out.push(b',');
+                        }
+                        if let Some(p_obj) = part.as_object() {
+                            if p_obj.len() == 2
+                                && p_obj.get("type").and_then(Value::as_str) == Some("image_url")
+                            {
+                                if let Some(iu) = p_obj.get("image_url").and_then(Value::as_object) {
+                                    if iu.len() == 2 {
+                                        if let (Some(detail), Some(url)) = (
+                                            iu.get("detail").and_then(Value::as_str),
+                                            iu.get("url").and_then(Value::as_str),
+                                        ) {
+                                            if super::is_known_safe_data_image_url(url)
+                                                && matches!(detail, "auto" | "low" | "high")
+                                            {
+                                                out.extend_from_slice(br#"{"image_url":{"detail":""#);
+                                                out.extend_from_slice(detail.as_bytes());
+                                                out.extend_from_slice(br#"","url":""#);
+                                                out.extend_from_slice(url.as_bytes());
+                                                out.extend_from_slice(br#""},"type":"image_url"}"#);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        serde_json::to_writer(&mut *out, part).map_err(|_| Failure::Configuration)?;
+                    }
+                    out.push(b']');
+                    continue;
+                }
+            }
+            serde_json::to_writer(&mut *out, v).map_err(|_| Failure::Configuration)?;
+        }
+        out.push(b'}');
+    }
+    out.push(b']');
+    Ok(())
+}
+
+fn approx_chat_body_bytes(body: &Value) -> usize {
+    let mut est = 8192usize;
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            if let Some(s) = m.get("content").and_then(Value::as_str) {
+                est = est.saturating_add(s.len());
+            } else if let Some(parts) = m.get("content").and_then(Value::as_array) {
+                for p in parts {
+                    if let Some(s) = p.get("text").and_then(Value::as_str) {
+                        est = est.saturating_add(s.len());
+                    } else if let Some(u) = p
+                        .get("image_url")
+                        .and_then(|iu| iu.get("url"))
+                        .and_then(Value::as_str)
+                    {
+                        est = est.saturating_add(u.len());
+                    }
+                }
+            }
+        }
+    }
+    est + 32_768
+}
+
 /// Serialize a Chat Completions body preserving causal property order inside
 /// `response_format.json_schema.schema` for `llama.cpp`'s GBNF compiler.
 pub(super) fn encode_body(body: &Value) -> Result<Vec<u8>, Failure> {
-    let mut out = Vec::with_capacity(4096);
-    write_json_ordered(&mut out, body, false, false)?;
+    let mut out = Vec::with_capacity(approx_chat_body_bytes(body));
+    write_json_ordered_with_ranker(&mut out, body, false, false, true, schema_property_rank)?;
+    Ok(out)
+}
+
+/// Historical rank-60 encoder preserved strictly for immutable `RequestAudit` verification.
+pub(super) fn encode_body_legacy_rank60(body: &Value) -> Result<Vec<u8>, Failure> {
+    let mut out = Vec::with_capacity(approx_chat_body_bytes(body));
+    write_json_ordered_with_ranker(
+        &mut out,
+        body,
+        false,
+        false,
+        false,
+        schema_property_rank_legacy60,
+    )?;
     Ok(out)
 }
 
@@ -648,6 +1115,56 @@ fn merge_max(slot: &mut Option<u64>, value: u64) {
     *slot = Some(slot.map_or(value, |prev| prev.max(value)));
 }
 
+/// Locate the start of the root JSON decision object during incremental streaming,
+/// skipping closed `<think>...</think>` blocks and opening ```` ```json ```` fences
+/// without ever exposing unclosed thinking tokens.
+fn streaming_carrier_json_tail(raw: &str) -> Option<&str> {
+    let mut s = raw.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('{') {
+        return Some(s);
+    }
+    while let Some(rest) = s.strip_prefix("<think>") {
+        let end = rest.find("</think>")?;
+        s = rest[end + "</think>".len()..].trim_start();
+    }
+    if "<think>".starts_with(s) || s.starts_with("<think") {
+        return None;
+    }
+    if !s.starts_with('{') && !s.starts_with("```") {
+        if let Some(end) = s.find("</think>") {
+            s = s[end + "</think>".len()..].trim_start();
+            while let Some(rest) = s.strip_prefix("<think>") {
+                let end = rest.find("</think>")?;
+                s = rest[end + "</think>".len()..].trim_start();
+            }
+        } else {
+            return None;
+        }
+    }
+    if let Some(after_open) = s.strip_prefix("```") {
+        if let Some((first_line, rest)) = after_open.split_once('\n') {
+            let tag = first_line.trim();
+            if tag.is_empty()
+                || tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                s = rest.trim_start();
+            } else {
+                s = after_open.trim_start();
+            }
+        } else if let Some(brace_idx) = after_open.find('{') {
+            s = &after_open[brace_idx..];
+        } else {
+            return None;
+        }
+    }
+    s.starts_with('{').then_some(s)
+}
+
 fn reasoning_text(obj: &Value) -> Option<&str> {
     obj["reasoning_content"]
         .as_str()
@@ -782,6 +1299,7 @@ pub(super) struct ChatCompletions {
     substantive_events: u64,
     keepalive_bumps: u64,
     content: String,
+    json_tail_offset: Option<usize>,
     reasoning: String,
     finish_reason: Option<String>,
     saw_done: bool,
@@ -812,7 +1330,8 @@ impl ChatCompletions {
             events: 0,
             substantive_events: 0,
             keepalive_bumps: 0,
-            content: String::new(),
+            content: String::with_capacity(4096),
+            json_tail_offset: None,
             reasoning: String::new(),
             finish_reason: None,
             saw_done: false,
@@ -888,12 +1407,28 @@ impl ChatCompletions {
             .observe_chunk(bytes.len())
             .map_err(|err| self.map_frame_error(err))?;
         let mut remaining = bytes;
-        while let Some(event) = self
-            .frame
-            .next_event(&mut remaining)
-            .map_err(|err| self.map_frame_error(err))?
-        {
-            self.consume_frame(event)?;
+        loop {
+            while let Some(direct_data) = self
+                .frame
+                .try_next_direct_data(&mut remaining)
+                .map_err(|err| self.map_frame_error(err))?
+            {
+                self.consume_frame_data(direct_data)?;
+            }
+            if remaining.is_empty() {
+                break;
+            }
+            match self
+                .frame
+                .next_event(&mut remaining)
+                .map_err(|err| self.map_frame_error(err))?
+            {
+                Some(event) => {
+                    let data = event.data;
+                    self.consume_frame_data(&data)?;
+                }
+                None => break,
+            }
         }
         // Reset the upstream idle read timer when SSE keepalive comments arrive
         // (e.g. `: keep-alive` from kernel_proxy.py during a long T4 prefill),
@@ -907,8 +1442,25 @@ impl ChatCompletions {
         Ok(())
     }
 
+    fn observe_public_reply_tail(&mut self) {
+        if let Some(pub_reply) = &mut self.public_reply {
+            if let Some(off) = self.json_tail_offset {
+                pub_reply.observe_item(0, &self.content[off..], false);
+            } else if let Some(json_tail) = streaming_carrier_json_tail(&self.content) {
+                let off = self.content.len() - json_tail.len();
+                self.json_tail_offset = Some(off);
+                pub_reply.observe_item(0, json_tail, false);
+            }
+        }
+    }
+
     fn consume_frame(&mut self, event: sse_frame::SseEvent) -> Result<(), Failure> {
-        let trimmed = event.data.trim();
+        let data = event.data;
+        self.consume_frame_data(&data)
+    }
+
+    fn consume_frame_data(&mut self, raw_data: &str) -> Result<(), Failure> {
+        let trimmed = raw_data.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
@@ -920,6 +1472,94 @@ impl ChatCompletions {
             return Ok(());
         }
         self.events = self.events.checked_add(1).ok_or(Failure::Unrepresentable)?;
+        // Fast zero-BTreeMap, borrowed-slice path for standard token delta chunks
+        // (`#[serde(deny_unknown_fields)]` + primitive-only optional metadata fields
+        // reject duplicate keys and fall back to full `parse_json_unique` on any
+        // chunk carrying nested objects, `usage`, `timings`, `error`, `refusal`,
+        // `reasoning`, or `tool_calls`).
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FastDelta<'a> {
+            #[serde(default, borrow)]
+            role: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            content: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FastChoice<'a> {
+            #[serde(default)]
+            index: Option<u64>,
+            #[serde(borrow)]
+            delta: FastDelta<'a>,
+            #[serde(default, borrow)]
+            finish_reason: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default)]
+            logprobs: Option<()>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FastChunk<'a> {
+            #[serde(default, borrow)]
+            id: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            object: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default)]
+            created: Option<i64>,
+            #[serde(default, borrow)]
+            model: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            system_fingerprint: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            service_tier: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow)]
+            choices: [FastChoice<'a>; 1],
+        }
+        if let Ok(fast) = serde_json::from_str::<FastChunk<'_>>(trimmed) {
+            let _ = (
+                fast.object,
+                fast.created,
+                fast.system_fingerprint,
+                fast.service_tier,
+            );
+            if self.id.is_none() {
+                if let Some(id) = fast.id.filter(|s| !s.is_empty()) {
+                    self.id = Some(id.into_owned());
+                }
+            }
+            if let Some(m) = fast.model.filter(|s| identifier(s)) {
+                if self.reported_model.as_deref() != Some(m.as_ref()) {
+                    self.reported_model = Some(m.into_owned());
+                }
+            }
+            let [choice] = fast.choices;
+            let _ = (choice.index, choice.logprobs, choice.delta.role);
+            let mut made_progress = false;
+            if let Some(piece) = choice.delta.content {
+                if !piece.is_empty() {
+                    made_progress = true;
+                    if self
+                        .content
+                        .len()
+                        .checked_add(piece.len())
+                        .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                    {
+                        return Err(self.limit("event", "carrier_text_bytes"));
+                    }
+                    self.content.push_str(&piece);
+                    self.observe_public_reply_tail();
+                }
+            }
+            if let Some(reason) = choice.finish_reason.filter(|s| !s.is_empty()) {
+                made_progress = true;
+                self.finish_reason = Some(reason.into_owned());
+            }
+            if made_progress {
+                self.substantive_events = self.substantive_events.saturating_add(1);
+            }
+            return Ok(());
+        }
+
         let v: Value = crate::files::parse_json_unique(trimmed.as_bytes()).map_err(|err| {
             self.protocol(
                 "event",
@@ -934,7 +1574,7 @@ impl ChatCompletions {
         }
 
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-            self.remote_error_event = Some(event.data.into_bytes());
+            self.remote_error_event = Some(raw_data.as_bytes().to_vec());
             let classified = classify_chat_error(err, self.is_colab());
             self.diagnostic = Some(
                 StreamDiagnostic::new("event", Some(self.events), "provider_error")
@@ -992,9 +1632,7 @@ impl ChatCompletions {
                                 return Err(self.limit("event", "carrier_text_bytes"));
                             }
                             self.content.push_str(piece);
-                            if let Some(pub_reply) = &mut self.public_reply {
-                                pub_reply.observe_item(0, &self.content, false);
-                            }
+                            self.observe_public_reply_tail();
                         }
                     }
                 } else if let Some(msg) = choice.get("message").filter(|v| v.is_object()) {
@@ -1223,3 +1861,186 @@ impl ChatCompletions {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invocation_template_caches_sanitized_and_ordered_schemas_identically() {
+        let tricky_invocations = [
+            "call-persona-0-0001",
+            "call-persona-0-0002",
+            "",
+            "quote\"and\\slash\nand\tcontrol\u{0000}\u{001f}",
+            "unicode-🚀-αβγ-\"end\"",
+            INVOCATION_CACHE_SENTINEL,
+        ];
+
+        for turn in 0..24 {
+            let inv = if turn < tricky_invocations.len() {
+                tricky_invocations[turn].to_owned()
+            } else {
+                format!("call-persona-0-{turn:04}")
+            };
+            let raw_schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "description": "root description to strip",
+                "properties": {
+                    "working_note": {"type": "string", "description": "note"},
+                    "reply": {"type": "string", "description": "live reply"},
+                    "operations": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+                    "invocation": {"const": inv, "description": "per-turn id"},
+                    "version": {"const": 4, "format": "uint32"}
+                }
+            });
+
+            let mut expected_sanitized = raw_schema.clone();
+            sanitize_schema_node(&mut expected_sanitized);
+            let cached_sanitized = sanitize_schema_for_gbnf(&raw_schema);
+            assert_eq!(cached_sanitized, expected_sanitized);
+
+            let mut expected_bytes = Vec::new();
+            write_json_ordered_with_ranker(
+                &mut expected_bytes,
+                &cached_sanitized,
+                true,
+                false,
+                false,
+                schema_property_rank,
+            )
+            .expect("uncached ordered schema");
+
+            let mut cached_bytes = Vec::new();
+            write_cached_ordered_schema(&mut cached_bytes, &cached_sanitized)
+                .expect("cached ordered schema");
+            assert_eq!(cached_bytes, expected_bytes);
+
+            let chat_body = json!({
+                "model": "qwen3-8b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "persona_decision",
+                        "strict": false,
+                        "schema": cached_sanitized
+                    }
+                }
+            });
+            let encoded = encode_body(&chat_body).expect("encode_body");
+            let mut uncached_body = Vec::new();
+            write_json_ordered_with_ranker(
+                &mut uncached_body,
+                &chat_body,
+                false,
+                false,
+                false,
+                schema_property_rank,
+            )
+            .expect("uncached body");
+            assert_eq!(encoded, uncached_body);
+
+            let legacy = encode_body_legacy_rank60(&chat_body).expect("legacy rank60");
+            let encoded_str = String::from_utf8(encoded).expect("utf8");
+            let legacy_str = String::from_utf8(legacy).expect("utf8");
+            assert!(
+                encoded_str.find("\"reply\"").unwrap()
+                    < encoded_str.find("\"working_note\"").unwrap()
+            );
+            assert!(
+                legacy_str.find("\"working_note\"").unwrap()
+                    < legacy_str.find("\"reply\"").unwrap()
+            );
+        }
+
+        // Normalizable per-turn invocations never pollute either cache with raw call IDs.
+        assert!(sanitized_schema_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|(raw, _)| raw["properties"]["invocation"]["const"] != "call-persona-0-0023"));
+        assert!(ordered_schema_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|(s, _)| s["properties"]["invocation"]["const"] != "call-persona-0-0023"));
+    }
+
+    #[test]
+    fn root_one_of_and_sentinel_collision_schemas_remain_byte_exact() {
+        for inv in ["call-boot-0001", "call-boot-0002", "call-\"escaped\"-\\0003"] {
+            let one_of_schema = json!({
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "operations": {"type": "array"},
+                            "invocation": {"const": inv},
+                            "version": {"const": 4}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "reply": {"type": "string"},
+                            "invocation": {"const": inv},
+                            "version": {"const": 4}
+                        }
+                    }
+                ],
+                "$defs": {
+                    "BootstrapOp": {
+                        "type": "string",
+                        "description": "stripped"
+                    }
+                }
+            });
+            let cleaned = sanitize_schema_for_gbnf(&one_of_schema);
+            let mut expected_clean = one_of_schema.clone();
+            sanitize_schema_node(&mut expected_clean);
+            assert_eq!(cleaned, expected_clean);
+
+            let mut cached = Vec::new();
+            write_cached_ordered_schema(&mut cached, &cleaned).expect("cached oneOf");
+            let mut direct = Vec::new();
+            write_json_ordered_with_ranker(
+                &mut direct,
+                &cleaned,
+                true,
+                false,
+                false,
+                schema_property_rank,
+            )
+            .expect("direct oneOf");
+            assert_eq!(cached, direct);
+        }
+
+        let colliding = json!({
+            "type": "object",
+            "properties": {
+                "invocation": {"const": "call-real-99"},
+                "trap": {"const": INVOCATION_CACHE_SENTINEL}
+            }
+        });
+        let cleaned = sanitize_schema_for_gbnf(&colliding);
+        assert_eq!(cleaned["properties"]["invocation"]["const"], "call-real-99");
+        assert_eq!(
+            cleaned["properties"]["trap"]["const"],
+            INVOCATION_CACHE_SENTINEL
+        );
+        let mut cached = Vec::new();
+        write_cached_ordered_schema(&mut cached, &cleaned).expect("cached colliding");
+        let mut direct = Vec::new();
+        write_json_ordered_with_ranker(
+            &mut direct,
+            &cleaned,
+            true,
+            false,
+            false,
+            schema_property_rank,
+        )
+        .expect("direct colliding");
+        assert_eq!(cached, direct);
+    }
+}

@@ -7,13 +7,43 @@ import os from "node:os";
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-const stdout = [], stderr = [];
-const line = (stream, message) => {
-    for (const byte of Buffer.from(String(message) + "\n")) stream.push(byte);
+const makeByteCollector = () => {
+    const bufs = [];
+    const scratch = new Uint8Array(4096);
+    let len = 0;
+    const flush = () => {
+        if (len > 0) {
+            bufs.push(Buffer.from(scratch.subarray(0, len)));
+            len = 0;
+        }
+    };
+    return {
+        pushLine(msg) {
+            flush();
+            bufs.push(Buffer.from(String(msg) + "\n", "utf8"));
+        },
+        pushByte(b) {
+            if (typeof b === "number") {
+                scratch[len++] = b & 0xff;
+                if (len === 4096) flush();
+            }
+        },
+        toBase64() {
+            flush();
+            return (bufs.length === 0 ? Buffer.alloc(0) : Buffer.concat(bufs)).toString("base64");
+        },
+    };
 };
-const byte = (stream, b) => { if (typeof b === "number") stream.push(b); };
+const stdout = makeByteCollector(), stderr = makeByteCollector();
+const line = (stream, message) => stream.pushLine(message);
+const byte = (stream, b) => stream.pushByte(b);
 const total = Math.floor(os.totalmem() / 1024);
 const free = Math.floor(os.freemem() / 1024);
+// Clamp /proc/meminfo presented to 32-bit wasm32 ngspice 46 below 1.5 GiB (1,572,864 KiB)
+// so `kB * 1024` inside wasm32 signed 32-bit `long`/`size_t` never overflows on >=16 GiB hosts.
+const WASM32_SAFE_MAX_KIB = 1572864;
+const wasmTotal = Math.min(total, WASM32_SAFE_MAX_KIB);
+const wasmFree = Math.min(free, wasmTotal);
 const report = {
     exit_code: null, error: null, files: Object.create(null), file_errors: Object.create(null),
     host: {runtime: "Node.js", version: process.version, interface: "Emscripten MEMFS",
@@ -38,7 +68,7 @@ try {
     const fs = m.FS;
     // ngspice 46 reads these two figures to size transient simulation output.
     fs.mkdirTree("/proc");
-    fs.writeFile("/proc/meminfo", "MemTotal: " + total + " kB\nMemFree: " + free + " kB\n");
+    fs.writeFile("/proc/meminfo", "MemTotal: " + wasmTotal + " kB\nMemFree: " + wasmFree + " kB\n");
     fs.mkdirTree("/project");
     fs.chdir("/project");
     for (const [name, encoded] of Object.entries(input.files)) {
@@ -68,6 +98,6 @@ try {
         } catch(e) { report.file_errors[name] = String(e?.message || (typeof e?.errno === "number" ? "Emscripten filesystem errno " + e.errno : e)); }
     }
 } catch(e) { report.error = String(e?.message ?? e); }
-report.stdout = Buffer.from(stdout).toString("base64");
-report.stderr = Buffer.from(stderr).toString("base64");
+report.stdout = stdout.toBase64();
+report.stderr = stderr.toBase64();
 process.stdout.write(JSON.stringify(report));

@@ -223,25 +223,27 @@ impl App {
                         ui.separator();
                         let name = self.view.root.file_name().unwrap_or_default().to_string_lossy();
                         ui.add(egui::Label::new(RichText::new(short(&name, 28)).small().weak()).truncate())
-                            .on_hover_text(self.view.root.display().to_string());
+                            .on_hover_ui(|ui| {
+                                ui.label(self.view.root.display().to_string());
+                            });
                         if self.tab != 5 && self.tab != 6 {
                             if let Some(work) = &self.view.selected {
                                 ui.label(RichText::new(work).small().monospace().weak());
                             }
                         }
                     }
-                    if let Some(since) = self.running_since {
+                    if let Some(since) = self.running_since.filter(|_| self.view.running.is_some()) {
                         let elapsed = since.elapsed().as_secs();
                         let minutes = elapsed / 60;
-                        ui.label(
-                            RichText::new(if minutes == 0 { "under 1 min".into() }
-                                else { format!("{minutes} min") })
-                            .monospace()
-                            .size(theme::SMALL_TEXT),
-                        );
+                        let elapsed_text = if minutes == 0 {
+                            RichText::new("under 1 min")
+                        } else {
+                            RichText::new(format!("{minutes} min"))
+                        };
+                        ui.label(elapsed_text.monospace().size(theme::SMALL_TEXT));
                         // Live records wake the window immediately. Only the
-                        // displayed minute needs a scheduled redraw; a seconds
-                        // counter can saturate a software-rendered display.
+                        // displayed minute needs a scheduled redraw while a
+                        // session is actively running.
                         ctx.request_repaint_after(Duration::from_secs(60 - elapsed % 60));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -276,8 +278,8 @@ impl App {
             .width_range(175.0_f32..=350.0_f32)
             .frame(theme::panel(ctx))
             .show(ctx, |ui| {
-                let works = models_at(&self.view.inspection, "works").to_vec();
-                theme::header(ui, Icon::Task, "Task outliner", &works.len().to_string());
+                let work_count = models_at(&self.view.inspection, "works").len();
+                theme::header(ui, Icon::Task, "Task outliner", &work_count.to_string());
                 ui.add_space(4.0_f32);
                 design::search_field(
                     ui,
@@ -329,26 +331,49 @@ impl App {
                         )
                         .truncate(),
                     )
-                    .on_hover_text(self.view.root.display().to_string());
+                    .on_hover_ui(|ui| {
+                        ui.label(self.view.root.display().to_string());
+                    });
                 });
-                let filter = self.task_filter.trim().to_lowercase();
+                let filter_trimmed = self.task_filter.trim();
+                let filter_is_ascii = filter_trimmed.is_ascii();
+                let filter_lower = if filter_trimmed.is_empty() || filter_is_ascii {
+                    String::new()
+                } else {
+                    filter_trimmed.to_lowercase()
+                };
+                let matches_filter = |haystack: &str| -> bool {
+                    if filter_trimmed.is_empty() {
+                        true
+                    } else if filter_is_ascii {
+                        let needle = filter_trimmed.as_bytes();
+                        haystack
+                            .as_bytes()
+                            .windows(needle.len())
+                            .any(|w| w.eq_ignore_ascii_case(needle))
+                    } else {
+                        haystack.to_lowercase().contains(&filter_lower)
+                    }
+                };
+                let mut open_work_id: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("task-outliner-list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        let works = models_at(&self.view.inspection, "works");
+                        let mut matched_any = false;
                         for work in works.iter().filter(|w| {
-                            filter.is_empty()
-                                || s(w, "need").to_lowercase().contains(&filter)
-                                || s(w, "id").to_lowercase().contains(&filter)
+                            matches_filter(s(w, "need")) || matches_filter(s(w, "id"))
                         }) {
-                            let id = s(work, "id").to_owned();
+                            matched_any = true;
+                            let id = s(work, "id");
                             let title = if work["optional_activity"] == true {
                                 "Exploration & conversation".into()
                             } else {
                                 document::excerpt(s(work, "need"), 55)
                             };
-                            let selected = self.view.selected.as_ref() == Some(&id);
+                            let selected = self.view.selected.as_deref() == Some(id);
                             let response = ui.add_enabled(
                                 !self.busy,
                                 egui::Button::new(format!(
@@ -361,24 +386,25 @@ impl App {
                                 .min_size(egui::vec2(ui.available_width(), 54.0_f32)),
                             );
                             if response
-                                .on_hover_text(document::excerpt(s(work, "need"), 240))
+                                .on_hover_ui(|ui| {
+                                    ui.label(document::excerpt(s(work, "need"), 240));
+                                })
                                 .clicked()
                             {
-                                self.open_task(id, 0, None);
+                                open_work_id = Some(id.to_owned());
                             }
                         }
                         if works.is_empty() {
                             ui.label(RichText::new(if self.view.inspection.is_null() {
                                 "Loading workspace…"
                             } else { "No tasks yet" }).weak());
-                        } else if !works.iter().any(|w| {
-                            filter.is_empty()
-                                || s(w, "need").to_lowercase().contains(&filter)
-                                || s(w, "id").to_lowercase().contains(&filter)
-                        }) {
+                        } else if !matched_any {
                             ui.weak("No tasks match this search.");
                         }
                     });
+                if let Some(id) = open_work_id {
+                    self.open_task(id, 0, None);
+                }
             });
     }
     pub(super) fn people(&mut self, ctx: &egui::Context) {
@@ -915,21 +941,16 @@ impl App {
             });
     }
     fn session_strip(&mut self, ui: &mut Ui, work: &str) {
-        let sessions: Vec<_> = self
-            .view
-            .progress
-            .as_ref()
-            .map(|p| {
-                p.session_history
-                    .iter()
-                    .chain(p.session.iter())
-                    .filter(|s| s.work == work)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let session_count = self.view.progress.as_ref().map_or(0, |p| {
+            p.session_history
+                .iter()
+                .chain(p.session.iter())
+                .filter(|s| s.work == work)
+                .count()
+        });
         let p = theme::palette(ui);
         let compact = ui.ctx().content_rect().height() < 700.0_f32;
+        let mut pick_session: Option<String> = None;
         egui::TopBottomPanel::bottom("session-history-strip")
             .default_height(if compact { 38.0_f32 } else { 104.0_f32 })
             .height_range(if compact { 38.0_f32..=38.0_f32 } else { 65.0_f32..=240.0_f32 })
@@ -947,7 +968,7 @@ impl App {
                     ui.label(design::semibold("Session history", theme::BODY_TEXT).color(p.text));
                     if wide {
                         ui.label(
-                            RichText::new(format!("{} retained", sessions.len()))
+                            RichText::new(format!("{session_count} retained"))
                                 .small()
                                 .weak(),
                         );
@@ -968,7 +989,7 @@ impl App {
                     return;
                 }
                 ui.separator();
-                if sessions.is_empty() {
+                if session_count == 0 {
                     ui.label(
                         RichText::new("Sessions will appear here after work starts.")
                             .small()
@@ -979,32 +1000,39 @@ impl App {
                         .id_salt("session-strip-scroll")
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                for (i, session) in sessions.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.label(RichText::new("—").weak());
-                                    }
-                                    let selected =
-                                        self.view.selected_session.as_deref() == Some(&session.id);
-                                    let is_current = i + 1 == sessions.len();
-                                    let label = format!(
-                                        "{:02}   {}",
-                                        i + 1,
-                                        if is_current {
-                                            "Latest session"
-                                        } else {
-                                            "Earlier session"
-                                        }
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::Button::new(label).selected(selected),
-                                        )
-                                        .on_hover_text(&session.id)
-                                        .clicked()
+                                if let Some(progress) = self.view.progress.as_ref() {
+                                    for (i, session) in progress
+                                        .session_history
+                                        .iter()
+                                        .chain(progress.session.iter())
+                                        .filter(|s| s.work == work)
+                                        .enumerate()
                                     {
-                                        self.tab = 4;
-                                        self.send(Action::SelectSession(session.id.clone()));
+                                        if i > 0 {
+                                            ui.label(RichText::new("—").weak());
+                                        }
+                                        let selected = self.view.selected_session.as_deref()
+                                            == Some(session.id.as_str());
+                                        let is_current = i + 1 == session_count;
+                                        let label = format!(
+                                            "{:02}   {}",
+                                            i + 1,
+                                            if is_current {
+                                                "Latest session"
+                                            } else {
+                                                "Earlier session"
+                                            }
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new(label).selected(selected),
+                                            )
+                                            .on_hover_text(&session.id)
+                                            .clicked()
+                                        {
+                                            pick_session = Some(session.id.clone());
+                                        }
                                     }
                                 }
                             });
@@ -1016,5 +1044,9 @@ impl App {
                     );
                 }
             });
+        if let Some(sid) = pick_session {
+            self.tab = 4;
+            self.send(Action::SelectSession(sid));
+        }
     }
 }

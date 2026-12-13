@@ -1409,9 +1409,7 @@ pub(crate) fn same_container_shapes(received: &Value, typed: &Value) -> bool {
     // Missing optional typed fields remain legal; only received fields recurse.
 }
 
-/// Generate the closed wire-shape schema. Cross-field dependencies, decoded-key
-/// uniqueness, byte limits, and contextual authority still require validation.
-pub fn decision_schema() -> Value {
+fn build_decision_schema() -> Value {
     // A Schemars schema is already JSON-compatible; serialization cannot fail.
     let mut schema = serde_json::to_value(schemars::schema_for!(Decision))
         .expect("a generated JSON schema must be JSON-serializable");
@@ -1436,17 +1434,55 @@ pub fn decision_schema() -> Value {
     schema
 }
 
+fn cached_decision_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(build_decision_schema)
+}
+
+/// Generate the closed wire-shape schema. Cross-field dependencies, decoded-key
+/// uniqueness, byte limits, and contextual authority still require validation.
+pub fn decision_schema() -> Value {
+    cached_decision_schema().clone()
+}
+
 /// Model-facing presentation of the same generated response contract.
 /// The canonical JSON schema and complete native response parser are unchanged.
 pub(crate) fn prompt_schema(schema: &Value) -> String {
+    static ORDINARY_WITHOUT_NEEDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static ORDINARY_WITH_NEEDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static INITIALIZATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static DECISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static SELECTION_REPAIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    if schema == cached_ordinary_schema(false) {
+        return ORDINARY_WITHOUT_NEEDS
+            .get_or_init(|| schema_text::render(cached_ordinary_schema(false)))
+            .clone();
+    }
+    if schema == cached_ordinary_schema(true) {
+        return ORDINARY_WITH_NEEDS
+            .get_or_init(|| schema_text::render(cached_ordinary_schema(true)))
+            .clone();
+    }
+    if schema == cached_initialization_schema() {
+        return INITIALIZATION
+            .get_or_init(|| schema_text::render(cached_initialization_schema()))
+            .clone();
+    }
+    if schema == cached_decision_schema() {
+        return DECISION
+            .get_or_init(|| schema_text::render(cached_decision_schema()))
+            .clone();
+    }
+    if schema == cached_selection_repair_schema() {
+        return SELECTION_REPAIR
+            .get_or_init(|| schema_text::render(cached_selection_repair_schema()))
+            .clone();
+    }
     schema_text::render(schema)
 }
 
-/// Present only implemented ordinary runtime operations. The generic protocol
-/// also describes Deliver, which has no release binding and cannot be adopted
-/// by this runtime. Need proposals require a separately offered intake interface.
-/// This is a presentation subset; current-state authorization still applies.
-pub(crate) fn ordinary_schema(need_proposals: bool) -> Value {
+fn build_ordinary_schema(need_proposals: bool) -> Value {
     let mut schema = decision_schema();
     schema["$defs"]["Operation"]["oneOf"]
         .as_array_mut()
@@ -1460,16 +1496,40 @@ pub(crate) fn ordinary_schema(need_proposals: bool) -> Value {
     schema
 }
 
-/// Offer only the operations that can survive initial character adoption. The
-/// response still uses Decision and its complete parser; this is a presentation
-/// subset, not a second wire protocol or an authorization mechanism.
-pub(crate) fn initialization_schema() -> Value {
+fn cached_ordinary_schema(need_proposals: bool) -> &'static Value {
+    static WITH_NEEDS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    static WITHOUT_NEEDS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let cache = if need_proposals { &WITH_NEEDS } else { &WITHOUT_NEEDS };
+    cache.get_or_init(|| build_ordinary_schema(need_proposals))
+}
+
+/// Present only implemented ordinary runtime operations. The generic protocol
+/// also describes Deliver, which has no release binding and cannot be adopted
+/// by this runtime. Need proposals require a separately offered intake interface.
+/// This is a presentation subset; current-state authorization still applies.
+pub(crate) fn ordinary_schema(need_proposals: bool) -> Value {
+    cached_ordinary_schema(need_proposals).clone()
+}
+
+fn build_initialization_schema() -> Value {
     let mut schema = decision_schema();
     retain_schema_variants(&mut schema, "Operation", &["file_write", "character_adopt"]);
     retain_schema_variants(&mut schema, "SelectionIntent", &["preserve", "clear", "replace"]);
     omit_additional_asset_selection(&mut schema);
     retain_reachable_definitions(&mut schema);
     schema
+}
+
+fn cached_initialization_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(build_initialization_schema)
+}
+
+/// Offer only the operations that can survive initial character adoption. The
+/// response still uses Decision and its complete parser; this is a presentation
+/// subset, not a second wire protocol or an authorization mechanism.
+pub(crate) fn initialization_schema() -> Value {
+    cached_initialization_schema().clone()
 }
 
 /// Strict provider structure for initial character authorship when its generated
@@ -1490,10 +1550,7 @@ pub fn ordinary_provider_schema(need_proposals: bool) -> Value {
     cache.get_or_init(|| schema_transport::ordinary(need_proposals)).clone()
 }
 
-/// Present the same Decision envelope with only the restricted repair shapes.
-/// This does not admit a repair, authorize a read, establish a selection subset,
-/// or replace the complete parser and runtime's current-state validation.
-pub fn selection_repair_schema() -> Value {
+fn build_selection_repair_schema() -> Value {
     let mut schema = decision_schema();
     retain_schema_variants(&mut schema, "Operation", &["read"]);
     retain_schema_variants(&mut schema, "WorkDisposition", &["ongoing"]);
@@ -1524,6 +1581,18 @@ pub fn selection_repair_schema() -> Value {
     );
     retain_reachable_definitions(&mut schema);
     schema
+}
+
+fn cached_selection_repair_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(build_selection_repair_schema)
+}
+
+/// Present the same Decision envelope with only the restricted repair shapes.
+/// This does not admit a repair, authorize a read, establish a selection subset,
+/// or replace the complete parser and runtime's current-state validation.
+pub fn selection_repair_schema() -> Value {
+    cached_selection_repair_schema().clone()
 }
 
 fn omit_additional_asset_selection(schema: &mut Value) {

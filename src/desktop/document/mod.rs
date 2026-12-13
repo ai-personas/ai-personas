@@ -26,7 +26,7 @@ const MAX_LARGE_MARKDOWN_ENTRIES: usize = 2;
 const MAX_LARGE_MARKDOWN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXCERPT_CACHE_ENTRIES: usize = 512;
 const MAX_PARSED_MARKDOWN_ENTRIES: usize = 128;
-const MAX_FAST_PTR_ENTRIES: usize = 8;
+const MAX_FAST_PTR_ENTRIES: usize = 256;
 const FULL_FINGERPRINT_THRESHOLD: usize = 4096;
 
 type ParsedEvents = Arc<[(Event<'static>, std::ops::Range<usize>)]>;

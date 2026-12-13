@@ -93,7 +93,7 @@ pub struct ReadTxGuard<'a> {
 impl<'a> ReadTxGuard<'a> {
     /// Begins a deferred read transaction on `conn`.
     pub fn begin(conn: &'a Connection) -> rusqlite::Result<Self> {
-        conn.execute_batch("BEGIN DEFERRED")?;
+        conn.prepare_cached("BEGIN DEFERRED")?.execute([])?;
         Ok(Self { conn, active: true })
     }
 
@@ -101,8 +101,14 @@ impl<'a> ReadTxGuard<'a> {
     /// if `COMMIT` fails.
     pub fn commit(mut self) -> rusqlite::Result<()> {
         self.active = false;
-        if let Err(err) = self.conn.execute_batch("COMMIT") {
-            let _ = self.conn.execute_batch("ROLLBACK");
+        let res = self
+            .conn
+            .prepare_cached("COMMIT")
+            .and_then(|mut stmt| stmt.execute([]));
+        if let Err(err) = res {
+            if let Ok(mut stmt) = self.conn.prepare_cached("ROLLBACK") {
+                let _ = stmt.execute([]);
+            }
             return Err(err);
         }
         Ok(())
@@ -112,24 +118,29 @@ impl<'a> ReadTxGuard<'a> {
 impl Drop for ReadTxGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.conn.execute_batch("ROLLBACK");
+            if let Ok(mut stmt) = self.conn.prepare_cached("ROLLBACK") {
+                let _ = stmt.execute([]);
+            }
         }
     }
 }
 
 /// Opens a SQLite database file in hardened read-only mode
 /// (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `busy_timeout = 1500ms`,
-/// `query_only = ON`, `trusted_schema = OFF`, `temp_store = MEMORY`).
+/// `query_only = ON`, `trusted_schema = OFF`, `temp_store = MEMORY`,
+/// `cache_size = -8192`, 64-slot prepared statement cache).
 pub fn open_readonly_db(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.set_prepared_statement_cache_capacity(64);
     conn.busy_timeout(Duration::from_millis(1500))?;
     conn.execute_batch(
         "PRAGMA query_only = ON;\n\
          PRAGMA trusted_schema = OFF;\n\
-         PRAGMA temp_store = MEMORY;",
+         PRAGMA temp_store = MEMORY;\n\
+         PRAGMA cache_size = -8192;",
     )?;
     Ok(conn)
 }

@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::{Host, Url};
 
@@ -11,12 +12,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INITIAL_BODY_RESERVE: usize = 64 * 1024;
 
 pub fn client_revision() -> String {
-    let mut bytes = include_bytes!("http_fetch.rs").to_vec();
-    bytes.extend_from_slice(include_bytes!("../Cargo.toml"));
-    bytes.extend_from_slice(crate::computation::CARGO_LOCK.as_bytes());
-    crate::store::sha256_bytes(&bytes)
+    static REVISION: OnceLock<String> = OnceLock::new();
+    REVISION
+        .get_or_init(|| {
+            let src = include_bytes!("http_fetch.rs");
+            let cargo_toml = include_bytes!("../Cargo.toml");
+            let cargo_lock = crate::computation::CARGO_LOCK.as_bytes();
+            let mut bytes = Vec::with_capacity(src.len() + cargo_toml.len() + cargo_lock.len());
+            bytes.extend_from_slice(src);
+            bytes.extend_from_slice(cargo_toml);
+            bytes.extend_from_slice(cargo_lock);
+            crate::store::sha256_bytes(&bytes)
+        })
+        .clone()
 }
 
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
@@ -92,9 +103,12 @@ pub fn validate_url_host(url: &Url) -> Result<(), &'static str> {
         }
         Host::Domain(host) => {
             let trimmed = host.trim_end_matches('.');
+            let dot_localhost = b".localhost";
             if trimmed.is_empty()
                 || trimmed.eq_ignore_ascii_case("localhost")
-                || trimmed.to_ascii_lowercase().ends_with(".localhost")
+                || (trimmed.len() >= dot_localhost.len()
+                    && trimmed.as_bytes()[trimmed.len() - dot_localhost.len()..]
+                        .eq_ignore_ascii_case(dot_localhost))
                 || trimmed.eq_ignore_ascii_case("metadata.google.internal")
                 || trimmed.eq_ignore_ascii_case("metadata")
             {
@@ -188,15 +202,14 @@ async fn retrieve(url: &str, outcome: &mut Outcome) -> Result<(), &'static str> 
 
     let mut response = None;
     for hops in 0..=MAX_REDIRECTS {
-        let addresses = resolve_and_validate(&current_url).await?;
-        outcome.resolved_addresses = addresses.clone();
+        outcome.resolved_addresses = resolve_and_validate(&current_url).await?;
         let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never());
         if let Some(Host::Domain(host)) = current_url.host() {
-            builder = builder.resolve_to_addrs(host, &addresses);
+            builder = builder.resolve_to_addrs(host, &outcome.resolved_addresses);
         }
         let client = builder.build().map_err(|_| "client_unavailable")?;
         outcome.request_may_have_started = true;
@@ -250,13 +263,16 @@ async fn retrieve(url: &str, outcome: &mut Outcome) -> Result<(), &'static str> 
     {
         return Err("encoded_body_not_supported");
     }
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
-    {
-        return Err("body_too_large");
-    }
+    let initial_capacity = match response.content_length() {
+        Some(len) if len > MAX_BODY_BYTES as u64 => return Err("body_too_large"),
+        Some(len) => (len as usize).min(MAX_INITIAL_BODY_RESERVE),
+        None => 0,
+    };
     let mut body = Vec::new();
+    if initial_capacity > 0 {
+        body.try_reserve(initial_capacity)
+            .map_err(|_| "body_allocation_failed")?;
+    }
     while let Some(chunk) = response.chunk().await.map_err(|_| "body_read_failed")? {
         let next_len = body.len().saturating_add(chunk.len());
         if next_len > MAX_BODY_BYTES {

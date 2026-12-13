@@ -253,7 +253,7 @@ fn clear_gpu_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) {
     persist_gpu_cooldown_entry(accel, key.1, None);
 }
 
-const SSH_BLACKLIST_TTL_SECS: u64 = 24 * 60 * 60;
+const SSH_BLACKLIST_TTL_SECS: u64 = 5 * 60;
 static SSH_FAILED_ENDPOINTS: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 fn ssh_blacklist_path() -> Option<PathBuf> {
@@ -1000,6 +1000,10 @@ pub fn load_colab_state() -> Option<ManagedColabState> {
 
 /// Read-only liveness check for managed Colab state (never mutates/unlinks files without lock).
 pub fn load_live_colab_state() -> Option<ManagedColabState> {
+    let path = session_state_path()?;
+    if !path.exists() {
+        return None;
+    }
     let state = load_colab_state()?;
     bridge_process_alive(state.bridge_pid, state.bridge_kind).then_some(state)
 }
@@ -2992,7 +2996,8 @@ fn compute_colab_ctx_and_slots(
                 5
             } else if effective_mem_gb >= 22.0 {
                 4
-            } else if effective_mem_gb >= 16.0 {
+            } else if effective_mem_gb >= 14.5 {
+                // Colab T4 reports 15.0 GiB post-ECC usable VRAM; unlock 2 unified-KV slots.
                 2
             } else {
                 1
@@ -3002,7 +3007,8 @@ fn compute_colab_ctx_and_slots(
         } else {
             1
         }
-    } else if matches!(engine, ColabServingEngine::Vllm | ColabServingEngine::Sglang)
+    } else if (matches!(engine, ColabServingEngine::Vllm | ColabServingEngine::Sglang)
+        || (engine == ColabServingEngine::Auto && accelerator.is_gpu()))
         && !uses_host_ram
     {
         // vLLM PagedAttention and SGLang RadixAttention batch high concurrency
@@ -3016,12 +3022,11 @@ fn compute_colab_ctx_and_slots(
         } else {
             4
         }
-    } else if engine == ColabServingEngine::VllmTpu {
-        // vllm-tpu (JAX tpu-inference) hits a tpu_runner.py grammar-bitmask bug when
-        // 2+ schema-constrained requests batch concurrently; keep 1 reliable slot
-        // (with ~80% prefix caching at 55-90 tok/s).
-        1
-    } else if engine == ColabServingEngine::SglangJax {
+    } else if matches!(
+        engine,
+        ColabServingEngine::VllmTpu | ColabServingEngine::SglangJax
+    ) || (engine == ColabServingEngine::Auto && accelerator.is_tpu())
+    {
         match accelerator {
             ColabAccelerator::TpuV6e1 => 4,
             ColabAccelerator::TpuV5e1 => 2,
@@ -3031,7 +3036,7 @@ fn compute_colab_ctx_and_slots(
         4
     } else if effective_mem_gb >= 36.0 && !uses_host_ram {
         3
-    } else if effective_mem_gb >= 16.0 {
+    } else if effective_mem_gb >= 14.5 {
         2
     } else {
         1
@@ -3089,16 +3094,27 @@ fn compute_colab_ctx_and_slots(
             for slots in (2..=parallel_slots).rev() {
                 let min_pool_needed = min_parallel_per_slot.saturating_mul(slots);
                 let unified_min = 96_000u32.min(max_model_ctx.saturating_mul(slots));
-                let unified_gpu_ok = !uses_host_ram
+                let t4_unified_min = 40_960u32.min(max_model_ctx.saturating_mul(2));
+                let t4_unified_ok = !uses_host_ram
+                    && effective_mem_gb >= 14.5
+                    && slots == 2
+                    && max_rounded >= t4_unified_min;
+                let unified_gpu_ok = (!uses_host_ram
                     && effective_mem_gb >= 22.0
                     && slots <= 4
-                    && max_rounded >= unified_min;
+                    && max_rounded >= unified_min)
+                    || t4_unified_ok;
                 if max_rounded >= min_pool_needed || unified_gpu_ok {
                     let desired_pool = desired_per_slot
                         .saturating_mul(slots)
                         .min(pool_cap as u32);
                     let pool = max_rounded.min(desired_pool);
-                    if pool >= min_pool_needed || (unified_gpu_ok && pool >= unified_min) {
+                    let required_unified = if t4_unified_ok {
+                        t4_unified_min
+                    } else {
+                        unified_min
+                    };
+                    if pool >= min_pool_needed || (unified_gpu_ok && pool >= required_unified) {
                         return (pool, slots);
                     }
                 }
@@ -3122,6 +3138,7 @@ fn compute_colab_ctx_and_slots(
                     let hybrid_rounded = (((hybrid_tokens / 4096) * 4096).min(65_536)) as u32;
                     if hybrid_rounded >= 49_152 {
                         single_ctx = hybrid_rounded.min(max_model_ctx);
+                        return (single_ctx, parallel_slots.clamp(1, 2));
                     }
                 }
             }
@@ -3894,8 +3911,9 @@ fn spawn_ssh_tunnel(
         .to_str()
         .ok_or("Colab SSH key path is not valid UTF-8 for OpenSSH ProxyCommand.")?;
 
+    let env_prefix = super::cli_bridge::proxy_command_env_prefix();
     let proxy_cmd = format!(
-        "{} --auth {} --config {} ssh --proxy-mode -s {} -i {}",
+        "{env_prefix}{} --auth {} --config {} ssh --proxy-mode -s {} -i {}",
         quote_proxy_command_arg(colab_bin_str)?,
         quote_proxy_command_arg(auth_mode.cli_value())?,
         quote_proxy_command_arg(config_path_str)?,
@@ -3957,6 +3975,7 @@ fn spawn_ssh_tunnel(
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
 
+    super::cli_bridge::apply_bridge_subprocess_env(&mut cmd);
     configure_detached_process(&mut cmd);
 
     cmd.spawn()
@@ -4011,6 +4030,8 @@ fn spawn_kernel_proxy(
         .arg(remote_server::REMOTE_KEY_FILE)
         .arg("--max-kernels")
         .arg(max_kernels.clamp(2, 12).to_string())
+        .arg("--max-streams-per-kernel")
+        .arg("16")
         .arg("--idle-timeout")
         .arg("900")
         .arg("--exec-timeout")
@@ -4026,6 +4047,7 @@ fn spawn_kernel_proxy(
     if fresh_kernel {
         cmd.arg("--fresh-kernel");
     }
+    super::cli_bridge::apply_bridge_subprocess_env(&mut cmd);
     cmd.env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
@@ -7245,7 +7267,7 @@ where
                     Ok(ssh_child) => {
                         tried_ssh = true;
                         let mut ssh_guard = BridgeChildGuard::new(ssh_child);
-                        let ssh_deadline = Instant::now() + Duration::from_secs(8);
+                        let ssh_deadline = Instant::now() + Duration::from_secs(20);
                         let mut ssh_ready = false;
                         let mut ssh_fail_reason: Option<String> = None;
 

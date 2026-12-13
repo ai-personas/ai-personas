@@ -2,7 +2,12 @@
 //! This embedded ABI supplies memory and run; host commands expose installed host runtimes.
 use crate::store::sha256_bytes;
 use serde::{Deserialize, Serialize};
-use wasmi::{Config, Engine, Linker, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+use wasmi::{
+    Config, Engine, ExternType, Linker, Module, ResourceLimiter, Store, StoreLimits,
+    StoreLimitsBuilder, ValType,
+};
 
 pub const PROFILE: &str = "compute.wasm.v1";
 pub const OUTPUT_ESTIMATE_BYTES: usize = 8_192;
@@ -15,50 +20,59 @@ const MAX_MEMORIES: usize = 4;
 const MAX_RECURSION_DEPTH: usize = 256;
 const MAX_STACK_HEIGHT: usize = 1024 * 1024;
 
+const MODULE_CACHE_CAP: usize = 64;
+const MAX_CACHED_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedModuleInterface {
+    imports: Vec<(String, String)>,
+    exports: Vec<(String, String)>,
+    compute_exports: bool,
+}
+
+#[derive(Clone)]
+struct CachedCompiledModule {
+    exact_bytes: Arc<[u8]>,
+    digest: String,
+    module: Module,
+    interface: Arc<CachedModuleInterface>,
+}
+
+static ENGINE_REVISION_CACHE: OnceLock<String> = OnceLock::new();
+static SHARED_WASMI_ENGINE: OnceLock<Engine> = OnceLock::new();
+static COMPILED_MODULE_CACHE: OnceLock<Mutex<VecDeque<CachedCompiledModule>>> = OnceLock::new();
+
 /// Bind each execution to the actual runner and resolved dependencies.
 /// This describes the embedded engine's source build, not an OS isolation claim.
 pub fn engine_revision() -> String {
-    sha256_bytes(
-        &[
-            include_bytes!("computation.rs").as_slice(),
-            include_bytes!("../Cargo.toml").as_slice(),
-            CARGO_LOCK.as_bytes(),
-        ]
-        .concat(),
-    )
+    ENGINE_REVISION_CACHE
+        .get_or_init(|| {
+            sha256_bytes(
+                &[
+                    include_bytes!("computation.rs").as_slice(),
+                    include_bytes!("../Cargo.toml").as_slice(),
+                    CARGO_LOCK.as_bytes(),
+                ]
+                .concat(),
+            )
+        })
+        .clone()
 }
 
-fn engine() -> Engine {
-    let mut config = Config::default();
-    config
-        .consume_fuel(true)
-        .allow_start_fn(true)
-        .wasm_multi_memory(true)
-        .set_max_recursion_depth(MAX_RECURSION_DEPTH)
-        .set_max_stack_height(MAX_STACK_HEIGHT);
-    Engine::new(&config)
+fn shared_engine() -> &'static Engine {
+    SHARED_WASMI_ENGINE.get_or_init(|| {
+        let mut config = Config::default();
+        config
+            .consume_fuel(true)
+            .allow_start_fn(true)
+            .wasm_multi_memory(true)
+            .set_max_recursion_depth(MAX_RECURSION_DEPTH)
+            .set_max_stack_height(MAX_STACK_HEIGHT);
+        Engine::new(&config)
+    })
 }
 
-/// Validation never instantiates or executes the program. No imports, including
-/// WASI, filesystem, network, clocks, randomness or model calls, are linked.
-pub fn validate(program: &str) -> Result<(), &'static str> {
-    compile(program.as_bytes()).map(|_| ())
-}
-pub(crate) fn compile(program: &[u8]) -> Result<(Engine, Module), &'static str> {
-    let engine = engine();
-    let module = Module::new(&engine, program).map_err(|_| "invalid_module")?;
-    Ok((engine, module))
-}
-
-/// Declarations read from a module without instantiating it or running its start function.
-pub struct ModuleInterface {
-    pub imports: Vec<(String, String)>,
-    pub exports: Vec<(String, String)>,
-    pub compute_exports: bool,
-}
-
-pub fn module_interface(program: &[u8]) -> Result<ModuleInterface, &'static str> {
-    use wasmi::{ExternType, ValType};
+fn build_interface_snapshot(module: &Module) -> CachedModuleInterface {
     fn signature(ty: &ExternType) -> String {
         match ty {
             ExternType::Func(f) => {
@@ -76,7 +90,6 @@ pub fn module_interface(program: &[u8]) -> Result<ModuleInterface, &'static str>
             ExternType::Global(_) => "global".into(),
         }
     }
-    let (_, module) = compile(program)?;
     let imports = module
         .imports()
         .map(|i| (format!("{} / {}", i.module(), i.name()), signature(i.ty())))
@@ -86,11 +99,99 @@ pub fn module_interface(program: &[u8]) -> Result<ModuleInterface, &'static str>
         .map(|e| (e.name().to_owned(), signature(e.ty())))
         .collect();
     let compute_exports = matches!(module.get_export("memory"), Some(ExternType::Memory(_)))
-        && matches!(module.get_export("run"),Some(ExternType::Func(f)) if f.params()==[ValType::I32,ValType::I32] && f.results()==[ValType::I64]);
-    Ok(ModuleInterface {
+        && matches!(
+            module.get_export("run"),
+            Some(ExternType::Func(f))
+                if f.params() == [ValType::I32, ValType::I32] && f.results() == [ValType::I64]
+        );
+    CachedModuleInterface {
         imports,
         exports,
         compute_exports,
+    }
+}
+
+fn compile_cached(program: &[u8]) -> Result<(Engine, CachedCompiledModule), &'static str> {
+    let engine = shared_engine();
+    let cacheable = program.len() <= MAX_CACHED_PROGRAM_BYTES;
+    let cache = COMPILED_MODULE_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(MODULE_CACHE_CAP)));
+    // Fast byte-exact hit path: avoids software SHA-256 over multi-MB WASM blobs
+    // while guaranteeing 100% byte-for-byte identity.
+    if cacheable {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev_pos) = guard.iter().rev().position(|entry| {
+            entry.exact_bytes.len() == program.len() && entry.exact_bytes.as_ref() == program
+        }) {
+            let pos = guard.len() - 1 - rev_pos;
+            if pos + 1 == guard.len() {
+                return Ok((engine.clone(), guard[pos].clone()));
+            }
+            if let Some(entry) = guard.remove(pos) {
+                let cloned = entry.clone();
+                guard.push_back(entry);
+                return Ok((engine.clone(), cloned));
+            }
+        }
+    }
+    let module = Module::new(engine, program).map_err(|_| "invalid_module")?;
+    let interface = Arc::new(build_interface_snapshot(&module));
+    if !cacheable {
+        let entry = CachedCompiledModule {
+            exact_bytes: Arc::from([]),
+            digest: String::new(),
+            module,
+            interface,
+        };
+        return Ok((engine.clone(), entry));
+    }
+    let digest = sha256_bytes(program);
+    let entry = CachedCompiledModule {
+        exact_bytes: Arc::from(program),
+        digest: digest.clone(),
+        module,
+        interface,
+    };
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|e| {
+            e.exact_bytes.len() == program.len()
+                && e.digest == digest
+                && e.exact_bytes.as_ref() == program
+        }) {
+            if guard.len() >= MODULE_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back(entry.clone());
+        }
+    }
+    Ok((engine.clone(), entry))
+}
+
+/// Validation never instantiates or executes the program. No imports, including
+/// WASI, filesystem, network, clocks, randomness or model calls, are linked.
+pub fn validate(program: &str) -> Result<(), &'static str> {
+    compile(program.as_bytes()).map(|_| ())
+}
+
+pub(crate) fn compile(program: &[u8]) -> Result<(Engine, Module), &'static str> {
+    let (engine, entry) = compile_cached(program)?;
+    Ok((engine, entry.module))
+}
+
+/// Declarations read from a module without instantiating it or running its start function.
+pub struct ModuleInterface {
+    pub imports: Vec<(String, String)>,
+    pub exports: Vec<(String, String)>,
+    pub compute_exports: bool,
+}
+
+pub fn module_interface(program: &[u8]) -> Result<ModuleInterface, &'static str> {
+    let (_, entry) = compile_cached(program)?;
+    Ok(ModuleInterface {
+        imports: entry.interface.imports.clone(),
+        exports: entry.interface.exports.clone(),
+        compute_exports: entry.interface.compute_exports,
     })
 }
 

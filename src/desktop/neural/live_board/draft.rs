@@ -203,10 +203,19 @@ impl App {
             .position(|d| d.id == self.live_board.draft_call)
             .unwrap_or(0);
         // Keep the saved timeline rows and composer generous while a reply streams.
+        let visible_slots = drafts.len().min(4);
+        let cols = if visible_slots >= 2 && ui.available_width() >= 540.0_f32 {
+            2_usize
+        } else {
+            1_usize
+        };
+        let rows = visible_slots.div_ceil(cols);
         let available = ui.available_height().max(0.0_f32);
-        let height = (available * 0.24_f32)
-            .clamp(68.0_f32, 96.0_f32)
-            .min((available * 0.34_f32).max(52.0_f32))
+        let base_h = if rows > 1 { 142.0_f32 } else { 88.0_f32 };
+        let max_frac = if rows > 1 { 0.42_f32 } else { 0.28_f32 };
+        let height = (available * max_frac)
+            .clamp(68.0_f32, base_h)
+            .min((available * 0.44_f32).max(56.0_f32))
             .min(available);
         egui::TopBottomPanel::bottom(egui::Id::new(("current-public-reply", &self.work)))
             .exact_height(height)
@@ -215,54 +224,75 @@ impl App {
             .frame(egui::Frame::NONE)
             .show_inside(ui, |ui| {
                 ui.add_space(4.0_f32);
-                draft_frame(ui).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        drafts[selected].heading(ui);
-                        if drafts.len() > 1 {
-                            let combo_width = ui.available_width().clamp(1.0_f32, 124.0_f32);
-                            egui::ComboBox::from_id_salt("draft-author")
-                                .width(combo_width)
-                                .truncate()
-                                .selected_text(self.label(drafts[selected].actor))
-                                .show_ui(ui, |ui| {
-                                    for (i, d) in drafts.iter().enumerate() {
-                                        ui.push_id(d.id, |ui| {
-                                            ui.selectable_value(
-                                                &mut selected,
-                                                i,
-                                                self.label(d.actor),
-                                            )
-                                            .on_hover_text(d.actor);
+                if drafts.len() == 1 {
+                    draft_frame(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            drafts[0].heading(ui);
+                            drafts[0].excerpt_label(ui, true);
+                            if ui.available_width() > 16.0_f32 {
+                                let attribution = format!(
+                                    "{} · {}",
+                                    self.label(drafts[0].actor),
+                                    self.task_title()
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&attribution)
+                                            .small()
+                                            .color(theme::palette(ui).muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(attribution);
+                            }
+                        });
+                        let remaining = ui.available_height().max(14.0_f32);
+                        drafts[0].body(ui, remaining);
+                    });
+                } else {
+                    // Render all concurrently streaming personas side-by-side in real time!
+                    egui::ScrollArea::vertical()
+                        .id_salt(("concurrent-drafts-deck", &self.work))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for chunk_start in (0..drafts.len()).step_by(cols) {
+                                let chunk_end = (chunk_start + cols).min(drafts.len());
+                                ui.columns(cols, |columns| {
+                                    for (offset, idx) in (chunk_start..chunk_end).enumerate() {
+                                        let col_ui = &mut columns[offset];
+                                        col_ui.push_id(drafts[idx].id, |ui| {
+                                            let resp = draft_frame(ui).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    drafts[idx].heading(ui);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                self.label(drafts[idx].actor),
+                                                            )
+                                                            .strong()
+                                                            .small(),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    drafts[idx].excerpt_label(ui, false);
+                                                });
+                                                let card_body_h = if rows > 1 { 42.0_f32 } else { 52.0_f32 };
+                                                drafts[idx].body(ui, card_body_h);
+                                            });
+                                            if resp.response.clicked() {
+                                                selected = idx;
+                                            }
                                         });
                                     }
-                                })
-                                .response
-                                .on_hover_text("Choose a draft reply by author");
-                        }
-                        drafts[selected].excerpt_label(ui, true);
-                        if ui.available_width() > 16.0_f32 {
-                            let name = self.label(drafts[selected].actor);
-                            let title = self.task_title();
-                            let attribution = if drafts.len() == 1 {
-                                format!("{name} · {title}")
-                            } else {
-                                title.to_owned()
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(attribution)
-                                        .small()
-                                        .color(theme::palette(ui).muted),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(format!("{name} · {title}"));
-                        }
-                    });
-                    let remaining = ui.available_height().max(14.0_f32);
-                    drafts[selected].body(ui, remaining);
-                });
+                                });
+                                if chunk_end < drafts.len() {
+                                    ui.add_space(4.0_f32);
+                                }
+                            }
+                        });
+                }
             });
         if self.live_board.draft_call != drafts[selected].id {
             self.live_board.draft_call = drafts[selected].id.to_owned();

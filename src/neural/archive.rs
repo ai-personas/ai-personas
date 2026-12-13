@@ -3,6 +3,7 @@ use rusqlite::{backup::Backup, Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Seek},
     path::{Path, PathBuf},
@@ -117,12 +118,64 @@ fn inspect(path: &Path) -> Result<()> {
     if missing {
         return Err(failure("Archive contains a missing database dependency"));
     }
-    let mut objects = db.prepare("SELECT digest,bytes FROM objects")?;
-    let mut rows = objects.query([])?;
-    while let Some(row) = rows.next()? {
-        let expected: String = row.get(0)?;
-        if crate::store::sha256_bytes(row.get_ref(1)?.as_blob()?) != expected {
-            return Err(failure("A retained content digest differs in the archive"));
+    let snapshot_digests: HashSet<String> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT DISTINCT snapshot FROM invocations WHERE snapshot IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<HashSet<_>, _>>()?
+    };
+    let mut present_digests = HashSet::new();
+    let mut referenced_data_refs = HashSet::new();
+    {
+        let mut objects = db.prepare_cached("SELECT digest,bytes FROM objects")?;
+        let mut rows = objects.query([])?;
+        while let Some(row) = rows.next()? {
+            let expected: String = row.get(0)?;
+            let blob = row.get_ref(1)?.as_blob()?;
+            if crate::store::sha256_bytes(blob) != expected {
+                return Err(failure("A retained content digest differs in the archive"));
+            }
+            if snapshot_digests.contains(&expected)
+                && blob.windows(12).any(|w| w == br#""data_refs":"#)
+            {
+                let value: Value = serde_json::from_slice(blob)
+                    .map_err(|_| failure("Archive contains a malformed snapshot object"))?;
+                if let Some(refs_val) = value.get("data_refs") {
+                    let refs_map = refs_val.as_object().ok_or_else(|| {
+                        failure("Archive contains a malformed snapshot data_refs map")
+                    })?;
+                    for target in refs_map.values() {
+                        let ref_digest = target
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                failure("Archive contains a malformed snapshot data_refs digest")
+                            })?;
+                        referenced_data_refs.insert(ref_digest.to_owned());
+                    }
+                }
+            }
+            present_digests.insert(expected);
+        }
+    }
+    if !referenced_data_refs.is_empty() {
+        let mut stmt = db.prepare_cached("SELECT bytes FROM objects WHERE digest=?1")?;
+        for ref_digest in &referenced_data_refs {
+            if !present_digests.contains(ref_digest) {
+                return Err(failure(
+                    "Archive contains a missing snapshot data_refs dependency",
+                ));
+            }
+            let valid_json: bool = stmt.query_row([ref_digest.as_str()], |row| {
+                let blob = row.get_ref(0)?.as_blob()?;
+                Ok(serde_json::from_slice::<serde::de::IgnoredAny>(blob).is_ok())
+            })?;
+            if !valid_json {
+                return Err(failure(
+                    "Archive contains a malformed snapshot data_refs target object",
+                ));
+            }
         }
     }
     if let Some(runtime) = super::store::head(&db, "config", "runtime")? {

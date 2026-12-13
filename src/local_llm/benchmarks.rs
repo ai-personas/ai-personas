@@ -1,5 +1,6 @@
-//! Internet-sourced community `llama.cpp` (`llama-bench`) benchmark database and
-//! cross-hardware / cross-model tokens-per-second (tok/s) inference engine.
+//! Internet-sourced community `llama.cpp` (`llama-bench`) benchmark database,
+//! cross-hardware / cross-model tokens-per-second (tok/s) inference engine, and
+//! zero-DOM streaming SSE live loopback benchmark probe client.
 //!
 //! Open-source users on any GPU, Apple Silicon, or CPU machine get accurate tok/s
 //! predictions *before* downloading any model — inferred from published community
@@ -9,8 +10,11 @@
 //! Users and contributors can also extend or override hardware entries via
 //! `~/.local/state/ai-personas/local-llm/community-benchmarks.json`.
 use super::hardware::LocalHardwareProfile;
+use futures_util::StreamExt;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     fs,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
@@ -1679,6 +1683,972 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
     ]
 }
 
+/// Default pre-allocated byte capacity for partial SSE line carry-over across TCP chunks.
+pub const DEFAULT_SSE_LINE_BUFFER_CAP: usize = 4096;
+/// Default pre-allocated byte capacity for multi-line W3C SSE `data:` frame accumulation.
+pub const DEFAULT_SSE_EVENT_BUFFER_CAP: usize = 4096;
+/// Hard safety cap on a single buffered SSE line or multi-line event frame during probing.
+const MAX_SSE_BUFFER_BYTES: usize = 512 * 1024;
+/// Default prompt used for live loopback `tok/s` benchmark probes.
+const DEFAULT_BENCHMARK_PROBE_PROMPT: &str =
+    "Count steadily from 1 to 64 separated by single spaces with no extra commentary.";
+
+static BENCHMARK_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn build_benchmark_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Some(Duration::from_secs(90)))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(60))
+        .connection_verbose(false)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .map_err(|e| format!("Failed initializing shared benchmark HTTP client: {e}"))
+}
+
+/// Shared persistent HTTP client (`tcp_nodelay(true)` + HTTP/1.1 keep-alive connection pooling)
+/// reused across benchmark probes to avoid per-probe TLS/socket setup and Nagle latency.
+pub fn benchmark_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(client) = BENCHMARK_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = build_benchmark_http_client()?;
+    let _ = BENCHMARK_HTTP_CLIENT.set(built);
+    BENCHMARK_HTTP_CLIENT
+        .get()
+        .ok_or_else(|| "Shared benchmark HTTP client unavailable".to_owned())
+}
+
+/// Configuration for a live loopback OpenAI-compatible streaming `tok/s` benchmark probe.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BenchmarkProbeConfig {
+    pub endpoint_base: String,
+    pub model_id: String,
+    pub api_key: Option<String>,
+    pub prompt: String,
+    pub max_tokens: u32,
+    /// Optional short warmup completion count executed on the same pooled connection
+    /// prior to the timed measurement pass (`0` skips warmup).
+    pub warmup_tokens: u32,
+    pub timeout: Duration,
+}
+
+impl BenchmarkProbeConfig {
+    pub fn new(endpoint_base: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self {
+            endpoint_base: endpoint_base.into(),
+            model_id: model_id.into(),
+            api_key: None,
+            prompt: DEFAULT_BENCHMARK_PROBE_PROMPT.to_owned(),
+            max_tokens: 64,
+            warmup_tokens: 0,
+            timeout: Duration::from_secs(45),
+        }
+    }
+}
+
+/// Measured throughput and latency metrics from a streaming SSE benchmark probe.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkProbeMetrics {
+    pub decode_tok_s: f64,
+    pub prefill_tok_s: Option<f64>,
+    pub server_reported_decode_tok_s: Option<f64>,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub completion_tokens: u64,
+    pub prompt_tokens: Option<u64>,
+    pub delta_events: u64,
+    pub output_bytes: usize,
+}
+
+/// Zero-copy borrowed string wrapper that borrows `&'de str` directly from the SSE buffer
+/// when JSON strings have no escape sequences and falls back to `Cow::Owned` only on escapes.
+struct BorrowedStr<'a>(Cow<'a, str>);
+
+impl<'a> BorrowedStr<'a> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedStr<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BorrowedStrVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for BorrowedStrVisitor<'a> {
+            type Value = BorrowedStr<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a UTF-8 JSON string")
+            }
+
+            #[inline]
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(BorrowedStr(Cow::Borrowed(v)))
+            }
+
+            #[inline]
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(BorrowedStr(Cow::Owned(v.to_owned())))
+            }
+
+            #[inline]
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(BorrowedStr(Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(BorrowedStrVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct BorrowedDelta<'a> {
+    #[serde(borrow, default)]
+    content: Option<BorrowedStr<'a>>,
+    #[serde(borrow, default)]
+    reasoning_content: Option<BorrowedStr<'a>>,
+    #[serde(borrow, default)]
+    reasoning: Option<BorrowedStr<'a>>,
+}
+
+#[derive(Default, Deserialize)]
+struct BorrowedChoice<'a> {
+    #[serde(borrow, default)]
+    delta: Option<BorrowedDelta<'a>>,
+    #[serde(borrow, default)]
+    text: Option<BorrowedStr<'a>>,
+    #[serde(borrow, default)]
+    finish_reason: Option<BorrowedStr<'a>>,
+}
+
+/// Deserializes element 0 of `choices` inline on the stack without allocating a `Vec`.
+#[derive(Default)]
+struct FirstBorrowedChoice<'a>(Option<BorrowedChoice<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for FirstBorrowedChoice<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FirstChoiceVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for FirstChoiceVisitor<'a> {
+            type Value = FirstBorrowedChoice<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of streaming choices")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let first = seq.next_element::<BorrowedChoice<'a>>()?;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FirstBorrowedChoice(first))
+            }
+        }
+
+        deserializer.deserialize_seq(FirstChoiceVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+struct BorrowedSseUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+struct BorrowedLlamaTimings {
+    #[serde(default)]
+    prompt_n: Option<u64>,
+    #[serde(default)]
+    cache_n: Option<u64>,
+    #[serde(default)]
+    prompt_per_second: Option<f64>,
+    #[serde(default)]
+    predicted_n: Option<u64>,
+    #[serde(default)]
+    predicted_per_second: Option<f64>,
+}
+
+struct SseErrorField(Option<String>);
+
+impl<'de> Deserialize<'de> for SseErrorField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ErrVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ErrVisitor {
+            type Value = SseErrorField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an SSE error string or object")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SseErrorField(None))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SseErrorField(None))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(SseErrorField(
+                    v.then(|| "remote SSE stream error".to_owned()),
+                ))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(SseErrorField(None))
+                } else {
+                    Ok(SseErrorField(Some(trimmed.to_owned())))
+                }
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if v.trim().is_empty() {
+                    Ok(SseErrorField(None))
+                } else {
+                    Ok(SseErrorField(Some(v)))
+                }
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut msg: Option<String> = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    if key.as_str() == "message" && msg.is_none() {
+                        let val = map.next_value::<serde_json::Value>()?;
+                        msg = match val {
+                            serde_json::Value::String(s) => Some(s),
+                            serde_json::Value::Null => None,
+                            other => Some(other.to_string()),
+                        };
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let text = msg
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "remote SSE stream error".to_owned());
+                Ok(SseErrorField(Some(text)))
+            }
+        }
+
+        deserializer.deserialize_any(ErrVisitor)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct BorrowedSseChunk<'a> {
+    #[serde(borrow, default)]
+    choices: Option<FirstBorrowedChoice<'a>>,
+    #[serde(default)]
+    usage: Option<BorrowedSseUsage>,
+    #[serde(default)]
+    timings: Option<BorrowedLlamaTimings>,
+    #[serde(default)]
+    error: Option<SseErrorField>,
+}
+
+#[inline]
+fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+/// Stateful streaming SSE `tok/s` accumulator using pre-allocated line and multi-line frame
+/// buffers plus lightweight zero-DOM borrowed JSON token delta parsing.
+pub struct SseTpsAccumulator {
+    line_buf: Vec<u8>,
+    event_data_buf: Vec<u8>,
+    started_at: Instant,
+    first_token_at: Option<Instant>,
+    last_token_at: Option<Instant>,
+    delta_events: u64,
+    output_bytes: usize,
+    usage_prompt_tokens: Option<u64>,
+    usage_completion_tokens: Option<u64>,
+    server_prefill_tok_s: Option<f64>,
+    server_decode_tok_s: Option<f64>,
+    saw_done: bool,
+    finish_reason_seen: bool,
+}
+
+impl SseTpsAccumulator {
+    pub fn new(started_at: Instant) -> Self {
+        Self::with_capacities(
+            started_at,
+            DEFAULT_SSE_LINE_BUFFER_CAP,
+            DEFAULT_SSE_EVENT_BUFFER_CAP,
+        )
+    }
+
+    pub fn with_capacities(started_at: Instant, line_cap: usize, event_cap: usize) -> Self {
+        Self {
+            line_buf: Vec::with_capacity(line_cap),
+            event_data_buf: Vec::with_capacity(event_cap),
+            started_at,
+            first_token_at: None,
+            last_token_at: None,
+            delta_events: 0,
+            output_bytes: 0,
+            usage_prompt_tokens: None,
+            usage_completion_tokens: None,
+            server_prefill_tok_s: None,
+            server_decode_tok_s: None,
+            saw_done: false,
+            finish_reason_seen: false,
+        }
+    }
+
+    /// Resets timing and counters while retaining pre-allocated SSE buffer capacities
+    /// across warmup and multi-iteration benchmark runs.
+    pub fn reset(&mut self, started_at: Instant) {
+        self.line_buf.clear();
+        self.event_data_buf.clear();
+        self.started_at = started_at;
+        self.first_token_at = None;
+        self.last_token_at = None;
+        self.delta_events = 0;
+        self.output_bytes = 0;
+        self.usage_prompt_tokens = None;
+        self.usage_completion_tokens = None;
+        self.server_prefill_tok_s = None;
+        self.server_decode_tok_s = None;
+        self.saw_done = false;
+        self.finish_reason_seen = false;
+    }
+
+    #[inline]
+    pub fn line_buffer_capacity(&self) -> usize {
+        self.line_buf.capacity()
+    }
+
+    #[inline]
+    pub fn event_buffer_capacity(&self) -> usize {
+        self.event_data_buf.capacity()
+    }
+
+    #[inline]
+    pub fn saw_done(&self) -> bool {
+        self.saw_done
+    }
+
+    #[inline]
+    pub fn saw_finish_reason(&self) -> bool {
+        self.finish_reason_seen
+    }
+
+    /// Feeds a raw TCP byte chunk into the SSE parser.
+    /// Complete lines inside `chunk` are parsed zero-copy directly from `chunk`; only
+    /// partial lines spanning TCP packet boundaries touch `self.line_buf`.
+    /// Returns `Ok(true)` once `data: [DONE]` has been observed.
+    pub fn push_chunk(&mut self, chunk: &[u8], now: Instant) -> Result<bool, String> {
+        if chunk.is_empty() || self.saw_done {
+            return Ok(self.saw_done);
+        }
+
+        let mut cursor = 0usize;
+        if !self.line_buf.is_empty() {
+            if let Some(rel_nl) = chunk.iter().position(|&b| b == b'\n') {
+                if self.line_buf.len() + rel_nl > MAX_SSE_BUFFER_BYTES {
+                    return Err("Benchmark SSE line exceeded maximum buffer size.".into());
+                }
+                self.line_buf.extend_from_slice(&chunk[..rel_nl]);
+                cursor = rel_nl + 1;
+                let mut taken = std::mem::take(&mut self.line_buf);
+                let res = self.process_raw_line(&taken, now);
+                taken.clear();
+                self.line_buf = taken;
+                res?;
+            } else {
+                if self.line_buf.len() + chunk.len() > MAX_SSE_BUFFER_BYTES {
+                    return Err("Benchmark SSE line exceeded maximum buffer size.".into());
+                }
+                self.line_buf.extend_from_slice(chunk);
+                return Ok(self.saw_done);
+            }
+        }
+
+        while !self.saw_done && cursor < chunk.len() {
+            let rem = &chunk[cursor..];
+            if let Some(rel_nl) = rem.iter().position(|&b| b == b'\n') {
+                let raw_line = &rem[..rel_nl];
+                cursor += rel_nl + 1;
+                self.process_raw_line(raw_line, now)?;
+            } else {
+                if rem.len() > MAX_SSE_BUFFER_BYTES {
+                    return Err("Benchmark SSE line exceeded maximum buffer size.".into());
+                }
+                self.line_buf.extend_from_slice(rem);
+                break;
+            }
+        }
+
+        Ok(self.saw_done)
+    }
+
+    fn process_raw_line(&mut self, raw_line: &[u8], now: Instant) -> Result<(), String> {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            if !self.event_data_buf.is_empty() {
+                let mut taken = std::mem::take(&mut self.event_data_buf);
+                let res = self.consume_complete_data_frame(&taken, now);
+                taken.clear();
+                self.event_data_buf = taken;
+                res?;
+            }
+            return Ok(());
+        }
+        if line.starts_with(b":") {
+            return Ok(());
+        }
+        let Some(rest) = line.strip_prefix(b"data:") else {
+            return Ok(());
+        };
+        let payload = rest.strip_prefix(b" ").unwrap_or(rest);
+        let trimmed = trim_ascii_bytes(payload);
+
+        // Zero-copy fast path for standard single-line SSE `data: [DONE]` and `data: {...}` frames.
+        if self.event_data_buf.is_empty() {
+            if trimmed == b"[DONE]" {
+                self.saw_done = true;
+                return Ok(());
+            }
+            if trimmed.starts_with(b"{") && trimmed.ends_with(b"}") {
+                if let Some(outcome) = self.try_consume_borrowed_json(trimmed, now) {
+                    return outcome;
+                }
+            }
+        }
+
+        let extra = payload.len() + usize::from(!self.event_data_buf.is_empty());
+        if self.event_data_buf.len() + extra > MAX_SSE_BUFFER_BYTES {
+            return Err("Benchmark SSE event payload exceeded maximum buffer size.".into());
+        }
+        if !self.event_data_buf.is_empty() {
+            self.event_data_buf.push(b'\n');
+        }
+        self.event_data_buf.extend_from_slice(payload);
+        Ok(())
+    }
+
+    fn consume_complete_data_frame(&mut self, data: &[u8], now: Instant) -> Result<(), String> {
+        let trimmed = trim_ascii_bytes(data);
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == b"[DONE]" {
+            self.saw_done = true;
+            return Ok(());
+        }
+        let json_str = std::str::from_utf8(trimmed)
+            .map_err(|e| format!("Invalid UTF-8 in benchmark SSE chunk: {e}"))?;
+        let parsed: BorrowedSseChunk<'_> = serde_json::from_str(json_str)
+            .map_err(|e| format!("Malformed JSON in benchmark SSE chunk: {e}"))?;
+        self.record_parsed_chunk(parsed, now)
+    }
+
+    fn try_consume_borrowed_json(
+        &mut self,
+        trimmed_json: &[u8],
+        now: Instant,
+    ) -> Option<Result<(), String>> {
+        let json_str = std::str::from_utf8(trimmed_json).ok()?;
+        let parsed = serde_json::from_str::<BorrowedSseChunk<'_>>(json_str).ok()?;
+        Some(self.record_parsed_chunk(parsed, now))
+    }
+
+    fn record_parsed_chunk(
+        &mut self,
+        chunk: BorrowedSseChunk<'_>,
+        now: Instant,
+    ) -> Result<(), String> {
+        if let Some(SseErrorField(Some(err_msg))) = chunk.error {
+            return Err(format!("Benchmark probe SSE error: {err_msg}"));
+        }
+
+        if let Some(FirstBorrowedChoice(Some(choice))) = chunk.choices {
+            let mut delta_bytes = 0usize;
+            if let Some(ref delta) = choice.delta {
+                if let Some(ref s) = delta.content {
+                    delta_bytes += s.len();
+                }
+                if let Some(ref s) = delta.reasoning_content {
+                    delta_bytes += s.len();
+                }
+                if let Some(ref s) = delta.reasoning {
+                    delta_bytes += s.len();
+                }
+            }
+            if delta_bytes == 0 {
+                if let Some(ref s) = choice.text {
+                    delta_bytes += s.len();
+                }
+            }
+            if delta_bytes > 0 {
+                if self.first_token_at.is_none() {
+                    self.first_token_at = Some(now);
+                }
+                self.last_token_at = Some(now);
+                self.delta_events = self.delta_events.saturating_add(1);
+                self.output_bytes = self.output_bytes.saturating_add(delta_bytes);
+            }
+            if choice
+                .finish_reason
+                .as_ref()
+                .is_some_and(|r| !r.is_empty())
+            {
+                self.finish_reason_seen = true;
+            }
+        }
+
+        if let Some(usage) = chunk.usage {
+            if let Some(pt) = usage.prompt_tokens.filter(|&n| n > 0) {
+                self.usage_prompt_tokens = Some(pt);
+            }
+            if let Some(ct) = usage.completion_tokens.filter(|&n| n > 0) {
+                self.usage_completion_tokens = Some(ct);
+            }
+        }
+
+        if let Some(timings) = chunk.timings {
+            if self.usage_prompt_tokens.is_none() {
+                let prompt_total = timings
+                    .prompt_n
+                    .unwrap_or(0)
+                    .saturating_add(timings.cache_n.unwrap_or(0));
+                if prompt_total > 0 {
+                    self.usage_prompt_tokens = Some(prompt_total);
+                }
+            }
+            if self.usage_completion_tokens.is_none() {
+                if let Some(pred_n) = timings.predicted_n.filter(|&n| n > 0) {
+                    self.usage_completion_tokens = Some(pred_n);
+                }
+            }
+            if let Some(pps) = timings
+                .prompt_per_second
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                self.server_prefill_tok_s = Some(pps);
+            }
+            if let Some(tps) = timings
+                .predicted_per_second
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                self.server_decode_tok_s = Some(tps);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Flushes any trailing un-terminated SSE line/frame at stream EOF and computes
+    /// TTFT, decode `tok/s`, and optional prefill `tok/s`.
+    pub fn finish(&mut self, finished_at: Instant) -> Result<BenchmarkProbeMetrics, String> {
+        if !self.line_buf.is_empty() && !self.saw_done {
+            let mut taken = std::mem::take(&mut self.line_buf);
+            let res = self.process_raw_line(&taken, finished_at);
+            taken.clear();
+            self.line_buf = taken;
+            res?;
+        }
+        if !self.event_data_buf.is_empty() && !self.saw_done {
+            let mut taken = std::mem::take(&mut self.event_data_buf);
+            let res = self.consume_complete_data_frame(&taken, finished_at);
+            taken.clear();
+            self.event_data_buf = taken;
+            res?;
+        }
+
+        let completion_tokens = self.usage_completion_tokens.unwrap_or(self.delta_events);
+        if completion_tokens == 0 && self.server_decode_tok_s.is_none() {
+            return Err("Benchmark probe stream produced zero completion tokens.".into());
+        }
+
+        let total_dur = finished_at.saturating_duration_since(self.started_at);
+        let total_ms = total_dur.as_secs_f64() * 1_000.0;
+        let ttft_dur = self
+            .first_token_at
+            .map(|t| t.saturating_duration_since(self.started_at))
+            .unwrap_or(total_dur);
+        let ttft_ms = ttft_dur.as_secs_f64() * 1_000.0;
+
+        let decode_dur = match (self.first_token_at, self.last_token_at) {
+            (Some(first), Some(last)) if last > first => last.saturating_duration_since(first),
+            (Some(first), _) if finished_at > first => finished_at.saturating_duration_since(first),
+            _ => Duration::ZERO,
+        };
+
+        let wall_decode_tok_s = if completion_tokens >= 2 && decode_dur.as_secs_f64() >= 1e-4 {
+            (completion_tokens - 1) as f64 / decode_dur.as_secs_f64()
+        } else if self.delta_events >= 2 && decode_dur.as_secs_f64() >= 1e-4 {
+            (self.delta_events - 1) as f64 / decode_dur.as_secs_f64()
+        } else if total_dur.as_secs_f64() > 0.0 {
+            completion_tokens.max(1) as f64 / total_dur.as_secs_f64()
+        } else {
+            0.0
+        };
+
+        let server_reported_decode_tok_s = self
+            .server_decode_tok_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 10.0).round() / 10.0);
+
+        let raw_decode_tok_s = self
+            .server_decode_tok_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(wall_decode_tok_s);
+
+        if !raw_decode_tok_s.is_finite() || raw_decode_tok_s <= 0.0 {
+            return Err("Benchmark probe measured non-positive decode throughput.".into());
+        }
+
+        let decode_tok_s = (raw_decode_tok_s * 10.0).round() / 10.0;
+        let prefill_tok_s = self
+            .server_prefill_tok_s
+            .or_else(|| {
+                let pt = self.usage_prompt_tokens?;
+                let ttft_s = ttft_dur.as_secs_f64();
+                if pt > 0 && ttft_s >= 1e-4 {
+                    Some(pt as f64 / ttft_s)
+                } else {
+                    None
+                }
+            })
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 10.0).round() / 10.0);
+
+        Ok(BenchmarkProbeMetrics {
+            decode_tok_s,
+            prefill_tok_s,
+            server_reported_decode_tok_s,
+            ttft_ms: (ttft_ms * 10.0).round() / 10.0,
+            total_ms: (total_ms * 10.0).round() / 10.0,
+            completion_tokens,
+            prompt_tokens: self.usage_prompt_tokens,
+            delta_events: self.delta_events,
+            output_bytes: self.output_bytes,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct BenchmarkStreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct BenchmarkChatMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct BenchmarkChatRequest<'a> {
+    model: &'a str,
+    messages: [BenchmarkChatMessage<'a>; 1],
+    max_tokens: u32,
+    temperature: f32,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<BenchmarkStreamOptions>,
+}
+
+fn resolve_loopback_benchmark_url(endpoint_base: &str) -> Result<String, String> {
+    let trimmed = endpoint_base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Benchmark endpoint URL cannot be empty.".into());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("Invalid benchmark endpoint URL '{trimmed}'."))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Benchmark endpoint must use http:// or https:// on loopback.".into());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "::1" | "[::1]") && !host.eq_ignore_ascii_case("localhost") {
+        return Err(format!(
+            "Benchmark endpoint must stay on loopback (127.0.0.1 / localhost / ::1), got '{host}'."
+        ));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "Benchmark endpoint must not include credentials, query, or fragment.".into(),
+        );
+    }
+    if trimmed.ends_with("/chat/completions") {
+        return Ok(trimmed.to_owned());
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if path.is_empty() {
+        Ok(format!("{trimmed}/v1/chat/completions"))
+    } else {
+        Ok(format!("{trimmed}/chat/completions"))
+    }
+}
+
+async fn execute_streaming_probe_pass(
+    client: &reqwest::Client,
+    completions_url: &str,
+    api_key: Option<&str>,
+    model_id: &str,
+    prompt: &str,
+    max_tokens: u32,
+    include_stream_options: bool,
+    accumulator: &mut SseTpsAccumulator,
+) -> Result<Result<BenchmarkProbeMetrics, String>, u16> {
+    let mut body_buf = Vec::with_capacity(384);
+    let payload = BenchmarkChatRequest {
+        model: model_id,
+        messages: [BenchmarkChatMessage {
+            role: "user",
+            content: prompt,
+        }],
+        max_tokens: max_tokens.max(1),
+        temperature: 0.0,
+        stream: true,
+        stream_options: include_stream_options.then_some(BenchmarkStreamOptions {
+            include_usage: true,
+        }),
+    };
+    if let Err(e) = serde_json::to_writer(&mut body_buf, &payload) {
+        return Ok(Err(format!("Failed encoding benchmark request JSON: {e}")));
+    }
+
+    let started_at = Instant::now();
+    accumulator.reset(started_at);
+
+    let mut req = client
+        .post(completions_url)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "text/event-stream")
+        .body(body_buf);
+
+    if let Some(token) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(token);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(format!("Benchmark probe HTTP request failed: {e}"))),
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(status.as_u16());
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut done_at: Option<Instant> = None;
+    while let Some(item) = stream.next().await {
+        let chunk = match item {
+            Ok(bytes) => bytes,
+            Err(e) => return Ok(Err(format!("Benchmark SSE stream read error: {e}"))),
+        };
+        let now = Instant::now();
+        match accumulator.push_chunk(&chunk, now) {
+            Ok(true) => {
+                done_at = Some(now);
+                // Drain any trailing HTTP/1.1 chunked-encoding EOF so hyper returns the
+                // socket to the keep-alive pool without inflating measured latency.
+                let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                    while let Some(Ok(_)) = stream.next().await {}
+                })
+                .await;
+                break;
+            }
+            Ok(false) => {}
+            Err(err) => return Ok(Err(err)),
+        }
+    }
+
+    Ok(accumulator.finish(done_at.unwrap_or_else(Instant::now)))
+}
+
+/// Executes a live streaming `tok/s` benchmark probe against a loopback OpenAI-compatible
+/// server reusing the shared persistent `tcp_nodelay(true)` pooled HTTP client, pre-allocated
+/// request/SSE buffers, and zero-DOM borrowed token delta parsing.
+pub async fn probe_endpoint_tps(
+    config: &BenchmarkProbeConfig,
+) -> Result<BenchmarkProbeMetrics, String> {
+    let completions_url = resolve_loopback_benchmark_url(&config.endpoint_base)?;
+    let model_id = config.model_id.trim();
+    if model_id.is_empty() {
+        return Err("Benchmark probe model_id cannot be empty.".into());
+    }
+    let prompt = if config.prompt.trim().is_empty() {
+        DEFAULT_BENCHMARK_PROBE_PROMPT
+    } else {
+        config.prompt.as_str()
+    };
+    let client = benchmark_http_client()?;
+    let timeout_dur = config.timeout.max(Duration::from_secs(2));
+
+    tokio::time::timeout(timeout_dur, async {
+        let mut accumulator = SseTpsAccumulator::new(Instant::now());
+        let mut use_stream_options = true;
+
+        if config.warmup_tokens > 0 {
+            match execute_streaming_probe_pass(
+                client,
+                &completions_url,
+                config.api_key.as_deref(),
+                model_id,
+                prompt,
+                config.warmup_tokens,
+                use_stream_options,
+                &mut accumulator,
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Err(400 | 422) => {
+                    use_stream_options = false;
+                    let _ = execute_streaming_probe_pass(
+                        client,
+                        &completions_url,
+                        config.api_key.as_deref(),
+                        model_id,
+                        prompt,
+                        config.warmup_tokens,
+                        false,
+                        &mut accumulator,
+                    )
+                    .await;
+                }
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+
+        match execute_streaming_probe_pass(
+            client,
+            &completions_url,
+            config.api_key.as_deref(),
+            model_id,
+            prompt,
+            config.max_tokens.max(4),
+            use_stream_options,
+            &mut accumulator,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(400 | 422) if use_stream_options => {
+                match execute_streaming_probe_pass(
+                    client,
+                    &completions_url,
+                    config.api_key.as_deref(),
+                    model_id,
+                    prompt,
+                    config.max_tokens.max(4),
+                    false,
+                    &mut accumulator,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(code) => Err(format!("Benchmark probe returned HTTP {code}.")),
+                }
+            }
+            Err(code) => Err(format!("Benchmark probe returned HTTP {code}.")),
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "Benchmark probe timed out after {:.1}s.",
+            timeout_dur.as_secs_f64()
+        )
+    })?
+}
+
+/// Convenience helper for probing a loopback OpenAI-compatible server's `tok/s` with default
+/// benchmark settings while sharing the persistent connection-pooled HTTP client.
+pub async fn probe_local_endpoint_tps(
+    endpoint_base: &str,
+    model_id: &str,
+    api_key: Option<&str>,
+    max_tokens: u32,
+) -> Result<BenchmarkProbeMetrics, String> {
+    let mut cfg = BenchmarkProbeConfig::new(endpoint_base, model_id);
+    cfg.api_key = api_key.map(ToOwned::to_owned);
+    cfg.max_tokens = max_tokens.max(4);
+    probe_endpoint_tps(&cfg).await
+}
+
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let bytes = haystack.as_bytes();
+    if bytes.len() < needle_lower.len() {
+        return false;
+    }
+    bytes
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 fn pattern_matches(haystack_lower: &str, patterns: &[Vec<String>]) -> bool {
     patterns
         .iter()
@@ -1689,18 +2659,17 @@ fn pattern_matches_word_bounded(haystack_lower: &str, patterns: &[Vec<String>]) 
     patterns.iter().any(|group| {
         !group.is_empty()
             && group.iter().all(|tok| {
-                super::hardware::contains_word(haystack_lower, &tok.to_ascii_lowercase())
+                if tok.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    super::hardware::contains_word(haystack_lower, tok)
+                } else {
+                    let lower = tok.to_ascii_lowercase();
+                    super::hardware::contains_word(haystack_lower, &lower)
+                }
             })
     })
 }
 
-/// Relative dequantization/GEMM kernel efficiency factors `(decode_factor, prefill_factor)`
-/// normalized to `Q4_K_M = (1.0, 1.0)`.
-///
-/// Does NOT double-count weight byte size — byte-size impact on memory-bound decode
-/// is already captured directly via `active_size_gb` interpolation.
-pub fn quant_kernel_factors(quant: &str) -> (f64, f64) {
-    let q = quant.trim().to_ascii_uppercase().replace('-', "_");
+fn classify_normalized_quant(q: &str) -> (f64, f64) {
     if q.is_empty() || q == "GGUF" {
         return (1.0, 1.0);
     }
@@ -1729,36 +2698,73 @@ pub fn quant_kernel_factors(quant: &str) -> (f64, f64) {
     }
 }
 
-fn interpolate_log_log(
-    mut points: Vec<(f64, f64)>,
+/// Relative dequantization/GEMM kernel efficiency factors `(decode_factor, prefill_factor)`
+/// normalized to `Q4_K_M = (1.0, 1.0)`.
+///
+/// Does NOT double-count weight byte size — byte-size impact on memory-bound decode
+/// is already captured directly via `active_size_gb` interpolation.
+pub fn quant_kernel_factors(quant: &str) -> (f64, f64) {
+    let trimmed = quant.trim();
+    if trimmed.is_empty() {
+        return (1.0, 1.0);
+    }
+    let raw = trimmed.as_bytes();
+    if raw.len() <= 32 && raw.is_ascii() {
+        let mut stack_buf = [0u8; 32];
+        for (dst, &src) in stack_buf[..raw.len()].iter_mut().zip(raw.iter()) {
+            *dst = if src == b'-' {
+                b'_'
+            } else {
+                src.to_ascii_uppercase()
+            };
+        }
+        if let Ok(q) = std::str::from_utf8(&stack_buf[..raw.len()]) {
+            return classify_normalized_quant(q);
+        }
+    }
+    let fallback = trimmed.to_ascii_uppercase().replace('-', "_");
+    classify_normalized_quant(&fallback)
+}
+
+fn interpolate_log_log_in_place(
+    points: &mut [(f64, f64)],
+    len: usize,
     target_x: f64,
     lo_exp: f64,
     hi_exp: f64,
     single_exp: f64,
     fallback_y: f64,
 ) -> f64 {
-    points.retain(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0);
-    if points.is_empty() {
+    let mut valid = 0usize;
+    for idx in 0..len {
+        let (x, y) = points[idx];
+        if x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0 {
+            points[valid] = (x, y);
+            valid += 1;
+        }
+    }
+    let pts = &mut points[..valid];
+    if pts.is_empty() {
         return fallback_y;
     }
-    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    if points.len() == 1 {
-        let (x0, y0) = points[0];
+    if pts.len() == 1 {
+        let (x0, y0) = pts[0];
         return y0 * (x0 / target_x).powf(single_exp);
     }
-    if target_x <= points[0].0 {
-        let (x0, y0) = points[0];
+    if target_x <= pts[0].0 {
+        let (x0, y0) = pts[0];
         return y0 * (x0 / target_x).powf(lo_exp);
     }
-    let last = points[points.len() - 1];
+    let last = pts[pts.len() - 1];
     if target_x >= last.0 {
         return last.1 * (last.0 / target_x).powf(hi_exp);
     }
 
-    let mut lo = points[0];
+    let mut lo = pts[0];
     let mut hi = last;
-    for win in points.windows(2) {
+    for win in pts.windows(2) {
         if target_x >= win[0].0 && target_x <= win[1].0 {
             lo = win[0];
             hi = win[1];
@@ -1777,41 +2783,89 @@ fn interpolate_on_profile(
     active_params_b: f64,
     is_moe: bool,
 ) -> (f64, f64) {
+    if prof.anchors.is_empty() {
+        return (10.0, 50.0);
+    }
     let target_gb = active_size_gb.max(0.35);
     let target_b = active_params_b.max(0.5);
 
     // Prefer same architecture family (MoE vs dense) when anchors exist; fall back to all anchors.
-    let same_kind: Vec<&BenchmarkAnchor> = prof
-        .anchors
-        .iter()
-        .filter(|a| a.is_moe == is_moe)
-        .collect();
-    let pool: Vec<&BenchmarkAnchor> = if !same_kind.is_empty() {
-        same_kind
-    } else {
-        prof.anchors.iter().collect()
-    };
-
-    if pool.is_empty() {
-        return (10.0, 50.0);
-    }
+    let has_same_kind = prof.anchors.iter().any(|a| a.is_moe == is_moe);
+    let has_any_moe = prof.anchors.iter().any(|a| a.is_moe);
 
     // Separate axes: decode (tg128) is memory-bandwidth bound -> interpolate along active_size_gb;
     // prefill (pp512) is compute bound (GEMM FLOPs) -> interpolate along active_params_b.
-    let decode_pts: Vec<(f64, f64)> = pool
-        .iter()
-        .map(|a| (a.active_size_gb, a.decode_tok_s))
-        .collect();
-    let prefill_pts: Vec<(f64, f64)> = pool
-        .iter()
-        .map(|a| (a.active_params_b, a.prefill_tok_s))
-        .collect();
-
-    let mut decode = interpolate_log_log(decode_pts, target_gb, 0.85, 0.95, 0.92, 10.0);
-    let mut prefill = interpolate_log_log(prefill_pts, target_b, 0.92, 0.95, 0.95, 50.0);
+    // Stack-allocate anchor coordinate pairs for profiles with <= 16 anchors (all built-in profiles).
+    const STACK_ANCHOR_CAP: usize = 16;
+    let (mut decode, mut prefill) = if prof.anchors.len() <= STACK_ANCHOR_CAP {
+        let mut decode_pts = [(0.0_f64, 0.0_f64); STACK_ANCHOR_CAP];
+        let mut prefill_pts = [(0.0_f64, 0.0_f64); STACK_ANCHOR_CAP];
+        let mut count = 0usize;
+        for a in &prof.anchors {
+            if !has_same_kind || a.is_moe == is_moe {
+                decode_pts[count] = (a.active_size_gb, a.decode_tok_s);
+                prefill_pts[count] = (a.active_params_b, a.prefill_tok_s);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return (10.0, 50.0);
+        }
+        let d = interpolate_log_log_in_place(
+            &mut decode_pts,
+            count,
+            target_gb,
+            0.85,
+            0.95,
+            0.92,
+            10.0,
+        );
+        let p = interpolate_log_log_in_place(
+            &mut prefill_pts,
+            count,
+            target_b,
+            0.92,
+            0.95,
+            0.95,
+            50.0,
+        );
+        (d, p)
+    } else {
+        let mut decode_pts = Vec::with_capacity(prof.anchors.len());
+        let mut prefill_pts = Vec::with_capacity(prof.anchors.len());
+        for a in &prof.anchors {
+            if !has_same_kind || a.is_moe == is_moe {
+                decode_pts.push((a.active_size_gb, a.decode_tok_s));
+                prefill_pts.push((a.active_params_b, a.prefill_tok_s));
+            }
+        }
+        if decode_pts.is_empty() {
+            return (10.0, 50.0);
+        }
+        let count = decode_pts.len();
+        let d = interpolate_log_log_in_place(
+            &mut decode_pts,
+            count,
+            target_gb,
+            0.85,
+            0.95,
+            0.92,
+            10.0,
+        );
+        let p = interpolate_log_log_in_place(
+            &mut prefill_pts,
+            count,
+            target_b,
+            0.92,
+            0.95,
+            0.95,
+            50.0,
+        );
+        (d, p)
+    };
 
     // If an MoE model had to fall back to dense anchors, apply community-observed routing overhead.
-    if is_moe && !prof.anchors.iter().any(|a| a.is_moe) {
+    if is_moe && !has_any_moe {
         decode *= 0.85;
         prefill *= 0.88;
     }
@@ -1856,7 +2910,7 @@ fn match_gpu_profile<'a>(
         && hw
             .gpus
             .iter()
-            .all(|g| g.unified_memory && g.name.to_ascii_lowercase().contains("apple"));
+            .all(|g| g.unified_memory && contains_ascii_case_insensitive(&g.name, b"apple"));
     let target_kind = if is_apple_metal { "apple_metal" } else { "gpu" };
 
     for p in profiles.iter().filter(|p| p.kind == target_kind) {
@@ -2003,4 +3057,115 @@ pub fn infer_tps_from_community_benchmarks(
         quant,
         gpu_offload_pct,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_benchmark_http_client_reuses_persistent_instance() {
+        let c1 = benchmark_http_client().expect("first client init");
+        let c2 = benchmark_http_client().expect("second client lookup");
+        assert!(std::ptr::eq(c1, c2));
+    }
+
+    #[test]
+    fn borrowed_sse_chunk_borrows_unescaped_and_handles_escaped_deltas() {
+        let raw = r#"{"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"tok_alpha "},"finish_reason":null}]}"#;
+        let parsed: BorrowedSseChunk<'_> = serde_json::from_str(raw).expect("parse borrowed chunk");
+        let choice = parsed
+            .choices
+            .and_then(|c| c.0)
+            .expect("first choice present");
+        let content = choice
+            .delta
+            .and_then(|d| d.content)
+            .expect("content present");
+        assert!(matches!(content.0, Cow::Borrowed("tok_alpha ")));
+
+        let escaped = r#"{"choices":[{"delta":{"reasoning_content":"line1\n\"line2\""},"finish_reason":"stop"}],"usage":{"prompt_tokens":24,"completion_tokens":9}}"#;
+        let parsed_esc: BorrowedSseChunk<'_> =
+            serde_json::from_str(escaped).expect("parse escaped chunk");
+        let choice_esc = parsed_esc.choices.and_then(|c| c.0).expect("choice");
+        let reasoning = choice_esc
+            .delta
+            .and_then(|d| d.reasoning_content)
+            .expect("reasoning");
+
+        let null_delta = r#"{"choices":[{"index":0,"delta":null,"finish_reason":"stop"}],"timings":{"predicted_n":12,"predicted_per_second":84.5}}"#;
+        let parsed_null: BorrowedSseChunk<'_> =
+            serde_json::from_str(null_delta).expect("parse null delta chunk");
+        assert_eq!(
+            parsed_null.timings.and_then(|t| t.predicted_per_second),
+            Some(84.5)
+        );
+        assert_eq!(reasoning.as_str(), "line1\n\"line2\"");
+        assert_eq!(
+            choice_esc.finish_reason.as_ref().map(BorrowedStr::as_str),
+            Some("stop")
+        );
+        assert_eq!(parsed_esc.usage.and_then(|u| u.completion_tokens), Some(9));
+    }
+
+    #[test]
+    fn sse_accumulator_retains_preallocated_buffers_across_fragmented_streams() {
+        let t0 = Instant::now();
+        let mut acc = SseTpsAccumulator::new(t0);
+        let init_line_cap = acc.line_buffer_capacity();
+        let init_event_cap = acc.event_buffer_capacity();
+        assert!(init_line_cap >= DEFAULT_SSE_LINE_BUFFER_CAP);
+        assert!(init_event_cap >= DEFAULT_SSE_EVENT_BUFFER_CAP);
+
+        let stream_payload = concat!(
+            ": keep-alive\r\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"1 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"2 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"3\"}}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let bytes = stream_payload.as_bytes();
+        let mut offset = 0usize;
+        let mut step = 0u64;
+        while offset < bytes.len() {
+            let end = (offset + 19).min(bytes.len());
+            step += 1;
+            let done = acc
+                .push_chunk(&bytes[offset..end], t0 + Duration::from_millis(step * 5))
+                .expect("push fragmented chunk");
+            offset = end;
+            if done {
+                break;
+            }
+        }
+
+        let metrics = acc
+            .finish(t0 + Duration::from_millis((step + 1) * 5))
+            .expect("finish metrics");
+        assert_eq!(metrics.completion_tokens, 5);
+        assert_eq!(metrics.prompt_tokens, Some(16));
+        assert_eq!(metrics.delta_events, 3);
+        assert_eq!(metrics.output_bytes, 5);
+        assert!(metrics.decode_tok_s > 0.0);
+        assert!(acc.saw_done());
+        assert!(!acc.saw_finish_reason());
+
+        acc.reset(t0 + Duration::from_secs(1));
+        assert_eq!(acc.line_buffer_capacity(), init_line_cap);
+        assert_eq!(acc.event_buffer_capacity(), init_event_cap);
+    }
+
+    #[test]
+    fn quant_factors_and_loopback_url_validation_remain_exact() {
+        assert_eq!(quant_kernel_factors("q4-k-m"), (1.0, 1.0));
+        assert_eq!(quant_kernel_factors("  iq4-xs "), (0.92, 0.88));
+        assert_eq!(quant_kernel_factors("bf16"), (1.06, 1.15));
+        assert_eq!(
+            resolve_loopback_benchmark_url("http://127.0.0.1:18080/v1").unwrap(),
+            "http://127.0.0.1:18080/v1/chat/completions"
+        );
+        assert!(resolve_loopback_benchmark_url("https://api.openai.com/v1").is_err());
+    }
 }

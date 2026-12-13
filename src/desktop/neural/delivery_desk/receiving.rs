@@ -1,7 +1,9 @@
 //! A receiving run belongs to a particular edition or dispatch slip. A command
 //! result and the issuer's supported-use judgment are independently inspectable.
 use super::*;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -20,13 +22,13 @@ struct InFlightGuard {
 }
 
 impl InFlightGuard {
-    fn try_acquire(ctx: egui::Context) -> Option<Self> {
+    fn try_acquire(ctx: &egui::Context) -> Option<Self> {
         IN_FLIGHT_RECEIVING
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 (cur < MAX_IN_FLIGHT_RECEIVING).then_some(cur + 1)
             })
             .ok()
-            .map(|_| Self { ctx })
+            .map(|_| Self { ctx: ctx.clone() })
     }
 }
 
@@ -37,7 +39,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-#[derive(Clone)]
 struct ReceiptMeta {
     command: String,
     full_command: String,
@@ -64,8 +65,12 @@ impl<K, V> Default for BoundedWorkspaceCache<K, V> {
     }
 }
 
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedWorkspaceCache<K, V> {
-    fn get(&mut self, root: &std::path::Path, key: &K) -> Option<V> {
+impl<K: Eq + Hash + Clone, V: Clone> BoundedWorkspaceCache<K, V> {
+    fn get<Q>(&mut self, root: &std::path::Path, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         if self.root.as_path() != root {
             self.entries.clear();
             self.order.clear();
@@ -96,17 +101,75 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedWorkspaceCache<K, V> {
         self.entries.insert(key, val);
     }
 
-    fn remove(&mut self, root: &std::path::Path, key: &K) {
+    fn remove<Q>(&mut self, root: &std::path::Path, key: &Q)
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         if self.root.as_path() == root {
             self.entries.remove(key);
-            self.order.retain(|k| k != key);
+            self.order.retain(|k| k.borrow() != key);
         }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PriorCheckKey {
+    delivery: String,
+    file: String,
+    page: usize,
+}
+
+impl Hash for PriorCheckKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.delivery.as_str().hash(state);
+        self.file.as_str().hash(state);
+        self.page.hash(state);
+    }
+}
+
+trait PriorCheckLookup {
+    fn key(&self) -> (&str, &str, usize);
+}
+
+impl PriorCheckLookup for PriorCheckKey {
+    fn key(&self) -> (&str, &str, usize) {
+        (&self.delivery, &self.file, self.page)
+    }
+}
+
+impl PriorCheckLookup for (&str, &str, usize) {
+    fn key(&self) -> (&str, &str, usize) {
+        *self
+    }
+}
+
+impl PartialEq for dyn PriorCheckLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn PriorCheckLookup + '_ {}
+
+impl Hash for dyn PriorCheckLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (delivery, file, page) = self.key();
+        delivery.hash(state);
+        file.hash(state);
+        page.hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn PriorCheckLookup + 'a> for PriorCheckKey {
+    fn borrow(&self) -> &(dyn PriorCheckLookup + 'a) {
+        self
     }
 }
 
 type ReceiptCacheHandle = Arc<Mutex<BoundedWorkspaceCache<String, CachedReceiptMeta>>>;
 type IssueCheckCacheHandle = Arc<Mutex<BoundedWorkspaceCache<i64, Linked>>>;
-type PriorCheckCacheHandle = Arc<Mutex<BoundedWorkspaceCache<(String, String, usize), Linked>>>;
+type PriorCheckCacheHandle = Arc<Mutex<BoundedWorkspaceCache<PriorCheckKey, Linked>>>;
 
 fn format_elapsed_secs(secs: i64) -> String {
     if secs <= 0 {
@@ -128,18 +191,20 @@ fn format_elapsed_secs(secs: i64) -> String {
     }
 }
 
-fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Option<ReceiptMeta> {
+fn cached_receipt_meta(
+    ui: &mut Ui,
+    root: &std::path::Path,
+    receipt: &str,
+) -> Option<CachedReceiptMeta> {
     if receipt.is_empty() {
         return None;
     }
     let cache_id = egui::Id::new("receiving-receipt-meta-bounded-cache");
     let cache: ReceiptCacheHandle = ui.data_mut(|d| {
-        d.get_temp_mut_or_insert_with(cache_id, || {
+        Arc::clone(d.get_temp_mut_or_insert_with(cache_id, || {
             Arc::new(Mutex::new(BoundedWorkspaceCache::default()))
-        })
-        .clone()
+        }))
     });
-    let receipt_key = receipt.to_owned();
     let (slot, spawn_job): (
         Option<CachedReceiptMeta>,
         Option<(CachedReceiptMeta, InFlightGuard)>,
@@ -147,11 +212,16 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.get(root, &receipt_key) {
+        if let Some(existing) = guard.get(root, receipt) {
             (Some(existing), None)
-        } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx().clone()) {
+        } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx()) {
             let cell: CachedReceiptMeta = Arc::new(OnceLock::new());
-            guard.insert(root, receipt_key, RECEIPT_CACHE_MAX, Arc::clone(&cell));
+            guard.insert(
+                root,
+                receipt.to_owned(),
+                RECEIPT_CACHE_MAX,
+                Arc::clone(&cell),
+            );
             (Some(Arc::clone(&cell)), Some((cell, in_flight)))
         } else {
             (None, None)
@@ -160,7 +230,6 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
     if let Some((writer, in_flight)) = spawn_job {
         let root = root.to_path_buf();
         let receipt = receipt.to_owned();
-        let fallback_writer = Arc::clone(&writer);
         if std::thread::Builder::new()
             .spawn(move || {
                 let _in_flight = in_flight;
@@ -210,10 +279,12 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
             })
             .is_err()
         {
-            let _ = fallback_writer.set(None);
+            if let Some(cell) = &slot {
+                let _ = cell.set(None);
+            }
         }
     }
-    slot.and_then(|cell| cell.get().and_then(Clone::clone))
+    slot
 }
 
 fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
@@ -316,10 +387,9 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
         .show(ui, |ui| {
             let cache_id = egui::Id::new("receiving-issue-and-check-bounded-cache");
             let cache: IssueCheckCacheHandle = ui.data_mut(|d| {
-                d.get_temp_mut_or_insert_with(cache_id, || {
+                Arc::clone(d.get_temp_mut_or_insert_with(cache_id, || {
                     Arc::new(Mutex::new(BoundedWorkspaceCache::default()))
-                })
-                .clone()
+                }))
             });
             let (slot, spawn_job): (Option<Linked>, Option<(Linked, InFlightGuard)>) = {
                 let mut guard = cache
@@ -327,7 +397,7 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(existing) = guard.get(&app.root, &seq) {
                     (Some(existing), None)
-                } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx().clone()) {
+                } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx()) {
                     let cell: Linked = Arc::new(OnceLock::new());
                     guard.insert(&app.root, seq, LINKED_CACHE_MAX, Arc::clone(&cell));
                     (Some(Arc::clone(&cell)), Some((cell, in_flight)))
@@ -338,7 +408,6 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
             if let Some((reader, in_flight)) = spawn_job {
                 let root = app.root.clone();
                 let reference = reference.clone();
-                let fallback_reader = Arc::clone(&reader);
                 if std::thread::Builder::new()
                     .spawn(move || {
                         let _in_flight = in_flight;
@@ -349,8 +418,10 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
                     })
                     .is_err()
                 {
-                    let _ = fallback_reader
-                        .set(Err("Unable to start receiving check reader.".into()));
+                    if let Some(cell) = &slot {
+                        let _ = cell
+                            .set(Err("Unable to start receiving check reader.".into()));
+                    }
                 }
             }
             match slot.as_ref().and_then(|cell| cell.get()) {
@@ -362,8 +433,8 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
                     let link = &r["issuance_checked"];
                     let issuer = s(link, "issuer");
                     for (person, role, address) in [
-                        (issuer, "Issued this edition", s(link, "decision").to_owned()),
-                        (checker, "Chose the receiving run", format!("experience:{}@1", s(link, "checking_call"))),
+                        (issuer, "Issued this edition", Cow::Borrowed(s(link, "decision"))),
+                        (checker, "Chose the receiving run", Cow::Owned(format!("experience:{}@1", s(link, "checking_call")))),
                     ] {
                         ui.horizontal_wrapped(|ui| {
                             let (av, _) = ui.allocate_exact_size(
@@ -384,8 +455,8 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
                             let p = theme::palette(ui);
                             ui.label(design::semibold(app.label(person), theme::BODY_TEXT).color(p.text));
                             ui.weak(role);
-                            if ui.link("Open choice ↗").on_hover_text(&address).clicked() {
-                                open = Some(address);
+                            if ui.link("Open choice ↗").on_hover_text(address.as_ref()).clicked() {
+                                open = Some(address.into_owned());
                             }
                         });
                     }
@@ -433,7 +504,7 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
         .show(ui, |ui| {
             let subject = ui.make_persistent_id(("prior-check-scope", &app.root, &package.reference));
             let mut file = ui.data(|d| d.get_temp::<String>(subject)).unwrap_or_default();
-            let before = file.clone();
+            let mut file_changed = false;
             let selected = package.by_reference.get(&file).map(|&i| package.files[i].path.as_str());
             ui.small("What traveled in an earlier handoff?");
             egui::ComboBox::from_id_salt(subject)
@@ -441,35 +512,51 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                 .width(ui.available_width()).truncate().show_ui(ui, |ui| {
                     ui.set_max_width(ui.available_width());
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    ui.selectable_value(&mut file, String::new(), "Complete set of issued files");
+                    let mut all_resp =
+                        ui.selectable_label(file.is_empty(), "Complete set of issued files");
+                    if all_resp.clicked() && !file.is_empty() {
+                        file.clear();
+                        all_resp.mark_changed();
+                        file_changed = true;
+                    }
                     for f in &package.files {
-                        ui.selectable_value(&mut file, f.reference.clone(), &f.path).on_hover_text(&f.reference);
+                        let mut resp = ui.selectable_label(file == f.reference, &f.path);
+                        if resp.clicked() && file != f.reference {
+                            file.clone_from(&f.reference);
+                            resp.mark_changed();
+                            file_changed = true;
+                        }
+                        resp.on_hover_text(&f.reference);
                     }
                 }).response.on_hover_text(selected.unwrap_or("Use the complete set of exact issued revisions at their original paths"));
             let page_id = subject.with(("page", &file));
-            if before != file {
+            if file_changed {
                 ui.data_mut(|d| { d.insert_temp(subject, file.clone()); d.remove::<usize>(page_id); });
             }
             let mut page = ui.data(|d| d.get_temp::<usize>(page_id)).unwrap_or_default();
             let cache_id = egui::Id::new("receiving-prior-checks-bounded-cache");
             let cache: PriorCheckCacheHandle = ui.data_mut(|d| {
-                d.get_temp_mut_or_insert_with(cache_id, || {
+                Arc::clone(d.get_temp_mut_or_insert_with(cache_id, || {
                     Arc::new(Mutex::new(BoundedWorkspaceCache::default()))
-                })
-                .clone()
+                }))
             });
-            let cache_key = (package.reference.clone(), file.clone(), page);
+            let lookup = (package.reference.as_str(), file.as_str(), page);
             let (slot, spawn_job): (Option<Linked>, Option<(Linked, InFlightGuard)>) = {
                 let mut guard = cache
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(existing) = guard.get(&app.root, &cache_key) {
+                if let Some(existing) = guard.get(&app.root, &lookup as &dyn PriorCheckLookup) {
                     (Some(existing), None)
-                } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx().clone()) {
+                } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx()) {
                     let cell: Linked = Arc::new(OnceLock::new());
+                    let key = PriorCheckKey {
+                        delivery: package.reference.clone(),
+                        file: file.clone(),
+                        page,
+                    };
                     guard.insert(
                         &app.root,
-                        cache_key.clone(),
+                        key,
                         LINKED_CACHE_MAX,
                         Arc::clone(&cell),
                     );
@@ -486,7 +573,6 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                     offset: page * CHECKS_PER_PAGE,
                     page_size: CHECKS_PER_PAGE,
                 };
-                let fallback_reader = Arc::clone(&reader);
                 if std::thread::Builder::new()
                     .spawn(move || {
                         let _in_flight = in_flight;
@@ -495,8 +581,10 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                     })
                     .is_err()
                 {
-                    let _ = fallback_reader
-                        .set(Err("Unable to start earlier runs reader.".into()));
+                    if let Some(cell) = &slot {
+                        let _ = cell
+                            .set(Err("Unable to start earlier runs reader.".into()));
+                    }
                 }
             }
             let Some(result) = slot.as_ref().and_then(|cell| cell.get()) else {
@@ -512,7 +600,8 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                         let mut guard = cache
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.remove(&app.root, &cache_key);
+                        let lookup = (package.reference.as_str(), file.as_str(), page);
+                        guard.remove(&app.root, &lookup as &dyn PriorCheckLookup);
                         ui.ctx().request_repaint();
                     }
                     return;
@@ -722,7 +811,14 @@ impl App {
                                         .on_hover_text(s(event, "created_utc"));
                                 });
                                 ui.add_space(3.0_f32);
-                                receipt_status_bar(ui, check, receipt_meta.as_ref());
+                                receipt_status_bar(
+                                    ui,
+                                    check,
+                                    receipt_meta
+                                        .as_ref()
+                                        .and_then(|cell| cell.get())
+                                        .and_then(Option::as_ref),
+                                );
                                 ui.add_space(2.0_f32);
                                 let purpose = s(check, "purpose");
                                 if !purpose.is_empty() {

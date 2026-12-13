@@ -329,45 +329,85 @@ fn rewrite_tool_schema_refs(value: &mut Value, defs_key: &str, prefix: &str) {
     }
 }
 
+type CachedToolBranch = (Value, Vec<(String, Value)>);
+
+fn build_one_tool_branch(name: &str, defs_key: &str) -> CachedToolBranch {
+    let mut inp = super::tools::describe_cached_ref(name)
+        .ok()
+        .and_then(|desc| desc.get("inputs").cloned())
+        .unwrap_or_else(|| json!({"type": "object"}));
+    strip_gbnf_annotations(&mut inp);
+    let prefix = format!(
+        "tool_{}",
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
+    );
+    let mut sub_entries = Vec::new();
+    if let Some(obj) = inp.as_object_mut() {
+        for sub_key in ["$defs", "definitions"] {
+            if let Some(Value::Object(sub_defs)) = obj.remove(sub_key) {
+                for (k, mut v) in sub_defs {
+                    rewrite_tool_schema_refs(&mut v, defs_key, &prefix);
+                    sub_entries.push((format!("{prefix}__{k}"), v));
+                }
+            }
+        }
+    }
+    rewrite_tool_schema_refs(&mut inp, defs_key, &prefix);
+    let branch = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tool", "id", "input"],
+        "properties": {
+            "tool": {"const": name},
+            "id": {"type": "string", "minLength": 1},
+            "input": inp
+        }
+    });
+    (branch, sub_entries)
+}
+
+static CACHED_GBNF_TOOL_BRANCHES: std::sync::OnceLock<
+    std::collections::HashMap<&'static str, CachedToolBranch>,
+> = std::sync::OnceLock::new();
+
 fn typed_tool_operation_branches(
     tools: &[String],
     defs_key: &str,
     hoisted_defs: &mut serde_json::Map<String, Value>,
 ) -> Vec<Value> {
     let mut branches = Vec::with_capacity(tools.len());
-    for name in tools {
-        let mut inp = super::tools::describe(name)
-            .ok()
-            .and_then(|mut desc| desc.as_object_mut().and_then(|o| o.remove("inputs")))
-            .unwrap_or_else(|| json!({"type": "object"}));
-        strip_gbnf_annotations(&mut inp);
-        let prefix = format!(
-            "tool_{}",
-            name.chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect::<String>()
-        );
-        if let Some(obj) = inp.as_object_mut() {
-            for sub_key in ["$defs", "definitions"] {
-                if let Some(Value::Object(sub_defs)) = obj.remove(sub_key) {
-                    for (k, mut v) in sub_defs {
-                        rewrite_tool_schema_refs(&mut v, defs_key, &prefix);
-                        hoisted_defs.insert(format!("{prefix}__{k}"), v);
-                    }
+    if defs_key == "$defs" {
+        let cache = CACHED_GBNF_TOOL_BRANCHES.get_or_init(|| {
+            let mut m = std::collections::HashMap::with_capacity(super::tools::NAMES.len());
+            for &(n, _) in super::tools::NAMES {
+                m.insert(n, build_one_tool_branch(n, "$defs"));
+            }
+            m
+        });
+        for name in tools {
+            if let Some((branch, defs)) = cache.get(name.as_str()) {
+                for (k, v) in defs {
+                    hoisted_defs.insert(k.clone(), v.clone());
                 }
+                branches.push(branch.clone());
+            } else {
+                let (branch, defs) = build_one_tool_branch(name, defs_key);
+                for (k, v) in defs {
+                    hoisted_defs.insert(k, v);
+                }
+                branches.push(branch);
             }
         }
-        rewrite_tool_schema_refs(&mut inp, defs_key, &prefix);
-        branches.push(json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["tool", "id", "input"],
-            "properties": {
-                "tool": {"const": name},
-                "id": {"type": "string", "minLength": 1},
-                "input": inp
-            }
-        }));
+        return branches;
+    }
+    for name in tools {
+        let (branch, defs) = build_one_tool_branch(name, defs_key);
+        for (k, v) in defs {
+            hoisted_defs.insert(k, v);
+        }
+        branches.push(branch);
     }
     branches
 }
@@ -532,9 +572,215 @@ pub struct LocalLlmSchemaContext<'a> {
 /// snapshot enums (preventing regex loops and invalid-reference rejections on
 /// small open-weight models), prunes unreachable `$defs`, and enforces
 /// `next_context.appraisal` + `AppraisalChoice::Baseline.reason` on active turns.
+static CACHED_STRIPPED_DECISION_SCHEMAS: std::sync::OnceLock<Option<(Value, Value)>> =
+    std::sync::OnceLock::new();
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalLlmSchemaTemplateKey {
+    active: bool,
+    accepted: bool,
+    context_recovery: bool,
+    actor: String,
+    work_id: String,
+    active_model: Option<String>,
+    now_unix: i64,
+    contract_digest: String,
+    available_tools: Vec<String>,
+    evidence_refs: Vec<String>,
+    readable_refs: Vec<String>,
+    exp_refs: Vec<String>,
+    observed_call_refs: Vec<String>,
+    observed_event_refs: Vec<String>,
+    observed_dev_refs: Vec<String>,
+    examinable_dev_refs: Vec<String>,
+    action_outcome_refs: Vec<String>,
+    work_choice_basis_refs: Vec<String>,
+    candidate_refs: Vec<String>,
+    activatable_candidates: Vec<String>,
+    rollback_ancestors: Vec<String>,
+    reply_targets: Vec<String>,
+    work_choice_available: bool,
+    can_reuse_evaluation: bool,
+    last_eval_ref: Option<String>,
+    has_persona_maint_tools: bool,
+    legal_leading_axes: Vec<String>,
+    legal_restrained_axes: Vec<String>,
+    eligible_settled_refs: Vec<String>,
+    eligible_pub_peers: Vec<String>,
+    open_human_request_refs: Vec<String>,
+}
+
+impl LocalLlmSchemaTemplateKey {
+    fn from_ctx(ctx: &LocalLlmSchemaContext<'_>) -> Self {
+        Self {
+            active: ctx.active,
+            accepted: ctx.accepted,
+            context_recovery: ctx.context_recovery,
+            actor: ctx.actor.to_owned(),
+            work_id: ctx.work_id.to_owned(),
+            active_model: ctx.active_model.map(str::to_owned),
+            now_unix: ctx.now_unix,
+            contract_digest: ctx.contract_digest.to_owned(),
+            available_tools: ctx.available_tools.to_vec(),
+            evidence_refs: ctx.evidence_refs.to_vec(),
+            readable_refs: ctx.readable_refs.to_vec(),
+            exp_refs: ctx.exp_refs.to_vec(),
+            observed_call_refs: ctx.observed_call_refs.to_vec(),
+            observed_event_refs: ctx.observed_event_refs.to_vec(),
+            observed_dev_refs: ctx.observed_dev_refs.to_vec(),
+            examinable_dev_refs: ctx.examinable_dev_refs.to_vec(),
+            action_outcome_refs: ctx.action_outcome_refs.to_vec(),
+            work_choice_basis_refs: ctx.work_choice_basis_refs.to_vec(),
+            candidate_refs: ctx.candidate_refs.to_vec(),
+            activatable_candidates: ctx.activatable_candidates.to_vec(),
+            rollback_ancestors: ctx.rollback_ancestors.to_vec(),
+            reply_targets: ctx.reply_targets.to_vec(),
+            work_choice_available: ctx.work_choice_available,
+            can_reuse_evaluation: ctx.can_reuse_evaluation,
+            last_eval_ref: ctx.last_eval_ref.map(str::to_owned),
+            has_persona_maint_tools: ctx.has_persona_maint_tools,
+            legal_leading_axes: ctx.legal_leading_axes.to_vec(),
+            legal_restrained_axes: ctx.legal_restrained_axes.to_vec(),
+            eligible_settled_refs: ctx.eligible_settled_refs.to_vec(),
+            eligible_pub_peers: ctx.eligible_pub_peers.to_vec(),
+            open_human_request_refs: ctx.open_human_request_refs.to_vec(),
+        }
+    }
+
+    fn matches_ctx(&self, ctx: &LocalLlmSchemaContext<'_>) -> bool {
+        self.active == ctx.active
+            && self.accepted == ctx.accepted
+            && self.context_recovery == ctx.context_recovery
+            && self.now_unix == ctx.now_unix
+            && self.work_choice_available == ctx.work_choice_available
+            && self.can_reuse_evaluation == ctx.can_reuse_evaluation
+            && self.has_persona_maint_tools == ctx.has_persona_maint_tools
+            && self.actor == ctx.actor
+            && self.work_id == ctx.work_id
+            && self.active_model.as_deref() == ctx.active_model
+            && self.last_eval_ref.as_deref() == ctx.last_eval_ref
+            && self.contract_digest == ctx.contract_digest
+            && self.available_tools == ctx.available_tools
+            && self.evidence_refs == ctx.evidence_refs
+            && self.readable_refs == ctx.readable_refs
+            && self.exp_refs == ctx.exp_refs
+            && self.observed_call_refs == ctx.observed_call_refs
+            && self.observed_event_refs == ctx.observed_event_refs
+            && self.observed_dev_refs == ctx.observed_dev_refs
+            && self.examinable_dev_refs == ctx.examinable_dev_refs
+            && self.action_outcome_refs == ctx.action_outcome_refs
+            && self.work_choice_basis_refs == ctx.work_choice_basis_refs
+            && self.candidate_refs == ctx.candidate_refs
+            && self.activatable_candidates == ctx.activatable_candidates
+            && self.rollback_ancestors == ctx.rollback_ancestors
+            && self.reply_targets == ctx.reply_targets
+            && self.legal_leading_axes == ctx.legal_leading_axes
+            && self.legal_restrained_axes == ctx.legal_restrained_axes
+            && self.eligible_settled_refs == ctx.eligible_settled_refs
+            && self.eligible_pub_peers == ctx.eligible_pub_peers
+            && self.open_human_request_refs == ctx.open_human_request_refs
+    }
+}
+
+fn patch_schema_invocation(schema: &mut Value, invocation: &str) {
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        props.insert("invocation".into(), json!({"const": invocation}));
+    }
+    if let Some(branches) = schema.get_mut("oneOf").and_then(Value::as_array_mut) {
+        for branch in branches {
+            if let Some(props) = branch.get_mut("properties").and_then(Value::as_object_mut) {
+                props.insert("invocation".into(), json!({"const": invocation}));
+            }
+        }
+    }
+}
+
+fn cached_typed_tool_operation_branches(
+    filtered_tools: &[String],
+    defs_key: &str,
+) -> (Vec<Value>, serde_json::Map<String, Value>) {
+    const CAP: usize = 32;
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::VecDeque<(
+                Vec<String>,
+                String,
+                Vec<Value>,
+                serde_json::Map<String, Value>,
+            )>,
+        >,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(CAP)));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, branches, defs)) = guard
+            .iter()
+            .rev()
+            .find(|(tools, dk, _, _)| dk == defs_key && tools.as_slice() == filtered_tools)
+        {
+            return (branches.clone(), defs.clone());
+        }
+    }
+    let mut hoisted = serde_json::Map::new();
+    let branches = typed_tool_operation_branches(filtered_tools, defs_key, &mut hoisted);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= CAP {
+            guard.pop_front();
+        }
+        guard.push_back((
+            filtered_tools.to_vec(),
+            defs_key.to_owned(),
+            branches.clone(),
+            hoisted.clone(),
+        ));
+    }
+    (branches, hoisted)
+}
+
 pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
-    let Ok(mut schema) = decision_schema(ctx.active, ctx.work_choice_available) else {
+    const TEMPLATE_CAP: usize = 32;
+    static TEMPLATE_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(LocalLlmSchemaTemplateKey, Value)>>,
+    > = std::sync::OnceLock::new();
+    let tcache = TEMPLATE_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(TEMPLATE_CAP))
+    });
+    {
+        let guard = tcache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tpl)) = guard.iter().rev().find(|(k, _)| k.matches_ctx(ctx)) {
+            let mut out = tpl.clone();
+            patch_schema_invocation(&mut out, ctx.invocation);
+            return out;
+        }
+    }
+    let built = build_local_llm_decision_schema_uncached(ctx);
+    {
+        let mut guard = tcache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= TEMPLATE_CAP {
+            guard.pop_front();
+        }
+        guard.push_back((LocalLlmSchemaTemplateKey::from_ctx(ctx), built.clone()));
+    }
+    built
+}
+
+fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> Value {
+    let cached_pair = CACHED_STRIPPED_DECISION_SCHEMAS.get_or_init(|| {
+        let mut inactive = decision_schema(false, false).ok()?;
+        strip_gbnf_annotations(&mut inactive);
+        let mut active = decision_schema(true, false).ok()?;
+        strip_gbnf_annotations(&mut active);
+        Some((inactive, active))
+    });
+    let Some((inactive_tpl, active_tpl)) = cached_pair.as_ref() else {
         return crate::provider::json_object_schema();
+    };
+    let mut schema = if ctx.active {
+        active_tpl.clone()
+    } else {
+        inactive_tpl.clone()
     };
     let defs_key = if schema.get("$defs").is_some() {
         "$defs"
@@ -542,14 +788,12 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
         "definitions"
     };
 
-    strip_gbnf_annotations(&mut schema);
-
     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         props.insert("version".into(), json!({"const": 4}));
         props.insert("invocation".into(), json!({"const": ctx.invocation}));
     }
 
-    let contract = crate::persona_model::FeatureContract::standard();
+    let contract = crate::persona_model::FeatureContract::standard_ref();
     let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
     let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
 
@@ -696,11 +940,10 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
                 .collect::<Vec<_>>(),
         );
         if !filtered_tools.is_empty() {
-            Some(typed_tool_operation_branches(
-                &filtered_tools,
-                defs_key,
-                &mut hoisted_tool_defs,
-            ))
+            let (branches, cached_defs) =
+                cached_typed_tool_operation_branches(&filtered_tools, defs_key);
+            hoisted_tool_defs = cached_defs;
+            Some(branches)
         } else {
             None
         }

@@ -176,6 +176,22 @@ struct Invocation {
     stdin: String,
 }
 
+#[derive(Serialize)]
+struct InvocationWire<'a> {
+    program: &'a str,
+    name: &'a str,
+    arguments: &'a [String],
+    files: &'a BTreeMap<String, String>,
+    outputs: &'a [String],
+    stdin: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct ProgramSource<'a> {
+    digest: &'a str,
+    bytes: &'a [u8],
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Outcome {
     exit_code: Option<i32>,
@@ -187,27 +203,333 @@ struct Outcome {
     host: Value,
 }
 
-async fn execute(
-    engine: Engine,
-    payload: &Invocation,
-    stopped: &mut impl FnMut() -> bool,
-) -> Result<Outcome> {
+struct CachedNgspice {
+    worker_path: PathBuf,
+    program_path: PathBuf,
+    worker_allow_arg: String,
+    program_allow_arg: String,
+}
+
+enum WorkerLaunch<'a> {
+    CachedNgspice(&'a CachedNgspice),
+    InlineNgspice,
+    Wasi,
+}
+
+#[cfg(unix)]
+fn ngspice_cache_uid_tag() -> String {
+    crate::platform::effective_uid().to_string()
+}
+
+#[cfg(not(unix))]
+fn ngspice_cache_uid_tag() -> String {
+    let user = std::env::var_os("USERNAME")
+        .or_else(|| std::env::var_os("USER"))
+        .unwrap_or_default();
+    let hash = crate::store::sha256_bytes(user.to_string_lossy().as_bytes());
+    hash[..16].to_owned()
+}
+
+fn ensure_private_cache_dir(uid_tag: &str) -> Option<PathBuf> {
+    let raw_temp = std::env::temp_dir();
+    let base_temp = crate::platform::canonicalize(&raw_temp).ok()?;
+    let base_meta = std::fs::symlink_metadata(&base_temp).ok()?;
+    if crate::platform::is_reparse_or_symlink(&base_meta)
+        || base_meta.file_type().is_symlink()
+        || !base_meta.is_dir()
+    {
+        return None;
+    }
+    let cache_dir = base_temp.join(format!("ai-personas-ngspice-{uid_tag}"));
+    let create_res = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&cache_dir)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::DirBuilder::new().create(&cache_dir)
+        }
+    };
+    match create_res {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&cache_dir).ok()?;
+    if crate::platform::is_reparse_or_symlink(&meta)
+        || meta.file_type().is_symlink()
+        || !meta.is_dir()
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = crate::platform::effective_uid();
+        if meta.uid() != euid {
+            return None;
+        }
+        if (meta.mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+        }
+    }
+    let canonical_dir = crate::platform::canonicalize(&cache_dir).ok()?;
+    let verified = std::fs::symlink_metadata(&canonical_dir).ok()?;
+    if crate::platform::is_reparse_or_symlink(&verified)
+        || verified.file_type().is_symlink()
+        || !verified.is_dir()
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = crate::platform::effective_uid();
+        if verified.uid() != euid
+            || (verified.mode() & 0o777) != 0o700
+            || verified.dev() != meta.dev()
+            || verified.ino() != meta.ino()
+        {
+            return None;
+        }
+    }
+    Some(canonical_dir)
+}
+
+fn verify_cached_mjs_file(path: &Path, expected: &[u8]) -> bool {
+    use std::io::Read;
+
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if crate::platform::is_reparse_or_symlink(&link_meta)
+        || link_meta.file_type().is_symlink()
+        || !link_meta.is_file()
+        || link_meta.len() != expected.len() as u64
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = crate::platform::effective_uid();
+        if link_meta.uid() != euid || (link_meta.mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    let Ok(file_meta) = file.metadata() else {
+        return false;
+    };
+    if !file_meta.is_file() || file_meta.len() != expected.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = crate::platform::effective_uid();
+        if file_meta.uid() != euid
+            || (file_meta.mode() & 0o077) != 0
+            || file_meta.dev() != link_meta.dev()
+            || file_meta.ino() != link_meta.ino()
+        {
+            return false;
+        }
+    }
+    let mut actual = Vec::with_capacity(expected.len().saturating_add(1));
+    let limit = (expected.len() as u64).saturating_add(1);
+    if file.take(limit).read_to_end(&mut actual).is_err() {
+        return false;
+    }
+    actual.as_slice() == expected
+}
+
+fn materialize_cached_mjs_file(
+    cache_dir: &Path,
+    file_name: &str,
+    expected: &[u8],
+) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+
+    let target = cache_dir.join(file_name);
+    if verify_cached_mjs_file(&target, expected) {
+        return Some(target);
+    }
+    if let Ok(existing_meta) = std::fs::symlink_metadata(&target) {
+        if existing_meta.is_dir() && !existing_meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let pid = std::process::id();
+    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+    let staging = cache_dir.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&staging)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(expected)?;
+        file.flush()?;
+        drop(file);
+        if let Err(err) = std::fs::rename(&staging, &target) {
+            if verify_cached_mjs_file(&target, expected) {
+                let _ = std::fs::remove_file(&staging);
+                return Ok(());
+            }
+            if let Ok(existing_meta) = std::fs::symlink_metadata(&target) {
+                if !existing_meta.is_dir() || existing_meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&target);
+                    return std::fs::rename(&staging, &target);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    verify_cached_mjs_file(&target, expected).then_some(target)
+}
+
+fn cached_ngspice_worker() -> Option<&'static (String, String)> {
+    static WORKER: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            const IMPORT_ANCHOR: &str = "import vm from \"node:vm\";\n";
+            const INPUT_ANCHOR: &str =
+                "const input = JSON.parse(Buffer.concat(chunks).toString(\"utf8\"));\n";
+            const OPTIONS_ANCHOR: &str = "options: process.execArgv.slice(0, -1),";
+            const PROGRAM_ANCHOR: &str =
+                "Buffer.from(input.program,\"base64\").toString(\"utf8\")";
+            for anchor in [IMPORT_ANCHOR, INPUT_ANCHOR, OPTIONS_ANCHOR, PROGRAM_ANCHOR] {
+                if NGSPICE_WORKER.matches(anchor).count() != 1 {
+                    return None;
+                }
+            }
+            let script = NGSPICE_WORKER
+                .replacen(
+                    IMPORT_ANCHOR,
+                    "import { readFileSync } from \"node:fs\";\nimport vm from \"node:vm\";\n",
+                    1,
+                )
+                .replacen(
+                    INPUT_ANCHOR,
+                    "const input = JSON.parse(Buffer.concat(chunks).toString(\"utf8\"));\nconst programSource = input.program ? Buffer.from(input.program, \"base64\").toString(\"utf8\") : readFileSync(process.argv[2], \"utf8\");\n",
+                    1,
+                )
+                .replacen(OPTIONS_ANCHOR, "options: process.execArgv,", 1)
+                .replacen(PROGRAM_ANCHOR, "programSource", 1);
+            let digest = crate::store::sha256_bytes(script.as_bytes());
+            Some((script, digest))
+        })
+        .as_ref()
+}
+
+fn valid_node_permission_path(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    (!text.is_empty() && !text.contains([',', '*', '\0', '\n', '\r'])).then_some(text)
+}
+
+/// Materialize both the Node VM worker (`ngspice.mjs`) and the `6.88 MiB` ngspice JS bundle once
+/// into private (`0o700` on Unix, symlink-rejected) content-addressed `.mjs` files keyed by
+/// UID + SHA-256 in `std::env::temp_dir()`, avoiding `9.17 MiB` Base64 encoding and `stdin` piping
+/// on every run. Returns `None` on any validation or filesystem issue so callers seamlessly fall
+/// back to inline `-e` execution.
+fn materialize_ngspice_cache(
+    program_bytes: &[u8],
+    program_sha256: &str,
+) -> Option<CachedNgspice> {
+    if program_bytes.is_empty()
+        || std::str::from_utf8(program_bytes).is_err()
+        || program_sha256.len() != 64
+        || !program_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let (worker_script, worker_sha256) = cached_ngspice_worker()?;
+    let uid_tag = ngspice_cache_uid_tag();
+    let cache_dir = ensure_private_cache_dir(&uid_tag)?;
+    let worker_name = format!("ngspice-worker-{uid_tag}-{worker_sha256}.mjs");
+    let program_name = format!("ngspice-{uid_tag}-{program_sha256}.mjs");
+    let worker_path =
+        materialize_cached_mjs_file(&cache_dir, &worker_name, worker_script.as_bytes())?;
+    let program_path = materialize_cached_mjs_file(&cache_dir, &program_name, program_bytes)?;
+    let worker_str = valid_node_permission_path(&worker_path)?;
+    let program_str = valid_node_permission_path(&program_path)?;
+    Some(CachedNgspice {
+        worker_allow_arg: format!("--allow-fs-read={worker_str}"),
+        program_allow_arg: format!("--allow-fs-read={program_str}"),
+        worker_path,
+        program_path,
+    })
+}
+
+fn is_cached_ngspice_launch_error(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    [
+        "ERR_ACCESS_DENIED",
+        "ERR_MODULE_NOT_FOUND",
+        "ERR_INVALID_MODULE_SPECIFIER",
+        "ERR_UNSUPPORTED_ESM_URL_SCHEME",
+        "ERR_INVALID_ARG_VALUE",
+        "bad option",
+        "ENOENT",
+        "EACCES",
+        "EPERM",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+async fn run_worker_attempt(
+    executable: &Path,
+    launch: WorkerLaunch<'_>,
+    input: &[u8],
+) -> Result<Option<Outcome>> {
     // The parent owns the scratch directory through cancellation. Both workers
     // consume their input over pipes and report only requested output bytes.
     let scratch = tempfile::tempdir()?;
-    let executable = match engine {
-        Engine::Ngspice => workspace::node_executable()?,
-        #[cfg(target_os = "linux")]
-        Engine::Python | Engine::Wasi => PathBuf::from("/proc/self/exe"),
-        #[cfg(not(target_os = "linux"))]
-        Engine::Python | Engine::Wasi => std::env::current_exe()?,
-    };
-    let host_path = crate::platform::canonicalize(&executable)
-        .unwrap_or_else(|_| executable.clone());
-    let mut command = tokio::process::Command::new(&executable);
+    let mut command = tokio::process::Command::new(executable);
     crate::platform::configure_tokio_no_window(&mut command);
-    match engine {
-        Engine::Ngspice => {
+    match launch {
+        WorkerLaunch::CachedNgspice(cached) => {
+            command.args([
+                "--permission",
+                &cached.worker_allow_arg,
+                &cached.program_allow_arg,
+                "--no-warnings",
+                "--experimental-vm-modules",
+            ]);
+            command.arg(&cached.worker_path);
+            command.arg(&cached.program_path);
+        }
+        WorkerLaunch::InlineNgspice => {
             command.args([
                 "--permission",
                 "--no-warnings",
@@ -217,7 +539,7 @@ async fn execute(
                 NGSPICE_WORKER,
             ]);
         }
-        Engine::Python | Engine::Wasi => {
+        WorkerLaunch::Wasi => {
             command.arg("wasi-worker");
         }
     }
@@ -228,81 +550,159 @@ async fn execute(
             command.env(key, val);
         }
     }
-    let input = serde_json::to_vec(payload)?;
-    let run_worker = async {
-        let mut child = command
-            .current_dir(scratch.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| failure("Missing command worker input"))?;
-        let stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| failure("Missing command worker stdout"))?;
-        let stderr_pipe = child
-            .stderr
-            .take()
-            .ok_or_else(|| failure("Missing command worker stderr"))?;
-        let writer = async move {
-            let res = stdin.write_all(&input).await;
-            drop(stdin);
-            res
-        };
-        let read_stdout = async move {
-            let mut buf = Vec::new();
-            let mut limited = stdout_pipe.take(MAX_WORKER_STREAM_BYTES + 1);
-            limited.read_to_end(&mut buf).await?;
-            Ok::<_, std::io::Error>(buf)
-        };
-        let read_stderr = async move {
-            let mut buf = Vec::new();
-            let mut limited = stderr_pipe.take(MAX_WORKER_STREAM_BYTES + 1);
-            limited.read_to_end(&mut buf).await?;
-            Ok::<_, std::io::Error>(buf)
-        };
-        let (sent, stdout_res, stderr_res, status_res) =
-            tokio::join!(writer, read_stdout, read_stderr, child.wait());
-        let status = status_res?;
-        let stdout = stdout_res?;
-        let stderr = stderr_res?;
-        if (stdout.len() as u64) > MAX_WORKER_STREAM_BYTES {
-            return Err(failure(format!(
-                "Command worker stdout exceeded {} MiB cap",
-                MAX_WORKER_STREAM_BYTES / (1024 * 1024)
-            )));
+    let mut child = command
+        .current_dir(scratch.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| failure("Missing command worker input"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| failure("Missing command worker stdout"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| failure("Missing command worker stderr"))?;
+    let writer = async move {
+        let res = stdin.write_all(input).await;
+        drop(stdin);
+        res
+    };
+    let read_stdout = async move {
+        let mut buf = Vec::new();
+        let mut limited = stdout_pipe.take(MAX_WORKER_STREAM_BYTES + 1);
+        limited.read_to_end(&mut buf).await?;
+        Ok::<_, std::io::Error>(buf)
+    };
+    let read_stderr = async move {
+        let mut buf = Vec::new();
+        let mut limited = stderr_pipe.take(MAX_WORKER_STREAM_BYTES + 1);
+        limited.read_to_end(&mut buf).await?;
+        Ok::<_, std::io::Error>(buf)
+    };
+    let (sent, stdout_res, stderr_res, status_res) =
+        tokio::join!(writer, read_stdout, read_stderr, child.wait());
+    let status = status_res?;
+    let stdout = stdout_res?;
+    let stderr = stderr_res?;
+    if (stdout.len() as u64) > MAX_WORKER_STREAM_BYTES {
+        return Err(failure(format!(
+            "Command worker stdout exceeded {} MiB cap",
+            MAX_WORKER_STREAM_BYTES / (1024 * 1024)
+        )));
+    }
+    if (stderr.len() as u64) > MAX_WORKER_STREAM_BYTES {
+        return Err(failure(format!(
+            "Command worker stderr exceeded {} MiB cap",
+            MAX_WORKER_STREAM_BYTES / (1024 * 1024)
+        )));
+    }
+    if !status.success() {
+        if matches!(launch, WorkerLaunch::CachedNgspice(_))
+            && is_cached_ngspice_launch_error(&stderr)
+        {
+            return Ok(None);
         }
-        if (stderr.len() as u64) > MAX_WORKER_STREAM_BYTES {
-            return Err(failure(format!(
-                "Command worker stderr exceeded {} MiB cap",
-                MAX_WORKER_STREAM_BYTES / (1024 * 1024)
-            )));
+        return Err(failure(format!(
+            "Command worker exited with {}: {}",
+            status,
+            String::from_utf8_lossy(&stderr)
+        )));
+    }
+    sent?;
+    Ok(Some(serde_json::from_slice(&stdout)?))
+}
+
+async fn execute_worker(
+    engine: Engine,
+    executable: &Path,
+    program: ProgramSource<'_>,
+    payload: &Invocation,
+    cached_ngspice: Option<&CachedNgspice>,
+) -> Result<Outcome> {
+    if let Some(cached) = cached_ngspice {
+        let cached_input = serde_json::to_vec(&InvocationWire {
+            program: "",
+            name: &payload.name,
+            arguments: &payload.arguments,
+            files: &payload.files,
+            outputs: &payload.outputs,
+            stdin: &payload.stdin,
+        })?;
+        if let Some(outcome) =
+            run_worker_attempt(executable, WorkerLaunch::CachedNgspice(cached), &cached_input)
+                .await?
+        {
+            return Ok(outcome);
         }
-        if !status.success() {
-            return Err(failure(format!(
-                "Command worker exited with {}: {}",
-                status,
-                String::from_utf8_lossy(&stderr)
-            )));
-        }
-        sent?;
-        Ok(serde_json::from_slice(&stdout)?)
+    }
+    let encoded_program = if payload.program.is_empty() {
+        STANDARD.encode(program.bytes)
+    } else {
+        payload.program.clone()
+    };
+    let fallback_input = serde_json::to_vec(&InvocationWire {
+        program: &encoded_program,
+        name: &payload.name,
+        arguments: &payload.arguments,
+        files: &payload.files,
+        outputs: &payload.outputs,
+        stdin: &payload.stdin,
+    })?;
+    let launch = match engine {
+        Engine::Ngspice => WorkerLaunch::InlineNgspice,
+        Engine::Python | Engine::Wasi => WorkerLaunch::Wasi,
+    };
+    run_worker_attempt(executable, launch, &fallback_input)
+        .await?
+        .ok_or_else(|| failure("Command worker fallback did not produce an outcome"))
+}
+
+async fn execute(
+    engine: Engine,
+    program: ProgramSource<'_>,
+    payload: &Invocation,
+    stopped: &mut impl FnMut() -> bool,
+) -> Result<Outcome> {
+    let executable = match engine {
+        Engine::Ngspice => workspace::node_executable()?,
+        #[cfg(target_os = "linux")]
+        Engine::Python | Engine::Wasi => PathBuf::from("/proc/self/exe"),
+        #[cfg(not(target_os = "linux"))]
+        Engine::Python | Engine::Wasi => std::env::current_exe()?,
+    };
+    let host_path = crate::platform::canonicalize(&executable)
+        .unwrap_or_else(|_| executable.clone());
+    let cached_ngspice = if engine == Engine::Ngspice {
+        materialize_ngspice_cache(program.bytes, program.digest)
+    } else {
+        None
     };
     let mut result: Outcome = workspace::controlled(
         async {
-            tokio::time::timeout(WORKER_TIMEOUT, run_worker)
-                .await
-                .map_err(|_| {
-                    failure(format!(
-                        "Command worker timed out after {}s",
-                        WORKER_TIMEOUT.as_secs()
-                    ))
-                })?
+            tokio::time::timeout(
+                WORKER_TIMEOUT,
+                execute_worker(
+                    engine,
+                    &executable,
+                    program,
+                    payload,
+                    cached_ngspice.as_ref(),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                failure(format!(
+                    "Command worker timed out after {}s",
+                    WORKER_TIMEOUT.as_secs()
+                ))
+            })?
         },
         stopped,
     )
@@ -424,8 +824,12 @@ pub async fn install(
             };
             let report = execute(
                 input.engine,
+                ProgramSource {
+                    digest: &digest,
+                    bytes: &bytes,
+                },
                 &Invocation {
-                    program: STANDARD.encode(&bytes),
+                    program: String::new(),
                     name: name.clone(),
                     arguments: vec![arg.into()],
                     files: BTreeMap::new(),
@@ -541,8 +945,9 @@ pub async fn run(
     } else {
         (String::new(), Value::Null)
     };
+    let program_bytes = store::bytes_arc(&db.db, &digest)?;
     let invocation = Invocation {
-        program: STANDARD.encode(store::bytes(&db.db, &digest)?),
+        program: String::new(),
         name: record.body["name"]
             .as_str()
             .ok_or_else(|| failure("Installation lacks a command name"))?
@@ -553,7 +958,16 @@ pub async fn run(
         stdin,
     };
     let started = super::now();
-    let run = execute(engine, &invocation, &mut stopped).await?;
+    let run = execute(
+        engine,
+        ProgramSource {
+            digest: &digest,
+            bytes: &program_bytes,
+        },
+        &invocation,
+        &mut stopped,
+    )
+    .await?;
     db.transaction(|c|{
         if let Some(previous)=existing(c)? {return Ok(previous);}
         let mut outputs=BTreeMap::new();

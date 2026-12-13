@@ -3486,6 +3486,59 @@ fn apply_headless_linux_keyring_env(cmd: &mut Command) {
     }
 }
 
+pub(super) fn apply_bridge_subprocess_env(cmd: &mut Command) {
+    apply_noninteractive_env(cmd);
+    let pub_status = probe_public_api_status();
+    apply_public_api_env(cmd, &pub_status);
+}
+
+pub(super) fn proxy_command_env_prefix() -> String {
+    #[cfg(not(unix))]
+    {
+        return String::new();
+    }
+    #[cfg(unix)]
+    {
+    let mut parts: Vec<String> = Vec::new();
+    let pub_status = probe_public_api_status();
+    if pub_status.enabled {
+        let has_env_flag = std::env::var_os("COLAB_CLI_PUBLIC_API")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        if !has_env_flag {
+            parts.push("COLAB_CLI_PUBLIC_API=1".to_owned());
+        }
+        if let Some(proj) = pub_status
+            .quota_project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if validate_gcp_project_id(proj).is_ok()
+                && !std::env::var_os("GOOGLE_CLOUD_QUOTA_PROJECT")
+                    .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+            {
+                parts.push(format!("GOOGLE_CLOUD_QUOTA_PROJECT={proj}"));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_env_backend = std::env::var_os("PYTHON_KEYRING_BACKEND")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        if !has_env_backend && !is_dbus_session_bus_reachable() {
+            parts.push(
+                "PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring".to_owned(),
+            );
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("env {} ", parts.join(" "))
+    }
+    }
+}
+
 fn apply_noninteractive_env(cmd: &mut Command) {
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("PYTHONUTF8", "1")

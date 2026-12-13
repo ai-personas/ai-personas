@@ -8,14 +8,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn object_totals(db: &Connection, sql: &str) -> Result<Value> {
+    let mut stmt = db.prepare_cached(sql)?;
+    let (distinct_objects, payload_bytes): (i64, i64) =
+        stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(json!({
+        "distinct_objects": distinct_objects,
+        "payload_bytes": payload_bytes
+    }))
+}
+
 fn sizes(db: &Connection, selection: &str) -> Result<Value> {
     // Every selection below is an internal SQL statement returning content-addressed digests.
     let sql = format!(
         "SELECT count(*),coalesce(sum(length(bytes)),0) FROM objects WHERE digest IN ({selection})"
     );
-    Ok(db.query_row(&sql, [], |r| {
-        Ok(json!({"distinct_objects":r.get::<_,i64>(0)?,"payload_bytes":r.get::<_,i64>(1)?}))
-    })?)
+    object_totals(db, &sql)
+}
+
+fn pragma_i64(db: &Connection, sql: &str) -> Result<i64> {
+    let mut stmt = db.prepare_cached(sql)?;
+    Ok(stmt.query_row([], |r| r.get(0))?)
 }
 
 fn measured_file(path: &Path) -> Value {
@@ -77,10 +90,16 @@ pub fn observe(db: &Connection, root: &Path, archives: &[PathBuf]) -> Result<Val
     ] {
         roles.insert(name.into(), sizes(db, selection)?);
     }
-    let all: Value = db.query_row(
+    roles.insert(
+        "request_snapshot_fields".into(),
+        object_totals(
+            db,
+            "SELECT count(*),coalesce(sum(length(bytes)),0) FROM objects WHERE media='application/vnd.ap.snap-field+json'",
+        )?,
+    );
+    let all = object_totals(
+        db,
         "SELECT count(*),coalesce(sum(length(bytes)),0) FROM objects",
-        [],
-        |r| Ok(json!({"distinct_objects":r.get::<_,i64>(0)?,"payload_bytes":r.get::<_,i64>(1)?})),
     )?;
     let mut files = [
         "neural.sqlite",
@@ -110,18 +129,22 @@ pub fn observe(db: &Connection, root: &Path, archives: &[PathBuf]) -> Result<Val
         }
     }
     let total: u64 = files.iter().filter_map(|f| f["bytes"].as_u64()).sum();
-    let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    let free_pages: i64 = db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-    let internal_pages =
-        match db.prepare("SELECT name, sum(pgsize) FROM dbstat GROUP BY name ORDER BY name") {
-            Ok(mut stmt) => json!(stmt
-                .query_map([], |r| Ok(
-                    json!({"name":r.get::<_,String>(0)?,"page_bytes":r.get::<_,i64>(1)?})
-                ))?
-                .collect::<std::result::Result<Vec<_>, _>>()?),
-            Err(_) => Value::Null,
-        };
+    let page_size = pragma_i64(db, "PRAGMA page_size")?;
+    let page_count = pragma_i64(db, "PRAGMA page_count")?;
+    let free_pages = pragma_i64(db, "PRAGMA freelist_count")?;
+    let internal_pages = match db
+        .prepare_cached("SELECT name, sum(pgsize) FROM dbstat GROUP BY name ORDER BY name")
+    {
+        Ok(mut stmt) => {
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({"name": r.get::<_, String>(0)?, "page_bytes": r.get::<_, i64>(1)?}))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            json!(rows)
+        }
+        Err(_) => Value::Null,
+    };
     let unique = archives
         .iter()
         .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))

@@ -6,9 +6,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const MAX_CODE_GALLEY_CACHE_ENTRIES: usize = 16;
-const MAX_CODE_GALLEY_SINGLE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_CODE_GALLEY_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_CODE_GALLEY_CACHE_ENTRIES: usize = 64;
+const MAX_CODE_GALLEY_SINGLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CODE_GALLEY_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SyntaxFamily {

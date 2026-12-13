@@ -1,11 +1,32 @@
 //! Native Messages wire handling. Provider events remain native evidence;
 //! they are never rewritten as fictitious Responses events.
 use super::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const TOOL: &str = "submit_decision";
 
 const MAX_CACHE_BREAKPOINTS: usize = 4;
+const INITIAL_ACCUMULATOR_CAPACITY: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastContentBlockDelta<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    index: u64,
+    #[serde(borrow)]
+    delta: FastInputJsonDelta<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastInputJsonDelta<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    partial_json: Cow<'a, str>,
+}
 
 fn validate_boundary(prompt: &str, boundary: Option<usize>) -> Result<(), Failure> {
     if boundary.is_some_and(|n| n == 0 || n >= prompt.len() || !prompt.is_char_boundary(n)) {
@@ -228,7 +249,12 @@ impl Stream {
         invocation: &str,
     ) -> Self {
         if settings.mode == AccessMode::AnthropicApiKey {
-            return Self::Messages(Messages::new(&settings.model));
+            return Self::Messages(Messages::new(
+                &settings.model,
+                cancellation,
+                invocation,
+                &settings.effort,
+            ));
         }
         if is_chat_completions_mode(settings.mode) {
             return Self::ChatCompletions(chat_completions::ChatCompletions::new(
@@ -316,6 +342,12 @@ impl Stream {
     }
 }
 
+fn preallocated_buffer(initial: &str) -> String {
+    let mut buf = String::with_capacity(initial.len().max(INITIAL_ACCUMULATOR_CAPACITY));
+    buf.push_str(initial);
+    buf
+}
+
 pub(super) struct Messages {
     model: String,
     reported_model: Option<String>,
@@ -324,6 +356,7 @@ pub(super) struct Messages {
     events: u64,
     substantive_events: u64,
     blocks: BTreeMap<u64, Value>,
+    tool_use_blocks: usize,
     partial: BTreeMap<u64, String>,
     text_buffers: BTreeMap<u64, String>,
     thinking_buffers: BTreeMap<u64, String>,
@@ -341,6 +374,7 @@ pub(super) struct Messages {
     usage: Usage,
     diagnostic: Option<StreamDiagnostic>,
     remote_error_event: Option<Vec<u8>>,
+    public_reply: Option<super::reply_progress::Projection>,
 }
 impl Messages {
     fn progress_receipt(&self) -> Value {
@@ -370,17 +404,44 @@ impl Messages {
             "buffered_data_bytes":self.frame.buffered_data_bytes()})
     }
 
-    fn new(model: &str) -> Self {
-        Self { model:model.into(), reported_model:None, id:None,
-            frame:sse_frame::SseFrameParser::new(),
-            events:0, substantive_events:0, blocks:BTreeMap::new(),
-            partial:BTreeMap::new(), text_buffers:BTreeMap::new(), thinking_buffers:BTreeMap::new(),
-            signature_buffers:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
-            stop_reason:None, stopped:false,
-            raw_input_tokens:None, raw_output_tokens:None, raw_cache_read_tokens:None, raw_cache_write_tokens:None,
-            raw_cache_write_5m_tokens:None, raw_cache_write_1h_tokens:None,
-            usage:Usage::default(),
-            diagnostic:None, remote_error_event:None }
+    fn new(
+        model: &str,
+        cancellation: &Cancellation,
+        invocation: &str,
+        effort: &str,
+    ) -> Self {
+        let public_reply = cancellation
+            .reply
+            .as_ref()
+            .and_then(|reply| reply.bind(invocation, effort));
+        Self {
+            model: model.into(),
+            reported_model: None,
+            id: None,
+            frame: sse_frame::SseFrameParser::new(),
+            events: 0,
+            substantive_events: 0,
+            blocks: BTreeMap::new(),
+            tool_use_blocks: 0,
+            partial: BTreeMap::new(),
+            text_buffers: BTreeMap::new(),
+            thinking_buffers: BTreeMap::new(),
+            signature_buffers: BTreeMap::new(),
+            raw_inputs: BTreeMap::new(),
+            closed: BTreeSet::new(),
+            stop_reason: None,
+            stopped: false,
+            raw_input_tokens: None,
+            raw_output_tokens: None,
+            raw_cache_read_tokens: None,
+            raw_cache_write_tokens: None,
+            raw_cache_write_5m_tokens: None,
+            raw_cache_write_1h_tokens: None,
+            usage: Usage::default(),
+            diagnostic: None,
+            remote_error_event: None,
+            public_reply,
+        }
     }
     fn limit(&mut self, stage: &'static str, event_type: Option<&'static str>, field: &'static str) -> Failure {
         let event_index = if stage == "sse_frame" {
@@ -414,21 +475,89 @@ impl Messages {
             .observe_chunk(bytes.len())
             .map_err(|err| self.map_frame_error(err))?;
         let mut remaining = bytes;
-        while let Some(event) = self
-            .frame
-            .next_event(&mut remaining)
-            .map_err(|err| self.map_frame_error(err))?
-        {
-            let raw = event.data.into_bytes();
-            let value = crate::files::parse_json_unique(&raw).map_err(|_| Failure::Protocol)?;
-            if event
-                .event
-                .as_deref()
-                .is_some_and(|name| value["type"].as_str() != Some(name))
+        while !remaining.is_empty() {
+            if let Some(data) = self
+                .frame
+                .try_next_direct_data(&mut remaining)
+                .map_err(|err| self.map_frame_error(err))?
             {
+                self.consume_frame_data(None, Cow::Borrowed(data))?;
+                continue;
+            }
+            let Some(event) = self
+                .frame
+                .next_event(&mut remaining)
+                .map_err(|err| self.map_frame_error(err))?
+            else {
+                break;
+            };
+            self.consume_frame_data(event.event.as_deref(), Cow::Owned(event.data))?;
+        }
+        Ok(())
+    }
+    fn consume_frame_data(
+        &mut self,
+        event_name: Option<&str>,
+        data: Cow<'_, str>,
+    ) -> Result<(), Failure> {
+        if let Some(result) = self.try_consume_fast_input_json_delta(event_name, data.as_ref()) {
+            return result;
+        }
+        let raw = data.into_owned().into_bytes();
+        let value = crate::files::parse_json_unique(&raw).map_err(|_| Failure::Protocol)?;
+        if event_name.is_some_and(|name| value["type"].as_str() != Some(name)) {
+            return Err(Failure::Protocol);
+        }
+        self.consume(value, raw)
+    }
+    fn try_consume_fast_input_json_delta(
+        &mut self,
+        event_name: Option<&str>,
+        data: &str,
+    ) -> Option<Result<(), Failure>> {
+        if event_name.is_some_and(|name| name != "content_block_delta")
+            || !data.contains("\"input_json_delta\"")
+        {
+            return None;
+        }
+        let fast: FastContentBlockDelta<'_> = serde_json::from_str(data).ok()?;
+        if fast.kind != "content_block_delta" || fast.delta.kind != "input_json_delta" {
+            return None;
+        }
+        let outcome = (|| {
+            self.events = self.events.checked_add(1).ok_or(Failure::Unrepresentable)?;
+            if self.stopped {
                 return Err(Failure::Protocol);
             }
-            self.consume(value, raw)?;
+            self.record_input_json_delta(fast.index, &fast.delta.partial_json)
+        })();
+        Some(outcome)
+    }
+    fn record_input_json_delta(&mut self, index: u64, piece: &str) -> Result<(), Failure> {
+        if self.closed.contains(&index) {
+            return Err(Failure::Protocol);
+        }
+        if self.blocks.get(&index).ok_or(Failure::Protocol)?["type"].as_str() != Some("tool_use") {
+            return Err(Failure::Protocol);
+        }
+        let current_len = self.partial.get(&index).ok_or(Failure::Protocol)?.len();
+        if current_len
+            .checked_add(piece.len())
+            .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+        {
+            return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
+        }
+        let buf = self.partial.get_mut(&index).ok_or(Failure::Protocol)?;
+        buf.push_str(piece);
+        if let Some(pub_reply) = &mut self.public_reply {
+            if self.tool_use_blocks == 1 {
+                pub_reply.observe_item(index as usize, buf, false);
+            } else {
+                pub_reply.unbind_item();
+            }
+        }
+        if !piece.is_empty() {
+            self.substantive_events = self.substantive_events.saturating_add(1);
         }
         Ok(())
     }
@@ -475,7 +604,10 @@ impl Messages {
                 let block = &v["content_block"];
                 match block["type"].as_str() {
                     Some("tool_use") if block["name"] == TOOL && block["id"].as_str().is_some_and(identifier)
-                        && block["input"].as_object().is_some_and(serde_json::Map::is_empty) => { self.partial.insert(index, String::new()); }
+                        && block["input"].as_object().is_some_and(serde_json::Map::is_empty) => {
+                        self.partial.insert(index, String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY));
+                        self.tool_use_blocks += 1;
+                    }
                     Some(kind @ ("text" | "thinking" | "redacted_thinking")) => {
                         if ["text", "thinking", "signature"]
                             .into_iter()
@@ -486,16 +618,16 @@ impl Messages {
                         if kind == "text" {
                             self.text_buffers.insert(
                                 index,
-                                block["text"].as_str().unwrap_or_default().to_owned(),
+                                preallocated_buffer(block["text"].as_str().unwrap_or_default()),
                             );
                         } else if kind == "thinking" {
                             self.thinking_buffers.insert(
                                 index,
-                                block["thinking"].as_str().unwrap_or_default().to_owned(),
+                                preallocated_buffer(block["thinking"].as_str().unwrap_or_default()),
                             );
                             self.signature_buffers.insert(
                                 index,
-                                block["signature"].as_str().unwrap_or_default().to_owned(),
+                                preallocated_buffer(block["signature"].as_str().unwrap_or_default()),
                             );
                         }
                     }
@@ -506,12 +638,15 @@ impl Messages {
             }
             "content_block_delta" => {
                 let index = v["index"].as_u64().ok_or(Failure::Protocol)?;
+                if v["delta"]["type"].as_str() == Some("input_json_delta") {
+                    let piece = v["delta"]["partial_json"].as_str().ok_or(Failure::Protocol)?;
+                    return self.record_input_json_delta(index, piece);
+                }
                 if self.closed.contains(&index) { return Err(Failure::Protocol); }
                 let (target, part) = match (
                     self.blocks.get(&index).ok_or(Failure::Protocol)?["type"].as_str(),
                     v["delta"]["type"].as_str(),
                 ) {
-                    (Some("tool_use"), Some("input_json_delta")) => (0u8, "partial_json"),
                     (Some("text"), Some("text_delta")) => (1u8, "text"),
                     (Some("thinking"), Some("thinking_delta")) => (2u8, "thinking"),
                     (Some("thinking"), Some("signature_delta")) => (3u8, "signature"),
@@ -519,7 +654,6 @@ impl Messages {
                 };
                 let piece = v["delta"][part].as_str().ok_or(Failure::Protocol)?;
                 let current_len = match target {
-                    0 => self.partial.get(&index).ok_or(Failure::Protocol)?.len(),
                     1 => self.text_buffers.get(&index).map_or(0, String::len),
                     2 => self.thinking_buffers.get(&index).map_or(0, String::len),
                     _ => self.signature_buffers.get(&index).map_or(0, String::len),
@@ -528,10 +662,21 @@ impl Messages {
                     return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
                 }
                 match target {
-                    0 => self.partial.get_mut(&index).ok_or(Failure::Protocol)?.push_str(piece),
-                    1 => self.text_buffers.entry(index).or_default().push_str(piece),
-                    2 => self.thinking_buffers.entry(index).or_default().push_str(piece),
-                    _ => self.signature_buffers.entry(index).or_default().push_str(piece),
+                    1 => self
+                        .text_buffers
+                        .entry(index)
+                        .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY))
+                        .push_str(piece),
+                    2 => self
+                        .thinking_buffers
+                        .entry(index)
+                        .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY))
+                        .push_str(piece),
+                    _ => self
+                        .signature_buffers
+                        .entry(index)
+                        .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY))
+                        .push_str(piece),
                 }
                 if !piece.is_empty() {
                     self.substantive_events = self.substantive_events.saturating_add(1);
@@ -672,6 +817,10 @@ impl Messages {
         let mut tools = self.blocks.iter().filter(|(_,v)| v["type"] == "tool_use");
         let (index, _) = tools.next().ok_or(Failure::Protocol)?;
         if tools.next().is_some() { return Err(Failure::Protocol); }
-        self.raw_inputs.get(index).cloned().ok_or(Failure::Protocol)
+        let selected = self.raw_inputs.get(index).cloned().ok_or(Failure::Protocol)?;
+        if let Some(pub_reply) = &mut self.public_reply {
+            pub_reply.terminal(&selected);
+        }
+        Ok(selected)
     }
 }

@@ -208,6 +208,10 @@ impl PublicReply {
                 };
                 Ok(())
             }
+            // Ignore trailing markdown closing backticks (` ``` `) arriving after a complete
+            // top-level DecisionV4 JSON object so fenced streams retain their live preview
+            // until `finish()` runs `terminal(&normalized)`.
+            (Cursor::Done, b'`') => Ok(()),
             _ => Err(()),
         }
     }

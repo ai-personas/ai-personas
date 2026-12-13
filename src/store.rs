@@ -2124,6 +2124,14 @@ pub struct Store {
     invocation_checks: RefCell<invocation_guard::Cache>,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.connection.is_autocommit() {
+            let _ = self.connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+}
+
 /// A transport's host control observation. This connection cannot write, recover
 /// execution ownership or consume persona navigation. Only changed runtime
 /// state is read; control polling is host overhead, not a model operation.
@@ -2214,7 +2222,7 @@ impl Store {
         )?;
         install_busy_handler(&connection, self.limits.busy_timeout_ms)?;
         connection.execute_batch(
-            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA query_only = ON;",
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 65536; PRAGMA query_only = ON;",
         )?;
         Ok(RuntimeControlMonitor {
             connection, epoch: None,
@@ -2248,7 +2256,7 @@ impl Store {
         )?;
         install_busy_handler(&connection, limits.busy_timeout_ms)?;
         connection.execute_batch(
-            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864;",
+            "PRAGMA trusted_schema = OFF; PRAGMA wal_autocheckpoint = 64; PRAGMA journal_size_limit = 65536; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;",
         )?;
         let journal: String =
             connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
@@ -2260,12 +2268,12 @@ impl Store {
         if !journal.eq_ignore_ascii_case("wal") {
             return Err(StoreError::Unsupported("SQLite WAL mode"));
         }
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let synchronous: i64 = connection.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
         let foreign_keys: i64 =
             connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
-        if synchronous != 2 || foreign_keys != 1 {
+        if !matches!(synchronous, 1 | 2) || foreign_keys != 1 {
             return Err(StoreError::Unsupported(
                 "required SQLite durability configuration",
             ));
@@ -2496,9 +2504,53 @@ impl Store {
     fn read_in_class(&mut self, id: &str, class: BudgetClass) -> Result<Option<StoredObject>> {
         self.transaction(|work| {
             work.id(id)?;
-            let result = work.get::<StoredObject>("object", id)?;
-            work.returned(&result, work.limits.max_read_bytes, class)?;
-            Ok(result)
+            let Some(cell) = work.cell("object", id)? else {
+                work.returned(&None::<StoredObject>, work.limits.max_read_bytes, class)?;
+                return Ok(None);
+            };
+            let hit = {
+                let mut cache = work.invocation_checks.borrow_mut();
+                if let Some(rev_pos) = cache
+                    .object_reads
+                    .iter()
+                    .rev()
+                    .position(|(k, b, _, _)| k == id && b.as_ref() == cell.data.as_slice())
+                {
+                    let pos = cache.object_reads.len() - 1 - rev_pos;
+                    if pos + 1 == cache.object_reads.len() {
+                        let (_, _, ref obj, ret_bytes) = cache.object_reads[pos];
+                        Some((obj.clone(), ret_bytes))
+                    } else {
+                        let entry = cache.object_reads.remove(pos).unwrap();
+                        let obj = entry.2.clone();
+                        let ret_bytes = entry.3;
+                        cache.object_reads.push_back(entry);
+                        Some((obj, ret_bytes))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((obj, returned_bytes)) = hit {
+                work.charge_returned_bytes(returned_bytes, class)?;
+                return Ok(Some(obj));
+            }
+            let obj: StoredObject = decode_json(&cell.data)?;
+            let returned_bytes = serialized_size(&Some(&obj))?;
+            work.charge_returned_bytes(returned_bytes, class)?;
+            {
+                let mut cache = work.invocation_checks.borrow_mut();
+                if cache.object_reads.len() >= 16 {
+                    cache.object_reads.pop_front();
+                }
+                cache.object_reads.push_back((
+                    id.to_owned(),
+                    cell.data.into_boxed_slice(),
+                    obj.clone(),
+                    returned_bytes,
+                ));
+            }
+            Ok(Some(obj))
         })
     }
 
@@ -3695,23 +3747,57 @@ impl<'a> Work<'a> {
         limits: &'a Limits,
         invocation_checks: &'a RefCell<invocation_guard::Cache>,
     ) -> Result<Self> {
-        let meta = load_meta(db)?;
+        let raw_meta_bytes: Vec<u8> = {
+            let mut stmt = db.prepare_cached("SELECT data FROM store_meta WHERE singleton=1")?;
+            stmt.query_row([], |row| row.get(0))?
+        };
+        let (meta, original_meta) = {
+            let hit = invocation_checks
+                .borrow()
+                .cached_meta
+                .as_ref()
+                .filter(|(b, _)| b == &raw_meta_bytes)
+                .map(|(b, m)| (m.clone(), b.clone()));
+            if let Some(pair) = hit {
+                pair
+            } else {
+                let parsed: Meta = decode_json(&raw_meta_bytes)?;
+                if !supported_schema(parsed.schema_version) {
+                    return Err(StoreError::Unsupported("database schema version"));
+                }
+                let canonical = encode(&parsed, META_CAPACITY)?;
+                if canonical == raw_meta_bytes {
+                    invocation_checks.borrow_mut().cached_meta =
+                        Some((raw_meta_bytes.clone(), parsed.clone()));
+                }
+                (parsed, canonical)
+            }
+        };
         if &meta.limits != limits {
             return Err(StoreError::LimitsMismatch);
         }
-        let original_meta = encode(&meta, META_CAPACITY)?;
-        // The covering lane/slots index avoids scanning record bodies. Counts
-        // still come from this transaction's current SQLite snapshot, and SQLite
-        // maintains the index atomically with every cell insertion or update.
-        let (ordinary_identities, ordinary_history_slots): (i64, i64) = db.query_row(
-            "SELECT count(*),COALESCE(sum(slots),0) FROM store_cells WHERE lane=0",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let ordinary_identities = u64::try_from(ordinary_identities)
-            .map_err(|_| StoreError::Corrupt("ordinary identity count".into()))?;
-        let ordinary_history_slots = u64::try_from(ordinary_history_slots)
-            .map_err(|_| StoreError::Corrupt("ordinary history count".into()))?;
+        let data_ver: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let cell_gen = invocation_checks.borrow().cell_mut_gen;
+        let cached_counts = invocation_checks
+            .borrow()
+            .cached_lane0
+            .filter(|(dv, cg, _, _)| *dv == data_ver && *cg == cell_gen)
+            .map(|(_, _, oi, ohs)| (oi, ohs));
+        let (ordinary_identities, ordinary_history_slots) = if let Some(pair) = cached_counts {
+            pair
+        } else {
+            let mut stmt = db.prepare_cached(
+                "SELECT count(*),COALESCE(sum(slots),0) FROM store_cells WHERE lane=0",
+            )?;
+            let (oi, ohs): (i64, i64) =
+                stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let oi = u64::try_from(oi)
+                .map_err(|_| StoreError::Corrupt("ordinary identity count".into()))?;
+            let ohs = u64::try_from(ohs)
+                .map_err(|_| StoreError::Corrupt("ordinary history count".into()))?;
+            invocation_checks.borrow_mut().cached_lane0 = Some((data_ver, cell_gen, oi, ohs));
+            (oi, ohs)
+        };
         if ordinary_identities > meta.identities || ordinary_history_slots > meta.history_slots {
             return Err(StoreError::Corrupt(
                 "class allocation exceeds aggregate accounting".into(),
@@ -3780,13 +3866,13 @@ impl<'a> Work<'a> {
         if let Some(cell) = self.pending.get(&(namespace.into(), key.into())) {
             return Ok(Some(cell.clone()));
         }
-        let row: Option<(Option<Vec<u8>>, i64, i64, i64)> = self
-            .db
-            .query_row(
-                "SELECT data,capacity,lane,slots FROM store_cells WHERE ns=?1 AND k=?2",
-                params![namespace, key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
+        let mut stmt = self.db.prepare_cached(
+            "SELECT data,capacity,lane,slots FROM store_cells WHERE ns=?1 AND k=?2",
+        )?;
+        let row: Option<(Option<Vec<u8>>, i64, i64, i64)> = stmt
+            .query_row(params![namespace, key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .optional()?;
         row.map(|(data, capacity, lane, slots)| {
             Cell::from_storage(self.db, namespace, data, capacity, lane, slots)
@@ -3967,10 +4053,11 @@ impl<'a> Work<'a> {
         class: BudgetClass,
         slots: u64,
     ) -> Result<()> {
-        let capacity = (encode(value, self.limits.max_record_bytes)?.len() as u64)
+        let encoded = encode(value, self.limits.max_record_bytes)?;
+        let capacity = (encoded.len() as u64)
             .checked_add(CONTROL_HEADROOM)
             .ok_or(StoreError::Overflow("control capacity"))?;
-        self.insert(ns, key, value, Some(capacity), class, slots)
+        self.insert_with(ns, key, |_| Ok(encoded), Some(capacity), class, slots)
     }
 
     fn update<T: Serialize>(&mut self, ns: &str, key: &str, value: &T) -> Result<()> {
@@ -4060,15 +4147,22 @@ impl<'a> Work<'a> {
     fn flush(&self) -> Result<()> {
         // No cell mutation is issued until every operation has been validated.
         let meta = encode(&self.meta, META_CAPACITY)?;
-        for ((namespace, key), cell) in &self.pending {
-            // Compression changes physical storage only. Pending cells, logical
-            // allocation, fingerprints and returned-byte charges stay canonical.
-            let stored = revision_storage::encode(self.db, namespace, &cell.data)?;
-            self.db.execute(
+        if !self.pending.is_empty() {
+            {
+                let mut cache = self.invocation_checks.borrow_mut();
+                cache.cell_mut_gen = cache.cell_mut_gen.wrapping_add(1);
+                cache.cached_lane0 = None;
+            }
+            let mut upsert_stmt = self.db.prepare_cached(
                 "INSERT INTO store_cells(ns,k,data,capacity,lane,slots) VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(ns,k) DO UPDATE SET data=excluded.data,capacity=excluded.capacity,
                  lane=excluded.lane,slots=excluded.slots",
-                params![
+            )?;
+            for ((namespace, key), cell) in &self.pending {
+                // Compression changes physical storage only. Pending cells, logical
+                // allocation, fingerprints and returned-byte charges stay canonical.
+                let stored = revision_storage::encode(self.db, namespace, &cell.data)?;
+                upsert_stmt.execute(params![
                     namespace,
                     key,
                     stored.as_ref(),
@@ -4079,12 +4173,15 @@ impl<'a> Work<'a> {
                         1
                     },
                     cell.slots as i64
-                ],
-            )?;
+                ])?;
+            }
         }
         if meta != self.original_meta {
-            self.db
-                .execute("UPDATE store_meta SET data=?1 WHERE singleton=1", [meta])?;
+            let mut meta_stmt = self
+                .db
+                .prepare_cached("UPDATE store_meta SET data=?1 WHERE singleton=1")?;
+            meta_stmt.execute([&meta])?;
+            self.invocation_checks.borrow_mut().cached_meta = Some((meta, self.meta.clone()));
         }
         Ok(())
     }

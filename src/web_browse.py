@@ -1,6 +1,7 @@
 """General-purpose headless browser worker for AI Personas (stdin JSON -> stdout JSON)."""
 
 import base64
+import codecs
 from html.parser import HTMLParser
 import ipaddress
 import json
@@ -12,13 +13,21 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import zlib
 
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+ACCEPT_HEADER = (
+    "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7"
+)
+ACCEPT_ENCODING = "gzip, deflate"
 
 BOT_CHALLENGE_PATTERNS = (
     "verify you are human",
@@ -37,6 +46,21 @@ MAX_TEXT_CHARS = 512_000
 MAX_LINKS = 400
 MAX_LINK_TEXT_CHARS = 140
 MAX_LINK_HREF_CHARS = 300
+MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+DECOMPRESS_CHUNK_BYTES = 64 * 1024
+MAX_HTTP_REDIRECTS = 10
+MAX_CONTENT_ENCODINGS = 3
+
+# Precompiled module-level regex patterns.
+_HORIZONTAL_SPACE_RE = re.compile(r"[ \t]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_TRAILING_PCT_RE = re.compile(r"%[0-9a-fA-F]?$")
+_CHARSET_HEADER_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", re.IGNORECASE)
+_META_CHARSET_RE = re.compile(
+    rb"<meta\b[^>]*?\bcharset\s*=\s*['\"]?\s*([A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
 
 LINK_EXTRACTOR_JS = """(root) => {
     if (!root) return [];
@@ -233,7 +257,7 @@ def find_system_browser():
 def clean_text(raw):
     if not raw:
         return ""
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+    lines = [_HORIZONTAL_SPACE_RE.sub(" ", line).strip() for line in raw.splitlines()]
     out = []
     blank = False
     for line in lines:
@@ -259,6 +283,168 @@ def detect_bot_challenge(title, text, status):
     ):
         return True
     return False
+
+
+def read_bounded_http_body(resp, max_bytes=None, deadline=None):
+    """Read an HTTP response body enforcing a strict byte ceiling and optional deadline."""
+    limit = MAX_DOWNLOAD_BYTES if max_bytes is None else int(max_bytes)
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        raw_cl = headers.get("Content-Length")
+        if raw_cl is not None:
+            try:
+                declared = int(str(raw_cl).strip())
+            except ValueError:
+                declared = None
+            if declared is not None and declared > limit:
+                raise ValueError(
+                    f"HTTP response Content-Length ({declared} bytes) exceeds {limit} byte limit"
+                )
+    max_probe = limit + 1
+    chunks = []
+    total = 0
+    while total < max_probe:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Timed out reading HTTP response body")
+        to_read = min(DECOMPRESS_CHUNK_BYTES, max_probe - total)
+        piece = resp.read(to_read)
+        if not piece:
+            break
+        chunks.append(piece)
+        total += len(piece)
+        if total > limit:
+            raise ValueError(f"HTTP response body exceeds {limit} byte download limit")
+    return b"".join(chunks)
+
+
+def _stream_zlib_decompress(raw_bytes, wbits, max_output_bytes):
+    """Incrementally decompress raw_bytes via zlib.decompressobj with a strict output cap."""
+    decomp = zlib.decompressobj(wbits)
+    is_gzip = wbits == (16 + zlib.MAX_WBITS)
+    chunks = []
+    total = 0
+    mv = memoryview(raw_bytes)
+    pos = 0
+    total_in = len(mv)
+
+    def _drain_piece(buf):
+        nonlocal total
+        rem = max_output_bytes - total
+        out = decomp.decompress(buf, rem + 1)
+        total += len(out)
+        if total > max_output_bytes:
+            raise ValueError(
+                f"Decompressed HTTP response exceeds {max_output_bytes} byte limit"
+            )
+        if out:
+            chunks.append(out)
+        while decomp.unconsumed_tail:
+            rem = max_output_bytes - total
+            out = decomp.decompress(decomp.unconsumed_tail, rem + 1)
+            total += len(out)
+            if total > max_output_bytes:
+                raise ValueError(
+                    f"Decompressed HTTP response exceeds {max_output_bytes} byte limit"
+                )
+            if out:
+                chunks.append(out)
+
+    while pos < total_in:
+        piece = mv[pos:pos + DECOMPRESS_CHUNK_BYTES]
+        pos += DECOMPRESS_CHUNK_BYTES
+        _drain_piece(piece)
+        while is_gzip and decomp.eof and decomp.unused_data:
+            unused = decomp.unused_data
+            decomp = zlib.decompressobj(wbits)
+            _drain_piece(unused)
+
+    tail = decomp.flush()
+    total += len(tail)
+    if total > max_output_bytes:
+        raise ValueError(
+            f"Decompressed HTTP response exceeds {max_output_bytes} byte limit"
+        )
+    if tail:
+        chunks.append(tail)
+    return b"".join(chunks)
+
+
+def decompress_http_body(raw_bytes, content_encoding=None, max_output_bytes=None):
+    """Safely decompress HTTP body bytes encoded with gzip and/or deflate."""
+    limit = MAX_DECOMPRESSED_BYTES if max_output_bytes is None else int(max_output_bytes)
+    if not content_encoding:
+        if len(raw_bytes) > limit:
+            raise ValueError(f"HTTP response body exceeds {limit} byte limit")
+        return bytes(raw_bytes)
+
+    encodings = [
+        token.strip().lower()
+        for token in str(content_encoding).split(",")
+        if token.strip() and token.strip().lower() != "identity"
+    ]
+    if not encodings:
+        if len(raw_bytes) > limit:
+            raise ValueError(f"HTTP response body exceeds {limit} byte limit")
+        return bytes(raw_bytes)
+    if len(encodings) > MAX_CONTENT_ENCODINGS:
+        raise ValueError(f"Too many Content-Encoding layers ({len(encodings)})")
+
+    data = bytes(raw_bytes)
+    for enc in reversed(encodings):
+        if enc in ("gzip", "x-gzip"):
+            data = _stream_zlib_decompress(data, 16 + zlib.MAX_WBITS, limit)
+        elif enc == "deflate":
+            try:
+                data = _stream_zlib_decompress(data, zlib.MAX_WBITS, limit)
+            except zlib.error:
+                data = _stream_zlib_decompress(data, -zlib.MAX_WBITS, limit)
+        else:
+            raise ValueError(f"Unsupported Content-Encoding: {enc!r}")
+    return data
+
+
+def decode_http_text(body_bytes, content_type=None):
+    """Decode HTTP body bytes into text honoring declared or meta charset."""
+    encoding = None
+    if content_type:
+        m = _CHARSET_HEADER_RE.search(content_type)
+        if m:
+            encoding = m.group(1)
+    if not encoding:
+        m_meta = _META_CHARSET_RE.search(body_bytes[:4096])
+        if m_meta:
+            try:
+                encoding = m_meta.group(1).decode("ascii", errors="ignore")
+            except Exception:
+                encoding = None
+    if encoding:
+        try:
+            codecs.lookup(encoding)
+        except LookupError:
+            encoding = None
+    return body_bytes.decode(encoding or "utf-8", errors="replace")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic redirects so every hop is SSRF-validated explicitly."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def http_error_301(self, req, fp, code, msg, headers):
+        return fp
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return fp
+
+    def http_error_303(self, req, fp, code, msg, headers):
+        return fp
+
+    def http_error_307(self, req, fp, code, msg, headers):
+        return fp
+
+    def http_error_308(self, req, fp, code, msg, headers):
+        return fp
 
 
 def browse_with_playwright(req, deadline=None):
@@ -595,7 +781,7 @@ def browse_with_playwright(req, deadline=None):
 
 class SimpleHtmlExtractor(HTMLParser):
     def __init__(self, base_url):
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.skip_depth = 0
         self.in_title = False
@@ -638,9 +824,9 @@ class SimpleHtmlExtractor(HTMLParser):
             self.in_title = False
         elif t == "a" and self.in_a:
             href = (self.a_href or "").strip()
-            label = re.sub(r"\s+", " ", "".join(self.a_parts)).strip()[:MAX_LINK_TEXT_CHARS]
+            label = _WHITESPACE_RE.sub(" ", "".join(self.a_parts)).strip()[:MAX_LINK_TEXT_CHARS]
             if label and (href.startswith("http://") or href.startswith("https://")):
-                capped_href = re.sub(r"%[0-9a-fA-F]?$", "", href[:MAX_LINK_HREF_CHARS])
+                capped_href = _TRAILING_PCT_RE.sub("", href[:MAX_LINK_HREF_CHARS])
                 if capped_href and capped_href not in self.seen_links and len(self.links) < MAX_LINKS:
                     self.seen_links.add(capped_href)
                     self.links.append({"text": label, "href": capped_href})
@@ -657,6 +843,233 @@ class SimpleHtmlExtractor(HTMLParser):
             self.text_parts.append(data)
             if self.in_a:
                 self.a_parts.append(data)
+
+
+def extract_html_document(html_text, base_url, extract_links=True):
+    parser = SimpleHtmlExtractor(base_url)
+    parser.feed(html_text)
+    parser.close()
+    title = _WHITESPACE_RE.sub(" ", "".join(parser.title_parts)).strip()
+    text = clean_text("".join(parser.text_parts))
+    links = parser.links if extract_links else []
+    return title, text, links
+
+
+def browse_with_http(req, deadline=None, opener=None):
+    """SSRF-guarded, bounded, gzip/deflate-capable HTTP document browse fallback."""
+    url = str(req.get("url") or "").strip()
+    ok_url, reason = check_url_allowed(url)
+    if not ok_url:
+        return {
+            "success": False,
+            "engine": "guard",
+            "final_url": url,
+            "http_status": None,
+            "content_type": None,
+            "title": "",
+            "text": "",
+            "links": [],
+            "actions_executed": 0,
+            "action_error": None,
+            "bot_challenge_detected": False,
+            "screenshot_base64": None,
+            "error": reason,
+        }
+    if req.get("actions"):
+        return {
+            "success": False,
+            "engine": "urllib-http",
+            "final_url": url,
+            "http_status": None,
+            "content_type": None,
+            "title": "",
+            "text": "",
+            "links": [],
+            "actions_executed": 0,
+            "action_error": None,
+            "bot_challenge_detected": False,
+            "screenshot_base64": None,
+            "error": "Interactive browser actions require the Python `playwright` package (installable via command.local).",
+        }
+    if req.get("screenshot"):
+        return {
+            "success": False,
+            "engine": "urllib-http",
+            "final_url": url,
+            "http_status": None,
+            "content_type": None,
+            "title": "",
+            "text": "",
+            "links": [],
+            "actions_executed": 0,
+            "action_error": None,
+            "bot_challenge_detected": False,
+            "screenshot_base64": None,
+            "error": "Rendered PNG screenshots require Playwright or headless Chrome/Chromium.",
+        }
+
+    timeout_s = max(5, min(180, int(req.get("timeout_seconds") or 45)))
+    if deadline is None:
+        deadline = time.monotonic() + timeout_s
+    extract_links = bool(req.get("extract_links", True))
+    if opener is None:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    current_url = url
+    visited = {current_url}
+    http_status = None
+    content_type = None
+    content_encoding = None
+    raw_body = b""
+
+    try:
+        for hops in range(MAX_HTTP_REDIRECTS + 1):
+            rem = deadline - time.monotonic()
+            if rem <= 0.5:
+                raise TimeoutError(f"Overall browse timeout ({timeout_s}s) exceeded")
+            hop_timeout = max(1.0, min(30.0, rem))
+            http_req = urllib.request.Request(
+                current_url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": ACCEPT_HEADER,
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Accept-Encoding": ACCEPT_ENCODING,
+                },
+                method="GET",
+            )
+            try:
+                resp = opener.open(http_req, timeout=hop_timeout)
+            except urllib.error.HTTPError as exc:
+                http_status = getattr(exc, "code", None)
+                headers = getattr(exc, "headers", None)
+                if headers is not None:
+                    content_type = headers.get("Content-Type")
+                    content_encoding = headers.get("Content-Encoding")
+                try:
+                    raw_body = read_bounded_http_body(exc, deadline=deadline)
+                except Exception:
+                    raw_body = b""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                break
+
+            try:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                http_status = int(status) if status is not None else 200
+                headers = getattr(resp, "headers", None)
+                location = headers.get("Location") if headers is not None else None
+                if http_status in (301, 302, 303, 307, 308) and location:
+                    if hops >= MAX_HTTP_REDIRECTS:
+                        raise RuntimeError(
+                            f"Exceeded maximum of {MAX_HTTP_REDIRECTS} HTTP redirects"
+                        )
+                    next_url = urllib.parse.urljoin(current_url, location.strip())
+                    ok_next, next_reason = check_url_allowed(next_url)
+                    if not ok_next:
+                        raise BlockedUrlError(next_reason)
+                    if next_url in visited:
+                        raise RuntimeError("HTTP redirect loop detected")
+                    visited.add(next_url)
+                    current_url = next_url
+                    continue
+
+                if headers is not None:
+                    content_type = headers.get("Content-Type")
+                    content_encoding = headers.get("Content-Encoding")
+                resp_url = getattr(resp, "url", None) or (
+                    resp.geturl() if hasattr(resp, "geturl") else None
+                )
+                if resp_url and resp_url != current_url:
+                    ok_resp, resp_reason = check_url_allowed(resp_url)
+                    if not ok_resp:
+                        raise BlockedUrlError(resp_reason)
+                    current_url = resp_url
+                raw_body = read_bounded_http_body(resp, deadline=deadline)
+                break
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+        decompressed = decompress_http_body(raw_body, content_encoding)
+    except BlockedUrlError as exc:
+        return {
+            "success": False,
+            "engine": "guard",
+            "final_url": current_url,
+            "http_status": None,
+            "content_type": None,
+            "title": "",
+            "text": "",
+            "links": [],
+            "actions_executed": 0,
+            "action_error": None,
+            "bot_challenge_detected": False,
+            "screenshot_base64": None,
+            "error": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "success": False,
+            "engine": "urllib-http",
+            "final_url": current_url,
+            "http_status": http_status,
+            "content_type": content_type,
+            "title": "",
+            "text": "",
+            "links": [],
+            "actions_executed": 0,
+            "action_error": None,
+            "bot_challenge_detected": False,
+            "screenshot_base64": None,
+            "error": f"HTTP retrieval failed: {exc}",
+        }
+
+    decoded_text = decode_http_text(decompressed, content_type)
+    ct_lower = (content_type or "").lower()
+    is_plain = ct_lower.startswith("text/plain") or ct_lower.startswith("application/json")
+    if is_plain:
+        title = ""
+        text = clean_text(decoded_text)
+        links = []
+    else:
+        title, text, links = extract_html_document(
+            decoded_text, current_url, extract_links=extract_links
+        )
+
+    bot_challenge = detect_bot_challenge(title, text, http_status)
+    error = None
+    if bot_challenge:
+        error = "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
+    elif http_status is not None and http_status >= 400:
+        error = f"HTTP {http_status}"
+
+    ok = (
+        (http_status is None or http_status < 400)
+        and not bot_challenge
+    )
+    return {
+        "success": ok,
+        "engine": "urllib-http",
+        "final_url": current_url,
+        "http_status": http_status,
+        "content_type": content_type,
+        "title": title,
+        "text": text,
+        "links": links,
+        "actions_executed": 0,
+        "action_error": None,
+        "bot_challenge_detected": bot_challenge,
+        "screenshot_base64": None,
+        "error": error,
+    }
 
 
 def browse_with_chrome_cli(req, chrome_path, deadline=None):
@@ -727,11 +1140,9 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
                 timeout=retry_timeout,
             )
     dom = proc.stdout or ""
-    parser = SimpleHtmlExtractor(url)
-    parser.feed(dom)
-    title = re.sub(r"\s+", " ", "".join(parser.title_parts)).strip()
-    text = clean_text("".join(parser.text_parts))
-    links = parser.links if req.get("extract_links", True) else []
+    title, text, links = extract_html_document(
+        dom, url, extract_links=bool(req.get("extract_links", True))
+    )
 
     screenshot_b64 = None
     if req.get("screenshot"):
@@ -772,7 +1183,9 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
                         )
                 if os.path.isfile(shot_path) and os.path.getsize(shot_path) > 0:
                     with open(shot_path, "rb") as f:
-                        screenshot_b64 = base64.b64encode(f.read()).decode("ascii")
+                        raw_shot = f.read(MAX_DOWNLOAD_BYTES + 1)
+                    if len(raw_shot) <= MAX_DOWNLOAD_BYTES:
+                        screenshot_b64 = base64.b64encode(raw_shot).decode("ascii")
             finally:
                 try:
                     os.unlink(shot_path)
@@ -802,6 +1215,15 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
     if sandbox_fallback:
         res["sandbox_fallback"] = True
     return res
+
+
+def _can_use_http_fallback(req):
+    return (
+        not req.get("actions")
+        and not req.get("screenshot")
+        and not req.get("wait_selector")
+        and not req.get("selector")
+    )
 
 
 def main():
@@ -867,6 +1289,21 @@ def main():
                     return 0
                 except Exception:
                     pass
+            if (
+                _can_use_http_fallback(req)
+                and not isinstance(exc, (SelectorFailure, BlockedUrlError))
+                and (deadline - time.monotonic()) >= 2.0
+            ):
+                http_res = browse_with_http(req, deadline=deadline)
+                if (
+                    http_res.get("success")
+                    or http_res.get("bot_challenge_detected")
+                    or http_res.get("http_status") is not None
+                    or http_res.get("engine") == "guard"
+                ):
+                    http_res["playwright_note"] = str(exc)[:240]
+                    print(json.dumps(http_res, ensure_ascii=False))
+                    return 0
             print(json.dumps({
                 "success": False,
                 "engine": "playwright",
@@ -884,6 +1321,16 @@ def main():
             print(json.dumps(res, ensure_ascii=False))
             return 0
         except Exception as exc:
+            if _can_use_http_fallback(req) and (deadline - time.monotonic()) >= 2.0:
+                http_res = browse_with_http(req, deadline=deadline)
+                if (
+                    http_res.get("success")
+                    or http_res.get("bot_challenge_detected")
+                    or http_res.get("http_status") is not None
+                    or http_res.get("engine") == "guard"
+                ):
+                    print(json.dumps(http_res, ensure_ascii=False))
+                    return 0
             print(json.dumps({
                 "success": False,
                 "engine": os.path.basename(chrome_path),
@@ -892,6 +1339,17 @@ def main():
                 "links": [],
                 "bot_challenge_detected": False,
             }, ensure_ascii=False))
+            return 0
+
+    if _can_use_http_fallback(req):
+        http_res = browse_with_http(req, deadline=deadline)
+        if (
+            http_res.get("success")
+            or http_res.get("bot_challenge_detected")
+            or http_res.get("http_status") is not None
+            or http_res.get("engine") == "guard"
+        ):
+            print(json.dumps(http_res, ensure_ascii=False))
             return 0
 
     print(json.dumps({

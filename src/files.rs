@@ -20,8 +20,11 @@ use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::map::Entry as MapEntry;
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::{Borrow, Cow};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Write};
@@ -152,7 +155,7 @@ impl Reference {
             && match &self.representation {
                 Representation::Utf8 => true,
                 Representation::BytesMetadata => self.start.is_none() && self.end.is_none(),
-                Representation::JsonString { pointer } => decode_pointer(pointer).is_ok(),
+                Representation::JsonString { pointer } => validate_pointer(pointer),
                 Representation::Unsupported { name } => valid_identifier(name),
             }
     }
@@ -507,6 +510,77 @@ impl AcceptedBinding {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RecordIdentity {
+    source: String,
+    revision: String,
+}
+
+impl RecordIdentity {
+    #[inline]
+    fn new(source: String, revision: String) -> Self {
+        Self { source, revision }
+    }
+}
+
+trait RecordIdentityView {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl RecordIdentityView for RecordIdentity {
+    #[inline]
+    fn parts(&self) -> (&str, &str) {
+        (&self.source, &self.revision)
+    }
+}
+
+impl RecordIdentityView for (&str, &str) {
+    #[inline]
+    fn parts(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn RecordIdentityView + 'a> for RecordIdentity {
+    #[inline]
+    fn borrow(&self) -> &(dyn RecordIdentityView + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn RecordIdentityView + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn RecordIdentityView + '_ {}
+
+impl PartialOrd for dyn RecordIdentityView + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn RecordIdentityView + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+
+#[inline]
+fn lookup_by_identity<'a, V>(
+    map: &'a BTreeMap<RecordIdentity, V>,
+    source: &str,
+    revision: &str,
+) -> Option<&'a V> {
+    let query = (source, revision);
+    map.get(&query as &dyn RecordIdentityView)
+}
+
 struct StoredRevision {
     record: Arc<FileRevision>,
     encoded_bytes: usize,
@@ -519,10 +593,10 @@ struct PolicyView {
 
 /// No mutable record access or unfiltered inventory is exposed.
 pub struct Corpus {
-    records: BTreeMap<(String, String), StoredRevision>,
+    records: BTreeMap<RecordIdentity, StoredRevision>,
     policy: PolicyView,
     limits: CorpusLimits,
-    bindings: BTreeMap<(String, String), Vec<AcceptedBinding>>,
+    bindings: BTreeMap<RecordIdentity, Vec<AcceptedBinding>>,
     binding_bytes: usize,
     retired_sources: BTreeSet<String>,
 }
@@ -556,14 +630,13 @@ impl Corpus {
             .values()
             .map(|p| (p.identity(), p.clone()))
             .collect();
-        let mut records: BTreeMap<(String, String), StoredRevision> = BTreeMap::new();
+        let mut records: BTreeMap<RecordIdentity, StoredRevision> = BTreeMap::new();
         let mut total_payload = 0usize;
         let mut total_encoded = policy.encoded_bytes;
         for (index, record) in revisions.into_iter().enumerate() {
             let encoded_bytes = record_facts::encoded_bytes(&record)
                 .map_err(|_| FilesError::CorpusLimit("record bytes"))?;
-            let key = (record.source.clone(), record.revision.clone());
-            if let Some(existing) = records.get(&key) {
+            if let Some(existing) = lookup_by_identity(&records, &record.source, &record.revision) {
                 if existing.record != record {
                     return Err(FilesError::IdentityConflict);
                 }
@@ -602,6 +675,7 @@ impl Corpus {
             if record_facts::computed_revision(&record)? != record.revision {
                 return Err(FilesError::DigestMismatch { index });
             }
+            let key = RecordIdentity::new(record.source.clone(), record.revision.clone());
             records.insert(
                 key,
                 StoredRevision {
@@ -650,7 +724,7 @@ impl Corpus {
             if !source.structurally_valid() {
                 return None;
             }
-            let stored = self.records.get(&(source.source.clone(), source.revision.clone()))?;
+            let stored = lookup_by_identity(&self.records, &source.source, &source.revision)?;
             let groups = std::iter::once(stored.record.qualifications.as_slice()).chain(
                 self.bindings_for(&stored.record).iter().filter_map(|binding| {
                     match &binding.disposition {
@@ -699,7 +773,7 @@ impl Corpus {
     /// The caller must persist/authenticate every adoption or justified resolution
     /// and fence stale snapshots. This method supplies no authoring authority.
     pub fn with_bindings(mut self, bindings: Vec<AcceptedBinding>) -> Result<Self, FilesError> {
-        let mut by_subject: BTreeMap<(String, String), Vec<AcceptedBinding>> = BTreeMap::new();
+        let mut by_subject: BTreeMap<RecordIdentity, Vec<AcceptedBinding>> = BTreeMap::new();
         let mut identities = BTreeSet::new();
         let mut bytes = 0;
         let mut known: BTreeMap<PolicyIdentity, Policy> = self
@@ -763,7 +837,10 @@ impl Corpus {
             register_policy(&mut known, &binding.policy)?;
             bytes = checked_add(bytes, encoded)?;
             by_subject
-                .entry((binding.source.clone(), binding.file_revision.clone()))
+                .entry(RecordIdentity::new(
+                    binding.source.clone(),
+                    binding.file_revision.clone(),
+                ))
                 .or_default()
                 .push(binding);
         }
@@ -794,9 +871,9 @@ impl Corpus {
         Ok(self)
     }
 
+    #[inline]
     fn bindings_for(&self, record: &FileRevision) -> &[AcceptedBinding] {
-        self.bindings
-            .get(&(record.source.clone(), record.revision.clone()))
+        lookup_by_identity(&self.bindings, &record.source, &record.revision)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -854,10 +931,7 @@ impl Corpus {
         if !reference.structurally_valid() {
             return Err(ResolveError::Unavailable(WithholdReason::InvalidReference));
         }
-        let key = (reference.source.clone(), reference.revision.clone());
-        let stored = self
-            .records
-            .get(&key)
+        let stored = lookup_by_identity(&self.records, &reference.source, &reference.revision)
             .ok_or(ResolveError::Unavailable(WithholdReason::Unavailable))?;
         if !self.permitted(&stored.record, admission, usage) {
             return Err(ResolveError::Unavailable(WithholdReason::Unavailable));
@@ -994,14 +1068,14 @@ impl Corpus {
                 index: 0,
             },
         );
-        let context_bytes = context_length(&entries, &[])?;
+        let rendered_context = render_context(&entries, &[])?;
+        let context_bytes = rendered_context.len();
         if !navigation.charge(NavigationUsage {
             result_bytes: context_bytes,
             ..NavigationUsage::default()
         }) {
             return Err(FilesError::NavigationExhausted);
         }
-        let rendered_context = render_context(&entries, &[])?;
         let manifest_sha256 = hash_json(&(
             "qualified-read-manifest-v1",
             admission,
@@ -1269,21 +1343,6 @@ struct ContextView<'a> {
     withheld: &'a [WithheldBundle],
 }
 
-fn context_length(
-    entries: &[ContextEntry],
-    withheld: &[WithheldBundle],
-) -> Result<usize, FilesError> {
-    serialized_len(
-        &ContextView {
-            profile: CONTEXT_PROFILE,
-            entries,
-            withheld,
-        },
-        usize::MAX,
-    )
-    .map_err(|_| FilesError::Serialization)
-}
-
 fn render_context(
     entries: &[ContextEntry],
     withheld: &[WithheldBundle],
@@ -1389,9 +1448,9 @@ pub fn assemble(
             }
         }
     }
-    let context_bytes = context_length(&entries, &withheld)?;
-    let total_bytes = checked_add(fixed, context_bytes)?;
     let rendered_context = render_context(&entries, &withheld)?;
+    let context_bytes = rendered_context.len();
+    let total_bytes = checked_add(fixed, context_bytes)?;
     let manifest_sha256 = hash_json(&(
         "exact-assembly-manifest-v1",
         admission,
@@ -1733,7 +1792,9 @@ fn compile_matcher<'a>(
         SearchSurface::Text {
             representation: Representation::JsonString { pointer },
         } => {
-            decode_pointer(pointer).map_err(|_| FilesError::InvalidQuery)?;
+            if !validate_pointer(pointer) {
+                return Err(FilesError::InvalidQuery);
+            }
         }
         SearchSurface::Text {
             representation: Representation::Utf8 | Representation::BytesMetadata,
@@ -2007,99 +2068,98 @@ pub enum JsonProfileError {
     DuplicateKey,
 }
 
-struct JsonState {
-    failure: Option<JsonProfileError>,
+#[derive(Clone, Copy)]
+struct UniqueJson<'a> {
+    duplicate_key: &'a Cell<bool>,
 }
 
-impl JsonState {
-    fn fail<E: de::Error>(&mut self, error: JsonProfileError) -> E {
-        self.failure = Some(error);
-        E::custom("JSON profile rejected input")
-    }
-}
-
-struct JsonSeed<'a> {
-    state: &'a mut JsonState,
-}
-
-impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
+impl<'de> DeserializeSeed<'de> for UniqueJson<'_> {
     type Value = Value;
 
+    #[inline]
     fn deserialize<D>(self, deserializer: D) -> Result<Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(JsonVisitor {
-            state: self.state,
-        })
+        deserializer.deserialize_any(self)
     }
 }
 
-struct JsonVisitor<'a> {
-    state: &'a mut JsonState,
-}
-
-impl<'de> Visitor<'de> for JsonVisitor<'_> {
+impl<'de> Visitor<'de> for UniqueJson<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("JSON with unique decoded member names")
     }
 
+    #[inline]
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
         Ok(Value::Bool(value))
     }
 
+    #[inline]
     fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
         Ok(Value::Number(Number::from(value)))
     }
 
+    #[inline]
     fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
         Ok(Value::Number(Number::from(value)))
     }
 
+    #[inline]
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
         Number::from_f64(value)
             .map(Value::Number)
             .ok_or_else(|| E::custom("non-finite JSON number"))
     }
 
+    #[inline]
     fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
         Ok(Value::Null)
     }
 
+    #[inline]
     fn visit_none<E: de::Error>(self) -> Result<Value, E> {
         Ok(Value::Null)
     }
 
+    #[inline]
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
         Ok(Value::String(value.to_owned()))
     }
 
+    #[inline]
     fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
         Ok(Value::String(value))
     }
 
+    #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
-        let mut values = Vec::new();
-        while let Some(value) = sequence.next_element_seed(JsonSeed {
-            state: &mut *self.state,
-        })? {
+        let mut values = match sequence.size_hint() {
+            Some(hint) => Vec::with_capacity(hint.min(4096)),
+            None => Vec::new(),
+        };
+        while let Some(value) = sequence.next_element_seed(self)? {
             values.push(value);
         }
         Ok(Value::Array(values))
     }
 
+    #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Value, A::Error> {
         let mut values = Map::new();
         while let Some(key) = object.next_key::<String>()? {
-            if values.contains_key(&key) {
-                return Err(self.state.fail(JsonProfileError::DuplicateKey));
+            match values.entry(key) {
+                MapEntry::Occupied(_) => {
+                    self.duplicate_key.set(true);
+                    return Err(de::Error::custom("duplicate decoded object member name"));
+                }
+                MapEntry::Vacant(vacant) => {
+                    let value = object.next_value_seed(self)?;
+                    vacant.insert(value);
+                }
             }
-            let value = object.next_value_seed(JsonSeed {
-                state: &mut *self.state,
-            })?;
-            values.insert(key, value);
         }
         Ok(Value::Object(values))
     }
@@ -2111,18 +2171,17 @@ impl<'de> Visitor<'de> for JsonVisitor<'_> {
 /// Only string-valued projections are exposed by file operations; numeric values
 /// are not offered as an exact lexical representation by this module.
 pub fn parse_json_unique(bytes: &[u8]) -> Result<Value, JsonProfileError> {
-    if std::str::from_utf8(bytes).is_err() {
-        return Err(JsonProfileError::InvalidJson);
-    }
-    let mut state = JsonState { failure: None };
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let parsed = JsonSeed {
-        state: &mut state,
-    }
-    .deserialize(&mut deserializer);
-    let value = match parsed {
+    let text = std::str::from_utf8(bytes).map_err(|_| JsonProfileError::InvalidJson)?;
+    let duplicate_key = Cell::new(false);
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = match (UniqueJson {
+        duplicate_key: &duplicate_key,
+    })
+    .deserialize(&mut deserializer)
+    {
         Ok(value) => value,
-        Err(_) => return Err(state.failure.unwrap_or(JsonProfileError::InvalidJson)),
+        Err(_) if duplicate_key.get() => return Err(JsonProfileError::DuplicateKey),
+        Err(_) => return Err(JsonProfileError::InvalidJson),
     };
     deserializer
         .end()
@@ -2130,40 +2189,59 @@ pub fn parse_json_unique(bytes: &[u8]) -> Result<Value, JsonProfileError> {
     Ok(value)
 }
 
-fn decode_pointer(pointer: &str) -> Result<Vec<String>, ()> {
+#[inline]
+fn validate_pointer(pointer: &str) -> bool {
     if pointer.is_empty() {
-        return Ok(Vec::new());
+        return true;
     }
-    if !pointer.starts_with('/') {
-        return Err(());
+    let bytes = pointer.as_bytes();
+    if bytes[0] != b'/' {
+        return false;
     }
-    pointer[1..]
-        .split('/')
-        .map(|token| {
-            let mut decoded = String::new();
-            let mut chars = token.chars();
-            while let Some(ch) = chars.next() {
-                if ch == '~' {
-                    decoded.push(match chars.next() {
-                        Some('0') => '~',
-                        Some('1') => '/',
-                        _ => return Err(()),
-                    });
-                } else {
-                    decoded.push(ch);
-                }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            if !matches!(bytes.get(i + 1), Some(b'0' | b'1')) {
+                return false;
             }
-            Ok(decoded)
-        })
-        .collect()
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    true
 }
 
 fn resolve_pointer<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value, WithholdReason> {
-    let tokens = decode_pointer(pointer).map_err(|_| WithholdReason::InvalidReference)?;
+    if !validate_pointer(pointer) {
+        return Err(WithholdReason::InvalidReference);
+    }
+    if pointer.is_empty() {
+        return Ok(value);
+    }
     let mut current = value;
-    for token in tokens {
+    for raw_token in pointer[1..].split('/') {
+        let decoded: Cow<'_, str> = if raw_token.contains('~') {
+            let mut out = String::with_capacity(raw_token.len());
+            let mut chars = raw_token.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '~' {
+                    match chars.next() {
+                        Some('0') => out.push('~'),
+                        Some('1') => out.push('/'),
+                        _ => return Err(WithholdReason::InvalidReference),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(raw_token)
+        };
+        let token = decoded.as_ref();
         current = match current {
-            Value::Object(object) => object.get(&token).ok_or(WithholdReason::Unavailable)?,
+            Value::Object(object) => object.get(token).ok_or(WithholdReason::Unavailable)?,
             Value::Array(array) => {
                 if token.is_empty()
                     || !token.bytes().all(|b| b.is_ascii_digit())
@@ -2182,6 +2260,26 @@ fn resolve_pointer<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value, Wit
     Ok(current)
 }
 
+#[inline]
+fn slice_utf8_range(
+    full: &str,
+    start: Option<usize>,
+    end: Option<usize>,
+) -> Result<&str, WithholdReason> {
+    match (start, end) {
+        (None, None) => Ok(full),
+        (Some(start), Some(end))
+            if start < end
+                && end <= full.len()
+                && full.is_char_boundary(start)
+                && full.is_char_boundary(end) =>
+        {
+            Ok(&full[start..end])
+        }
+        _ => Err(WithholdReason::InvalidRange),
+    }
+}
+
 /// Decode the exact representation and UTF-8 range. Callers separately check
 /// source identity, qualification closure and the purpose of the observation.
 pub(crate) fn project_text(
@@ -2189,9 +2287,12 @@ pub(crate) fn project_text(
     reference: &Reference,
     _historical_limits: &JsonLimits,
 ) -> Result<String, WithholdReason> {
-    let full = match &reference.representation {
+    match &reference.representation {
         Representation::BytesMetadata => {
-            if record.scope != Scope::Assets || reference.start.is_some() || reference.end.is_some() {
+            if record.scope != Scope::Assets
+                || reference.start.is_some()
+                || reference.end.is_some()
+            {
                 return Err(WithholdReason::InvalidReference);
             }
             serde_json::to_string(&serde_json::json!({
@@ -2200,34 +2301,27 @@ pub(crate) fn project_text(
                 "bytes":record.bytes.len(),
                 "sha256":hex::encode(Sha256::digest(&record.bytes)),
                 "meaning":"Exact retained byte identity only. This metadata supplies no file body, image, decoded contents, execution result or quality judgment."
-            })).map_err(|_| WithholdReason::Unsupported)?
+            }))
+            .map_err(|_| WithholdReason::Unsupported)
         }
-        Representation::Utf8 => std::str::from_utf8(&record.bytes)
-            .map_err(|_| WithholdReason::InvalidUtf8)?
-            .to_owned(),
+        Representation::Utf8 => {
+            let text =
+                std::str::from_utf8(&record.bytes).map_err(|_| WithholdReason::InvalidUtf8)?;
+            slice_utf8_range(text, reference.start, reference.end).map(str::to_owned)
+        }
         Representation::JsonString { pointer } => {
-            let value = parse_json_unique(&record.bytes).map_err(|_| WithholdReason::InvalidJson)?;
-            resolve_pointer(&value, pointer)?
+            let value =
+                parse_json_unique(&record.bytes).map_err(|_| WithholdReason::InvalidJson)?;
+            let text = resolve_pointer(&value, pointer)?
                 .as_str()
-                .ok_or(WithholdReason::Unsupported)?
-                .to_owned()
+                .ok_or(WithholdReason::Unsupported)?;
+            slice_utf8_range(text, reference.start, reference.end).map(str::to_owned)
         }
-        Representation::Unsupported { .. } => return Err(WithholdReason::Unsupported),
-    };
-    match (reference.start, reference.end) {
-        (None, None) => Ok(full),
-        (Some(start), Some(end))
-            if start < end
-                && end <= full.len()
-                && full.is_char_boundary(start)
-                && full.is_char_boundary(end) =>
-        {
-            Ok(full[start..end].to_owned())
-        }
-        _ => Err(WithholdReason::InvalidRange),
+        Representation::Unsupported { .. } => Err(WithholdReason::Unsupported),
     }
 }
 
+#[inline]
 fn checked_add(left: usize, right: usize) -> Result<usize, FilesError> {
     left.checked_add(right)
         .ok_or(FilesError::ArithmeticOverflow)
@@ -2238,6 +2332,7 @@ struct LengthWriter {
 }
 
 impl Write for LengthWriter {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let next = self
             .written
@@ -2247,6 +2342,7 @@ impl Write for LengthWriter {
         Ok(bytes.len())
     }
 
+    #[inline]
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -2258,21 +2354,166 @@ fn serialized_len<T: Serialize + ?Sized>(value: &T, _historical_limit: usize) ->
     Ok(writer.written)
 }
 
-struct HashWriter(Sha256);
+struct HashWriter {
+    hasher: Sha256,
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl HashWriter {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buf: [0u8; 4096],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn finalize(mut self) -> String {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+        }
+        hex::encode(self.hasher.finalize())
+    }
+}
 
 impl Write for HashWriter {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
+        let available = self.buf.len() - self.len;
+        if bytes.len() <= available {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            return Ok(bytes.len());
+        }
+        if self.len > 0 {
+            self.buf[self.len..].copy_from_slice(&bytes[..available]);
+            self.hasher.update(&self.buf);
+            self.len = 0;
+            let rest = &bytes[available..];
+            if rest.len() >= self.buf.len() {
+                self.hasher.update(rest);
+            } else {
+                self.buf[..rest.len()].copy_from_slice(rest);
+                self.len = rest.len();
+            }
+        } else {
+            self.hasher.update(bytes);
+        }
         Ok(bytes.len())
     }
 
+    #[inline]
     fn flush(&mut self) -> io::Result<()> {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
         Ok(())
     }
 }
 
 fn hash_json<T: Serialize + ?Sized>(value: &T) -> Result<String, FilesError> {
-    let mut writer = HashWriter(Sha256::new());
+    let mut writer = HashWriter::new();
     serde_json::to_writer(&mut writer, value).map_err(|_| FilesError::Serialization)?;
-    Ok(hex::encode(writer.0.finalize()))
+    Ok(writer.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_json_unique_accepts_unique_nested_values() {
+        let value = parse_json_unique(
+            br#"{"a":1,"b":[-2,3.5,true,false,null,"ok\n"],"nested":{"a":"distinct scope"}}"#,
+        )
+        .expect("unique JSON should parse");
+        assert_eq!(value["a"], serde_json::json!(1));
+        assert_eq!(value["nested"]["a"], serde_json::json!("distinct scope"));
+    }
+
+    #[test]
+    fn parse_json_unique_detects_direct_escaped_and_nested_duplicate_keys() {
+        assert_eq!(
+            parse_json_unique(br#"{"a":1,"a":2}"#),
+            Err(JsonProfileError::DuplicateKey)
+        );
+        assert_eq!(
+            parse_json_unique(br#"{"a":1,"\u0061":2}"#),
+            Err(JsonProfileError::DuplicateKey)
+        );
+        assert_eq!(
+            parse_json_unique(br#"{"outer":[{"k":1,"k":2}]}"#),
+            Err(JsonProfileError::DuplicateKey)
+        );
+        assert_eq!(
+            parse_json_unique(br#"{"a":1,"a":}"#),
+            Err(JsonProfileError::DuplicateKey)
+        );
+        assert_eq!(
+            parse_json_unique(br#"{"a":1,"a":2} trailing"#),
+            Err(JsonProfileError::DuplicateKey)
+        );
+    }
+
+    #[test]
+    fn parse_json_unique_distinguishes_invalid_json_cases() {
+        assert_eq!(
+            parse_json_unique(br#"{"bad":[1,],"a":1,"a":2}"#),
+            Err(JsonProfileError::InvalidJson)
+        );
+        assert_eq!(
+            parse_json_unique(br#"{"a":1} trailing"#),
+            Err(JsonProfileError::InvalidJson)
+        );
+        assert_eq!(
+            parse_json_unique(b"{\"a\":1,\"a\":2} \xff"),
+            Err(JsonProfileError::InvalidJson)
+        );
+        assert_eq!(
+            parse_json_unique(br#"{"k":"\uD800"}"#),
+            Err(JsonProfileError::InvalidJson)
+        );
+        let deep = format!("{}0{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!(
+            parse_json_unique(deep.as_bytes()),
+            Err(JsonProfileError::InvalidJson)
+        );
+    }
+
+    #[test]
+    fn pointer_and_buffered_hash_json_match_exact_semantics() {
+        assert!(validate_pointer(""));
+        assert!(validate_pointer("/a/b~0c/d~1e/0"));
+        assert!(!validate_pointer("missing_slash"));
+        assert!(!validate_pointer("/dangling~"));
+        assert!(!validate_pointer("/invalid~2"));
+        assert!(!validate_pointer("/~~0"));
+
+        let doc = parse_json_unique(r#"{"a/b":{"c~d":["zero","héllo"]}}"#.as_bytes()).unwrap();
+        assert_eq!(
+            resolve_pointer(&doc, "/a~1b/c~0d/1").unwrap(),
+            &serde_json::json!("héllo")
+        );
+        assert_eq!(
+            resolve_pointer(&doc, "/missing/bad~2"),
+            Err(WithholdReason::InvalidReference)
+        );
+        assert_eq!(
+            slice_utf8_range("héllo", Some(1), Some(3)),
+            Ok("é")
+        );
+        assert_eq!(
+            slice_utf8_range("héllo", Some(1), Some(2)),
+            Err(WithholdReason::InvalidRange)
+        );
+
+        let large_bytes: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let tuple = ("profile-v1", &large_bytes, "tail");
+        let expected = hex::encode(Sha256::digest(serde_json::to_vec(&tuple).unwrap()));
+        assert_eq!(hash_json(&tuple).unwrap(), expected);
+    }
 }

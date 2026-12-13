@@ -11,17 +11,30 @@ use super::pricing::{
     RateSource, ResolvedRate, TokenCostBreakdown,
 };
 use crate::desktop::providers::{transport_label, OpenRouterKeyQuota};
+use crate::desktop::sqlite_ro::{open_readonly_db, ReadTxGuard};
 use ai_personas::neural::accounting::normalize_receipt_usage;
 use ai_personas::provider::RateLimitDiagnostic;
-use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::UNIX_EPOCH,
 };
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
 
 // ───────────────────────────── Pure-Rust UTC Date/Time Formatting ─────────────────────────────
 
@@ -390,6 +403,7 @@ enum ScanOutcome {
 #[derive(Default)]
 pub struct TelemetryCache {
     entries: HashMap<PathBuf, CachedWorkspace>,
+    conns: HashMap<PathBuf, Connection>,
     last_all_dirs: BTreeSet<PathBuf>,
     last_all_versions: HashMap<PathBuf, u64>,
     last_single_versions: HashMap<PathBuf, u64>,
@@ -405,9 +419,25 @@ impl TelemetryCache {
         if !needs_check {
             return;
         }
+        if self.entries.get(canon).is_some_and(|prev| {
+            stamp.sqlite_len < prev.stamp.sqlite_len || stamp.sqlite_mtime < prev.stamp.sqlite_mtime
+        }) {
+            self.conns.remove(canon);
+        }
+        if !self.conns.contains_key(canon) {
+            let db_path = canon.join("neural.sqlite");
+            let Ok(conn) = open_readonly_db(&db_path) else {
+                return;
+            };
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+            self.conns.insert(canon.to_path_buf(), conn);
+        }
         let outcome = {
+            let Some(conn) = self.conns.get(canon) else {
+                return;
+            };
             let prev = self.entries.get(canon);
-            scan_workspace_incremental(canon, stamp, prev)
+            scan_workspace_incremental(conn, canon, stamp, prev)
         };
         match outcome {
             Ok(ScanOutcome::Unchanged) => {
@@ -420,7 +450,9 @@ impl TelemetryCache {
                 next.version = self.next_version;
                 self.entries.insert(canon.to_path_buf(), next);
             }
-            Err(_) => {}
+            Err(_) => {
+                self.conns.remove(canon);
+            }
         }
     }
 
@@ -435,6 +467,7 @@ impl TelemetryCache {
         let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let Some(stamp) = workspace_stamp(&canon) else {
             self.entries.remove(&canon);
+            self.conns.remove(&canon);
             self.last_single_versions.remove(&canon);
             return None;
         };
@@ -466,8 +499,7 @@ impl TelemetryCache {
         }
         let mut seen = BTreeSet::new();
         let mut valid_dirs = BTreeSet::new();
-        for dir in dirs {
-            let canon = fs::canonicalize(&dir).unwrap_or(dir);
+        for canon in dirs {
             if !seen.insert(canon.clone()) {
                 continue;
             }
@@ -482,6 +514,7 @@ impl TelemetryCache {
 
         // Prune deleted/removed workspaces from the cache so memory does not grow unboundedly.
         self.entries.retain(|k, _| valid_dirs.contains(k));
+        self.conns.retain(|k, _| valid_dirs.contains(k));
         self.last_single_versions
             .retain(|k, _| valid_dirs.contains(k));
 
@@ -500,23 +533,28 @@ impl TelemetryCache {
             return None;
         }
 
-        let mut out = Vec::with_capacity(valid_dirs.len());
+        let mut keyed: Vec<(u64, Arc<WorkspaceTelemetry>)> = Vec::with_capacity(valid_dirs.len());
         let mut next_versions = HashMap::with_capacity(valid_dirs.len());
         for canon in &valid_dirs {
             if let Some(entry) = self.entries.get(canon) {
                 next_versions.insert(canon.clone(), entry.version);
-                out.push(Arc::clone(&entry.telemetry));
+                let max_updated = entry
+                    .telemetry
+                    .calls
+                    .iter()
+                    .map(|c| c.updated_unix)
+                    .max()
+                    .unwrap_or(0);
+                keyed.push((max_updated, Arc::clone(&entry.telemetry)));
             }
         }
         self.last_all_dirs = valid_dirs;
         self.last_all_versions = next_versions;
 
-        out.sort_by(|a, b| {
-            let a_max = a.calls.iter().map(|c| c.updated_unix).max().unwrap_or(0);
-            let b_max = b.calls.iter().map(|c| c.updated_unix).max().unwrap_or(0);
-            b_max.cmp(&a_max).then_with(|| a.name.cmp(&b.name))
+        keyed.sort_by(|(a_max, a), (b_max, b)| {
+            b_max.cmp(a_max).then_with(|| a.name.cmp(&b.name))
         });
-        Some(out)
+        Some(keyed.into_iter().map(|(_, ws)| ws).collect())
     }
 }
 
@@ -691,12 +729,17 @@ fn is_abandoned_invocation_state(state: &str) -> bool {
 }
 
 fn default_colab_account_sha256() -> String {
-    let normalized = ai_personas::colab_cli::normalize_colab_endpoint_base(
-        "http://127.0.0.1:18081/v1",
-    )
-    .unwrap_or_else(|_| "http://127.0.0.1:18081/v1".to_owned());
-    let binding = ai_personas::provider::colab_cli_binding(&normalized);
-    ai_personas::store::sha256_bytes(binding.as_bytes())
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let normalized = ai_personas::colab_cli::normalize_colab_endpoint_base(
+                "http://127.0.0.1:18081/v1",
+            )
+            .unwrap_or_else(|_| "http://127.0.0.1:18081/v1".to_owned());
+            let binding = ai_personas::provider::colab_cli_binding(&normalized);
+            ai_personas::store::sha256_bytes(binding.as_bytes())
+        })
+        .clone()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1018,31 +1061,28 @@ fn parse_invocation_row(
 
 const ALL_INVOCATION_STATES_SQL: &str = "'prepared','dispatched','responded','accepted','rejected','provider_failed','probe_prepared','probe_dispatched','probe_complete','probe_invalid','probe_canceled','canceled_response','unverified_response','interrupted','abandoned_preparation','uncertain','completed','failed'";
 
+const INCREMENTAL_INVOCATIONS_NO_INFLIGHT_SQL: &str = "WITH changed(rid) AS (
+     SELECT rowid FROM invocations WHERE rowid > ?1
+     UNION
+     SELECT rowid FROM invocations
+     WHERE state IN ('prepared','dispatched','responded','accepted','rejected','provider_failed','probe_prepared','probe_dispatched','probe_complete','probe_invalid','probe_canceled','canceled_response','unverified_response','interrupted','abandoned_preparation','uncertain','completed','failed') AND updated >= ?2
+ )
+ SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+ FROM changed c
+ JOIN invocations i ON i.rowid = c.rid
+ LEFT JOIN objects o ON o.digest = i.receipt
+ ORDER BY i.rowid ASC";
+
 fn scan_workspace_incremental(
+    conn: &Connection,
     dir: &Path,
     stamp: FileStamp,
     prev: Option<&CachedWorkspace>,
 ) -> Result<ScanOutcome, String> {
-    let db_path = dir.join("neural.sqlite");
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("open {}: {e}", db_path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_secs(3))
-        .map_err(|e| format!("busy_timeout {}: {e}", db_path.display()))?;
-    conn.execute_batch(
-        "PRAGMA trusted_schema = OFF;
-         PRAGMA query_only = ON;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -8192;",
-    )
-    .map_err(|e| format!("pragmas {}: {e}", db_path.display()))?;
-    conn.execute_batch("BEGIN DEFERRED;")
-        .map_err(|e| format!("begin {}: {e}", db_path.display()))?;
-
-    let outcome = scan_workspace_in_tx(&conn, dir, stamp, prev);
-    let _ = conn.execute_batch("COMMIT;");
+    let tx = ReadTxGuard::begin(conn)
+        .map_err(|e| format!("begin {}: {e}", dir.display()))?;
+    let outcome = scan_workspace_in_tx(conn, dir, stamp, prev);
+    let _ = tx.commit();
     outcome
 }
 
@@ -1236,26 +1276,30 @@ fn apply_config_head(heads: &mut WorkspaceHeads, body: &Value) {
 
 fn scan_workspace_heads(conn: &Connection) -> Result<WorkspaceHeads, String> {
     let mut heads = WorkspaceHeads::default();
-    let mut stmt = conn
-        .prepare(
-            "SELECT h.kind, h.id, o.bytes
-             FROM heads h
-             JOIN objects o ON o.digest = h.digest
-             WHERE h.kind IN ('work', 'persona', 'config')",
-        )
-        .map_err(|e| format!("prepare heads: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })
-        .map_err(|e| format!("query heads: {e}"))?;
+    let raw_rows: Vec<(String, String, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT h.kind, h.id, o.bytes
+                 FROM heads h
+                 JOIN objects o ON o.digest = h.digest
+                 WHERE h.kind IN ('work', 'persona', 'config')",
+            )
+            .map_err(|e| format!("prepare heads: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|e| format!("query heads: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("read head row: {e}"))?;
+        rows
+    };
 
-    for row in rows {
-        let (kind, id, bytes) = row.map_err(|e| format!("read head row: {e}"))?;
+    for (kind, id, bytes) in raw_rows {
         let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
@@ -1280,7 +1324,7 @@ fn scan_workspace_heads(conn: &Connection) -> Result<WorkspaceHeads, String> {
                     && heads
                         .actor_profiles
                         .get(*actor_id)
-                        .is_some_and(|tp| tp.to_ascii_lowercase().contains("colab"))
+                        .is_some_and(|tp| contains_ascii_ci(tp, "colab"))
             })
             .collect();
         matches.sort_by(|a, b| a.0.cmp(b.0));
@@ -1289,12 +1333,12 @@ fn scan_workspace_heads(conn: &Connection) -> Result<WorkspaceHeads, String> {
     let any_persona_colab = heads
         .actor_profiles
         .values()
-        .any(|tp| tp.to_ascii_lowercase().contains("colab"));
+        .any(|tp| contains_ascii_ci(tp, "colab"));
     heads.is_colab_cli_configured = heads.colab_route.is_some()
         || heads
             .default_profile
             .as_deref()
-            .is_some_and(|tp| tp.to_ascii_lowercase().contains("colab"))
+            .is_some_and(|tp| contains_ascii_ci(tp, "colab"))
         || any_persona_colab;
     heads.colab_account_sha256 = if heads.is_colab_cli_configured {
         heads
@@ -1304,7 +1348,7 @@ fn scan_workspace_heads(conn: &Connection) -> Result<WorkspaceHeads, String> {
                 heads
                     .default_profile
                     .as_deref()
-                    .is_some_and(|tp| tp.to_ascii_lowercase().contains("colab"))
+                    .is_some_and(|tp| contains_ascii_ci(tp, "colab"))
                     .then(|| heads.default_account.clone())
                     .flatten()
             })
@@ -1326,12 +1370,11 @@ fn scan_workspace_heads(conn: &Connection) -> Result<WorkspaceHeads, String> {
     heads.is_local_llm_configured = !heads.is_colab_cli_configured
         && (heads.default_local_endpoint.is_some()
             || heads.default_profile.as_deref().is_some_and(|tp| {
-                let l = tp.to_ascii_lowercase();
-                !l.contains("colab")
-                    && (l.contains("local")
-                        || l.contains("llama")
-                        || l.contains("ollama")
-                        || l.contains("vllm"))
+                !contains_ascii_ci(tp, "colab")
+                    && (contains_ascii_ci(tp, "local")
+                        || contains_ascii_ci(tp, "llama")
+                        || contains_ascii_ci(tp, "ollama")
+                        || contains_ascii_ci(tp, "vllm"))
             }));
 
     Ok(heads)
@@ -1354,13 +1397,13 @@ fn check_incremental_expected_rows(
     {
         return Ok(None);
     }
-    let (row_count, max_rowid) = conn
-        .query_row(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM invocations",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .map_err(|e| format!("count invocations: {e}"))?;
+    let (row_count, max_rowid) = {
+        let mut stmt = conn
+            .prepare_cached("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM invocations")
+            .map_err(|e| format!("prepare count invocations: {e}"))?;
+        stmt.query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| format!("count invocations: {e}"))?
+    };
     if row_count >= 0
         && (row_count as usize) >= prev.telemetry.calls.len()
         && max_rowid >= prev.last_invocation_rowid
@@ -1410,34 +1453,32 @@ fn scan_workspace_invocations_incremental(
     prev: &CachedWorkspace,
     expected_rows: usize,
 ) -> Result<IncrementalScan, String> {
-    let mut params: Vec<SqlValue> = Vec::with_capacity(2 + prev.in_flight_ids.len());
-    params.push(SqlValue::Integer(prev.last_invocation_rowid));
-    params.push(SqlValue::Integer(prev.last_max_updated));
-    let sql = if prev.in_flight_ids.is_empty() {
-        format!(
-            "WITH changed(rid) AS (
-                 SELECT rowid FROM invocations WHERE rowid > ?1
-                 UNION
-                 SELECT rowid FROM invocations
-                 WHERE state IN ({ALL_INVOCATION_STATES_SQL}) AND updated >= ?2
-             )
-             SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
-             FROM changed c
-             JOIN invocations i ON i.rowid = c.rid
-             LEFT JOIN objects o ON o.digest = i.receipt
-             ORDER BY i.rowid ASC"
-        )
+    let raw_rows: Vec<RawInvocationRow> = if prev.in_flight_ids.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(INCREMENTAL_INVOCATIONS_NO_INFLIGHT_SQL)
+            .map_err(|e| format!("prepare incremental invocations: {e}"))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![prev.last_invocation_rowid, prev.last_max_updated],
+                extract_raw_invocation_row,
+            )
+            .map_err(|e| format!("query incremental invocations: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("read incremental invocation row: {e}"))?;
+        rows
     } else {
-        let mut placeholders = String::new();
+        let mut params: Vec<SqlValue> = Vec::with_capacity(2 + prev.in_flight_ids.len());
+        params.push(SqlValue::Integer(prev.last_invocation_rowid));
+        params.push(SqlValue::Integer(prev.last_max_updated));
+        let mut placeholders = String::with_capacity(prev.in_flight_ids.len() * 4);
         for (idx, id) in prev.in_flight_ids.iter().enumerate() {
             if idx > 0 {
                 placeholders.push(',');
             }
-            placeholders.push('?');
-            placeholders.push_str(&(idx + 3).to_string());
+            let _ = write!(placeholders, "?{}", idx + 3);
             params.push(SqlValue::Text(id.clone()));
         }
-        format!(
+        let sql = format!(
             "WITH changed(rid) AS (
                  SELECT rowid FROM invocations WHERE rowid > ?1
                  UNION
@@ -1451,20 +1492,20 @@ fn scan_workspace_invocations_incremental(
              JOIN invocations i ON i.rowid = c.rid
              LEFT JOIN objects o ON o.digest = i.receipt
              ORDER BY i.rowid ASC"
-        )
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare incremental invocations: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(params), extract_raw_invocation_row)
+            .map_err(|e| format!("query incremental invocations: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("read incremental invocation row: {e}"))?;
+        rows
     };
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("prepare incremental invocations: {e}"))?;
-    let rows = stmt
-        .query_map(params_from_iter(params), extract_raw_invocation_row)
-        .map_err(|e| format!("query incremental invocations: {e}"))?;
-
-    let mut delta: Vec<(i64, i64, CallRecord)> = Vec::new();
-    for row in rows {
-        let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) =
-            row.map_err(|e| format!("read incremental invocation row: {e}"))?;
+    let mut delta: Vec<(i64, i64, CallRecord)> = Vec::with_capacity(raw_rows.len());
+    for (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) in raw_rows {
         let rec = parse_invocation_row(
             dir,
             ws_name,
@@ -1510,9 +1551,14 @@ fn scan_workspace_invocations_incremental(
     let mut call_index = prev.call_index.clone();
     let mut last_invocation_rowid = prev.last_invocation_rowid;
     let mut last_max_updated = prev.last_max_updated;
+    let mut delta_mutable_ids: Vec<String> = Vec::new();
     for (rowid, updated, rec) in delta {
         last_invocation_rowid = last_invocation_rowid.max(rowid);
         last_max_updated = last_max_updated.max(updated);
+        let is_mutable = is_mutable_invocation_state(&rec.state);
+        if is_mutable {
+            delta_mutable_ids.push(rec.invocation_id.clone());
+        }
         if let Some(&idx) = call_index.get(&rec.invocation_id) {
             calls[idx] = Arc::new(rec);
         } else {
@@ -1529,11 +1575,20 @@ fn scan_workspace_invocations_incremental(
     if meta_changed {
         refresh_call_labels_for_meta_change(&mut calls, heads, actor_labels_changed);
     }
-    let in_flight_ids: Vec<String> = calls
-        .iter()
-        .filter(|c| is_mutable_invocation_state(&c.state))
-        .map(|c| c.invocation_id.clone())
-        .collect();
+    let mut in_flight_ids: Vec<String> =
+        Vec::with_capacity(prev.in_flight_ids.len() + delta_mutable_ids.len());
+    for id in &prev.in_flight_ids {
+        if let Some(&idx) = call_index.get(id) {
+            if is_mutable_invocation_state(&calls[idx].state) {
+                in_flight_ids.push(id.clone());
+            }
+        }
+    }
+    for id in delta_mutable_ids {
+        if !in_flight_ids.iter().any(|existing| existing == &id) {
+            in_flight_ids.push(id);
+        }
+    }
     Ok(IncrementalScan::Updated(ScannedInvocations {
         calls,
         call_index,
@@ -1555,22 +1610,26 @@ fn scan_workspace_invocations_full(
     let mut last_invocation_rowid = 0_i64;
     let mut last_max_updated = 0_i64;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
-             FROM invocations i
-             LEFT JOIN objects o ON o.digest = i.receipt
-             ORDER BY i.rowid ASC",
-        )
-        .map_err(|e| format!("prepare invocations: {e}"))?;
+    let raw_rows: Vec<RawInvocationRow> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+                 FROM invocations i
+                 LEFT JOIN objects o ON o.digest = i.receipt
+                 ORDER BY i.rowid ASC",
+            )
+            .map_err(|e| format!("prepare invocations: {e}"))?;
+        let rows = stmt
+            .query_map([], extract_raw_invocation_row)
+            .map_err(|e| format!("query invocations: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("read invocation row: {e}"))?;
+        rows
+    };
 
-    let rows = stmt
-        .query_map([], extract_raw_invocation_row)
-        .map_err(|e| format!("query invocations: {e}"))?;
-
-    for row in rows {
-        let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) =
-            row.map_err(|e| format!("read invocation row: {e}"))?;
+    calls.reserve(raw_rows.len());
+    call_index.reserve(raw_rows.len());
+    for (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) in raw_rows {
         last_invocation_rowid = last_invocation_rowid.max(rowid);
         last_max_updated = last_max_updated.max(updated);
         let rec = parse_invocation_row(
@@ -1611,8 +1670,8 @@ fn build_cached_workspace(
 ) -> CachedWorkspace {
     let colab_account_sha256 = heads.colab_account_sha256.or_else(|| {
         inv.calls.iter().rev().find_map(|c| {
-            let is_colab = c.transport_profile.to_ascii_lowercase().contains("colab")
-                || c.provider_label.to_ascii_lowercase().contains("colab");
+            let is_colab = contains_ascii_ci(&c.transport_profile, "colab")
+                || contains_ascii_ci(&c.provider_label, "colab");
             (is_colab && !c.account_sha256.is_empty()).then(|| c.account_sha256.clone())
         })
     });
@@ -3397,16 +3456,15 @@ fn finalize_account_rows(
             ps.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
             acc.row.purposes = ps;
 
-            let lower_provider = acc.row.provider_label.to_ascii_lowercase();
             let pkind = if acc.row.billing_mode == BillingMode::ColabCompute
-                || lower_provider.contains("colab")
+                || contains_ascii_ci(&acc.row.provider_label, "colab")
             {
                 Some("google_colab")
             } else if acc.row.billing_mode == BillingMode::SubscriptionOAuth
-                || lower_provider.contains("chatgpt")
+                || contains_ascii_ci(&acc.row.provider_label, "chatgpt")
             {
                 Some("chatgpt_oauth")
-            } else if lower_provider.contains("openrouter") {
+            } else if contains_ascii_ci(&acc.row.provider_label, "openrouter") {
                 Some("openrouter")
             } else {
                 None
@@ -4056,10 +4114,10 @@ fn match_instance_usage(
             // Never double-count Colab or Local self-hosted calls inside manual Cloud deployments.
             false
         } else {
-            ec.raw.model.to_ascii_lowercase().contains(&needle)
-                || ec.raw.account_key.to_ascii_lowercase().contains(&needle)
-                || ec.account_display.to_ascii_lowercase().contains(&needle)
-                || ec.raw.provider_label.to_ascii_lowercase().contains(&needle)
+            contains_ascii_ci(&ec.raw.model, &needle)
+                || contains_ascii_ci(&ec.raw.account_key, &needle)
+                || contains_ascii_ci(&ec.account_display, &needle)
+                || contains_ascii_ci(&ec.raw.provider_label, &needle)
         };
         if matches {
             matched_raw.push(ec.raw.as_ref());

@@ -4,6 +4,8 @@ use crate::{provider, store::sha256_bytes};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+const PROVIDER_OUTPUT_ZSTD_MAGIC: &[u8; 8] = b"\0AIPZST1";
+
 pub(super) struct Accepted {
     pub input_digest: String,
     pub receipt_digest: String,
@@ -134,18 +136,54 @@ pub(super) fn save(db: &Connection, attempt: &provider::AttemptReceipt) -> Resul
     let receipt = store::put(db, &public)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS provider_outputs(
         receipt TEXT PRIMARY KEY REFERENCES objects(digest),digest TEXT NOT NULL,bytes BLOB NOT NULL)")?;
+    let stored_bytes: std::borrow::Cow<'_, [u8]> = if bytes.len() >= 128 {
+        if let Ok(comp) = zstd::bulk::compress(&bytes, 3) {
+            if comp.len() + 16 < bytes.len() {
+                let mut framed = Vec::with_capacity(16 + comp.len());
+                framed.extend_from_slice(PROVIDER_OUTPUT_ZSTD_MAGIC);
+                framed.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                framed.extend_from_slice(&comp);
+                std::borrow::Cow::Owned(framed)
+            } else {
+                std::borrow::Cow::Borrowed(&bytes)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(&bytes)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&bytes)
+    };
     db.execute(
         "INSERT OR IGNORE INTO provider_outputs(receipt,digest,bytes) VALUES(?1,?2,?3)",
-        params![receipt, digest, bytes],
+        params![receipt, digest, stored_bytes.as_ref()],
     )?;
     Ok(receipt)
 }
 
 fn verified(public: &Value, digest: &str, bytes: &[u8]) -> Result<Value> {
-    if public["output_items_sha256"] != digest || sha256_bytes(bytes) != digest {
+    let decoded_cow: std::borrow::Cow<'_, [u8]> = if bytes.starts_with(PROVIDER_OUTPUT_ZSTD_MAGIC) {
+        if bytes.len() < 16 {
+            return Err(failure("Corrupt compressed provider output header"));
+        }
+        let raw_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let cap = usize::try_from(raw_len)
+            .ok()
+            .filter(|&n| n <= 128 * 1024 * 1024)
+            .ok_or_else(|| failure("Compressed provider output exceeds size bound"))?;
+        let raw = zstd::bulk::decompress(&bytes[16..], cap)
+            .map_err(|e| failure(format!("Compressed provider output corrupt: {e}")))?;
+        if raw.len() != cap {
+            return Err(failure("Compressed provider output length mismatch"));
+        }
+        std::borrow::Cow::Owned(raw)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+    let raw_bytes = decoded_cow.as_ref();
+    if public["output_items_sha256"] != digest || sha256_bytes(raw_bytes) != digest {
         return Err(failure("Retained provider output differs from its receipt"));
     }
-    let items: Value = serde_json::from_slice(bytes)?;
+    let items: Value = serde_json::from_slice(raw_bytes)?;
     if !provider::retained_output_metadata_matches(&items, &public["output_items"]) {
         return Err(failure(
             "Retained provider output summary differs from its receipt",

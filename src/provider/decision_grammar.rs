@@ -1,11 +1,15 @@
 //! A syntactic carrier for complete native decisions. Open JSON payloads stay
 //! open; numerical, reference and cross-field checks remain native validation.
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 pub(super) const TOOL: &str = "submit_decision";
 pub(super) const INSTRUCTIONS: &str = "Return the complete Decision JSON as the input of submit_decision. This tool only carries your response; it executes no operation. All operations are validated and applied by the persona runtime after the complete response arrives.";
 pub(super) const ACKNOWLEDGMENT: &str = "Decision response received. This acknowledgment establishes neither adoption nor execution. Consult the current CONTROL and supplied observations for actual outcomes.";
+
+const COMPILE_CACHE_CAPACITY: usize = 16;
+static COMPILE_CACHE: OnceLock<Mutex<VecDeque<(Value, Option<String>)>>> = OnceLock::new();
 
 const JSON: &str = r#"
 json_value: json_object | json_array | JSON_STRING | JSON_NUMBER | "true" | "false" | "null"
@@ -20,6 +24,61 @@ JSON_INTEGER: /-?(0|[1-9][0-9]*)/
 /// Unsupported future schema constructs retain the existing non-strict schema
 /// carrier instead of silently closing an open field or changing its meaning.
 pub(super) fn compile(schema: &Value) -> Option<String> {
+    let cache = COMPILE_CACHE.get_or_init(|| {
+        Mutex::new(VecDeque::with_capacity(COMPILE_CACHE_CAPACITY))
+    });
+    {
+        let mut entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache_get(&mut entries, schema) {
+            return cached;
+        }
+    }
+    let compiled = compile_uncached(schema);
+    {
+        let mut entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache_put(&mut entries, schema, compiled.as_deref());
+    }
+    compiled
+}
+
+fn cache_get(
+    entries: &mut VecDeque<(Value, Option<String>)>,
+    schema: &Value,
+) -> Option<Option<String>> {
+    let pos = entries
+        .iter()
+        .position(|(cached_schema, _)| cached_schema == schema)?;
+    if pos == 0 {
+        return entries.front().map(|(_, compiled)| compiled.clone());
+    }
+    let entry = entries.remove(pos)?;
+    let compiled = entry.1.clone();
+    entries.push_front(entry);
+    Some(compiled)
+}
+
+fn cache_put(
+    entries: &mut VecDeque<(Value, Option<String>)>,
+    schema: &Value,
+    compiled: Option<&str>,
+) {
+    if let Some(pos) = entries
+        .iter()
+        .position(|(cached_schema, _)| cached_schema == schema)
+    {
+        entries.remove(pos);
+    }
+    while entries.len() >= COMPILE_CACHE_CAPACITY {
+        entries.pop_back();
+    }
+    entries.push_front((schema.clone(), compiled.map(str::to_owned)));
+}
+
+fn compile_uncached(schema: &Value) -> Option<String> {
     let mut def_entries: Vec<(String, String, &Value)> = Vec::new();
     for (section, prefix) in [("$defs", "#/$defs/"), ("definitions", "#/definitions/")] {
         if let Some(val) = schema.get(section) {
@@ -207,4 +266,62 @@ impl Compiler {
 fn literal_json(value: &Value) -> Option<String> {
     // First encode the JSON value, then quote those exact bytes for Lark.
     serde_json::to_string(&serde_json::to_string(value).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compile_caches_supported_and_unsupported_schemas_deterministically() {
+        let supported = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "kind"],
+            "properties": {
+                "version": { "const": 1 },
+                "kind": { "type": "string" },
+                "reply": { "type": "string" }
+            }
+        });
+        let first = compile(&supported);
+        let second = compile(&supported);
+        assert!(first.is_some());
+        assert_eq!(first, second);
+        assert_eq!(first, compile_uncached(&supported));
+
+        let unsupported = json!({
+            "type": "object",
+            "properties": {
+                "open": { "type": "string" }
+            }
+        });
+        assert_eq!(compile(&unsupported), None);
+        assert_eq!(compile(&unsupported), None);
+    }
+
+    #[test]
+    fn lru_cache_promotes_hits_and_evicts_least_recently_used_at_capacity() {
+        let mut cache = VecDeque::with_capacity(COMPILE_CACHE_CAPACITY);
+        for i in 0..COMPILE_CACHE_CAPACITY {
+            let schema = json!({ "const": i });
+            let grammar = compile_uncached(&schema);
+            cache_put(&mut cache, &schema, grammar.as_deref());
+        }
+        assert_eq!(cache.len(), COMPILE_CACHE_CAPACITY);
+
+        let zero = json!({ "const": 0 });
+        let hit_zero = cache_get(&mut cache, &zero);
+        assert_eq!(hit_zero, Some(compile_uncached(&zero)));
+        assert_eq!(cache_get(&mut cache, &zero), hit_zero);
+
+        let extra = json!({ "const": COMPILE_CACHE_CAPACITY });
+        let extra_grammar = compile_uncached(&extra);
+        cache_put(&mut cache, &extra, extra_grammar.as_deref());
+        assert_eq!(cache.len(), COMPILE_CACHE_CAPACITY);
+        assert_eq!(cache_get(&mut cache, &json!({ "const": 1 })), None);
+        assert_eq!(cache_get(&mut cache, &zero), hit_zero);
+        assert_eq!(cache_get(&mut cache, &extra), Some(extra_grammar));
+    }
 }

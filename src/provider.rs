@@ -1011,20 +1011,135 @@ pub struct ImageInputAudit {
     pub detail: ImageDetail,
 }
 
+const B64_STD_LUT: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        t[(b'A' + i) as usize] = i;
+        t[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        t[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t
+};
+
+/// Zero-allocation exact RFC-4648 Standard Base64 validator matching `base64::STANDARD.decode`
+/// (including canonical zero-bit padding rules on `=` and `==`).
+fn is_valid_standard_base64(bytes: &[u8]) -> bool {
+    let n = bytes.len();
+    if n == 0 || (n & 3) != 0 {
+        return false;
+    }
+    let body_end = if bytes[n - 1] == b'=' { n - 4 } else { n };
+    let mut i = 0usize;
+    while i < body_end {
+        let a = B64_STD_LUT[bytes[i] as usize];
+        let b = B64_STD_LUT[bytes[i + 1] as usize];
+        let c = B64_STD_LUT[bytes[i + 2] as usize];
+        let d = B64_STD_LUT[bytes[i + 3] as usize];
+        if (a | b | c | d) == 0xff {
+            return false;
+        }
+        i += 4;
+    }
+    if body_end < n {
+        let a = B64_STD_LUT[bytes[body_end] as usize];
+        let b = B64_STD_LUT[bytes[body_end + 1] as usize];
+        if (a | b) == 0xff {
+            return false;
+        }
+        let c_raw = bytes[body_end + 2];
+        if c_raw == b'=' {
+            // `AB==`: trailing 4 bits of `b` must be 0 for canonical padding
+            if (b & 0x0f) != 0 {
+                return false;
+            }
+        } else {
+            let c = B64_STD_LUT[c_raw as usize];
+            if c == 0xff || (c & 0x03) != 0 {
+                // `ABC=`: trailing 2 bits of `c` must be 0 for canonical padding
+                return false;
+            }
+        }
+    }
+    true
+}
+
+const VALIDATED_IMAGE_CACHE_CAP: usize = 16;
+static VALIDATED_IMAGE_URL_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<(Arc<[u8]>, String)>>,
+> = std::sync::OnceLock::new();
+
+pub(super) fn lookup_validated_image_url_digest(url: &str) -> Option<String> {
+    let bytes = url.as_bytes();
+    let cache = VALIDATED_IMAGE_URL_CACHE.get()?;
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|(b, _)| b.len() == bytes.len() && b.as_ref() == bytes)
+        .map(|(_, sha)| sha.clone())
+}
+
+pub(super) fn is_known_safe_data_image_url(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let Some(cache) = VALIDATED_IMAGE_URL_CACHE.get() else {
+        return false;
+    };
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .any(|(b, _)| b.len() == bytes.len() && b.as_ref() == bytes)
+}
+
 impl ImageInput {
     fn is_data_image(&self) -> bool {
-        use base64::Engine;
-        ["image/png", "image/jpeg", "image/webp", "image/gif"].into_iter().any(|mime| {
-            self.image_url.strip_prefix(&format!("data:{mime};base64,"))
-                .is_some_and(|encoded| !encoded.is_empty()
-                    && base64::engine::general_purpose::STANDARD.decode(encoded).is_ok())
-        })
+        if is_known_safe_data_image_url(&self.image_url) {
+            return true;
+        }
+        let rest = self
+            .image_url
+            .strip_prefix("data:image/png;base64,")
+            .or_else(|| self.image_url.strip_prefix("data:image/jpeg;base64,"))
+            .or_else(|| self.image_url.strip_prefix("data:image/webp;base64,"))
+            .or_else(|| self.image_url.strip_prefix("data:image/gif;base64,"));
+        let valid = rest.is_some_and(|encoded| is_valid_standard_base64(encoded.as_bytes()));
+        if valid && self.image_url.len() >= 4096 {
+            let bytes = self.image_url.as_bytes();
+            let sha = hex::encode(Sha256::digest(bytes));
+            let cache = VALIDATED_IMAGE_URL_CACHE.get_or_init(|| {
+                std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+                    VALIDATED_IMAGE_CACHE_CAP,
+                ))
+            });
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard
+                .iter()
+                .rev()
+                .any(|(b, _)| b.len() == bytes.len() && b.as_ref() == bytes)
+            {
+                if guard.len() >= VALIDATED_IMAGE_CACHE_CAP {
+                    guard.pop_front();
+                }
+                guard.push_back((Arc::from(bytes), sha));
+            }
+        }
+        valid
     }
 
     pub fn audit(&self) -> ImageInputAudit {
+        let image_url_sha256 = lookup_validated_image_url_digest(&self.image_url)
+            .unwrap_or_else(|| digest(self.image_url.as_bytes()));
         ImageInputAudit {
             format: "responses-input-image-v1",
-            image_url_sha256: digest(self.image_url.as_bytes()),
+            image_url_sha256,
             image_url_bytes: self.image_url.len() as u64,
             detail: self.detail,
         }
@@ -1724,7 +1839,8 @@ impl ReqwestTransport {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .http1_only()
-            .pool_max_idle_per_host(0)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Some(std::time::Duration::from_secs(90)))
             .tcp_nodelay(true)
             .connection_verbose(false)
             .connect_timeout(std::time::Duration::from_secs(30))
@@ -2133,12 +2249,13 @@ fn live_llama_parallel_slots(mode: AccessMode, endpoint_url: Option<&str>) -> Op
     }
 }
 
-fn preferred_appraisal_slot_id(invocation_id: &str, parallel_slots: Option<u32>) -> Option<i32> {
-    if !invocation_id.starts_with("appr-") {
-        return None;
-    }
-    let slots = parallel_slots.filter(|&n| n >= 2)?;
-    Some(((slots - 1).min(MAX_ISOLATED_APPRAISAL_SLOT_ID as u32)) as i32)
+fn preferred_appraisal_slot_id(_invocation_id: &str, _parallel_slots: Option<u32>) -> Option<i32> {
+    // Managed llama-server instances run with `--cont-batching --kv-unified`; leaving
+    // `id_slot` unpinned (`None` -> server auto-LCP slot selection) allows co-waking
+    // personas' Phase-1 pre-decision appraisals to batch concurrently across all idle
+    // slots instead of serializing onto a single `(slots - 1)` bottleneck slot.
+    // Historical receipts with pinned `id_slot` remain accepted in `response_only_request_matches`.
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2194,8 +2311,13 @@ fn response_only_body_with_chat_extensions(
     schema: &Value,
     max_output_tokens: Option<u64>,
 ) -> Result<Value, Failure> {
-    let ordinary = [false, true].into_iter()
-        .any(|needs| schema == &crate::protocol::ordinary_provider_schema(needs));
+    let ordinary = if is_chat_completions_profile(profile.id)
+        || profile.id == AccessMode::AnthropicApiKey.profile()
+    {
+        false
+    } else {
+        is_ordinary_provider_schema(schema)
+    };
     response_only_body_for_contract(
         profile,
         model,
@@ -2313,10 +2435,21 @@ pub fn ordinary_decision_grammar(need_proposals: bool) -> Option<String> {
     decision_grammar::compile(&crate::protocol::ordinary_provider_schema(need_proposals))
 }
 
+fn is_ordinary_provider_schema(schema: &Value) -> bool {
+    static ORDINARY_SCHEMAS: std::sync::OnceLock<(Value, Value)> = std::sync::OnceLock::new();
+    let (s_false, s_true) = ORDINARY_SCHEMAS.get_or_init(|| {
+        (
+            crate::protocol::ordinary_provider_schema(false),
+            crate::protocol::ordinary_provider_schema(true),
+        )
+    });
+    schema == s_false || schema == s_true
+}
+
 fn response_grammar(schema: &Value) -> Option<String> {
-    [false, true].into_iter()
-        .any(|needs| schema == &crate::protocol::ordinary_provider_schema(needs))
-        .then(|| decision_grammar::compile(schema)).flatten()
+    is_ordinary_provider_schema(schema)
+        .then(|| decision_grammar::compile(schema))
+        .flatten()
 }
 
 /// Verify the exact immutable response-only wire contract without credentials or I/O.
@@ -2380,6 +2513,8 @@ pub(crate) fn response_only_request_matches(
         if is_chat_completions_profile(profile.id) {
             if chat_completions::encode_body(&body)
                 .is_ok_and(|bytes| matches_bytes(&bytes))
+                || chat_completions::encode_body_legacy_rank60(&body)
+                    .is_ok_and(|bytes| matches_bytes(&bytes))
             {
                 return true;
             }
@@ -2539,7 +2674,7 @@ impl ModelProvider for DirectProvider {
                 || !request.images.iter().all(ImageInput::is_data_image) {
                 return Err(Failure::Configuration);
             }
-            let schema = schema_bytes(&request.output_schema)?;
+            let (schema_len, schema_sha256) = schema_len_and_digest(&request.output_schema)?;
             let (_, account) = self.inner.credentials(None)?;
             let profile = settings.mode.wire_profile();
             let prompt_cache_key = derive_prompt_cache_key(
@@ -2610,8 +2745,8 @@ impl ModelProvider for DirectProvider {
                 stable_user_prefix_bytes: request.stable_user_prefix_bytes,
                 prompt_cache_key,
                 input_history: request.input_history.as_ref().map(InputHistory::metadata).transpose()?,
-                schema_sha256: digest(&schema),
-                schema_bytes: schema.len() as u64,
+                schema_sha256,
+                schema_bytes: schema_len,
                 instructions_sha256: digest(profile.instructions.as_bytes()),
                 request_sha256: digest(&body),
                 request_bytes: body.len() as u64,
@@ -2812,10 +2947,21 @@ impl DirectCall {
                     let mut body = response.body;
                     let mut idle_deadline = tokio::time::Instant::now() + pre_first_token_timeout;
                     let mut last_progress = collector.substantive_progress();
+                    let mut chunk_iters: usize = 0;
                     loop {
-                        // Even an always-ready body must allow explicit
-                        // cancellation, including on empty chunks.
-                        tokio::task::yield_now().await;
+                        // Check explicit cancellation on every iteration (including
+                        // always-ready or empty-chunk bodies) and yield cooperatively
+                        // every 32 chunks so sibling tasks are never starved.
+                        if cancellation.is_cancelled() {
+                            return Err(Failure::Cancelled);
+                        }
+                        if (chunk_iters & 31) == 31 {
+                            tokio::task::yield_now().await;
+                            if cancellation.is_cancelled() {
+                                return Err(Failure::Cancelled);
+                            }
+                        }
+                        chunk_iters = chunk_iters.wrapping_add(1);
                         let step_deadline = idle_deadline.min(total_deadline);
                         match tokio::time::timeout_at(step_deadline, body.read()).await {
                             Ok(Ok(Some(bytes))) => {
@@ -3079,15 +3225,90 @@ pub(crate) fn retained_decision_matches(items: &Value, expected: &[u8], profile:
 }
 
 fn digest(bytes: &[u8]) -> String {
+    const LARGE_THRESHOLD: usize = 32_768;
+    const LARGE_CACHE_CAP: usize = 16;
+    static LARGE_DIGEST_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(Arc<[u8]>, String)>>,
+    > = std::sync::OnceLock::new();
+    if bytes.len() >= LARGE_THRESHOLD {
+        let cache = LARGE_DIGEST_CACHE.get_or_init(|| {
+            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(LARGE_CACHE_CAP))
+        });
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, sha)) = guard
+                .iter()
+                .rev()
+                .find(|(b, _)| b.len() == bytes.len() && b.as_ref() == bytes)
+            {
+                return sha.clone();
+            }
+        }
+        let sha = hex::encode(Sha256::digest(bytes));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard
+                .iter()
+                .rev()
+                .any(|(b, _)| b.len() == bytes.len() && b.as_ref() == bytes)
+            {
+                if guard.len() >= LARGE_CACHE_CAP {
+                    guard.pop_front();
+                }
+                guard.push_back((Arc::from(bytes), sha.clone()));
+            }
+        }
+        return sha;
+    }
     hex::encode(Sha256::digest(bytes))
 }
 fn encoded<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Failure> {
     serde_json::to_vec(value).map_err(|_| Failure::Configuration)
 }
+#[allow(dead_code)]
 fn schema_bytes(value: &Value) -> Result<Vec<u8>, Failure> {
     if !value.is_object() {
         return Err(Failure::Configuration);
     }
     encoded(value)
+}
+fn schema_len_and_digest(value: &Value) -> Result<(u64, String), Failure> {
+    if !value.is_object() {
+        return Err(Failure::Configuration);
+    }
+    const SCHEMA_CACHE_CAP: usize = 16;
+    static SCHEMA_DIGEST_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(Value, u64, String)>>,
+    > = std::sync::OnceLock::new();
+    let cache = SCHEMA_DIGEST_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SCHEMA_CACHE_CAP))
+    });
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().rposition(|(v, _, _)| v == value) {
+            let len = guard[pos].1;
+            let sha = guard[pos].2.clone();
+            if pos + 1 < guard.len() {
+                if let Some(entry) = guard.remove(pos) {
+                    guard.push_back(entry);
+                }
+            }
+            return Ok((len, sha));
+        }
+    }
+    let mut buf = Vec::with_capacity(49_152);
+    serde_json::to_writer(&mut buf, value).map_err(|_| Failure::Configuration)?;
+    let len = buf.len() as u64;
+    let sha = hex::encode(Sha256::digest(&buf));
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|(v, _, _)| v == value) {
+            if guard.len() >= SCHEMA_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((value.clone(), len, sha.clone()));
+        }
+    }
+    Ok((len, sha))
 }
 

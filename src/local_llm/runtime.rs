@@ -3148,12 +3148,12 @@ fn build_gpu_optimal_launch_config(
     // queueing or KV eviction:
     // - >= 45 GB (48 GB-class RTX A6000/6000 Ada/PRO 6000, dual-24G, 64 GB+ Apple Silicon): up to 6 slots
     // - >= 22 GB (24 GB-class L4, RTX 3090/4090/5090, 32 GB unified Mac): up to 4 slots
-    // - >= 15 GB (16 GB-class T4, RTX 4060 Ti/4080/5070 Ti/5080): up to 2 slots when unified KV fits
+    // - >= 14.5 GB (16 GB-class T4, RTX 4060 Ti/4080/5070 Ti/5080): up to 2 slots when unified KV fits
     let max_parallel_slots: u32 = if hw.total_vram_gb >= 45.0 {
         6
     } else if hw.total_vram_gb >= 22.0 {
         4
-    } else if hw.total_vram_gb >= 15.0 {
+    } else if hw.total_vram_gb >= 14.5 {
         2
     } else {
         1
@@ -3265,13 +3265,21 @@ fn build_gpu_partial_launch_config(
         .round()
         .max(1.0) as i32;
 
+    let hybrid_parallel_slots =
+        if hw.physical_cores >= 8 && hw.ram_available_gb >= 16.0 && ctx_size >= 32_768 {
+            2
+        } else {
+            1
+        };
+    let hybrid_unified_cap = (hybrid_parallel_slots > 1).then_some(ctx_size);
+
     LaunchConfig {
         gpu_layers_arg: GpuLayersArg::AutoFit,
         recorded_gpu_layers: est_layers,
         threads,
         ctx_size,
-        parallel_slots: 1,
-        kv_unified_per_slot: None,
+        parallel_slots: hybrid_parallel_slots,
+        kv_unified_per_slot: hybrid_unified_cap,
         cache_type_k: "f16",
         cache_type_v: "f16",
         flash_attn: "auto",
@@ -3396,6 +3404,22 @@ fn build_launch_attempt_ladder(
                 q4_cfg.ctx_size / 1024
             )),
             config: q4_cfg,
+        });
+    }
+
+    if matches!(est.fit, ExecutionFit::GpuPartial) && primary.parallel_slots > 1 {
+        let mut hybrid_1slot = primary.clone();
+        hybrid_1slot.parallel_slots = 1;
+        hybrid_1slot.kv_unified_per_slot = None;
+        hybrid_1slot.enable_speculative = false;
+        attempts.push(LaunchAttempt {
+            label: format!("Hybrid 1-slot ({}K ctx)", hybrid_1slot.ctx_size / 1024),
+            retry_reason: Some(format!(
+                "Hybrid {}-slot startup failed ({{err}}); retrying hybrid GPU+CPU with 1 slot ({}K ctx)…",
+                primary.parallel_slots,
+                hybrid_1slot.ctx_size / 1024
+            )),
+            config: hybrid_1slot,
         });
     }
 

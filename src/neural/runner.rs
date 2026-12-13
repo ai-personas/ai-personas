@@ -519,7 +519,6 @@ pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
     clip_reason(&result, 420)
 }
 
-const CONSTRAINED_GPU_VRAM_GB: f64 = 16.5;
 const CONSTRAINED_GPU_HEAVY_PROMPT_BYTES: usize = 64_000;
 
 struct LocalLlmDispatchGate {
@@ -532,40 +531,113 @@ struct LocalLlmDispatchGate {
 struct LocalLlmDispatchGuard {
     _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
     _permit: tokio::sync::SemaphorePermit<'static>,
-    _heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
+    heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
+}
+
+impl LocalLlmDispatchGuard {
+    fn release_heavy(&mut self) {
+        self.heavy = None;
+    }
 }
 
 static LOCAL_LLM_DISPATCH_GATE: std::sync::OnceLock<LocalLlmDispatchGate> =
     std::sync::OnceLock::new();
 
-fn local_llm_is_constrained_gpu() -> bool {
-    if crate::local_llm::runtime::is_vllm_or_sglang_endpoint(None) {
+static RECENT_HEALTHY_ENDPOINTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+fn endpoint_recently_probed_healthy(key: &str, max_age: std::time::Duration) -> bool {
+    let lock = RECENT_HEALTHY_ENDPOINTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(key).is_some_and(|t| t.elapsed() <= max_age)
+}
+
+fn mark_endpoint_probed_healthy(key: String) {
+    let lock = RECENT_HEALTHY_ENDPOINTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard.insert(key, std::time::Instant::now());
+}
+
+fn invalidate_endpoint_probed_healthy(prefix: &str) {
+    if let Some(lock) = RECENT_HEALTHY_ENDPOINTS.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|k, _| !k.starts_with(prefix));
+    }
+}
+
+fn resolve_local_endpoint_for_gate(
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+) -> Option<String> {
+    settings
+        .endpoint_url
+        .as_deref()
+        .and_then(|u| crate::local_llm::normalize_loopback_endpoint_base(u).ok())
+        .or_else(|| {
+            cfg.local_llm.as_ref().and_then(|l| {
+                let mut norm = l.clone();
+                norm.normalize();
+                crate::local_llm::normalize_loopback_endpoint_base(&norm.endpoint_base).ok()
+            })
+        })
+}
+
+fn local_llm_is_constrained_gpu(endpoint_base: Option<&str>) -> bool {
+    if crate::local_llm::runtime::is_vllm_or_sglang_endpoint(endpoint_base) {
         return false;
     }
     if let Some(state) = crate::local_llm::load_live_server_state() {
-        // Only serialize heavy prompts when the server has a single slot.
-        // Multi-slot unified-KV servers (GPU or multi-core CPU) batch concurrently.
-        return state.parallel_slots <= 1;
+        let matches_managed = endpoint_base
+            .is_none_or(|target| crate::local_llm::endpoint_matches_managed(&state, target));
+        if matches_managed {
+            return state.parallel_slots <= 1;
+        }
+        // External unmanaged endpoint (e.g. Ollama, vLLM, SGLang, LM Studio) batches natively.
+        return false;
+    }
+    if endpoint_base.is_some_and(|ep| {
+        !ep.contains(&format!(":{}", crate::local_llm::DEFAULT_LOCAL_LLM_PORT))
+    }) {
+        return false;
     }
     let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
-    if hw.has_gpu() && hw.total_vram_gb > CONSTRAINED_GPU_VRAM_GB {
+    if hw.has_gpu() && hw.total_vram_gb >= 14.5 {
         return false;
     }
     !(hw.physical_cores >= 8 && hw.ram_available_gb >= 12.0)
 }
 
-fn desired_local_llm_permits() -> usize {
-    if let Some(slots) = crate::local_llm::load_live_server_state().map(|s| s.parallel_slots) {
-        if slots >= 1 {
-            return (slots as usize).clamp(1, 16);
+fn desired_local_llm_permits(endpoint_base: Option<&str>) -> usize {
+    if crate::local_llm::runtime::is_vllm_or_sglang_endpoint(endpoint_base) {
+        return 8;
+    }
+    if let Some(state) = crate::local_llm::load_live_server_state() {
+        let matches_managed = endpoint_base
+            .is_none_or(|target| crate::local_llm::endpoint_matches_managed(&state, target));
+        if matches_managed {
+            if state.parallel_slots >= 1 {
+                return (state.parallel_slots as usize).clamp(1, 16);
+            }
+        } else {
+            return 4;
         }
+    } else if endpoint_base.is_some_and(|ep| {
+        !ep.contains(&format!(":{}", crate::local_llm::DEFAULT_LOCAL_LLM_PORT))
+    }) {
+        return 4;
     }
     let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
-    if hw.has_gpu() && hw.total_vram_gb >= 48.0 {
+    if hw.has_gpu() && hw.total_vram_gb >= 45.0 {
         8
     } else if hw.has_gpu() && hw.total_vram_gb >= 20.0 {
         4
-    } else if hw.has_gpu() && hw.total_vram_gb >= 15.0 {
+    } else if hw.has_gpu() && hw.total_vram_gb >= 14.5 {
         2
     } else if hw.physical_cores >= 8 && hw.ram_available_gb >= 12.0 {
         2
@@ -575,9 +647,9 @@ fn desired_local_llm_permits() -> usize {
 }
 
 impl LocalLlmDispatchGate {
-    fn global() -> &'static Self {
+    fn global(endpoint_base: Option<&str>) -> &'static Self {
         LOCAL_LLM_DISPATCH_GATE.get_or_init(|| {
-            let permits = desired_local_llm_permits();
+            let permits = desired_local_llm_permits(endpoint_base);
             Self {
                 heavy_dispatch: tokio::sync::Mutex::new(()),
                 semaphore: tokio::sync::Semaphore::new(permits),
@@ -634,10 +706,31 @@ async fn local_llm_needs_start(
     local_norm.normalize();
     let base = crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
         .map_err(failure)?;
+    let probe_cache_key = format!("local:{base}:{}", settings.model);
+    if endpoint_recently_probed_healthy(&probe_cache_key, std::time::Duration::from_secs(5)) {
+        return Ok(false);
+    }
     let status = crate::local_llm::probe_server(&base).await;
-    Ok(!status.healthy
+    let needs = !status.healthy
         || (status.managed && status.state.as_ref().is_some_and(|s| !s.auth_enabled))
-        || (status.managed && status.active_model.as_deref() != Some(settings.model.as_str())))
+        || (status.managed && status.active_model.as_deref() != Some(settings.model.as_str()));
+    if !needs {
+        mark_endpoint_probed_healthy(probe_cache_key);
+    }
+    Ok(needs)
+}
+
+fn is_transient_sqlite_busy(err: &super::Error) -> bool {
+    err.downcast_ref::<rusqlite::Error>().is_some_and(|sql_err| {
+        matches!(
+            sql_err,
+            rusqlite::Error::SqliteFailure(inner, _)
+                if matches!(
+                    inner.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
 }
 
 async fn control_stopped_async(root: &Path, work: &str, actor: &str) -> bool {
@@ -647,12 +740,26 @@ async fn control_stopped_async(root: &Path, work: &str, actor: &str) -> bool {
     let root = root.to_path_buf();
     let work = work.to_owned();
     let actor = actor.to_owned();
-    tokio::task::spawn_blocking(move || match store::open_inspection(&root) {
-        Ok(db) => store::stopped(&db, &work, &actor).map(|v| v.is_some()).unwrap_or(true),
-        Err(_) => true,
+    tokio::task::spawn_blocking(move || {
+        for attempt in 0..3 {
+            match store::open_inspection(&root).and_then(|db| store::stopped(&db, &work, &actor)) {
+                Ok(v) => return v.is_some(),
+                Err(ref err) if is_transient_sqlite_busy(err) =>
+                {
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        continue;
+                    }
+                    // Transient SQLite lock contention is NOT an operator stop command.
+                    return false;
+                }
+                Err(_) => return true,
+            }
+        }
+        false
     })
     .await
-    .unwrap_or(true)
+    .unwrap_or(false)
 }
 
 async fn acquire_local_llm_guard(
@@ -663,19 +770,27 @@ async fn acquire_local_llm_guard(
     cfg: &Config,
     settings: &provider::DirectSettings,
     prompt_bytes: usize,
+    is_background_assessment: bool,
 ) -> Result<LocalLlmDispatchGuard> {
     if control_stopped_async(root, work, actor).await {
         return Err(failure("control stopped before provider dispatch"));
     }
+    let endpoint_for_gate = resolve_local_endpoint_for_gate(cfg, settings);
     let (gate, needs_heavy_pacing) = tokio::task::spawn_blocking(move || {
-        let gate = LocalLlmDispatchGate::global();
-        gate.sync_permits(desired_local_llm_permits());
+        let ep = endpoint_for_gate.as_deref();
+        let gate = LocalLlmDispatchGate::global(ep);
+        gate.sync_permits(desired_local_llm_permits(ep));
         let heavy = prompt_bytes >= CONSTRAINED_GPU_HEAVY_PROMPT_BYTES
-            && local_llm_is_constrained_gpu();
+            && local_llm_is_constrained_gpu(ep);
         (gate, heavy)
     })
     .await
     .map_err(|e| failure(format!("local LLM semaphore init failed: {e}")))?;
+
+    if is_background_assessment && gate.semaphore.available_permits() == 0 {
+        // Yield briefly before acquiring locks so live persona decisions enter the queue ahead of shadow assessments.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
 
     let heavy_guard = if needs_heavy_pacing {
         let heavy_fut = gate.heavy_dispatch.lock();
@@ -694,7 +809,6 @@ async fn acquire_local_llm_guard(
     } else {
         None
     };
-
     let acquire = gate.semaphore.acquire();
     tokio::pin!(acquire);
     let permit = loop {
@@ -741,7 +855,7 @@ async fn acquire_local_llm_guard(
         return Ok(LocalLlmDispatchGuard {
             _lifecycle: read_guard,
             _permit: permit,
-            _heavy: heavy_guard,
+            heavy: heavy_guard,
         });
     }
 
@@ -761,17 +875,19 @@ async fn acquire_local_llm_guard(
         }
     };
 
+    invalidate_endpoint_probed_healthy("local:");
     ensure_local_llm_ready(root, work, actor, invocation, cfg, settings).await?;
 
+    let ep_after = resolve_local_endpoint_for_gate(cfg, settings);
     let _ = tokio::task::spawn_blocking(move || {
-        gate.sync_permits(desired_local_llm_permits());
+        gate.sync_permits(desired_local_llm_permits(ep_after.as_deref()));
     })
     .await;
 
     Ok(LocalLlmDispatchGuard {
         _lifecycle: write_guard.downgrade(),
         _permit: permit,
-        _heavy: heavy_guard,
+        heavy: heavy_guard,
     })
 }
 
@@ -904,7 +1020,13 @@ struct ColabCliDispatchGate {
 struct ColabCliDispatchGuard {
     _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
     _permit: tokio::sync::SemaphorePermit<'static>,
-    _heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
+    heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
+}
+
+impl ColabCliDispatchGuard {
+    fn release_heavy(&mut self) {
+        self.heavy = None;
+    }
 }
 
 static COLAB_CLI_DISPATCH_GATE: std::sync::OnceLock<ColabCliDispatchGate> =
@@ -934,10 +1056,13 @@ fn colab_is_constrained_gpu(colab: Option<&crate::colab_cli::WorkspaceColabConfi
         if cfg.accelerator.is_cpu() {
             return true;
         }
-        if cfg.engine.is_vllm_or_sglang() {
+        if cfg.engine.is_vllm_or_sglang()
+            || (cfg.engine == crate::colab_cli::ColabServingEngine::Auto
+                && (cfg.accelerator.is_tpu() || cfg.accelerator.is_gpu()))
+        {
             return false;
         }
-        return cfg.accelerator.accelerator_memory_gb(cfg.high_mem) <= CONSTRAINED_GPU_VRAM_GB;
+        return cfg.accelerator.usable_accelerator_memory_gb(cfg.high_mem) < 14.5;
     }
     true
 }
@@ -957,7 +1082,7 @@ fn default_colab_accelerator_permits(
                 8
             } else if vram_gb >= 20.0 {
                 6
-            } else if vram_gb >= 16.0 {
+            } else if vram_gb >= 14.5 {
                 2
             } else {
                 1
@@ -1226,12 +1351,20 @@ async fn colab_cli_needs_start(
     else {
         return Ok(false);
     };
+    let probe_cache_key = format!("colab:{base}:{}", req.model_id);
+    if endpoint_recently_probed_healthy(&probe_cache_key, std::time::Duration::from_secs(5)) {
+        return Ok(false);
+    }
     let status = crate::colab_cli::runtime::probe_colab_server(&base).await;
-    Ok(!status.healthy
+    let needs = !status.healthy
         || status
             .managed_state
             .as_ref()
-            .is_some_and(|s| !colab_state_satisfies_request(s, &req, &base)))
+            .is_some_and(|s| !colab_state_satisfies_request(s, &req, &base));
+    if !needs {
+        mark_endpoint_probed_healthy(probe_cache_key);
+    }
+    Ok(needs)
 }
 
 const COLAB_PRE_DISPATCH_BACKOFF_SECONDS: &[i64] = &[5, 15, 30, 60, 120];
@@ -1803,6 +1936,7 @@ async fn acquire_colab_cli_guard(
     cfg: &Config,
     settings: &provider::DirectSettings,
     prompt_bytes: usize,
+    is_background_assessment: bool,
 ) -> std::result::Result<ColabCliDispatchGuard, ColabSetupFailure> {
     if control_stopped_async(root, work, actor).await {
         return Err(ColabSetupFailure::plain(
@@ -1831,6 +1965,10 @@ async fn acquire_colab_cli_guard(
     .map_err(|e| {
         ColabSetupFailure::plain(format!("Google Colab CLI semaphore init failed: {e}"))
     })?;
+
+    if is_background_assessment && gate.semaphore.available_permits() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
 
     // Strict lock ordering: heavy_dispatch -> semaphore -> lifecycle.
     // On constrained single-GPU backends (e.g. T4 16GB), serialize heavy prompts
@@ -1862,7 +2000,6 @@ async fn acquire_colab_cli_guard(
     } else {
         None
     };
-
     let acquire = gate.semaphore.acquire();
     tokio::pin!(acquire);
     let permit = loop {
@@ -1930,7 +2067,7 @@ async fn acquire_colab_cli_guard(
         return Ok(ColabCliDispatchGuard {
             _lifecycle: read_guard,
             _permit: permit,
-            _heavy: heavy_guard,
+            heavy: heavy_guard,
         });
     }
 
@@ -1951,6 +2088,7 @@ async fn acquire_colab_cli_guard(
         }
     };
 
+    invalidate_endpoint_probed_healthy("colab:");
     ensure_colab_cli_ready(root, work, actor, invocation, cfg, settings).await?;
 
     let colab_cfg_after = cfg.colab_cli.clone();
@@ -1962,7 +2100,7 @@ async fn acquire_colab_cli_guard(
     Ok(ColabCliDispatchGuard {
         _lifecycle: write_guard.downgrade(),
         _permit: permit,
-        _heavy: heavy_guard,
+        heavy: heavy_guard,
     })
 }
 
@@ -2362,10 +2500,21 @@ fn control_observation(store: &Store, work: &str, actor: &str) -> Option<Value> 
     if let Some(signal) = crate::process_control::signal() {
         return Some(json!({"signal":signal}));
     }
-    match store::stopped(&store.db, work, actor) {
-        Ok(value) => value,
-        Err(e) => Some(json!({"control_read_failed":e.to_string()})),
+    for attempt in 0..3 {
+        match store::stopped(&store.db, work, actor) {
+            Ok(value) => return value,
+            Err(ref err) if is_transient_sqlite_busy(err) =>
+            {
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    continue;
+                }
+                return None;
+            }
+            Err(e) => return Some(json!({"control_read_failed":e.to_string()})),
+        }
     }
+    None
 }
 
 fn retry_invocation_cleanup(
@@ -2443,11 +2592,12 @@ pub async fn invoke(
         })
         .flatten();
     let prompt_bytes = request.prompt.len();
+    let is_background_assessment = probe && !call_id.starts_with("appr-");
     // Acquire the local LLM dispatch semaphore & lifecycle read lock BEFORE
     // starting/switching llama-server so concurrent personas can never kill an
     // active stream mid-flight.
-    let _local_llm_guard = if is_local_llm {
-        match acquire_local_llm_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes).await {
+    let mut local_llm_guard = if is_local_llm {
+        match acquire_local_llm_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes, is_background_assessment).await {
             Ok(guard) => Some(guard),
             Err(err) => {
                 let _ = abandon_prepared_invocation(&mut store, &call_id);
@@ -2457,8 +2607,8 @@ pub async fn invoke(
     } else {
         None
     };
-    let _colab_guard = if is_colab_cli {
-        match acquire_colab_cli_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes).await {
+    let mut colab_guard = if is_colab_cli {
+        match acquire_colab_cli_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes, is_background_assessment).await {
             Ok(guard) => Some(guard),
             Err(setup_err) => {
                 let clean_error = sanitize_user_facing_error(&setup_err.raw_error);
@@ -2589,19 +2739,58 @@ pub async fn invoke(
         "effort": intent.effort,
         "prompt_bytes": audit.prompt_bytes,
     }));
+    let dispatch_started = std::time::Instant::now();
+    let mut last_control_data_version: Option<i64> = None;
     tokio::pin!(pending);
     let response = loop {
         tokio::select! {
             value=&mut pending=>break value.and_then(|value|value.bound_to(&audit,&intent)),
             _=tokio::time::sleep(std::time::Duration::from_millis(100))=>{
-                if control_observation(&store,work,actor).is_some(){cancellation.cancel();}
+                if crate::process_control::signal().is_some() {
+                    cancellation.cancel();
+                } else {
+                    let cur_dv: Option<i64> = store
+                        .db
+                        .query_row("PRAGMA data_version", [], |r| r.get(0))
+                        .ok();
+                    if cur_dv.is_none() || cur_dv != last_control_data_version {
+                        if control_observation(&store, work, actor).is_some() {
+                            cancellation.cancel();
+                        } else {
+                            last_control_data_version = cur_dv;
+                        }
+                    }
+                }
                 progress.observe(&cancellation);
+                // Release prefill-only heavy_dispatch lock once streaming progress begins
+                // or after the initial 1.5s prefill-stagger window so concurrent personas
+                // batch their decode phases simultaneously instead of queueing for 60-150s!
+                if (local_llm_guard.as_ref().is_some_and(|g| g.heavy.is_some())
+                    || colab_guard.as_ref().is_some_and(|g| g.heavy.is_some()))
+                    && (cancellation.stream_bytes() > 0
+                        || cancellation.public_reply_since(0).is_some()
+                        || dispatch_started.elapsed() >= std::time::Duration::from_millis(1500))
+                {
+                    if let Some(g) = local_llm_guard.as_mut() {
+                        g.release_heavy();
+                    }
+                    if let Some(g) = colab_guard.as_mut() {
+                        g.release_heavy();
+                    }
+                }
             }
         }
     };
+    if response.is_err() {
+        if is_colab_cli {
+            invalidate_endpoint_probed_healthy("colab:");
+        } else if is_local_llm {
+            invalidate_endpoint_probed_healthy("local:");
+        }
+    }
     drop(progress);
-    drop(_local_llm_guard);
-    drop(_colab_guard);
+    drop(local_llm_guard);
+    drop(colab_guard);
     match response {
         Ok(mut output) => {
             output.attempt.reported_model.clone_from(&output.reported_model);
