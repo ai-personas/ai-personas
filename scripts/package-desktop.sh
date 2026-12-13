@@ -10,7 +10,7 @@ build=${1:-"$checkout/target/release"}
 output=${2:-"$checkout/target/desktop-bundle"}
 platform=$(uname -s)
 case "$platform" in Linux|Darwin) ;; *) printf '%s\n' 'Desktop bundles support Linux and macOS.' >&2; exit 1 ;; esac
-for name in personas-desktop ai-personas personas-auth personas-provider personas-session; do
+for name in personas-desktop ai-personas personas-auth personas-provider; do
     [ -f "$build/$name" ] && [ -x "$build/$name" ] || { printf 'Missing executable: %s\nBuild with cargo build --locked --release --features desktop --bins first.\n' "$build/$name" >&2; exit 1; }
 done
 if [ -d "$build/document-printer" ] && [ ! -x "$build/document-printer/bin/python3" ]; then
@@ -38,7 +38,7 @@ else
     cp "$checkout/packaging/linux/org.ai-personas.desktop.desktop" "$output/share/applications/"
     cp "$checkout/packaging/personas.svg" "$output/share/icons/hicolor/scalable/apps/org.ai-personas.desktop.svg"
 fi
-for name in personas-desktop ai-personas personas-auth personas-provider personas-session; do
+for name in personas-desktop ai-personas personas-auth personas-provider; do
     cp "$build/$name" "$binaries/$name"
     chmod 755 "$binaries/$name"
 done
@@ -49,7 +49,7 @@ fi
 # Include the optional terminal interface without making Python a GUI dependency.
 cp "$checkout/personas" "$binaries/personas"
 mkdir -p "$binaries/scripts"
-cp "$checkout/scripts/personas_dialogue.py" "$checkout/scripts/personas_studio.py" "$binaries/scripts/"
+cp "$checkout/scripts/personas_studio.py" "$binaries/scripts/"
 cp "$checkout/LICENSE" "$output/LICENSE"
 mkdir -p "$output/licenses/fonts"
 cp "$checkout/src/desktop/fonts/InstrumentSerif-OFL.txt" "$checkout/src/desktop/fonts/Inter-OFL.txt" "$checkout/src/desktop/fonts/JetBrainsMono-OFL.txt" "$checkout/src/desktop/fonts/DejaVu-LICENSE.txt" "$checkout/src/desktop/fonts/README.txt" "$output/licenses/fonts/"

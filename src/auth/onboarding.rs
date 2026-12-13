@@ -385,11 +385,11 @@ fn verified(a: &Attempt) -> Result<bool> {
     let Some(carrier) = o.carrier.as_ref() else {
         return Ok(false);
     };
-    let Ok(inner) = crate::runtime::decode_provider_carrier(carrier.as_bytes())
+    let Ok(inner) = wire::decode_probe_carrier(carrier.as_bytes())
     else {
         return Ok(false);
     };
-    if crate::protocol::parse_decision(inner.as_bytes()).is_err() {
+    if unique(inner.as_bytes()).is_err() {
         return Ok(false);
     }
     Ok(inner == wire::specimen(&a.plan.request.id).map_err(|_| Code::InvalidState)?)
@@ -620,7 +620,7 @@ impl Backend {
             credential_expires_at_unix: access.expires_at_unix,
             created_at_unix: now,
             request_sha256: hash(&body),
-            schema_sha256: digest(&crate::runtime::provider_schema())?,
+            schema_sha256: digest(&wire::probe_schema())?,
         };
         let view = plan_view(&plan)?;
         j.account_sha256 = Some(plan.account_sha256.clone());
@@ -713,7 +713,7 @@ impl Backend {
                 if let Some(body) = &o.carrier {
                     terminal.completed_carrier_sha256 = Some(hash(body.as_bytes()));
                     terminal.completed_carrier_bytes = Some(body.len());
-                    let valid = crate::runtime::decode_provider_carrier(body.as_bytes())
+                    let valid = wire::decode_probe_carrier(body.as_bytes())
                         .ok()
                         .and_then(|s| unique(s.as_bytes()).ok())
                         .is_some();
@@ -968,7 +968,7 @@ fn validate_journal(j: &Journal) -> Result<()> {
                 && is_hash(&p.credential_sha256)
                 && p.created_at_unix > 0
                 && p.credential_expires_at_unix > p.created_at_unix
-                && p.schema_sha256 == digest(&crate::runtime::provider_schema())?
+                && p.schema_sha256 == digest(&wire::probe_schema())?
                 && p.request_sha256
                     == hash(
                         &wire::request(

@@ -18,7 +18,7 @@ script_dir=$(CDPATH= cd -P "${0%/*}" && pwd -P)
 checkout=$(CDPATH= cd -P "$script_dir/.." && pwd -P)
 
 [ -d "$bundle_dir/bin" ] || { printf 'Missing bundle bin directory: %s\n' "$bundle_dir/bin" >&2; exit 1; }
-for name in personas-desktop ai-personas personas-auth personas-provider personas-session; do
+for name in personas-desktop ai-personas personas-auth personas-provider; do
     [ -x "$bundle_dir/bin/$name" ] || { printf 'Missing executable in bundle: %s\n' "$bundle_dir/bin/$name" >&2; exit 1; }
 done
 

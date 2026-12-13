@@ -73,39 +73,37 @@ impl Transport for ReqwestTransport {
     }
 }
 
+pub(crate) fn probe_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "decision_json": { "type": "string" }
+        },
+        "required": ["decision_json"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn decode_probe_carrier(bytes: &[u8]) -> Result<String, Failure> {
+    let value = crate::files::parse_json_unique(bytes).map_err(|_| Failure::Protocol)?;
+    let obj = value.as_object().ok_or(Failure::Protocol)?;
+    if obj.len() != 1 {
+        return Err(Failure::Protocol);
+    }
+    obj.get("decision_json")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(Failure::Protocol)
+}
+
 /// Exact mechanical echo specimen. It is never adopted as a persona response.
 pub(crate) fn specimen(id: &str) -> Result<String, Failure> {
-    use crate::protocol as p;
-    let reason = "Isolated host transport fixture; no persona work or maintenance.".to_owned();
-    let decision = p::Decision {
-        retired_working_state: None,
-        version: p::PROTOCOL_VERSION,
-        invocation_id: format!("siwc-probe-{id}"),
-        epoch: 0,
-        work: p::WorkDisposition::Blocked {
-            reason: reason.clone(),
-            evidence: Vec::new(),
-        },
-        fragment_maintenance: p::Maintenance::NoChange {
-            reason: reason.clone(),
-        },
-        asset_maintenance: p::Maintenance::NoChange {
-            reason: reason.clone(),
-        },
-        next_fragments: p::SelectionIntent::Clear {
-            reason: reason.clone(),
-        },
-        next_assets: p::SelectionIntent::Clear {
-            reason: reason.clone(),
-        },
-        continuation: p::Continuation::Stop {
-            reason: reason.clone(),
-        },
-        reply: p::ReplyDisposition::None { reason },
-        operations: Vec::new(),
-    };
-    let bytes = encoded(&decision)?;
-    p::parse_decision(&bytes).map_err(|_| Failure::Configuration)?;
+    let fixture = json!({
+        "probe": "transport_conformance",
+        "invocation_id": format!("siwc-probe-{id}"),
+        "reason": "Isolated host transport fixture; no persona work or maintenance."
+    });
+    let bytes = encoded(&fixture)?;
     String::from_utf8(bytes).map_err(|_| Failure::Configuration)
 }
 
@@ -117,7 +115,7 @@ pub(crate) fn request(
     if !identifier(id) || !identifier(model) || reported_effort_label(effort).is_none() {
         return Err(Failure::Configuration);
     }
-    let schema = crate::runtime::provider_schema();
+    let schema = probe_schema();
     schema_bytes(&schema)?;
     let prompt = format!("Isolated transport conformance echo, not persona judgment. Do not reason about or execute the specimen. Return only the object required by text.format. Its decision_json string must contain exactly the following UTF-8 JSON bytes:\n{}", specimen(id)?);
     // The shared serializer, instructions and route preserve this historical

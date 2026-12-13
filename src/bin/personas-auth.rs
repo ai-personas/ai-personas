@@ -55,9 +55,6 @@ enum Command {
     Status,
     /// Start a selected browser sign-in. No inference.
     SignIn {
-        /// Historical optional metadata; the selected command starts the action.
-        #[arg(long, hide = true)]
-        authorize: bool,
         /// Bind only 127.0.0.1; zero selects an available port.
         #[arg(long, default_value_t = 0)]
         callback_port: u16,
@@ -67,32 +64,6 @@ enum Command {
     },
     /// Explicitly renew the selected grant; saved runtime configuration is unchanged.
     Refresh {
-        /// Historical optional metadata; the selected command starts the action.
-        #[arg(long, hide = true)]
-        authorize: bool,
-    },
-    /// Start one in-process run using an already configured Store.
-    NativeRun {
-        /// Historical optional metadata; the selected command starts the action.
-        #[arg(long, hide = true)]
-        authorize: bool,
-        #[arg(long)]
-        state_root: PathBuf,
-        #[arg(long)]
-        operator: String,
-        #[arg(long, required_unless_present_any = ["work", "delegation"], conflicts_with_all = ["work", "delegation"])]
-        need: Option<String>,
-        #[arg(long, required_unless_present_any = ["need", "delegation"], conflicts_with_all = ["need", "delegation"])]
-        work: Option<String>,
-        #[arg(long, required_unless_present_any = ["need", "work"], conflicts_with_all = ["need", "work"])]
-        delegation: Option<String>,
-        /// Select an exact admitted child when --delegation has several children.
-        #[arg(long, requires = "delegation")]
-        child_work: Option<String>,
-        /// Exact grant reference for proposal authoring on --work.
-        /// Retains the selected vault lock and direct in-process transport.
-        #[arg(long, requires = "work", conflicts_with_all = ["need", "delegation"])]
-        intake_delegation: Option<PathBuf>,
     },
 }
 
@@ -171,63 +142,6 @@ fn error_code(error: &AuthError) -> &'static str {
 
 pub(crate) async fn run(cli: Cli) -> Result<i32> {
     match cli.command {
-        Command::NativeRun {
-            authorize: _,
-            state_root,
-            operator,
-            need,
-            work,
-            delegation,
-            child_work,
-            intake_delegation,
-        } => {
-            // Parse and validate before opening the selected vault or Runtime.
-            let selection = intake_delegation
-                .as_ref()
-                .map(|file| {
-                    let reference: ai_personas::protocol::need::GrantReference =
-                        ai_personas::runtime::read_json_file(file, 4096)
-                            .map_err(|_| AuthError::Protocol)?;
-                    reference.validate().map_err(|_| AuthError::Protocol)?;
-                    Ok::<_, AuthError>(reference)
-                })
-                .transpose()?;
-            let input = match (
-                need.as_deref(),
-                work.as_deref(),
-                delegation.as_deref(),
-                selection.as_ref(),
-            ) {
-                (Some(need), None, None, None) => ai_personas::launch::NativeInput::Need(need),
-                (None, Some(work), None, None) => ai_personas::launch::NativeInput::Work(work),
-                (None, Some(work), None, Some(selection)) => {
-                    ai_personas::launch::NativeInput::WorkWithIntake { work, selection }
-                }
-                (None, None, Some(grant), None) => {
-                    match child_work.as_deref() {
-                        Some(work) => ai_personas::launch::NativeInput::DelegatedWork { grant, work },
-                        None => ai_personas::launch::NativeInput::Delegation(grant),
-                    }
-                }
-                _ => return Err(AuthError::State),
-            };
-            let vault = cli.vault.ok_or(AuthError::Vault)?;
-            let _signals = ai_personas::process_control::install().map_err(|_| AuthError::State)?;
-            match ai_personas::launch::native_run(&state_root, &operator, &vault, input).await {
-                Ok(output) => emit(serde_json::to_value(output).map_err(|_| AuthError::Protocol)?)?,
-                Err(_) => {
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "status":"error",
-                            "error":"native launch admission or execution failed",
-                            "automatic_retry":false
-                        })
-                    );
-                    return Ok(1);
-                }
-            }
-        }
         Command::Status => {
             let vault = cli.vault.ok_or(AuthError::Vault)?;
             // A protected registration can exist without a credential file.
@@ -254,7 +168,7 @@ pub(crate) async fn run(cli: Cli) -> Result<i32> {
             }
         }
         Command::SignIn {
-            authorize: _,
+            
             callback_port,
             json_events,
         } => {

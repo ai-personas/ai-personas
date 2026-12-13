@@ -16,7 +16,6 @@ use std::{
     thread,
     time::Duration,
 };
-mod snapshots;
 
 #[derive(Clone, Copy)]
 pub enum StopSignal {
@@ -32,7 +31,6 @@ pub fn cancel() -> Cancel {
 pub struct Helpers {
     copies: Arc<tempfile::TempDir>,
     pub installation: BTreeMap<String, Binary>,
-    snapshots: Arc<std::sync::Mutex<Option<snapshots::Reader>>>,
 }
 #[derive(Clone)]
 pub struct ResultFiles {
@@ -41,10 +39,8 @@ pub struct ResultFiles {
     pub revision: String,
 }
 impl ResultFiles {
-    pub fn export(&self, destination: &Path) -> Result<Value> {
-        let mut args = self.args.clone();
-        args.extend(["--export-directory".into(), destination.to_string_lossy().into_owned()]);
-        self.helpers.call("personas-session", &args)
+    pub fn export(&self, _destination: &Path) -> Result<Value> {
+        Err("Legacy session result export is no longer supported.".into())
     }
 }
 impl Helpers {
@@ -53,15 +49,8 @@ impl Helpers {
         saved: Option<&BTreeMap<String, Binary>>,
         inspection: Option<&[String]>,
     ) -> Result<Self> {
-        let checked = |candidate: Result<Self>| -> Result<Self> {
-            let helpers = candidate?;
-            if let Some(args) = inspection {
-                helpers.snapshot(args, &serde_json::json!({
-                    "kind":"snapshot","work":null,"session":null,"conversation":false,
-                }), &cancel())?;
-            }
-            Ok(helpers)
-        };
+        let _ = inspection;
+        let checked = |candidate: Result<Self>| -> Result<Self> { candidate };
         if let Some(folder) = explicit {
             return checked(Self::from_folder(folder));
         }
@@ -330,10 +319,7 @@ impl Helpers {
             });
         }
         let value = journal::decode(&raw)?;
-        if name == "personas-session" {
-            journal::require(value["version"]==1&&value["ok"]==true,"The runtime helper returned an unexpected response. Retained requests were not replayed.")?;
-            Ok(value["result"].clone())
-        } else if name == "personas-provider" {
+        if name == "personas-provider" {
             journal::require(
                 value["status"] == "ok",
                 "The account helper returned an unexpected response.",

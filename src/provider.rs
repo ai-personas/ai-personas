@@ -2431,19 +2431,8 @@ fn grammar_supported(profile: &WireProfile) -> bool {
         .into_iter().any(|mode| mode.profile() == profile.id)
 }
 
-pub fn ordinary_decision_grammar(need_proposals: bool) -> Option<String> {
-    decision_grammar::compile(&crate::protocol::ordinary_provider_schema(need_proposals))
-}
-
-fn is_ordinary_provider_schema(schema: &Value) -> bool {
-    static ORDINARY_SCHEMAS: std::sync::OnceLock<(Value, Value)> = std::sync::OnceLock::new();
-    let (s_false, s_true) = ORDINARY_SCHEMAS.get_or_init(|| {
-        (
-            crate::protocol::ordinary_provider_schema(false),
-            crate::protocol::ordinary_provider_schema(true),
-        )
-    });
-    schema == s_false || schema == s_true
+fn is_ordinary_provider_schema(_schema: &Value) -> bool {
+    false
 }
 
 fn response_grammar(schema: &Value) -> Option<String> {
@@ -2513,8 +2502,6 @@ pub(crate) fn response_only_request_matches(
         if is_chat_completions_profile(profile.id) {
             if chat_completions::encode_body(&body)
                 .is_ok_and(|bytes| matches_bytes(&bytes))
-                || chat_completions::encode_body_legacy_rank60(&body)
-                    .is_ok_and(|bytes| matches_bytes(&bytes))
             {
                 return true;
             }
@@ -2543,19 +2530,6 @@ pub(crate) fn response_only_request_matches(
                     prompt,
                     reusable_prefix_bytes,
                     stable_user_prefix_bytes,
-                    images,
-                    input_history,
-                    schema,
-                    max_output_tokens,
-                ),
-            ) || body_matches(
-                &profile,
-                messages::body_legacy_v1(
-                    &profile,
-                    model,
-                    effort,
-                    prompt,
-                    reusable_prefix_bytes,
                     images,
                     input_history,
                     schema,

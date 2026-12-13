@@ -1,6 +1,5 @@
 #!/bin/sh
-# Explicit runtime options retain the thin launcher. Desktop and terminal share progress.
-# Rust retains authentication, capability evidence, setup, intake and admission.
+# Unified launcher for Persona Studio and the `ai-personas neural` CLI.
 set -eu
 
 resolve_script_dir() {
@@ -103,307 +102,45 @@ build_runtime() {
     (cd "$src_dir" && "$cargo_bin" build --locked --release --bin ai-personas)
 }
 
-# The editable model runtime uses one native CLI for setup, work and inspection.
-# Pass its arguments intact; do not reinterpret exact needs or model selections.
+script_dir=$(resolve_script_dir "$0") || { printf '%s\n' 'Cannot locate this launcher.' >&2; exit 1; }
+
 if [ "${1-}" = "--neural" ]; then
     shift
-    editable_dir=$(resolve_script_dir "$0") || { printf '%s\n' 'Cannot locate this launcher.' >&2; exit 1; }
     if [ "${PERSONAS_BIN+x}" = x ]; then
         [ -n "$PERSONAS_BIN" ] && [ -f "$PERSONAS_BIN" ] && [ -x "$PERSONAS_BIN" ] || { printf '%s\n' 'PERSONAS_BIN must name an executable.' >&2; exit 126; }
-        editable_bin=$PERSONAS_BIN
-    elif [ -f "$editable_dir/ai-personas" ] && [ -x "$editable_dir/ai-personas" ]; then
-        editable_bin=$editable_dir/ai-personas
-    elif [ -f "$editable_dir/target/release/ai-personas" ] && [ -x "$editable_dir/target/release/ai-personas" ]; then
-        editable_bin=$editable_dir/target/release/ai-personas
-    elif [ -f "$editable_dir/target/debug/ai-personas" ] && [ -x "$editable_dir/target/debug/ai-personas" ]; then
-        editable_bin=$editable_dir/target/debug/ai-personas
-    elif editable_bin=$(command -v ai-personas 2>/dev/null); then
+        cli_bin=$PERSONAS_BIN
+    elif [ -f "$script_dir/ai-personas" ] && [ -x "$script_dir/ai-personas" ]; then
+        cli_bin=$script_dir/ai-personas
+    elif [ -f "$script_dir/target/release/ai-personas" ] && [ -x "$script_dir/target/release/ai-personas" ]; then
+        cli_bin=$script_dir/target/release/ai-personas
+    elif [ -f "$script_dir/target/debug/ai-personas" ] && [ -x "$script_dir/target/debug/ai-personas" ]; then
+        cli_bin=$script_dir/target/debug/ai-personas
+    elif cli_bin=$(command -v ai-personas 2>/dev/null); then
         :
-    elif [ -f "$editable_dir/Cargo.toml" ]; then
-        build_runtime "$editable_dir"
-        editable_bin=$editable_dir/target/release/ai-personas
+    elif build_runtime "$script_dir" && [ -x "$script_dir/target/release/ai-personas" ]; then
+        cli_bin=$script_dir/target/release/ai-personas
     else
-        printf '%s\n' 'Build the runtime with cargo build --locked --bins.' >&2
+        printf '%s\n' 'ai-personas binary not found. Run: cargo build --release --bin ai-personas' >&2
         exit 127
     fi
-    exec "$editable_bin" neural "$@"
+    exec "$cli_bin" neural "$@"
 fi
 
-interface=auto
-force_build=false
-case "${1-}" in
-    --build) interface=gui; force_build=true; shift ;;
-    -gui|--gui) interface=gui; shift ;;
-    --terminal) interface=terminal; shift ;;
-    --journal-terminal) interface=journal; shift ;;
-esac
-if [ "$interface" = gui ] || { [ "$#" -eq 0 ] && [ "$interface" = auto ]; }; then
-    ui_dir=$(resolve_script_dir "$0") || { printf '%s\n' 'Cannot locate this launcher.' >&2; exit 1; }
-    has_display=false
-    if [ "$interface" = gui ] || [ -n "${DISPLAY-}${WAYLAND_DISPLAY-}" ] || { [ "$(uname -s)" = Darwin ] && [ -z "${SSH_TTY-}${SSH_CONNECTION-}" ]; }; then
-        has_display=true
-    fi
-    desktop=
-    if [ "$force_build" = true ]; then
-        build_studio "$ui_dir" || { printf '%s\n' '--build requires a source checkout with Cargo.toml.' >&2; exit 2; }
-        desktop=$ui_dir/target/release/personas-desktop
-    elif [ "${PERSONAS_DESKTOP_BIN+x}" = x ]; then
-        [ -n "$PERSONAS_DESKTOP_BIN" ] && [ -f "$PERSONAS_DESKTOP_BIN" ] && [ -x "$PERSONAS_DESKTOP_BIN" ] || { printf '%s\n' 'PERSONAS_DESKTOP_BIN does not name an executable desktop application.' >&2; exit 126; }
-        desktop=$PERSONAS_DESKTOP_BIN
-    else
-        for candidate in "$ui_dir/personas-desktop" "$ui_dir/target/release/personas-desktop" "$ui_dir/target/debug/personas-desktop"; do
-            if [ -f "$candidate" ] && [ -x "$candidate" ]; then desktop=$candidate; break; fi
-        done
-        if [ -z "$desktop" ]; then desktop=$(command -v personas-desktop 2>/dev/null || :); fi
-        if [ -z "$desktop" ] && [ "$has_display" = true ] && [ -f "$ui_dir/Cargo.toml" ]; then
-            build_studio "$ui_dir"
-            desktop=$ui_dir/target/release/personas-desktop
-        fi
-    fi
-    if [ -n "$desktop" ] && [ "$has_display" = true ]; then
-        case "$desktop" in /*) ;; *) desktop=./$desktop ;; esac
-        exec "$desktop" "$@"
-    fi
-    if [ "$interface" = gui ]; then
-        printf '%s\n' 'Personas Desktop is not installed. Install the desktop bundle, or build it with cargo build --locked --release --features desktop --bins. See docs/desktop.md.' >&2
-        exit 127
-    fi
-fi
-
-# Python is only the local terminal UI; no model or external agent authors work.
-if [ "$interface" = terminal ] || { [ "$#" -eq 0 ] && [ "$interface" = auto ]; }; then
-    studio_dir=$(resolve_script_dir "$0") || { printf '%s\n' 'Cannot locate this launcher.' >&2; exit 1; }
-    exec python3 -I -B "$studio_dir/scripts/personas_studio.py" "$@"
-fi
-if [ "$#" -eq 0 ]; then
-    [ -t 0 ] && [ -t 1 ] || { printf '%s\n' 'Interactive ./personas needs a terminal; pass explicit arguments for noninteractive use.' >&2; exit 2; }
-    dialogue_dir=$(resolve_script_dir "$0") || exit 1
-    python=
-    for candidate in python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
-        command -v "$candidate" >/dev/null 2>&1 || continue
-        "$candidate" -I -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1 || continue
-        if [ "$(uname -s 2>/dev/null || :)" = Linux ]; then
-            "$candidate" -I -c 'import fcntl, os; names=("MFD_CLOEXEC","MFD_ALLOW_SEALING","O_CLOEXEC","O_NOFOLLOW","O_NONBLOCK","O_DIRECTORY"); seals=("F_ADD_SEALS","F_GET_SEALS","F_SEAL_SEAL","F_SEAL_SHRINK","F_SEAL_GROW","F_SEAL_WRITE"); ok=(callable(getattr(os,"memfd_create",None)) and callable(getattr(os,"fchmod",None)) and callable(getattr(fcntl,"fcntl",None)) and all(type(getattr(os,n,None)) is int for n in names) and all(type(getattr(fcntl,n,None)) is int for n in seals) and os.path.isdir("/proc/self/fd")); raise SystemExit(0 if ok else 1)' >/dev/null 2>&1 || continue
-        fi
-        python=$candidate
-        break
-    done
-    [ -n "$python" ] || { printf '%s\n' 'No compatible Python 3.9+ interpreter with required platform capabilities was found. Install/select a supported interpreter under host policy; no installation was attempted.' >&2; exit 127; }
-    exec "$python" -I -B "$dialogue_dir/scripts/personas_dialogue.py"
-fi
-
-usage() {
-    printf '%s\n' 'Usage: ./personas                           # build on first run and open Persona Studio
-       ./personas --build [ARGS...]         # rebuild release binaries and open Persona Studio
-       ./personas --gui [--progress PATH] [--operator NAME] [--open-file FILE] [FILE...]
-       ./personas --terminal [--progress PATH]
-       ./personas --neural [OPTIONS] COMMAND
-       ./personas --journal-terminal
-       ./personas [OPTIONS] "Your need"
-       ./personas [OPTIONS]                 # explicit-option prompt; no arguments open onboarding
-       ./personas [OPTIONS] --resume WORK
-       ./personas [OPTIONS] --result WORK
-       ./personas [OPTIONS] --development PERSONA
-       ./personas [OPTIONS] --feedback FILE.json
-       ./personas [OPTIONS] --questions WORK
-       ./personas [OPTIONS] --answer-question FILE.json
-
-Editable numerical characters: use --neural init, configure, connect-codex, connect-platform,
-request, social, add-persona, invite, run, runner-status, finish-run, status, read, usage,
-audit, control, resume, message, amend, accept, export, backup or restore. Run
-./personas --neural --help for native command help; see docs/editable-persona-models.md for setup.
-New desktop workspaces use the editable-character runtime. Existing journals can
-still be opened explicitly. No arguments choose desktop in a graphical session,
-or the numerical terminal otherwise. Use --journal-terminal for earlier journals.
---gui (or -gui) requires the desktop app.
-
-The remaining explicit options below use the historical journal runtime and saved
-configuration. They do not select the editable-character runtime. No automatic
-setup, sign-in, refresh, build, state reset, recovery, or model substitution.
-A run uses the selected provider account without application call quotas.
-
-Options (values are separate arguments):
-  --state-root PATH       Existing private state; otherwise runtime defaults
-  --operator ID           Existing operator attribution
-  --json                  Structured output (native SIWC always emits JSON)
-  --require-acceptance    Require human acceptance for a NEW ordinary run
-  --resume WORK          Continue only already eligible work; not a recovery
-  --result WORK          Read the ordinary result; no inference or vault use
-  --development PERSONA  Read accepted characteristic revisions; no inference
-  --invocation CALL      With --development, check exact body supply in that call
-  --feedback FILE.json   Give a participant feedback within an existing work
-  --questions WORK       Read shared questions, replies and owner conclusions
-  --answer-question FILE.json  Add a requester reply; no inference or resume
-  --vault PATH           Explicit existing SIWC vault; never auto-discovered
-  --authorize            Historical metadata; not required with --vault
-  --                     Treat the next single argument as the exact need
-  -h, --help             Show this help without opening state or credentials
-
-Binary selection: an explicit absolute PERSONAS_BIN (or PERSONAS_AUTH_BIN for
---vault), then the named binary on PATH, then this checkout/target/release.
-A bad explicit path fails; no fallback. Nothing is installed automatically.
-
-Missing setup or access? See docs/launcher.md and docs/direct-provider.md.
-Prepare DirectSettings with the selected account, access route, model and effort,
-then explicitly run ai-personas --operator OP setup --provider-config FILE
---persona-seeds FILE --working-directory DIR --destination DEST.
-Select host-accessible state and credential locations. For existing SIWC accounts
-use --vault, --state-root and --operator; see docs/activation.md.
-Sign-in alone does not create saved provider settings. Capability observations
-are optional. Held, stopped or uncertain work needs its existing explicit controls.'
-}
-
-fail() {
-    printf 'personas: %s\nSee ./personas --help and docs/launcher.md.\n' "$1" >&2
-    exit "${2:-2}"
-}
-
-state_root=
-operator=
-vault=
-work=
-invocation=
-need=
-mode=need
-have_need=false
-json=false
-acceptance=false
-authorize=false
-
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -h|--help) usage; exit 0 ;;
-        --state-root|--operator|--vault|--resume|--result|--development|--feedback|--questions|--answer-question|--invocation)
-            [ "$#" -ge 2 ] && [ -n "$2" ] || fail 'An option value is missing.'
-            case "$2" in -*) fail 'An option value looks like another option; use an explicit path or identifier.' ;; esac
-            case "$1" in
-                --state-root)
-                    [ -z "$state_root" ] || fail 'Duplicate --state-root.'
-                    state_root=$2 ;;
-                --operator)
-                    [ -z "$operator" ] || fail 'Duplicate --operator.'
-                    operator=$2 ;;
-                --vault)
-                    [ -z "$vault" ] || fail 'Duplicate --vault.'
-                    vault=$2 ;;
-                --invocation)
-                    [ -z "$invocation" ] || fail 'Duplicate --invocation.'
-                    invocation=$2 ;;
-                --resume|--result|--development|--feedback|--questions|--answer-question)
-                    [ "$mode" = need ] || fail 'Choose only one work operation.'
-                    mode=${1#--}
-                    work=$2 ;;
-            esac
-            shift 2 ;;
-        --json) json=true; shift ;;
-        --require-acceptance) acceptance=true; shift ;;
-        --authorize) authorize=true; shift ;;
-        --)
-            shift
-            [ "$#" -eq 1 ] && [ "$have_need" = false ] || fail 'Pass one quoted need after --.'
-            need=$1
-            have_need=true
-            shift ;;
-        -*) fail 'Unknown option. Use -- before a need starting with a dash.' ;;
-        *)
-            [ "$have_need" = false ] || fail 'Pass the entire need as one quoted argument.'
-            need=$1
-            have_need=true
-            shift ;;
-    esac
-done
-
-if [ -n "$invocation" ]; then
-    [ "$mode" = development ] || fail '--invocation applies only to --development.'
-fi
-if [ "$mode" != need ]; then
-    [ "$have_need" = false ] || fail 'A need cannot accompany another operation.'
-    [ "$acceptance" = false ] || fail '--require-acceptance applies only to a new need.'
-fi
-if [ -n "$vault" ]; then
-    case "$mode" in
-        result|development|feedback|questions|answer-question) fail 'This operation uses no vault; omit --vault and --authorize.' ;;
-    esac
-    [ "$acceptance" = false ] || fail 'Native SIWC does not expose --require-acceptance; no requirement was discarded.'
-    [ -n "$state_root" ] || fail 'Native SIWC requires an explicit --state-root.'
-    [ -n "$operator" ] || fail 'Native SIWC requires the existing --operator.'
-fi
-
-# Resolve only executable locations. Never read a Store, vault, .env or settings.
-# A subshell finds the checkout without changing the runtime working directory.
-launcher_dir=$(resolve_script_dir "$0") || fail 'Cannot locate this checkout.'
-
-choose_binary() {
-    binary_name=$1
-    override=$2
-    override_set=$3
-    if [ "$override_set" = x ]; then
-        [ -n "$override" ] || fail 'The explicit binary override is empty.' 126
-        [ -f "$override" ] && [ -x "$override" ] || fail 'The explicit binary override is not executable; no fallback attempted.' 126
-        binary=$override
-        case "$binary" in /*) ;; *) binary=./$binary ;; esac
-        return
-    fi
-    binary=$(command -v "$binary_name" 2>/dev/null) || binary=
-    if [ -n "$binary" ]; then
-        [ -f "$binary" ] && [ -x "$binary" ] || fail 'The PATH entry is not an executable file.' 126
-        # An empty/relative PATH entry must not be reinterpreted as an exec option.
-        case "$binary" in /*) ;; *) binary=./$binary ;; esac
-        return
-    fi
-    binary=$launcher_dir/target/release/$binary_name
-    [ -f "$binary" ] && [ -x "$binary" ] || fail 'No installed binary found. Add an installation to PATH, set its binary override, or explicitly build with cargo build --locked --release.' 127
-}
-
-if [ -n "$vault" ]; then
-    choose_binary personas-auth "${PERSONAS_AUTH_BIN-}" "${PERSONAS_AUTH_BIN+x}"
+if [ "${PERSONAS_DESKTOP_BIN+x}" = x ]; then
+    [ -n "$PERSONAS_DESKTOP_BIN" ] && [ -f "$PERSONAS_DESKTOP_BIN" ] && [ -x "$PERSONAS_DESKTOP_BIN" ] || { printf '%s\n' 'PERSONAS_DESKTOP_BIN must name an executable.' >&2; exit 126; }
+    studio_bin=$PERSONAS_DESKTOP_BIN
+elif [ -f "$script_dir/personas-desktop" ] && [ -x "$script_dir/personas-desktop" ]; then
+    studio_bin=$script_dir/personas-desktop
+elif [ -f "$script_dir/target/release/personas-desktop" ] && [ -x "$script_dir/target/release/personas-desktop" ]; then
+    studio_bin=$script_dir/target/release/personas-desktop
+elif [ -f "$script_dir/target/debug/personas-desktop" ] && [ -x "$script_dir/target/debug/personas-desktop" ]; then
+    studio_bin=$script_dir/target/debug/personas-desktop
+elif studio_bin=$(command -v personas-desktop 2>/dev/null); then
+    :
+elif build_studio "$script_dir" && [ -x "$script_dir/target/release/personas-desktop" ]; then
+    studio_bin=$script_dir/target/release/personas-desktop
 else
-    choose_binary ai-personas "${PERSONAS_BIN-}" "${PERSONAS_BIN+x}"
+    printf '%s\n' 'personas-desktop binary not found. Run: cargo build --release --features desktop --bins' >&2
+    exit 127
 fi
-
-if [ "$mode" = need ]; then
-    if [ "$have_need" = false ]; then
-        [ -t 0 ] || fail 'No need supplied. Pass one quoted argument; piped input is not consumed.'
-        printf 'What would you like Personas to work on? ' >&2
-        IFS= read -r need || fail 'Input ended; no run started.'
-    fi
-    case "$need" in *[![:space:]]*) ;; *) fail 'The need is empty; no run started.' ;; esac
-fi
-
-if [ -n "$vault" ]; then
-    set -- "--vault=$vault" native-run "--state-root=$state_root" "--operator=$operator"
-    [ "$authorize" = false ] || set -- "$@" --authorize
-    if [ "$mode" = need ]; then
-        set -- "$@" "--need=$need"
-    else
-        set -- "$@" "--work=$work"
-    fi
-else
-    set --
-    [ -z "$state_root" ] || set -- "$@" "--state-root=$state_root"
-    [ -z "$operator" ] || set -- "$@" "--operator=$operator"
-    if [ "$mode" = development ]; then
-        set -- "$@" development
-        [ -z "$invocation" ] || set -- "$@" "--invocation=$invocation"
-        set -- "$@" -- "$work"
-    elif [ "$mode" = feedback ] || [ "$mode" = questions ] || [ "$mode" = answer-question ]; then
-        set -- "$@" "$mode" -- "$work"
-    elif [ "$mode" = result ]; then
-        set -- "$@" result
-        [ "$json" = false ] || set -- "$@" --json
-        set -- "$@" -- "$work"
-    else
-        set -- "$@" run
-        [ "$json" = false ] || set -- "$@" --json
-        [ "$acceptance" = false ] || set -- "$@" --require-acceptance
-        if [ "$mode" = resume ]; then
-            set -- "$@" "--resume=$work"
-        else
-            set -- "$@" -- "$need"
-        fi
-    fi
-fi
-
-# Replace the launcher: preserve runtime output, exit status and signal handling.
-# In particular, never retry a failure or reinterpret a held result as success.
-exec "$binary" "$@"
+exec "$studio_bin" "$@"

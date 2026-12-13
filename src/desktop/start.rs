@@ -1243,8 +1243,7 @@ fn db_cache_stamp(
         }
         Some((mtime, size))
     } else {
-        let meta = std::fs::metadata(root.join("progress.json")).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
+        None
     }
 }
 
@@ -1282,7 +1281,7 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
         .map(|entry| entry.path())
         .chain(journal::candidates())
     {
-        if root.join("neural.sqlite").is_file() || root.join("progress.json").is_file() {
+        if root.join("neural.sqlite").is_file() {
             let modified = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
             paths.insert(std::fs::canonicalize(&root).unwrap_or(root), (modified, None));
         }
@@ -1650,28 +1649,6 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, root: PathBuf) {
-        if !root.join("neural.sqlite").is_file() && root.join("progress.json").is_file() {
-            let opened = std::env::current_exe().and_then(|exe| {
-                let mut progress_arg = std::ffi::OsString::from("--progress=");
-                progress_arg.push(root.as_os_str());
-                std::process::Command::new(exe)
-                    .arg(progress_arg)
-                    .spawn()
-            });
-            match opened {
-                Ok(mut child) => {
-                    let _ = std::thread::Builder::new()
-                        .name("studio-legacy-reaper".into())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        });
-                }
-                Err(error) => {
-                    self.error = Some(error.to_string());
-                }
-            }
-            return;
-        }
         self.busy = true;
         self.cancellable = false;
         self.error = None;
@@ -2076,7 +2053,7 @@ impl App {
                     .prepare(
                         "SELECT COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
                                 COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.seed'), ''),
-                                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.model'), '')
+                                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.provider.model'), '')
                          FROM heads h JOIN objects o ON o.digest=h.digest
                          WHERE h.kind='persona'
                            AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.lifecycle'),'active') != 'retired'

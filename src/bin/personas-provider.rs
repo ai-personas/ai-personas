@@ -239,7 +239,12 @@ mod cli {
                 value(host.configuration(&id, &plan_sha256)?)
             }
             Command::RenewalStatus { saved_config } => {
-                let saved = ai_personas::runtime::read_json_file(&saved_config, 32_768)
+                let bytes = std::fs::read(&saved_config)
+                    .map_err(|_| backend::Code::InvalidRequest)?;
+                if bytes.len() > 32_768 {
+                    return Err(backend::Code::InvalidRequest);
+                }
+                let saved = ai_personas::files::parse_json_unique(&bytes)
                     .map_err(|_| backend::Code::InvalidRequest)?;
                 value(host.renewal_status(&saved)?)
             }

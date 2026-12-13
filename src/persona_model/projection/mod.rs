@@ -2,9 +2,7 @@
 //! character state and readable named-axis parameters. Derived strictly from the
 //! active feature contract, owned weights, and forward arithmetic—never from seed
 //! prose, hardcoded actions, or host-selected decisions.
-mod legacy;
 
-pub use legacy::{character_state_v10, character_state_v11, recency_cue_v11};
 
 use super::{
     clean_zero, relu, Evaluation, FeatureContract, ForwardPass, ModelPackage, Output, Parameter,

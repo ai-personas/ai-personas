@@ -42,7 +42,7 @@ cat > "$appdir/AppRun" <<'APPRUN'
 set -eu
 HERE=$(CDPATH= cd -P "${0%/*}" && pwd -P)
 case "${1-}" in
-    --neural|--terminal|--journal-terminal)
+    --neural)
         exec "$HERE/usr/bin/personas" "$@"
         ;;
     *)

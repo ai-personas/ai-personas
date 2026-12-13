@@ -474,18 +474,7 @@ fn verify_character_state(data: &Value, source: &str) -> Result<()> {
     }
     let state_value = raw_state.expect("checked has_state");
     if let Some(cue) = raw_cue.filter(|v| !v.is_null()) {
-        let expected_cue = match state_value.get("projection_version").and_then(Value::as_u64) {
-            Some(15) => crate::persona_model::projection::recency_cue(state_value),
-            Some(14) => crate::persona_model::projection::recency_cue_v14(state_value),
-            _ if state_value
-                .get("bands")
-                .and_then(|b| b.get("restrained_or_low"))
-                .is_some() =>
-            {
-                crate::persona_model::projection::recency_cue_v11(state_value)
-            }
-            _ => crate::persona_model::projection::recency_cue_v13(state_value),
-        };
+        let expected_cue = crate::persona_model::projection::recency_cue(state_value);
         if *cue != expected_cue {
             return Err(failure(
                 "Supplied active_character_cue differs from character_state",

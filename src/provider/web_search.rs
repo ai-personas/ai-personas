@@ -2,10 +2,8 @@
 //! not native work operations, adopted decisions or verified engineering claims.
 use serde_json::{json, Value};
 
-pub(super) fn enabled(profile: &str, schema: &Value) -> bool {
-    profile == super::AccessMode::PlatformApiKey.profile()
-        && [false, true].into_iter()
-            .any(|needs| schema == &crate::protocol::ordinary_provider_schema(needs))
+pub(super) fn enabled(_profile: &str, _schema: &Value) -> bool {
+    false
 }
 
 pub(super) fn valid_item(value: &Value, terminal: bool) -> bool {

@@ -26,11 +26,10 @@ type DirHandle = File;
 struct DirHandle(PathBuf);
 
 pub type Result<T> = std::result::Result<T, String>;
-pub const HELPERS: [&str; 4] = [
+pub const HELPERS: [&str; 3] = [
     "ai-personas",
     "personas-auth",
     "personas-provider",
-    "personas-session",
 ];
 pub fn id(prefix: &str) -> Result<String> {
     let mut bytes = [0u8; 16];
@@ -178,16 +177,13 @@ impl Progress {
                 identifier(&s.id) && identifier(&s.work) && ids.insert(&s.id),
                 err,
             )?;
-            let reference: ai_personas::store::ObjectRef =
-                serde_json::from_value(s.expected_launch.clone()).map_err(|_| err.to_owned())?;
             require(
-                reference.id == "runtime-launch-v1"
-                    && reference.revision > 0
-                    && hash(&reference.sha256),
+                s.expected_launch["id"].as_str() == Some("runtime-launch-v1")
+                    && s.expected_launch["revision"].as_u64().is_some_and(|r| r > 0)
+                    && s.expected_launch["sha256"].as_str().is_some_and(hash)
+                    && s.route.is_object(),
                 err,
             )?;
-            let _: ai_personas::launch::session::SessionRoute =
-                serde_json::from_value(s.route.clone()).map_err(|_| err.to_owned())?;
         }
         let mut needs = BTreeSet::new();
         for n in &self.needs {

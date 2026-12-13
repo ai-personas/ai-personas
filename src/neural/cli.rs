@@ -162,6 +162,15 @@ pub enum Command {
         persona: String,
         reason: String,
     },
+    /// Permanently retire a persona once all active participations, unfinished outcomes, and effects are settled.
+    RetirePersona {
+        persona: String,
+        #[arg(long)]
+        reason: String,
+        /// Optional exact persona revision handle (persona:<id>@<rev>) inspected before retiring.
+        #[arg(long)]
+        expected: Option<String>,
+    },
     /// Select a different reasoning model or effort on this persona's existing connection.
     Configure {
         persona: String,
@@ -2377,7 +2386,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
         field_report.prepare(note, files)?;
     }
     let mutation = matches!(&command, Command::Request { .. } | Command::Social { .. } | Command::AddPersona { .. }
-        | Command::Invite { .. } | Command::Resume { .. } | Command::ResumeAll { .. } | Command::Message { .. } | Command::Amend { .. }
+        | Command::Invite { .. } | Command::RetirePersona { .. } | Command::Resume { .. } | Command::ResumeAll { .. } | Command::Message { .. } | Command::Amend { .. }
         | Command::PackageReview { .. } | Command::AssetFeedback { .. } | Command::Accept { .. } | Command::Control { .. } | Command::Configure { .. }
         | Command::ProposeAgreement { .. } | Command::AgreementPosition { .. } | Command::TaskRole { .. }
         | Command::Dissolve { .. } | Command::Reopen { .. } | Command::HumanRespond { .. } | Command::FinishRun { .. });
@@ -3268,6 +3277,9 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 return Err(failure("This persona revision has changed. Inspect its current configuration."));
             }
             let mut person: Persona = serde_json::from_value(active.body)?;
+            if person.lifecycle == "retired" {
+                return Err(failure(format!("Cannot configure retired persona {persona}.")));
+            }
             let previous = json!({"model":person.provider.model,"effort":person.provider.effort});
             person.provider = person.provider.selection(
                 model.as_deref().map(str::trim).unwrap_or(&person.provider.model),
@@ -3302,6 +3314,9 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
             if reason.trim().is_empty(){return Err(failure("Describe the invitation"));}
             operations::invite(db,&work,&persona,operator,&reason,None)?;
             Ok(json!({"work":work,"invited":[persona]}))
+        },
+        Command::RetirePersona{persona,reason,expected}=>{
+            super::membership::retire_persona(db,&persona,operator,&reason,expected.as_deref())
         },
         Command::Control{scope,state,reason}=>{
             if scope!="global"&&scope!="admission" {

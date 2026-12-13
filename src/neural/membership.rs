@@ -3,7 +3,7 @@
 use super::{
     context::{self, Snapshot},
     failure, handoff, id,
-    protocol::{Continuation, Operation, Participation, PendingResume},
+    protocol::{Continuation, Operation, Participation, PendingResume, Persona},
     store, Result,
 };
 mod resume_all;
@@ -349,6 +349,10 @@ pub(super) fn request_resume(
     db: &Connection, work: &str, actor: &str, operator: &str, reason: &str, expected: &str,
 ) -> Result<Value> {
     let activity = store::open_activity(db, work)?;
+    let person = store::required(db, "persona", actor)?;
+    if person.body["lifecycle"].as_str() == Some("retired") {
+        return Err(failure(format!("Cannot resume retired persona {actor}.")));
+    }
     let prior = store::required(db, "participation", &format!("{work}/{actor}"))?;
     if expected != prior.reference.handle() {
         return Err(failure("The participation changed or belongs to someone else. Inspect the current wait or stop first."));
@@ -524,4 +528,155 @@ pub fn responsibilities(db: &Connection, work: &str) -> Result<Value> {
         "responsibility_acceptances":store::in_work(db,"responsibility_acceptance",work)?,
         "unsettled_effects":unsettled(db,work,None)?,"open_jobs":open_jobs(db,work)?,"unsettled_inference":unsettled_inference(db,work)?}),
     )
+}
+
+/// Collect blocking duties that must be resolved before retiring a persona:
+/// active participations in open activities, unfinished owned outcomes,
+/// unsettled outbox effects, and in-flight decision invocations.
+pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<Value>> {
+    let mut blockers = Vec::new();
+    for part_rec in store::list(db, "participation")? {
+        if part_rec.body["persona"] != persona {
+            continue;
+        }
+        let part: Participation = serde_json::from_value(part_rec.body)?;
+        if !part.declined && part.departure.is_none() && part.closed_by_activity.is_none() {
+            let open = store::head(db, "work", &part.work)?
+                .is_some_and(|w| w.body["phase"] != "dissolved");
+            if open {
+                blockers.push(json!({
+                    "kind": "active_participation",
+                    "work": part.work,
+                    "participation": part_rec.reference.handle(),
+                    "reason": "active participation requires voluntary departure or activity dissolution before retirement",
+                }));
+            }
+        }
+    }
+    for outcome in store::list(db, "outcome")? {
+        if outcome.body["owner"].as_str() == Some(persona) && handoff::unfinished(&outcome.body) {
+            blockers.push(json!({
+                "kind": "unfinished_outcome",
+                "work": outcome.body["work"],
+                "outcome": outcome.reference.handle(),
+                "reason": "unfinished owned outcome requires handoff, completion, or release before retirement",
+            }));
+        }
+    }
+    let mut outbox_stmt = db.prepare(
+        "SELECT id, work, state FROM outbox
+         WHERE actor = ?1 AND state IN ('pending', 'dispatched', 'uncertain')
+         ORDER BY rowid",
+    )?;
+    for row in outbox_stmt.query_map(params![persona], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })? {
+        let (effect_id, work, state) = row?;
+        blockers.push(json!({
+            "kind": "unsettled_effect",
+            "work": work,
+            "effect": effect_id,
+            "state": state,
+            "reason": "unsettled effect requires settlement or reconciliation before retirement",
+        }));
+    }
+    let mut inv_stmt = db.prepare(
+        "SELECT id, work, state FROM invocations
+         WHERE actor = ?1 AND state IN ('prepared', 'dispatched', 'responded', 'probe_prepared', 'probe_dispatched')
+         ORDER BY created",
+    )?;
+    for row in inv_stmt.query_map(params![persona], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })? {
+        let (invocation_id, work, state) = row?;
+        blockers.push(json!({
+            "kind": "inflight_invocation",
+            "work": work,
+            "invocation": invocation_id,
+            "state": state,
+            "reason": "in-flight decision invocation requires completion or cancellation before retirement",
+        }));
+    }
+    Ok(blockers)
+}
+
+/// Permanently retire a persona once all active participations, unfinished owned
+/// outcomes, unsettled effects, and in-flight invocations are resolved.
+/// Preserves the persona's immutable history and character packages.
+pub(super) fn retire_persona(
+    db: &Connection,
+    persona_id: &str,
+    operator: &str,
+    reason: &str,
+    expected: Option<&str>,
+) -> Result<Value> {
+    if operator.trim().is_empty() {
+        return Err(failure("An operator name is required for attribution."));
+    }
+    if reason.trim().is_empty() {
+        return Err(failure("Give an attributed reason to retire this persona."));
+    }
+    let active = store::required(db, "persona", persona_id)?;
+    if expected.is_some_and(|r| r != active.reference.handle()) {
+        return Err(failure(
+            "This persona revision has changed. Inspect its current state before retiring.",
+        ));
+    }
+    let mut person: Persona = serde_json::from_value(active.body)?;
+    if person.lifecycle == "retired" {
+        return Err(failure(format!("Persona {persona_id} is already retired.")));
+    }
+    let blockers = retirement_blockers(db, persona_id)?;
+    if !blockers.is_empty() {
+        let summary: Vec<String> = blockers
+            .iter()
+            .map(|b| {
+                format!(
+                    "{} on {}: {}",
+                    b["kind"].as_str().unwrap_or("blocker"),
+                    b["work"].as_str().unwrap_or("unknown"),
+                    b["reason"].as_str().unwrap_or("unresolved")
+                )
+            })
+            .collect();
+        return Err(failure(format!(
+            "Cannot retire persona {persona_id} with {} unresolved blocker(s): {}",
+            blockers.len(),
+            summary.join("; ")
+        )));
+    }
+    let prior_lifecycle = person.lifecycle.clone();
+    person.lifecycle = "retired".into();
+    let next = store::write(
+        db,
+        "persona",
+        persona_id,
+        active.reference.revision,
+        &person,
+        None,
+    )?;
+    let record_body = json!({
+        "persona": persona_id,
+        "operator": operator,
+        "reason": reason,
+        "prior_lifecycle": prior_lifecycle,
+        "lifecycle": "retired",
+        "prior_persona": active.reference.handle(),
+        "persona_reference": next.handle(),
+        "character_epoch": person.epoch,
+        "character_package": person.model,
+        "inference_started": false,
+    });
+    let receipt = store::write(db, "persona_retirement", &id("retirement")?, 0, &record_body, None)?;
+    for part in store::list(db, "participation")?
+        .into_iter()
+        .filter(|p| p.body["persona"] == persona_id)
+    {
+        if let Some(work) = part.body["work"].as_str() {
+            store::event(db, work, operator, persona_id, "persona_retired", &record_body, None)?;
+        }
+    }
+    let mut result = record_body;
+    result["record"] = json!(receipt.handle());
+    Ok(result)
 }

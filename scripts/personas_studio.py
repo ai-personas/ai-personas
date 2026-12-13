@@ -110,8 +110,6 @@ def summary(state):
 
 def session(root, operator):
     if not (root / "neural.sqlite").is_file():
-        if (root / "progress.json").is_file():
-            raise ValueError("This folder contains a historical journal. Open it with ./personas --journal-terminal.")
         setup(root, operator)
     summary(call(root, operator, ["status"], True))
     try:

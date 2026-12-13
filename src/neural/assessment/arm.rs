@@ -138,35 +138,8 @@ impl Numerics {
                     }
                 }
             }
-            let cue = if projection >= 15 {
-                crate::persona_model::projection::recency_cue(&state)
-            } else if projection == 14 {
-                crate::persona_model::projection::recency_cue_v14(&state)
-            } else {
-                crate::persona_model::projection::recency_cue_v13(&state)
-            };
+            let cue = crate::persona_model::projection::recency_cue(&state);
             (Some(state), Some(cue))
-        } else if projection == 11 {
-            let state = crate::persona_model::projection::character_state_v11(
-                p,
-                contract,
-                &evaluation,
-                &baseline_eval,
-                contextual,
-            )
-            .map_err(failure)?;
-            let cue = crate::persona_model::projection::recency_cue_v11(&state);
-            (Some(state), Some(cue))
-        } else if projection >= 10 {
-            let state = crate::persona_model::projection::character_state_v10(
-                p,
-                contract,
-                &evaluation,
-                &baseline_eval,
-                contextual,
-            )
-            .map_err(failure)?;
-            (Some(state), None)
         } else {
             (None, None)
         };

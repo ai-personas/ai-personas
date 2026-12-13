@@ -1570,7 +1570,10 @@ pub fn invite(
     invocation: Option<&str>,
 ) -> Result<()> {
     store::open_activity(db, work)?;
-    store::required(db, "persona", actor)?;
+    let target = store::required(db, "persona", actor)?;
+    if target.body["lifecycle"].as_str() == Some("retired") {
+        return Err(failure(format!("Cannot invite retired persona {actor}")));
+    }
     if contribution.trim().is_empty() {return Err(failure("Describe the invitation"));}
     let key=format!("{work}/{actor}");
     let previous=store::head(db,"participation",&key)?;

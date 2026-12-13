@@ -22,7 +22,6 @@ $binaries = @(
     "ai-personas.exe",
     "personas-auth.exe",
     "personas-provider.exe",
-    "personas-session.exe"
 )
 
 foreach ($name in $binaries) {
@@ -77,7 +76,7 @@ $readme = @'
 # Persona Studio (Windows)
 
 Run `Personas.cmd` (or `bin\personas-desktop.exe`) to launch Persona Studio.
-The bundle includes all four runtime helper executables (`ai-personas.exe`, `personas-auth.exe`, `personas-provider.exe`, `personas-session.exe`).
+The bundle includes the three runtime helper executables (`ai-personas.exe`, `personas-auth.exe`, `personas-provider.exe`).
 
 For CLI usage, run `bin\ai-personas.exe --help` or `bin\ai-personas.exe neural --help`.
 

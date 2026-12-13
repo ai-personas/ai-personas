@@ -12,7 +12,6 @@ mod document;
 mod html_view;
 mod data_view;
 pub(crate) mod office_view;
-mod backend;
 pub(crate) mod llm_tracker;
 pub mod colab_ui;
 mod local_llm_ui;
@@ -23,7 +22,6 @@ pub(crate) mod mesh;
 mod theme;
 mod design;
 mod timings;
-mod ui;
 mod neural;
 mod start;
 
@@ -45,7 +43,7 @@ fn parse_operator(value: &str) -> Result<String, String> {
     about = "Personas desktop workspace for Linux, macOS, and Windows"
 )]
 struct Options {
-    /// Open this workspace (or legacy saved-progress) folder instead of the library.
+    /// Open this workspace folder instead of the library.
     #[arg(long, visible_alias = "state-root", value_name = "DIR")]
     progress: Option<PathBuf>,
     /// Local author name for numerical workspace actions in this window.
@@ -57,18 +55,12 @@ struct Options {
     /// Files supplied by a file manager or as positional arguments.
     #[arg(value_name = "FILES")]
     paths: Vec<PathBuf>,
-    /// Directory containing the four matching native runtime helpers (legacy journals).
-    #[arg(long)]
-    helpers: Option<PathBuf>,
 }
 pub fn run() -> eframe::Result {
     let mut options = Options::parse();
     if options.progress.is_none() && options.files.is_empty() && options.paths.len() == 1 {
         let candidate = journal::expand(&options.paths[0]);
-        if candidate.is_dir()
-            && (candidate.join("neural.sqlite").is_file()
-                || candidate.join("progress.json").is_file())
-        {
+        if candidate.is_dir() && candidate.join("neural.sqlite").is_file() {
             options.progress = Some(candidate);
             options.paths.clear();
         }
@@ -90,13 +82,8 @@ pub fn run() -> eframe::Result {
         native,
         Box::new(move |cc| {
             design::init_gl_renderer(cc.gl.as_deref());
-            // An explicitly opened historical desktop journal retains its own
-            // viewer. New workspaces use the editable-model runtime directly.
-            let app: Box<dyn eframe::App> = if options.progress.as_ref().is_some_and(|root| !root.join("neural.sqlite").is_file() && root.join("progress.json").is_file()) {
-                Box::new(ui::App::new(cc, options.progress, options.helpers))
-            } else {
-                Box::new(start::App::new(cc, options.progress, options.operator))
-            };
+            let app: Box<dyn eframe::App> =
+                Box::new(start::App::new(cc, options.progress, options.operator));
             Ok(Box::new(file_desk::Host::new(app, cc, options.files)))
         }),
     )
