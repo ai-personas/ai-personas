@@ -178,7 +178,10 @@ fn appraisal_source(
             .ok_or_else(|| failure("Missing original pre-decision appraisal prompt"))?;
         let resp_bytes = store::bytes(db, &resp_dig)?;
         crate::neural::provider_evidence::check_final(db, &receipt_dig, &attempt, &resp_bytes)?;
-        let (parsed, parsed_reason) = crate::neural::appraisal_phase::parse_response(&resp_bytes)?;
+        let (parsed, parsed_reason) = crate::neural::appraisal_phase::parse_response(
+            &resp_bytes,
+            snap["data"]["now_unix"].as_i64(),
+        )?;
         let through = snap["observation_through"].as_i64().unwrap_or(0);
         if snap["purpose"] != "pre_decision_appraisal"
             || snap["actor"] != s.actor

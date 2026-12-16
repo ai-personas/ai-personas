@@ -515,7 +515,7 @@ pub(super) fn verify_input(db: &Connection, snapshot: &Snapshot, call: &str, att
             } else {
                 "baseline_character"
             };
-            if data["identity"]["inclinations_from"] != source
+            if data["character_state"]["inclinations_from"] != source
                 || data["baseline_character"]["model"] != model.as_str()
                 || data["baseline_character"]["contract"] != package.contract.as_str()
                 || !data["baseline_character"]["outputs"].is_object()

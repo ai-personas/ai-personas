@@ -97,16 +97,33 @@ fn image_blocks(images: &[ImageInput]) -> Result<Vec<Value>, Failure> {
     Ok(blocks)
 }
 
-fn user_message(text: &str, images: &[ImageInput]) -> Result<Value, Failure> {
-    let mut content = vec![json!({"type":"text", "text":text})];
-    content.extend(image_blocks(images)?);
-    Ok(json!({"role":"user","content":content}))
-}
-
-pub(super) fn current(prompt: &str, boundary: Option<usize>, images: &[ImageInput]) -> Result<Value, Failure> {
+pub(super) fn current(
+    prompt: &str,
+    boundary: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
+    images: &[ImageInput],
+) -> Result<Value, Failure> {
     validate_boundary(prompt, boundary)?;
-    let changing = boundary.map(|n| &prompt[n..]).unwrap_or(prompt);
-    user_message(changing, images)
+    let prefix_offset = boundary.unwrap_or(0);
+    let changing = &prompt[prefix_offset..];
+    let mut content = Vec::with_capacity(2 + images.len());
+    let mut split_applied = false;
+    if let Some(split) = stable_user_prefix_bytes {
+        if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
+            let rel = split - prefix_offset;
+            let (stable_part, volatile_part) = changing.split_at(rel);
+            if !stable_part.is_empty() && !volatile_part.is_empty() {
+                content.push(json!({"type": "text", "text": stable_part}));
+                content.push(json!({"type": "text", "text": volatile_part}));
+                split_applied = true;
+            }
+        }
+    }
+    if !split_applied {
+        content.push(json!({"type": "text", "text": changing}));
+    }
+    content.extend(image_blocks(images)?);
+    Ok(json!({"role": "user", "content": content}))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,9 +140,8 @@ pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &st
             {"type": "text", "text": &prompt[..n], "cache_control": {"type": "ephemeral"}},
         ])
     } else {
-        breakpoints += 1;
         json!([
-            {"type": "text", "text": profile.instructions, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": profile.instructions},
         ])
     };
     let raw_history = history.map(|h| h.items(model, profile)).transpose()?.unwrap_or_default();
@@ -194,23 +210,6 @@ pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &st
     push_or_merge_message(&mut messages, json!({"role": "user", "content": current_content}));
     let mut body = json!({"model":model,"stream":true,"max_tokens":max,
         "system":system,"messages":messages,
-        "tools":[{"name":TOOL,"description":"Return the complete decision JSON. This response carrier executes no operation.","input_schema":schema}],
-        "tool_choice":{"type":"tool","name":TOOL,"disable_parallel_tool_use":true}});
-    if effort != "default" { body["output_config"] = json!({"effort":effort}); }
-    Ok(body)
-}
-
-/// Historical pre-caching `anthropic_messages_v1` request format for audit verification
-/// of receipts recorded before prompt caching was enabled.
-pub(super) fn body_legacy_v1(profile: &WireProfile, model: &str, effort: &str, prompt: &str,
-    boundary: Option<usize>, images: &[ImageInput], history: Option<&InputHistory>,
-    schema: &Value, max_output_tokens: Option<u64>) -> Result<Value, Failure> {
-    let max = max_output_tokens.filter(|n| *n > 0).ok_or(Failure::Configuration)?;
-    validate_boundary(prompt, boundary)?;
-    let mut messages = history.map(|h| h.items(model, profile)).transpose()?.unwrap_or_default();
-    messages.push(user_message(prompt, images)?);
-    let mut body = json!({"model":model,"stream":true,"max_tokens":max,
-        "system":profile.instructions,"messages":messages,
         "tools":[{"name":TOOL,"description":"Return the complete decision JSON. This response carrier executes no operation.","input_schema":schema}],
         "tool_choice":{"type":"tool","name":TOOL,"disable_parallel_tool_use":true}});
     if effort != "default" { body["output_config"] = json!({"effort":effort}); }
@@ -358,9 +357,15 @@ pub(super) struct Messages {
     blocks: BTreeMap<u64, Value>,
     tool_use_blocks: usize,
     partial: BTreeMap<u64, String>,
+    partial_rep_check: BTreeMap<u64, usize>,
     text_buffers: BTreeMap<u64, String>,
+    text_rep_check: BTreeMap<u64, usize>,
     thinking_buffers: BTreeMap<u64, String>,
+    thinking_rep_check: BTreeMap<u64, usize>,
     signature_buffers: BTreeMap<u64, String>,
+    total_text_bytes: usize,
+    total_thinking_bytes: usize,
+    total_signature_bytes: usize,
     raw_inputs: BTreeMap<u64, String>,
     closed: BTreeSet<u64>,
     stop_reason: Option<String>,
@@ -375,6 +380,9 @@ pub(super) struct Messages {
     diagnostic: Option<StreamDiagnostic>,
     remote_error_event: Option<Vec<u8>>,
     public_reply: Option<super::reply_progress::Projection>,
+    cancellation: Cancellation,
+    public_reply_rev: u64,
+    public_reply_active: bool,
 }
 impl Messages {
     fn progress_receipt(&self) -> Value {
@@ -424,9 +432,15 @@ impl Messages {
             blocks: BTreeMap::new(),
             tool_use_blocks: 0,
             partial: BTreeMap::new(),
+            partial_rep_check: BTreeMap::new(),
             text_buffers: BTreeMap::new(),
+            text_rep_check: BTreeMap::new(),
             thinking_buffers: BTreeMap::new(),
+            thinking_rep_check: BTreeMap::new(),
             signature_buffers: BTreeMap::new(),
+            total_text_bytes: 0,
+            total_thinking_bytes: 0,
+            total_signature_bytes: 0,
             raw_inputs: BTreeMap::new(),
             closed: BTreeSet::new(),
             stop_reason: None,
@@ -441,9 +455,27 @@ impl Messages {
             diagnostic: None,
             remote_error_event: None,
             public_reply,
+            cancellation: cancellation.clone(),
+            public_reply_rev: 0,
+            public_reply_active: false,
+        }
+    }
+    fn sync_public_reply_state(&mut self) {
+        if self.public_reply.is_none() {
+            return;
+        }
+        if let Some((rev, reply)) = self.cancellation.public_reply_since(self.public_reply_rev) {
+            self.public_reply_rev = rev;
+            self.public_reply_active = reply.is_some();
+            if self.public_reply_active {
+                self.cancellation.clear_live_preview();
+            }
         }
     }
     fn limit(&mut self, stage: &'static str, event_type: Option<&'static str>, field: &'static str) -> Failure {
+        self.public_reply = None;
+        self.public_reply_active = false;
+        self.cancellation.clear_live_preview();
         let event_index = if stage == "sse_frame" {
             self.events.saturating_add(1)
         } else {
@@ -547,13 +579,28 @@ impl Messages {
         {
             return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
         }
-        let buf = self.partial.get_mut(&index).ok_or(Failure::Protocol)?;
-        buf.push_str(piece);
+        let runaway = {
+            let buf = self.partial.get_mut(&index).ok_or(Failure::Protocol)?;
+            buf.push_str(piece);
+            let last_check = self.partial_rep_check.entry(index).or_insert(0);
+            sse::check_runaway_repetition(buf, last_check)
+        };
+        if runaway {
+            return Err(self.limit("event", Some("content_block_delta"), "runaway_repetition"));
+        }
         if let Some(pub_reply) = &mut self.public_reply {
             if self.tool_use_blocks == 1 {
-                pub_reply.observe_item(index as usize, buf, false);
+                if let Some(buf) = self.partial.get(&index) {
+                    pub_reply.observe_item(index as usize, buf, false);
+                }
             } else {
                 pub_reply.unbind_item();
+            }
+        }
+        self.sync_public_reply_state();
+        if !self.public_reply_active && !piece.is_empty() {
+            if let Some(buf) = self.partial.get(&index) {
+                self.cancellation.record_live_preview(buf);
             }
         }
         if !piece.is_empty() {
@@ -606,29 +653,76 @@ impl Messages {
                     Some("tool_use") if block["name"] == TOOL && block["id"].as_str().is_some_and(identifier)
                         && block["input"].as_object().is_some_and(serde_json::Map::is_empty) => {
                         self.partial.insert(index, String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY));
+                        self.partial_rep_check.insert(index, 0);
                         self.tool_use_blocks += 1;
                     }
                     Some(kind @ ("text" | "thinking" | "redacted_thinking")) => {
-                        if ["text", "thinking", "signature"]
-                            .into_iter()
-                            .any(|field| block[field].as_str().is_some_and(|s| s.len() > sse::MAX_CARRIER_TEXT_BYTES))
-                        {
-                            return Err(self.limit("event", Some("content_block_start"), "carrier_text_bytes"));
+                        if let Some(thinking) = block["thinking"].as_str() {
+                            if thinking.len() > sse::MAX_CARRIER_TEXT_BYTES
+                                || (kind == "thinking"
+                                    && self
+                                        .total_thinking_bytes
+                                        .checked_add(thinking.len())
+                                        .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES))
+                            {
+                                return Err(self.limit(
+                                    "event",
+                                    Some("content_block_start"),
+                                    "reasoning_text_bytes",
+                                ));
+                            }
+                        }
+                        if let Some(text) = block["text"].as_str() {
+                            if text.len() > sse::MAX_CARRIER_TEXT_BYTES
+                                || (kind == "text"
+                                    && self
+                                        .total_text_bytes
+                                        .checked_add(text.len())
+                                        .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES))
+                            {
+                                return Err(self.limit(
+                                    "event",
+                                    Some("content_block_start"),
+                                    "carrier_text_bytes",
+                                ));
+                            }
+                        }
+                        if let Some(sig) = block["signature"].as_str() {
+                            if sig.len() > sse::MAX_CARRIER_TEXT_BYTES
+                                || (kind == "thinking"
+                                    && self
+                                        .total_signature_bytes
+                                        .checked_add(sig.len())
+                                        .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES))
+                            {
+                                return Err(self.limit(
+                                    "event",
+                                    Some("content_block_start"),
+                                    "carrier_text_bytes",
+                                ));
+                            }
                         }
                         if kind == "text" {
-                            self.text_buffers.insert(
-                                index,
-                                preallocated_buffer(block["text"].as_str().unwrap_or_default()),
-                            );
+                            let initial = block["text"].as_str().unwrap_or_default();
+                            self.total_text_bytes += initial.len();
+                            self.text_buffers.insert(index, preallocated_buffer(initial));
+                            self.text_rep_check.insert(index, 0);
+                            if !initial.is_empty() && !self.public_reply_active {
+                                self.cancellation.record_live_preview(initial);
+                            }
                         } else if kind == "thinking" {
-                            self.thinking_buffers.insert(
-                                index,
-                                preallocated_buffer(block["thinking"].as_str().unwrap_or_default()),
-                            );
-                            self.signature_buffers.insert(
-                                index,
-                                preallocated_buffer(block["signature"].as_str().unwrap_or_default()),
-                            );
+                            let initial_thinking = block["thinking"].as_str().unwrap_or_default();
+                            let initial_sig = block["signature"].as_str().unwrap_or_default();
+                            self.total_thinking_bytes += initial_thinking.len();
+                            self.total_signature_bytes += initial_sig.len();
+                            self.thinking_buffers
+                                .insert(index, preallocated_buffer(initial_thinking));
+                            self.thinking_rep_check.insert(index, 0);
+                            self.signature_buffers
+                                .insert(index, preallocated_buffer(initial_sig));
+                            if !initial_thinking.is_empty() && !self.public_reply_active {
+                                self.cancellation.record_live_preview(initial_thinking);
+                            }
                         }
                     }
                     _ => return Err(Failure::RemoteFailure),
@@ -653,30 +747,101 @@ impl Messages {
                     _ => return Err(Failure::Protocol),
                 };
                 let piece = v["delta"][part].as_str().ok_or(Failure::Protocol)?;
-                let current_len = match target {
-                    1 => self.text_buffers.get(&index).map_or(0, String::len),
-                    2 => self.thinking_buffers.get(&index).map_or(0, String::len),
-                    _ => self.signature_buffers.get(&index).map_or(0, String::len),
-                };
-                if current_len.checked_add(piece.len()).is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES) {
-                    return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
-                }
                 match target {
-                    1 => self
-                        .text_buffers
-                        .entry(index)
-                        .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY))
-                        .push_str(piece),
-                    2 => self
-                        .thinking_buffers
-                        .entry(index)
-                        .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY))
-                        .push_str(piece),
-                    _ => self
-                        .signature_buffers
-                        .entry(index)
-                        .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY))
-                        .push_str(piece),
+                    1 => {
+                        let current_len = self.text_buffers.get(&index).map_or(0, String::len);
+                        let next_total = self.total_text_bytes.checked_add(piece.len());
+                        if current_len
+                            .checked_add(piece.len())
+                            .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                            || next_total.is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                        {
+                            return Err(self.limit(
+                                "event",
+                                Some("content_block_delta"),
+                                "carrier_text_bytes",
+                            ));
+                        }
+                        self.total_text_bytes = next_total.unwrap();
+                        let runaway = {
+                            let buf = self
+                                .text_buffers
+                                .entry(index)
+                                .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY));
+                            buf.push_str(piece);
+                            let last_check = self.text_rep_check.entry(index).or_insert(0);
+                            sse::check_runaway_repetition(buf, last_check)
+                        };
+                        if runaway {
+                            return Err(self.limit(
+                                "event",
+                                Some("content_block_delta"),
+                                "runaway_repetition",
+                            ));
+                        }
+                        if !piece.is_empty() && !self.public_reply_active {
+                            if let Some(buf) = self.text_buffers.get(&index) {
+                                self.cancellation.record_live_preview(buf);
+                            }
+                        }
+                    }
+                    2 => {
+                        let current_len = self.thinking_buffers.get(&index).map_or(0, String::len);
+                        let next_total = self.total_thinking_bytes.checked_add(piece.len());
+                        if current_len
+                            .checked_add(piece.len())
+                            .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                            || next_total.is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                        {
+                            return Err(self.limit(
+                                "event",
+                                Some("content_block_delta"),
+                                "reasoning_text_bytes",
+                            ));
+                        }
+                        self.total_thinking_bytes = next_total.unwrap();
+                        let runaway = {
+                            let buf = self
+                                .thinking_buffers
+                                .entry(index)
+                                .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY));
+                            buf.push_str(piece);
+                            let last_check = self.thinking_rep_check.entry(index).or_insert(0);
+                            sse::check_runaway_repetition(buf, last_check)
+                        };
+                        if runaway {
+                            return Err(self.limit(
+                                "event",
+                                Some("content_block_delta"),
+                                "runaway_repetition",
+                            ));
+                        }
+                        if !piece.is_empty() && !self.public_reply_active {
+                            if let Some(buf) = self.thinking_buffers.get(&index) {
+                                self.cancellation.record_live_preview(buf);
+                            }
+                        }
+                    }
+                    _ => {
+                        let current_len = self.signature_buffers.get(&index).map_or(0, String::len);
+                        let next_total = self.total_signature_bytes.checked_add(piece.len());
+                        if current_len
+                            .checked_add(piece.len())
+                            .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                            || next_total.is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                        {
+                            return Err(self.limit(
+                                "event",
+                                Some("content_block_delta"),
+                                "carrier_text_bytes",
+                            ));
+                        }
+                        self.total_signature_bytes = next_total.unwrap();
+                        self.signature_buffers
+                            .entry(index)
+                            .or_insert_with(|| String::with_capacity(INITIAL_ACCUMULATOR_CAPACITY))
+                            .push_str(piece);
+                    }
                 }
                 if !piece.is_empty() {
                     self.substantive_events = self.substantive_events.saturating_add(1);
@@ -686,6 +851,9 @@ impl Messages {
                 let index = v["index"].as_u64().ok_or(Failure::Protocol)?;
                 let block = self.blocks.get_mut(&index).ok_or(Failure::Protocol)?;
                 if !self.closed.insert(index) { return Err(Failure::Protocol); }
+                self.partial_rep_check.remove(&index);
+                self.text_rep_check.remove(&index);
+                self.thinking_rep_check.remove(&index);
                 if let Some(text) = self.text_buffers.remove(&index) {
                     block["text"] = Value::String(text);
                 }

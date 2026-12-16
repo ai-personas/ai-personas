@@ -123,6 +123,8 @@ impl Tool {
 pub(crate) enum Action {
     /// Open a deep tool for the current focus.
     OpenTool(Tool),
+    /// Close any open floating tool sheet and return to the Stage.
+    CloseTool,
     /// Open an asset/record reference in the file sheet.
     OpenResource(String),
     /// Start following the workspace.
@@ -253,10 +255,56 @@ pub(crate) struct Stage {
     pub stream: stream::StreamMonitorState,
     live_route_checked: Option<std::time::Instant>,
     live_colab_state: Option<ai_personas::colab_cli::runtime::ManagedColabState>,
+    booting_colab_checked: Option<std::time::Instant>,
+    booting_colab_state: Option<ai_personas::colab_cli::runtime::ManagedColabState>,
     live_local_state: Option<ai_personas::local_llm::ManagedServerState>,
+    colab_boot_phase_key: Option<(String, String)>,
+    colab_boot_phase_started: Option<std::time::Instant>,
+    last_notice_text: Option<String>,
+    notice_shown_at: Option<std::time::Instant>,
+    top_chrome_bottom: f32,
 }
 
 impl Stage {
+    /// Track elapsed seconds in the current Colab bootstrap phase so stages whose
+    /// status message does not embed a timer still show live progress every second.
+    fn track_colab_boot_phase_elapsed(
+        &mut self,
+        in_flight: Option<&(
+            ai_personas::colab_cli::ColabAccelerator,
+            bool,
+            Option<ai_personas::colab_cli::ColabProgress>,
+        )>,
+        starting_colab: bool,
+    ) -> Option<u64> {
+        let key = if let Some((accel_kind, high_mem, progress)) = in_flight {
+            let stage = progress
+                .as_ref()
+                .map(|p| p.stage.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let active_accel = progress
+                .as_ref()
+                .and_then(|p| detect_colab_progress_accel(&p.message))
+                .unwrap_or_else(|| compact_colab_accel_label(*accel_kind, *high_mem));
+            Some((stage, active_accel.to_owned()))
+        } else if starting_colab {
+            Some(("starting".to_owned(), String::new()))
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            self.colab_boot_phase_key = None;
+            self.colab_boot_phase_started = None;
+            return None;
+        };
+        if self.colab_boot_phase_key.as_ref() != Some(&key) {
+            self.colab_boot_phase_key = Some(key);
+            self.colab_boot_phase_started = Some(std::time::Instant::now());
+        }
+        self.colab_boot_phase_started
+            .map(|started| started.elapsed().as_secs())
+    }
+
     /// Refresh the local managed-runtime liveness cache at most once every 2 seconds.
     /// Reads only local state JSON + `/proc/<pid>` (<0.2ms, zero network I/O, zero idle repaint).
     fn refresh_live_route_cache(&mut self) {
@@ -267,6 +315,26 @@ impl Stage {
             self.live_colab_state = ai_personas::colab_cli::runtime::load_live_colab_state();
             self.live_local_state = ai_personas::local_llm::load_live_server_state();
             self.live_route_checked = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Refresh bootstrapping Colab metadata (including `bootstrap_stage` and resolved `model_id`)
+    /// at most twice per second while a Colab start is in flight.
+    fn refresh_booting_colab_cache(&mut self) {
+        if self
+            .booting_colab_checked
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+        {
+            self.booting_colab_state = ai_personas::colab_cli::runtime::load_colab_state().filter(
+                |ms| {
+                    ms.status.eq_ignore_ascii_case("bootstrapping")
+                        || ms
+                            .bootstrap_stage
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                },
+            );
+            self.booting_colab_checked = Some(std::time::Instant::now());
         }
     }
 
@@ -797,6 +865,9 @@ impl App {
             &self.dialog,
             Some(Dialog::Settings(form)) if form.is_stopping_colab()
         );
+        let colab_boot_phase_elapsed_s = self
+            .stage
+            .track_colab_boot_phase_elapsed(in_flight_colab_boot.as_ref(), starting_colab);
         let featured_route_is_colab = ready
             .then(|| self.stage.model.workspace_route_label.as_deref())
             .flatten()
@@ -805,13 +876,51 @@ impl App {
         if let Some(route_is_colab) = featured_route_is_colab {
             if route_is_colab && (starting_colab || stopping_colab) {
                 self.stage.live_route_checked = None;
-                if in_flight_colab_boot.is_some() {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                if starting_colab {
+                    self.stage.refresh_booting_colab_cache();
+                } else {
+                    self.stage.booting_colab_state = None;
+                    self.stage.booting_colab_checked = None;
                 }
+                ctx.request_repaint_after(if in_flight_colab_boot.is_some() {
+                    std::time::Duration::from_millis(500)
+                } else {
+                    std::time::Duration::from_secs(1)
+                });
             } else {
+                self.stage.booting_colab_state = None;
+                self.stage.booting_colab_checked = None;
                 self.stage.refresh_live_route_cache();
             }
+        } else if in_flight_colab_boot.is_some() {
+            self.stage.refresh_booting_colab_cache();
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        } else {
+            self.stage.booting_colab_state = None;
+            self.stage.booting_colab_checked = None;
         }
+        let live_colab_bootstrapping = self.stage.live_colab_state.as_ref().is_some_and(|ms| {
+            ms.status.eq_ignore_ascii_case("bootstrapping")
+                || ms
+                    .bootstrap_stage
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        });
+        if live_colab_bootstrapping {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        let colab_topbar_status = if in_flight_colab_boot.is_some()
+            || starting_colab
+            || live_colab_bootstrapping
+        {
+            ColabTopbarStatus::Provisioning
+        } else if stopping_colab {
+            ColabTopbarStatus::Stopping
+        } else if self.stage.live_colab_state.is_some() {
+            ColabTopbarStatus::Running
+        } else {
+            ColabTopbarStatus::Stopped
+        };
         let ws_name = workspace_name(&self.root);
         let shortcut = ctx.format_shortcut(&palette::SHORTCUT);
         let find_shortcut = if cfg!(target_os = "macos") {
@@ -825,7 +934,7 @@ impl App {
             "Waiting for workspace data…"
         };
         let tracker_summary = &self.llm_tracker.workspace_summary;
-        let has_quota_alert = tracker_summary.active_quota_alert.is_some();
+        let has_quota_alert = tracker_summary.has_actionable_quota_alert(false);
         let tuck_tracker_in_beacon = viewport_w < 960.0_f32;
         let model_for_tips = ready.then_some(self.stage.model.as_ref());
 
@@ -883,11 +992,16 @@ impl App {
                                 &self.llm_tracker,
                                 &self.root,
                                 route_is_colab,
+                                colab_topbar_status,
                                 api_compact,
                                 p,
                                 dark,
                             ) {
-                                actions.push(Action::OpenTool(Tool::Usage));
+                                if active_tool == Some(Tool::Usage) {
+                                    actions.push(Action::CloseTool);
+                                } else {
+                                    actions.push(Action::OpenTool(Tool::Usage));
+                                }
                             }
                         }
                     }
@@ -942,12 +1056,15 @@ impl App {
 
                                 let show_beacon_whisper =
                                     viewport_w >= 1140.0_f32 && ui.available_width() >= 220.0_f32;
+                                let show_live_rate = ui.available_width() >= 116.0_f32;
                                 if paint_live_status_beacon(
                                     ui,
                                     model,
+                                    self.stage.scope_work.as_deref(),
                                     running,
                                     &self.stage.stream,
                                     show_beacon_whisper,
+                                    show_live_rate,
                                     tuck_tracker_in_beacon.then_some(tracker_summary),
                                     p,
                                     dark,
@@ -977,8 +1094,11 @@ impl App {
                                     {
                                         let route_state = RoutePillState {
                                             live_colab: self.stage.live_colab_state.as_ref(),
+                                            booting_colab: self.stage.booting_colab_state.as_ref(),
                                             live_local: self.stage.live_local_state.as_ref(),
                                             colab_live: self.llm_tracker.colab_live.as_ref(),
+                                            in_flight_colab_boot: in_flight_colab_boot.as_ref(),
+                                            colab_boot_phase_elapsed_s,
                                             starting_colab,
                                             stopping_colab,
                                             viewport_w,
@@ -1030,6 +1150,7 @@ impl App {
                 });
             });
         let r = bar.response.rect;
+        let mut top_chrome_bottom = r.bottom();
         ctx.layer_painter(bar.response.layer_id).line_segment(
             [
                 egui::pos2(r.left(), r.bottom() - 0.5_f32),
@@ -1039,6 +1160,11 @@ impl App {
         );
 
         // Single merged conditional alert strip (zero stacked top bars: Error > Quota > Notice).
+        const NOTICE_AUTO_DISMISS: std::time::Duration = std::time::Duration::from_secs(7);
+        if self.notice.is_empty() {
+            self.stage.last_notice_text = None;
+            self.stage.notice_shown_at = None;
+        }
         enum TopAlert {
             Error(String),
             Quota {
@@ -1051,8 +1177,29 @@ impl App {
         let active_quota = self
             .llm_tracker
             .workspace_summary
-            .active_quota_alert
-            .clone()
+            .has_actionable_quota_alert(false)
+            .then(|| {
+                self.llm_tracker
+                    .workspace_summary
+                    .active_quota_alert
+                    .clone()
+                    .or_else(|| {
+                        self.llm_tracker
+                            .workspace_summary
+                            .colab_low_cu_alert
+                            .then(|| {
+                                self.llm_tracker
+                                    .workspace_summary
+                                    .colab_live_balance_cu
+                                    .map(|b| format!("Only {b:.1} Google Colab Compute Units left."))
+                                    .unwrap_or_else(|| {
+                                        "Google Colab Compute Units balance is critically low."
+                                            .to_owned()
+                                    })
+                            })
+                    })
+            })
+            .flatten()
             .filter(|msg| self.quota_banner_dismissed.as_deref() != Some(msg.as_str()));
         let alert = if let Some(err) = self.error.clone().filter(|_| ready) {
             Some(TopAlert::Error(err))
@@ -1062,11 +1209,18 @@ impl App {
                 .workspace_summary
                 .active_quota_provider
                 .clone()
-                .unwrap_or_else(|| "Model provider".to_owned());
+                .unwrap_or_else(|| {
+                    if self.llm_tracker.workspace_summary.colab_low_cu_alert {
+                        "Google Colab".to_owned()
+                    } else {
+                        "Model provider".to_owned()
+                    }
+                });
             let free_note = self
                 .llm_tracker
                 .workspace_summary
                 .free_reqs_today
+                .filter(|_| !self.llm_tracker.workspace_summary.colab_low_cu_alert)
                 .map(|(used, cap, hit)| {
                     if hit && used < cap {
                         format!(" ({cap}/{cap} daily cap hit · {used} logged here)")
@@ -1083,7 +1237,26 @@ impl App {
                 free_note,
             })
         } else if !self.notice.is_empty() {
-            Some(TopAlert::Notice(self.notice.clone()))
+            let now = std::time::Instant::now();
+            if self.stage.last_notice_text.as_deref() != Some(self.notice.as_str()) {
+                self.stage.last_notice_text = Some(self.notice.clone());
+                self.stage.notice_shown_at = Some(now);
+            }
+            let elapsed = self
+                .stage
+                .notice_shown_at
+                .map_or(std::time::Duration::ZERO, |t| now.saturating_duration_since(t));
+            if elapsed >= NOTICE_AUTO_DISMISS {
+                self.notice.clear();
+                self.stage.last_notice_text = None;
+                self.stage.notice_shown_at = None;
+                ctx.request_repaint();
+                None
+            } else {
+                let remaining = NOTICE_AUTO_DISMISS.saturating_sub(elapsed);
+                ctx.request_repaint_after(remaining.max(std::time::Duration::from_millis(50)));
+                Some(TopAlert::Notice(self.notice.clone()))
+            }
         } else {
             None
         };
@@ -1217,6 +1390,7 @@ impl App {
                     });
                 });
             let nr = alert_bar.response.rect;
+            top_chrome_bottom = top_chrome_bottom.max(nr.bottom());
             let np = ctx.layer_painter(alert_bar.response.layer_id);
             np.rect_filled(
                 egui::Rect::from_min_max(
@@ -1237,10 +1411,16 @@ impl App {
                 match alert {
                     TopAlert::Error(_) => self.error = None,
                     TopAlert::Quota { msg, .. } => self.quota_banner_dismissed = Some(msg),
-                    TopAlert::Notice(_) => self.notice.clear(),
+                    TopAlert::Notice(_) => {
+                        self.notice.clear();
+                        self.stage.last_notice_text = None;
+                        self.stage.notice_shown_at = None;
+                    }
                 }
+                ctx.request_repaint();
             }
         }
+        self.stage.top_chrome_bottom = top_chrome_bottom;
     }
 
     /// Align per-tool selections (`work`, `persona`, `layout.delivery`, inbox)
@@ -1566,7 +1746,24 @@ impl App {
     fn apply_stage_actions(&mut self, ctx: &egui::Context, actions: Actions) {
         for action in actions.0 {
             match action {
-                Action::OpenTool(tool) => self.open_tool(tool),
+                Action::OpenTool(tool) => {
+                    self.stage.palette.open = false;
+                    self.workspace_find.close();
+                    self.command_bench.open = false;
+                    if self.tool.is_some_and(|prev| prev != tool) {
+                        self.delivery_desk.close_overlay();
+                        self.delivery_desk.set_return("", None);
+                        self.file_history = Default::default();
+                    }
+                    self.open_tool(tool);
+                    ctx.request_repaint();
+                }
+                Action::CloseTool => {
+                    self.stage.palette.open = false;
+                    self.workspace_find.close();
+                    self.command_bench.open = false;
+                    self.close_tool_sheet(ctx);
+                }
                 Action::OpenResource(r) => {
                     self.stage.artifacts_sidebar_init = false;
                     self.open_resource(ctx, r);
@@ -1655,10 +1852,26 @@ impl App {
                     }
                     self.dialog = Some(self.resume_dialog());
                 }
-                Action::NewBrief => self.dialog = Some(Dialog::activity(false)),
-                Action::AmendBrief => self.amend_brief(),
-                Action::NewConversation => self.dialog = Some(Dialog::activity(true)),
-                Action::NewPersona => self.dialog = Some(Dialog::persona(&self.persona)),
+                Action::NewBrief => {
+                    self.stage.palette.open = false;
+                    self.dialog = Some(Dialog::activity(false));
+                    ctx.request_repaint();
+                }
+                Action::AmendBrief => {
+                    self.stage.palette.open = false;
+                    self.amend_brief();
+                    ctx.request_repaint();
+                }
+                Action::NewConversation => {
+                    self.stage.palette.open = false;
+                    self.dialog = Some(Dialog::activity(true));
+                    ctx.request_repaint();
+                }
+                Action::NewPersona => {
+                    self.stage.palette.open = false;
+                    self.dialog = Some(Dialog::persona(&self.persona));
+                    ctx.request_repaint();
+                }
                 Action::Message { work, persona } => {
                     self.open_home_message(&work, &persona);
                 }
@@ -1676,7 +1889,7 @@ impl App {
                                 self.error =
                                     Some("No personas have joined this work yet.".into());
                             } else if members.len() == 1 {
-                                self.command(
+                                self.dispatch(
                                     ctx,
                                     Command::Message {
                                         work,
@@ -1686,6 +1899,8 @@ impl App {
                                         reply_to: None,
                                         delivery: None,
                                     },
+                                    None,
+                                    true,
                                 );
                                 self.notice = "Sending message…".into();
                             } else {
@@ -1714,13 +1929,13 @@ impl App {
                                         });
                                     let _ = tx.send(Update::Done {
                                         result,
-                                        start_workspace: false,
+                                        start_workspace: true,
                                     });
                                     ctx.request_repaint();
                                 });
                             }
                         } else {
-                            self.command(
+                            self.dispatch(
                                 ctx,
                                 Command::Message {
                                     work,
@@ -1730,6 +1945,8 @@ impl App {
                                     reply_to: None,
                                     delivery: None,
                                 },
+                                None,
+                                true,
                             );
                             self.notice = "Sending message…".into();
                         }
@@ -1816,21 +2033,32 @@ impl App {
                     self.stage.canvas.delivery_filter = canvas::DeliveryFilter::Unreviewed;
                 }
                 Action::Find => {
+                    self.stage.palette.open = false;
                     if !self.snapshot.hydration.events_complete {
                         self.prioritize_backfill(data::BackfillPriority::Events);
                     }
                     self.open_workspace_find(ctx);
+                    ctx.request_repaint();
                 }
-                Action::Settings => self.open_workspace_settings(),
+                Action::Settings => {
+                    self.stage.palette.open = false;
+                    self.open_workspace_settings();
+                    ctx.request_repaint();
+                }
                 Action::Library => self.open_library(),
                 Action::FileViewer => file_desk::request(ctx, false),
                 Action::CommandBench => {
+                    self.stage.palette.open = false;
                     self.command_bench.open = true;
                     ctx.request_repaint();
                 }
                 Action::OpenRelationships => {
+                    self.stage.palette.open = false;
+                    self.workspace_find.close();
+                    self.command_bench.open = false;
                     self.open_tool(Tool::Profile);
                     self.profile_view = people::ProfileView::Connections;
+                    ctx.request_repaint();
                 }
                 Action::OperatorDesk => self.operator_desk.open(),
                 Action::ToggleTheme => {
@@ -1983,7 +2211,19 @@ impl App {
         let dark = self.layout.dark;
         let p = theme::Palette::new(dark);
         let screen = ctx.content_rect();
-        let bounds = screen.shrink(8.0_f32);
+        // Anchor the backdrop scrim and floating sheet strictly below the top navigation bar
+        // (and any alert strip) so clicking top-nav tabs (Work / Characters / Files / Settings / …)
+        // is never intercepted by the overlay scrim.
+        let top_y = self
+            .stage
+            .top_chrome_bottom
+            .max(screen.top() + 44.0_f32)
+            .min(screen.bottom() - 1.0_f32);
+        let sheet_viewport = egui::Rect::from_min_max(
+            egui::pos2(screen.left(), top_y),
+            screen.max,
+        );
+        let bounds = sheet_viewport.shrink(8.0_f32);
         let maximized = self.stage.sheet_maximized;
         let dismissable = self.can_dismiss_tool_sheet(ctx);
         let scrim_id = egui::Id::new(TOOL_SCRIM_ID);
@@ -1993,15 +2233,17 @@ impl App {
         let scrim_color = p.backdrop_scrim();
         let scrim_clicked = egui::Area::new(scrim_id)
             .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .default_size(screen.size())
+            .fixed_pos(sheet_viewport.min)
+            .default_size(sheet_viewport.size())
             .movable(false)
             .constrain(false)
             .fade_in(false)
             .show(ctx, |ui| {
+                ui.set_min_size(sheet_viewport.size());
+                ui.set_max_size(sheet_viewport.size());
                 let (_rect, resp) =
-                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-                ui.painter().rect_filled(screen, 0.0_f32, scrim_color);
+                    ui.allocate_exact_size(sheet_viewport.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(sheet_viewport, 0.0_f32, scrim_color);
                 resp.clicked()
             })
             .inner;
@@ -2696,8 +2938,7 @@ fn resolve_stage_colab_usage(
         });
 
     let ws_is_colab = ws_match.is_some_and(|w| w.is_colab_cli_configured);
-    let mut earliest_bal: Option<(u64, f64)> = None;
-    let mut latest_bal: Option<(u64, f64)> = None;
+    let mut balance_points: Vec<(u64, f64)> = Vec::new();
     if let Some(ws) = ws_match {
         for call in &ws.calls {
             let Some(bal) = call
@@ -2709,19 +2950,34 @@ fn resolve_stage_colab_usage(
                 continue;
             };
             let ts = call.updated_unix.max(call.created_unix);
-            if earliest_bal.is_none_or(|(t0, _)| ts < t0) {
-                earliest_bal = Some((ts, bal));
-            }
-            if latest_bal.is_none_or(|(t1, _)| ts >= t1) {
-                latest_bal = Some((ts, bal));
+            if ts > 0 {
+                balance_points.push((ts, bal));
             }
         }
     }
-    let receipt_delta = match (earliest_bal, latest_bal) {
-        (Some((t0, first)), Some((t1, last))) if t1 > t0 && first >= last => Some(first - last),
-        _ => None,
+    balance_points.sort_by_key(|&(ts, _)| ts);
+    let receipt_last = balance_points.last().copied();
+    let receipt_last_bal = receipt_last.map(|(_, b)| b);
+    let receipt_delta = if balance_points.len() >= 2 {
+        let first_ts = balance_points[0].0;
+        let last_ts = balance_points[balance_points.len() - 1].0;
+        if last_ts > first_ts {
+            const MAX_SESSION_GAP_SECS: u64 = 7200;
+            let mut drop_sum = 0.0_f64;
+            let mut prev = balance_points[0];
+            for &cur in &balance_points[1..] {
+                if cur.0.saturating_sub(prev.0) <= MAX_SESSION_GAP_SECS && cur.1 <= prev.1 {
+                    drop_sum += prev.1 - cur.1;
+                }
+                prev = cur;
+            }
+            drop_sum.is_finite().then_some(drop_sum.max(0.0_f64))
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    let receipt_last_bal = latest_bal.map(|(_, b)| b);
 
     let rollup_colab = tracker
         .rollup
@@ -2737,28 +2993,41 @@ fn resolve_stage_colab_usage(
         })
         .map(|r| &r.colab_summary);
 
-    let estimated_cu_burned = colab_hint
-        .map(|h| h.estimated_cu_burned)
+    let live_connected = tracker.colab_live.as_ref().filter(|s| s.connected);
+
+    // Prefer the normalized merged non-overlapping wall-clock CU estimate computed by `llm_tracker`.
+    let estimated_cu_burned = Some(tracker.workspace_summary.colab_estimated_cu_burned)
         .filter(|cu| cu.is_finite() && *cu > 0.005_f64)
         .or_else(|| {
             rollup_colab
                 .map(|c| c.estimated_cu_burned)
                 .filter(|cu| cu.is_finite() && *cu > 0.005_f64)
         });
-    let observed_cu_delta = rollup_colab
-        .and_then(|c| c.observed_cu_delta)
+    // Include a live `colab usage` drop when receipts haven't captured the latest balance tick yet
+    // and the last call in this workspace happened within the past 5 minutes.
+    let live_fallback_delta = receipt_last.and_then(|(last_ts, last_bal)| {
+        let snap = live_connected?;
+        let live_bal = snap.balance_compute_units.filter(|b| b.is_finite() && *b >= 0.0_f64)?;
+        (snap.retrieved_unix > last_ts
+            && snap.retrieved_unix.saturating_sub(last_ts) <= 300
+            && last_bal > live_bal + 0.005_f64)
+            .then_some(last_bal - live_bal)
+    });
+    let observed_cu_delta = tracker
+        .workspace_summary
+        .colab_observed_cu_delta
+        .or_else(|| rollup_colab.and_then(|c| c.observed_cu_delta))
         .or(receipt_delta)
-        .filter(|d| d.is_finite() && *d > 0.005_f64);
-    let used_cu = match (estimated_cu_burned, observed_cu_delta) {
-        (Some(est), Some(obs)) => Some(est.max(obs)),
-        (Some(est), None) => Some(est),
-        (None, Some(obs)) => Some(obs),
-        (None, None) => None,
-    };
+        .filter(|d| d.is_finite() && *d > 0.005_f64)
+        .or(live_fallback_delta);
+    // Prefer real observed CU balance delta whenever available and positive; only fall back
+    // to the merged non-overlapping wall-time estimate before live balance updates arrive.
+    let used_cu = observed_cu_delta.or(estimated_cu_burned);
 
-    let live_connected = tracker.colab_live.as_ref().filter(|s| s.connected);
-    let remaining_cu = colab_hint
-        .and_then(|h| h.live_balance_cu)
+    let remaining_cu = tracker
+        .workspace_summary
+        .colab_live_balance_cu
+        .or_else(|| colab_hint.and_then(|h| h.live_balance_cu))
         .or_else(|| rollup_colab.and_then(|c| c.live_balance_cu))
         .or_else(|| rollup_colab.and_then(|c| c.cu_balance_last))
         .or(receipt_last_bal)
@@ -2787,21 +3056,31 @@ fn resolve_stage_colab_usage(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColabTopbarStatus {
+    Running,
+    Provisioning,
+    Stopping,
+    Stopped,
+}
+
 /// Topbar LLM/Colab pill for Stage: when running on Google Colab without a quota alert,
 /// clearly separates this workspace's estimated/observed CU spend from the remaining account
 /// balance (`Colab · 2.67M · ~3.1 CU · 2455.5 left` / `Colab · 2455.5 CU left`), never
 /// rendering a bare remaining balance like `"2455.5 CU"` right next to consumed tokens.
+#[allow(clippy::too_many_arguments)]
 fn paint_stage_tracker_pill(
     ui: &mut Ui,
     tracker: &crate::desktop::llm_tracker::TrackerController,
     root: &std::path::Path,
     route_is_colab: bool,
+    colab_status: ColabTopbarStatus,
     compact: bool,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
     let summary = &tracker.workspace_summary;
-    let has_alert = summary.active_quota_alert.is_some();
+    let has_alert = summary.has_actionable_quota_alert(false);
     let colab_hint = crate::desktop::llm_tracker::store::topbar_colab_hint(
         false,
         summary.calls,
@@ -2860,16 +3139,47 @@ fn paint_stage_tracker_pill(
         }
     };
 
-    let fill = if summary.has_data {
-        p.panel
-            .lerp_to_gamma(p.blue, if dark { 0.14_f32 } else { 0.09_f32 })
-    } else {
-        p.field
-    };
-    let border = if summary.has_data {
-        p.blue.gamma_multiply(0.55_f32)
-    } else {
-        p.border
+    let (fill, border, dot_tone) = match colab_status {
+        ColabTopbarStatus::Running => (
+            if summary.has_data {
+                p.panel
+                    .lerp_to_gamma(p.green, if dark { 0.13_f32 } else { 0.08_f32 })
+            } else {
+                p.field
+            },
+            if summary.has_data {
+                p.green.gamma_multiply(0.50_f32)
+            } else {
+                p.border
+            },
+            p.green,
+        ),
+        ColabTopbarStatus::Provisioning => (
+            p.panel
+                .lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.09_f32 }),
+            p.accent.gamma_multiply(0.55_f32),
+            p.accent,
+        ),
+        ColabTopbarStatus::Stopping => (
+            p.panel
+                .lerp_to_gamma(p.amber, if dark { 0.12_f32 } else { 0.08_f32 }),
+            p.amber.gamma_multiply(0.45_f32),
+            p.amber,
+        ),
+        ColabTopbarStatus::Stopped => (
+            if summary.has_data {
+                p.panel
+                    .lerp_to_gamma(p.amber, if dark { 0.07_f32 } else { 0.045_f32 })
+            } else {
+                p.field
+            },
+            if summary.has_data {
+                p.amber.gamma_multiply(0.32_f32)
+            } else {
+                p.border
+            },
+            p.amber,
+        ),
     };
     let label_for_a11y = text.clone();
     let galley = ui.painter().layout_no_wrap(
@@ -2896,7 +3206,7 @@ fn paint_stage_tracker_pill(
     } else {
         p.ink_on(p.muted, bg)
     };
-    let dot_col = p.ink_on(p.blue, bg);
+    let dot_col = p.ink_on(dot_tone, bg);
     ui.painter().rect(
         rect,
         egui::CornerRadius::same(11),
@@ -2905,7 +3215,30 @@ fn paint_stage_tracker_pill(
         egui::StrokeKind::Inside,
     );
     let dot_c = egui::pos2(rect.left() + 11.0_f32, rect.center().y);
-    ui.painter().circle_filled(dot_c, 3.2_f32, dot_col);
+    match colab_status {
+        ColabTopbarStatus::Running => {
+            ui.painter()
+                .circle_filled(dot_c, 4.5_f32, dot_col.gamma_multiply(0.24_f32));
+            ui.painter().circle_filled(dot_c, 2.7_f32, dot_col);
+        }
+        ColabTopbarStatus::Provisioning => {
+            let phase = 0.45_f32
+                + 0.55_f32
+                    * (((ui.input(|i| i.time) * 3.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+            ui.painter()
+                .circle_filled(dot_c, 4.8_f32, dot_col.gamma_multiply(0.28_f32 * phase));
+            ui.painter().circle_filled(dot_c, 2.7_f32, dot_col);
+        }
+        ColabTopbarStatus::Stopping => {
+            ui.painter().circle_filled(dot_c, 2.7_f32, dot_col);
+        }
+        ColabTopbarStatus::Stopped => {
+            ui.painter()
+                .circle_filled(dot_c, 2.8_f32, dot_col.gamma_multiply(0.16_f32));
+            ui.painter()
+                .circle_stroke(dot_c, 2.8_f32, Stroke::new(1.3_f32, dot_col));
+        }
+    }
     ui.painter().galley(
         egui::pos2(rect.left() + 20.0_f32, rect.center().y - galley.size().y * 0.5_f32),
         galley,
@@ -2914,8 +3247,14 @@ fn paint_stage_tracker_pill(
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
+            let status_hdr = match colab_status {
+                ColabTopbarStatus::Running => "Google Colab Tracker · Running",
+                ColabTopbarStatus::Provisioning => "Google Colab Tracker · Provisioning…",
+                ColabTopbarStatus::Stopping => "Google Colab Tracker · Stopping…",
+                ColabTopbarStatus::Stopped => "Google Colab Tracker · Stopped",
+            };
             let mut tip = format!(
-                "Live Google Colab CLI Tracker ({} calls)\nWorkspace tokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
+                "{status_hdr} ({} calls)\nWorkspace tokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
                 crate::desktop::llm_tracker::ui::fmt_int(summary.calls),
                 crate::desktop::llm_tracker::ui::fmt_int(summary.total_tokens),
                 crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd),
@@ -2933,8 +3272,10 @@ fn paint_stage_tracker_pill(
             if let Some(bal) = live_bal {
                 tip.push_str(&format!("\nRemaining Colab CU balance: {bal:.1} CU left"));
             }
-            if let Some(rate) = colab.live_rate_hourly {
-                tip.push_str(&format!("\nLive Colab burn rate: {rate:.2} CU/hr"));
+            if colab_status == ColabTopbarStatus::Running {
+                if let Some(rate) = colab.live_rate_hourly {
+                    tip.push_str(&format!("\nLive Colab burn rate: {rate:.2} CU/hr"));
+                }
             }
             if let Some(tps) = colab.colab_tok_s {
                 tip.push_str(&format!("\nColab throughput: {tps:.1} tok/s"));
@@ -3221,58 +3562,151 @@ enum PulseMark {
 fn paint_live_status_beacon(
     ui: &mut Ui,
     model: &StageModel,
+    scope_work: Option<&str>,
     running: bool,
     stream: &stream::StreamMonitorState,
     show_whisper: bool,
+    show_live_rate: bool,
     tucked_tracker: Option<&crate::desktop::llm_tracker::TopBarSummary>,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
     let pulse = &model.pulse;
-    let live_n = stream::StreamMonitorState::live_count(model).max(pulse.live);
-    let bps = stream.total_bytes_per_sec(model);
-    let any_streaming = model
-        .personas
-        .iter()
-        .any(|pr| pr.state.is_live() && (pr.live_draft.is_some() || pr.stream_bytes > 0));
+    let (
+        total_personas,
+        live_n,
+        paused_n,
+        ready_n,
+        waiting_n,
+        stopped_n,
+        bps,
+        total_stream_bytes,
+        any_streaming,
+    ) = if let Some(wid) = scope_work {
+        let member_ids: BTreeSet<&str> = model
+            .work(wid)
+            .map(|w| w.members.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let delivery_owners: BTreeSet<&str> = model
+            .deliveries
+            .iter()
+            .filter(|d| d.work == wid)
+            .map(|d| d.owner.as_str())
+            .collect();
+        let mut total = 0usize;
+        let mut live = 0usize;
+        let mut paused = 0usize;
+        let mut ready = 0usize;
+        let mut waiting = 0usize;
+        let mut stopped = 0usize;
+        let mut sum_bps = 0.0_f32;
+        let mut sum_bytes = 0u64;
+        let mut streaming = false;
+        for pr in &model.personas {
+            let in_scope = pr.work.as_deref() == Some(wid)
+                || pr.works.iter().any(|w| w == wid)
+                || member_ids.contains(pr.id.as_str())
+                || delivery_owners.contains(pr.id.as_str());
+            if !in_scope {
+                continue;
+            }
+            total += 1;
+            match pr.state {
+                model::NowState::Thinking | model::NowState::Acting => {
+                    live += 1;
+                    sum_bytes = sum_bytes.saturating_add(pr.stream_bytes);
+                    if pr.live_draft.is_some() || pr.stream_bytes > 0 {
+                        streaming = true;
+                    }
+                    if let Some(tr) = stream.trace(&pr.id) {
+                        if tr.bytes_per_sec.is_finite() && tr.bytes_per_sec > 0.0_f32 {
+                            sum_bps += tr.bytes_per_sec;
+                        }
+                    }
+                }
+                model::NowState::Paused => paused += 1,
+                model::NowState::Ready => ready += 1,
+                model::NowState::Waiting => waiting += 1,
+                model::NowState::Stopped => stopped += 1,
+                model::NowState::Idle | model::NowState::Invited => {}
+            }
+        }
+        (
+            total,
+            live,
+            paused,
+            ready,
+            waiting,
+            stopped,
+            sum_bps,
+            sum_bytes,
+            streaming,
+        )
+    } else {
+        let live = stream::StreamMonitorState::live_count(model).max(pulse.live);
+        let sum_bps = stream.total_bytes_per_sec(model);
+        let sum_bytes: u64 = model
+            .personas
+            .iter()
+            .filter(|pr| pr.state.is_live())
+            .map(|pr| pr.stream_bytes)
+            .sum();
+        let streaming = model
+            .personas
+            .iter()
+            .any(|pr| pr.state.is_live() && (pr.live_draft.is_some() || pr.stream_bytes > 0));
+        (
+            model.personas.len(),
+            live,
+            pulse.paused,
+            pulse.ready,
+            pulse.waiting,
+            pulse.stopped,
+            sum_bps,
+            sum_bytes,
+            streaming,
+        )
+    };
     let hydration = &model.hydration;
     let syncing = !hydration.events_complete && hydration.total_events > hydration.loaded_events;
 
-    let (mark_kind, status_text, tone, live_pulse) = if pulse.paused > 0 {
+    let (mark_kind, status_text, tone, live_pulse) = if paused_n > 0 {
         let text = if live_n > 0 {
-            format!("{} paused · {} live", pulse.paused, live_n)
+            format!("{paused_n} paused · {live_n} live")
         } else {
-            format!("{} paused", pulse.paused)
+            format!("{paused_n} paused")
         };
         (PulseMark::Paused, text, p.coral, false)
     } else if live_n > 0 {
         (PulseMark::Solid, format!("{live_n} live"), p.teal, true)
     } else if pulse.finishing && (pulse.runner || running) {
         (PulseMark::Solid, "Finishing…".to_owned(), p.teal, false)
-    } else if pulse.ready > 0 && (pulse.runner || running) {
+    } else if ready_n > 0 && (pulse.runner || running) {
         (PulseMark::Solid, "Starting…".to_owned(), p.teal, false)
-    } else if pulse.ready > 0 {
-        (PulseMark::Solid, format!("{} ready", pulse.ready), p.green, false)
-    } else if pulse.waiting > 0 || pulse.stopped > 0 {
-        let text = match (pulse.waiting, pulse.stopped) {
+    } else if ready_n > 0 {
+        (PulseMark::Solid, format!("{ready_n} ready"), p.green, false)
+    } else if waiting_n > 0 || stopped_n > 0 {
+        let text = match (waiting_n, stopped_n) {
             (w, s) if w > 0 && s > 0 => format!("{w} wait · {s} stop"),
             (w, _) if w > 0 => format!("{w} waiting"),
             (_, s) => format!("{s} stopped"),
         };
         (PulseMark::Half, text, p.amber, false)
     } else {
-        (PulseMark::Hollow, format!("{} idle", model.personas.len()), p.muted, false)
+        (PulseMark::Hollow, format!("{total_personas} idle"), p.muted, false)
     };
 
-    let metrics_text = if show_whisper {
+    let metrics_text = if live_n > 0 && bps > 0.0_f32 && bps.is_finite() && show_live_rate {
+        Some(stream::format_rate(bps.max(1.0_f32)))
+    } else if live_n > 0 && total_stream_bytes > 0 && show_live_rate {
+        Some(stream::format_bytes(total_stream_bytes))
+    } else if show_whisper {
         if syncing {
             Some(format!(
                 "syncing {}/{}",
                 compact_event_count(hydration.loaded_events),
                 compact_event_count(hydration.total_events),
             ))
-        } else if live_n > 0 && bps >= 1.0_f32 {
-            Some(stream::format_rate(bps))
         } else if live_n > 0 && any_streaming {
             Some("streaming".to_owned())
         } else {
@@ -3306,8 +3740,8 @@ fn paint_live_status_beacon(
         )
     });
 
-    let total_personas = model.personas.len();
-    let show_state_bar = total_personas >= 4;
+    let show_state_bar =
+        total_personas >= 4 && (metrics_galley.is_none() || ui.available_width() >= 210.0_f32);
     let bar_w = if show_state_bar { 28.0_f32 } else { 0.0_f32 };
     let bar_gap = if show_state_bar { 7.0_f32 } else { 0.0_f32 };
     let metrics_zone = metrics_galley
@@ -3471,17 +3905,16 @@ fn paint_live_status_beacon(
         );
         let inner = track.shrink(1.0_f32);
         let total_f = total_personas as f32;
-        let active_sum = pulse
-            .live
-            .saturating_add(pulse.ready)
-            .saturating_add(pulse.waiting)
-            .saturating_add(pulse.paused);
+        let active_sum = live_n
+            .saturating_add(ready_n)
+            .saturating_add(waiting_n)
+            .saturating_add(paused_n);
         let idle_n = total_personas.saturating_sub(active_sum);
         let segments: [(usize, Option<Color32>); 5] = [
-            (pulse.live, Some(p.teal)),
-            (pulse.ready, Some(p.green)),
-            (pulse.waiting, Some(p.amber)),
-            (pulse.paused, Some(p.coral)),
+            (live_n, Some(p.teal)),
+            (ready_n, Some(p.green)),
+            (waiting_n, Some(p.amber)),
+            (paused_n, Some(p.coral)),
             (idle_n, None),
         ];
         let mut sx = inner.left();
@@ -3526,9 +3959,16 @@ fn paint_live_status_beacon(
 
     let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
+        let scope_prefix = scope_work
+            .map(|wid| format!("{} · ", model.work_title(wid)))
+            .unwrap_or_default();
+        let rate_note = if live_n > 0 && bps > 0.0_f32 && bps.is_finite() {
+            format!(" · {}", stream::format_rate(bps.max(1.0_f32)))
+        } else {
+            String::new()
+        };
         let mut tip = format!(
-            "Ensemble Pulse · Live: {} ({} calls, {} tools) · Ready: {} · Waiting: {} · Paused: {} · Stopped: {}",
-            pulse.live, pulse.calls, pulse.tools, pulse.ready, pulse.waiting, pulse.paused, pulse.stopped
+            "Ensemble Pulse · {scope_prefix}Live: {live_n}{rate_note} · Ready: {ready_n} · Waiting: {waiting_n} · Paused: {paused_n} · Stopped: {stopped_n}"
         );
         if syncing {
             tip.push_str(&format!(
@@ -3541,11 +3981,18 @@ fn paint_live_status_beacon(
             tip.push_str(&format!("\nRoute: {route}"));
         }
         if let Some(ts) = tucked_tracker {
-            if ts.active_quota_alert.is_some() {
-                tip.push_str(&format!(
-                    "\nLLM Tracker: Quota 429 · {} tokens",
-                    number(ts.total_tokens)
-                ));
+            if ts.has_actionable_quota_alert(false) {
+                if ts.colab_low_cu_alert {
+                    tip.push_str(&format!(
+                        "\nLLM Tracker: Low Colab CU · {} tokens",
+                        number(ts.total_tokens)
+                    ));
+                } else {
+                    tip.push_str(&format!(
+                        "\nLLM Tracker: Quota 429 · {} tokens",
+                        number(ts.total_tokens)
+                    ));
+                }
             } else if ts.has_data {
                 tip.push_str(&format!(
                     "\nLLM Tracker: {} tokens · {} calls",
@@ -3568,8 +4015,15 @@ fn paint_live_status_beacon(
 
 struct RoutePillState<'a> {
     live_colab: Option<&'a ai_personas::colab_cli::runtime::ManagedColabState>,
+    booting_colab: Option<&'a ai_personas::colab_cli::runtime::ManagedColabState>,
     live_local: Option<&'a ai_personas::local_llm::ManagedServerState>,
     colab_live: Option<&'a crate::desktop::llm_tracker::ColabLiveSnapshot>,
+    in_flight_colab_boot: Option<&'a (
+        ai_personas::colab_cli::ColabAccelerator,
+        bool,
+        Option<ai_personas::colab_cli::ColabProgress>,
+    )>,
+    colab_boot_phase_elapsed_s: Option<u64>,
     starting_colab: bool,
     stopping_colab: bool,
     viewport_w: f32,
@@ -3872,6 +4326,775 @@ fn build_local_live_tooltip(ls: &ai_personas::local_llm::ManagedServerState) -> 
     tip
 }
 
+struct ColabBootPillInfo {
+    label: String,
+    header_phase: String,
+    active_accel: &'static str,
+    is_fallback: bool,
+}
+
+fn compact_colab_accel_label(
+    accel: ai_personas::colab_cli::ColabAccelerator,
+    high_mem: bool,
+) -> &'static str {
+    use ai_personas::colab_cli::ColabAccelerator as Accel;
+    let hm = high_mem && accel.supports_high_mem();
+    match (accel, hm) {
+        (Accel::T4, _) => "T4 16GB",
+        (Accel::L4, _) => "L4 24GB",
+        (Accel::G4, _) => "G4 96GB",
+        (Accel::A100, false) => "A100 40GB",
+        (Accel::A100, true) => "A100 80GB",
+        (Accel::H100, _) => "H100 80GB",
+        (Accel::TpuV5e1, _) => "TPU v5e-1",
+        (Accel::TpuV6e1, _) => "TPU v6e-1",
+        (Accel::Cpu, false) => "CPU 13GB",
+        (Accel::Cpu, true) => "CPU 51GB",
+    }
+}
+
+fn match_colab_accel_token(lower: &str) -> Option<&'static str> {
+    for (needle, label) in [
+        ("tpu v6e-1", "TPU v6e-1"),
+        ("tpu v5e-1", "TPU v5e-1"),
+        ("h100 80gb", "H100 80GB"),
+        ("nvidia h100", "H100 80GB"),
+        ("a100 80gb", "A100 80GB"),
+        ("a100 gpu (80 gb", "A100 80GB"),
+        ("a100 40gb", "A100 40GB"),
+        ("a100 gpu (40 gb", "A100 40GB"),
+        ("g4 96gb", "G4 96GB"),
+        ("g4 gpu", "G4 96GB"),
+        ("l4 24gb", "L4 24GB"),
+        ("l4 gpu", "L4 24GB"),
+        ("t4 16gb", "T4 16GB"),
+        ("t4 gpu", "T4 16GB"),
+        ("cpu 51gb", "CPU 51GB"),
+        ("cpu high-ram", "CPU 51GB"),
+        ("cpu 13gb", "CPU 13GB"),
+        ("cpu standard", "CPU 13GB"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+/// Extract the active Colab accelerator referenced in a live progress message (including
+/// fallback accelerators that differ from the originally requested accelerator).
+fn detect_colab_progress_accel(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    if let Some((_, tail)) = lower.rsplit_once(" on ") {
+        if let Some(accel) = match_colab_accel_token(tail) {
+            return Some(accel);
+        }
+    }
+    if let Some(idx) = lower.rfind("retrying ") {
+        if let Some(accel) = match_colab_accel_token(&lower[idx..]) {
+            return Some(accel);
+        }
+    }
+    if lower.contains(" upgrade") {
+        if let Some(idx) = lower.rfind(" after ") {
+            if let Some(accel) = match_colab_accel_token(&lower[idx..]) {
+                return Some(accel);
+            }
+        }
+    }
+    let trimmed = lower
+        .split("(replaced")
+        .next()
+        .unwrap_or(&lower)
+        .split("(keeping active")
+        .next()
+        .unwrap_or(&lower);
+    match_colab_accel_token(trimmed)
+}
+
+fn take_ascii_digits(s: &str) -> Option<(&str, &str)> {
+    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (n > 0).then(|| s.split_at(n))
+}
+
+fn is_timer_token_boundary(s: &str) -> bool {
+    s.chars().next().is_none_or(|c| !c.is_alphanumeric())
+}
+
+fn parse_colab_paren_timer(inner: &str) -> Option<String> {
+    let trimmed = inner.trim();
+    if let Some((num, rest)) = take_ascii_digits(trimmed) {
+        if let Some(after_s) = rest.strip_prefix('s') {
+            if is_timer_token_boundary(after_s) {
+                let after_ws = after_s.trim_start();
+                if let Some(after_slash) = after_ws.strip_prefix('/') {
+                    let after_slash = after_slash.trim_start();
+                    if let Some((budget, tail)) = take_ascii_digits(after_slash) {
+                        if let Some(after_bs) = tail.strip_prefix('s') {
+                            if is_timer_token_boundary(after_bs) {
+                                return Some(format!("({num}s/{budget}s)"));
+                            }
+                        }
+                    }
+                }
+                return Some(format!("({num}s)"));
+            }
+        }
+        if let Some(after_m) = rest.strip_prefix('m') {
+            if is_timer_token_boundary(after_m) {
+                let after_ws = after_m.trim_start();
+                if let Some((sub_s, tail)) = take_ascii_digits(after_ws) {
+                    if let Some(after_sub_s) = tail.strip_prefix('s') {
+                        if is_timer_token_boundary(after_sub_s) {
+                            return Some(format!("({num}m{sub_s}s)"));
+                        }
+                    }
+                }
+                if after_ws.is_empty() || after_ws.starts_with("elapsed") {
+                    return Some(format!("({num}m)"));
+                }
+            }
+        }
+    }
+    if let Some(rest) = strip_prefix_ci(trimmed, "attempt ") {
+        let rest = rest.trim_start();
+        if let Some((cur, after_cur)) = take_ascii_digits(rest) {
+            if let Some(after_slash) = after_cur.trim_start().strip_prefix('/') {
+                if let Some((total, tail)) = take_ascii_digits(after_slash.trim_start()) {
+                    if is_timer_token_boundary(tail) {
+                        return Some(format!("({cur}/{total})"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a compact live timer/budget/attempt badge (e.g. `(647s)`, `(20s/150s)`, `(2/3)`)
+/// from a `ColabProgress.message` without confusing memory sizes like `(31GB)` or `(135M)`.
+fn extract_colab_progress_timer(message: &str) -> Option<String> {
+    let mut search_end = message.len();
+    while let Some(close_idx) = message[..search_end].rfind(')') {
+        if let Some(open_idx) = message[..close_idx].rfind('(') {
+            let inner = &message[open_idx + 1..close_idx];
+            if let Some(timer) = parse_colab_paren_timer(inner) {
+                return Some(timer);
+            }
+            search_end = open_idx;
+        } else {
+            break;
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind("after ") {
+        let rest = &lower[pos + "after ".len()..];
+        if let Some((secs, after_digits)) = take_ascii_digits(rest) {
+            if let Some(tail) = after_digits.strip_prefix('s') {
+                if is_timer_token_boundary(tail) {
+                    return Some(format!("({secs}s)"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clip_plain_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let keep = max_chars - 1;
+    let byte_end = text
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let mut head = text[..byte_end].trim_end_matches([' ', '·', '.', '…', '-', '(']);
+    if let Some(next_ch) = text[byte_end..].chars().next() {
+        if next_ch.is_alphanumeric() {
+            if let Some(sp) = head.rfind(' ') {
+                let tail_chars = head[sp..].chars().count();
+                if sp > 8 && tail_chars <= 8 {
+                    head = head[..sp].trim_end_matches([' ', '·', '.', '…', '-', '(']);
+                }
+            }
+        }
+    }
+    format!("{head}…")
+}
+
+/// Clip a Colab progress pill label to `max_chars` while always preserving any trailing
+/// live timer/counter suffix (e.g. `(647s)` or `(40s/150s)`) intact at the end.
+fn clip_colab_progress_pill_label(body: &str, suffix: Option<&str>, max_chars: usize) -> String {
+    let body = body.trim();
+    let Some(suf) = suffix.map(str::trim).filter(|s| !s.is_empty()) else {
+        return clip_plain_chars(body, max_chars);
+    };
+    let full_len = body.chars().count() + 1 + suf.chars().count();
+    if full_len <= max_chars {
+        return format!("{body} {suf}");
+    }
+    let tail_len = 1 + suf.chars().count();
+    if max_chars <= tail_len + 2 {
+        return clip_plain_chars(suf, max_chars);
+    }
+    let head_budget = max_chars - tail_len;
+    let clipped_body = clip_plain_chars(body, head_budget);
+    format!("{clipped_body} {suf}")
+}
+
+fn sanitize_colab_tooltip_detail(detail: &str, max_chars: usize) -> String {
+    let mut compact = String::new();
+    for line in detail.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !compact.is_empty() {
+            compact.push_str(" · ");
+        }
+        let mut prev_ws = false;
+        for ch in trimmed.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    compact.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                compact.push(ch);
+                prev_ws = false;
+            }
+        }
+    }
+    clip_plain_chars(&compact, max_chars)
+}
+
+fn strip_trailing_timer_paren(msg: &str) -> &str {
+    let trimmed = msg.trim_end();
+    if let Some(without_close) = trimmed.strip_suffix(')') {
+        if let Some(open_idx) = without_close.rfind('(') {
+            if parse_colab_paren_timer(&without_close[open_idx + 1..]).is_some() {
+                return trimmed[..open_idx].trim_end_matches([' ', '.', '…']);
+            }
+        }
+    }
+    trimmed.trim_end_matches([' ', '.', '…'])
+}
+
+fn concise_colab_boot_accel(
+    accel: ai_personas::colab_cli::ColabAccelerator,
+    high_mem: bool,
+) -> &'static str {
+    use ai_personas::colab_cli::ColabAccelerator as Accel;
+    let hm = high_mem && accel.supports_high_mem();
+    match (accel, hm) {
+        (Accel::T4, false) => "T4",
+        (Accel::T4, true) => "T4 High-RAM",
+        (Accel::L4, _) => "L4",
+        (Accel::G4, _) => "G4",
+        (Accel::A100, false) => "A100 40GB",
+        (Accel::A100, true) => "A100 80GB",
+        (Accel::H100, _) => "H100",
+        (Accel::TpuV5e1, _) => "TPU v5e-1",
+        (Accel::TpuV6e1, _) => "TPU v6e-1",
+        (Accel::Cpu, false) => "CPU",
+        (Accel::Cpu, true) => "CPU High-RAM",
+    }
+}
+
+fn concise_colab_accel_from_detected(
+    detected: &'static str,
+    requested_accel: ai_personas::colab_cli::ColabAccelerator,
+    requested_high_mem: bool,
+    msg_lower: &str,
+    boot_ms: Option<&ai_personas::colab_cli::runtime::ManagedColabState>,
+) -> &'static str {
+    let t4_high_mem = msg_lower.contains("high-ram")
+        || boot_ms.is_some_and(|ms| {
+            ms.accelerator == ai_personas::colab_cli::ColabAccelerator::T4 && ms.high_mem
+        })
+        || (requested_accel == ai_personas::colab_cli::ColabAccelerator::T4
+            && requested_high_mem);
+    match detected {
+        "T4 16GB" => {
+            if t4_high_mem {
+                "T4 High-RAM"
+            } else {
+                "T4"
+            }
+        }
+        "L4 24GB" => "L4",
+        "G4 96GB" => "G4",
+        "H100 80GB" => "H100",
+        "CPU 13GB" => "CPU",
+        "CPU 51GB" => "CPU High-RAM",
+        other => other,
+    }
+}
+
+fn extract_colab_progress_model(msg: &str) -> Option<String> {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let after_verb = if let Some(idx) = lower.find("loading ") {
+        &trimmed[idx + "loading ".len()..]
+    } else if let Some(idx) = lower.find("downloading ") {
+        &trimmed[idx + "downloading ".len()..]
+    } else if let Some(idx) = lower.find("compiling ") {
+        &trimmed[idx + "compiling ".len()..]
+    } else {
+        return None;
+    };
+    let candidate = after_verb
+        .split(" (")
+        .next()
+        .unwrap_or(after_verb)
+        .split(" with ")
+        .next()
+        .unwrap_or(after_verb)
+        .split(" on ")
+        .next()
+        .unwrap_or(after_verb)
+        .trim()
+        .trim_end_matches(['.', '…', ',', ':']);
+    let cand_l = candidate.to_ascii_lowercase();
+    if candidate.is_empty()
+        || matches!(
+            cand_l.as_str(),
+            "weights" | "model" | "runtime" | "server" | "xla" | "xla graphs"
+        )
+    {
+        return None;
+    }
+    Some(short_model_badge(candidate))
+}
+
+fn resolve_colab_boot_model_short(
+    boot_ms: Option<&ai_personas::colab_cli::runtime::ManagedColabState>,
+    progress: Option<&ai_personas::colab_cli::ColabProgress>,
+    configured_model: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = boot_ms
+        .map(|ms| ms.model_id.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(short_model_badge(id));
+    }
+    if let Some(m) = progress.and_then(|p| extract_colab_progress_model(&p.message)) {
+        return Some(m);
+    }
+    configured_model
+        .map(|raw| raw.split(" (+").next().unwrap_or(raw).trim())
+        .filter(|s| !s.is_empty())
+        .map(short_model_badge)
+}
+
+fn format_granular_colab_stage(raw_stage: &str, model_short: Option<&str>) -> String {
+    let cleaned = raw_stage
+        .trim()
+        .trim_end_matches(['.', '…', ' ']);
+    if cleaned.is_empty() {
+        return model_short
+            .map(|m| format!("Loading {m}"))
+            .unwrap_or_else(|| "Loading".to_owned());
+    }
+    let low = cleaned.to_ascii_lowercase();
+    if let Some(m) = model_short.filter(|s| !s.is_empty()) {
+        if low.contains(&m.to_ascii_lowercase()) {
+            return cleaned.to_owned();
+        }
+        return match low.as_str() {
+            "downloading" | "downloading model" | "downloading weights" | "pre-downloading" => {
+                format!("Downloading {m}")
+            }
+            "loading" | "loading weights" | "loading model" | "starting server" => {
+                format!("Loading {m}")
+            }
+            "xla compiling" | "compiling xla" | "xla compilation" | "compiling" => {
+                format!("XLA compiling {m}")
+            }
+            _ => cleaned.to_owned(),
+        };
+    }
+    cleaned.to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_colab_boot_pill_info(
+    requested_accel: ai_personas::colab_cli::ColabAccelerator,
+    requested_high_mem: bool,
+    progress: Option<&ai_personas::colab_cli::ColabProgress>,
+    boot_ms: Option<&ai_personas::colab_cli::runtime::ManagedColabState>,
+    configured_model: Option<&str>,
+    phase_elapsed_s: Option<u64>,
+    compact: bool,
+    max_chars: usize,
+) -> ColabBootPillInfo {
+    let requested_compact = compact_colab_accel_label(requested_accel, requested_high_mem);
+    let model_short = resolve_colab_boot_model_short(boot_ms, progress, configured_model);
+    let ms_stage = boot_ms
+        .and_then(|ms| ms.bootstrap_stage.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ms_concise_accel = boot_ms.map(|ms| concise_colab_boot_accel(ms.accelerator, ms.high_mem));
+    let requested_concise =
+        ms_concise_accel.unwrap_or_else(|| concise_colab_boot_accel(requested_accel, requested_high_mem));
+
+    let Some(prog) = progress else {
+        let suffix = phase_elapsed_s.filter(|&s| s >= 1).map(|s| format!("({s}s)"));
+        if let Some(stage_txt) = ms_stage {
+            let phrase = format_granular_colab_stage(stage_txt, model_short.as_deref());
+            let body = if suffix.is_some() {
+                format!("Colab · {phrase} · {requested_concise}")
+            } else {
+                format!("Colab · {phrase} · {requested_concise}…")
+            };
+            return ColabBootPillInfo {
+                label: clip_colab_progress_pill_label(&body, suffix.as_deref(), max_chars),
+                header_phase: format!("{phrase} on {requested_concise}"),
+                active_accel: requested_compact,
+                is_fallback: false,
+            };
+        }
+        let verb = if compact { "Booting" } else { "Provisioning" };
+        let body = if suffix.is_some() {
+            format!("Colab · {verb} {requested_concise}")
+        } else {
+            format!("Colab · {verb} {requested_concise}…")
+        };
+        return ColabBootPillInfo {
+            label: clip_colab_progress_pill_label(&body, suffix.as_deref(), max_chars),
+            header_phase: format!("Provisioning {requested_concise}"),
+            active_accel: requested_compact,
+            is_fallback: false,
+        };
+    };
+
+    let stage_l = prog.stage.trim().to_ascii_lowercase();
+    let msg = prog.message.trim();
+    let msg_l = msg.to_ascii_lowercase();
+    let detail_l = prog
+        .detail
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let detected_accel = detect_colab_progress_accel(msg);
+    let active_accel = detected_accel.unwrap_or(requested_compact);
+    let concise_accel = if let Some(det) = detected_accel {
+        concise_colab_accel_from_detected(
+            det,
+            requested_accel,
+            requested_high_mem,
+            &msg_l,
+            boot_ms,
+        )
+    } else {
+        requested_concise
+    };
+    let is_fallback = stage_l.contains("fallback")
+        || (stage_l == "model_resolve" && msg_l.contains("fallback"));
+    let msg_timer = extract_colab_progress_timer(msg);
+    let suffix = if stage_l == "ready" {
+        None
+    } else {
+        msg_timer.or_else(|| phase_elapsed_s.filter(|&s| s >= 1).map(|s| format!("({s}s)")))
+    };
+
+    let (pill_phase, header_phase): (String, String) = match stage_l.as_str() {
+        "auth" => ("Auth check".to_owned(), "Checking Colab CLI & auth".to_owned()),
+        "usage" => ("Checking CU".to_owned(), "Checking Colab CU balance".to_owned()),
+        "model_resolve" => {
+            if msg_l.contains("fallback") {
+                (
+                    format!("Fallback {concise_accel}"),
+                    format!("Selecting model for fallback {concise_accel}"),
+                )
+            } else {
+                ("Resolving model".to_owned(), "Resolving model metadata".to_owned())
+            }
+        }
+        "session_fallback" => {
+            if msg_l.contains("trying fallback accelerators") || msg_l.contains("unavailable") {
+                (
+                    "Trying fallback".to_owned(),
+                    "Trying fallback accelerators".to_owned(),
+                )
+            } else if msg_l.contains("assigned") || msg_l.contains("attaching") {
+                (
+                    format!("Attaching {concise_accel}"),
+                    format!("Attaching fallback {concise_accel}"),
+                )
+            } else {
+                (
+                    format!("Fallback {concise_accel}"),
+                    format!("Fallback {concise_accel}"),
+                )
+            }
+        }
+        "session" => {
+            if msg_l.contains("checking google colab sessions") {
+                ("Checking sessions".to_owned(), "Checking Colab sessions".to_owned())
+            } else if msg_l.contains("reusing active") {
+                (
+                    format!("Reusing {concise_accel}"),
+                    format!("Reusing {concise_accel}"),
+                )
+            } else if msg_l.contains("attaching")
+                || msg_l.contains("attached")
+                || msg_l.contains("adopted")
+                || msg_l.contains("assigned")
+            {
+                (
+                    format!("Attaching {concise_accel}"),
+                    format!("Attaching {concise_accel}"),
+                )
+            } else if msg_l.contains("stopping previous") || msg_l.contains("stopping inactive") {
+                (
+                    format!("Switching {concise_accel}"),
+                    format!("Switching to {concise_accel}"),
+                )
+            } else if msg_l.contains("probing") {
+                (
+                    format!("Probing {concise_accel}"),
+                    format!("Probing {concise_accel}"),
+                )
+            } else if msg_l.contains("provisioned") {
+                (
+                    format!("Assigned {concise_accel}"),
+                    format!("Provisioned {concise_accel}"),
+                )
+            } else {
+                let verb = if compact { "Booting" } else { "Provisioning" };
+                (
+                    format!("{verb} {concise_accel}"),
+                    format!("Provisioning {concise_accel}"),
+                )
+            }
+        }
+        "remote_probe" => (
+            format!("Probing {concise_accel}"),
+            format!("Probing {concise_accel}"),
+        ),
+        "tpu_prepare" => ("Resetting TPU".to_owned(), "Resetting TPU kernel".to_owned()),
+        "remote_bootstrap" => {
+            let ms_bootstrap_stage =
+                ms_stage.filter(|s| !s.eq_ignore_ascii_case("provisioning vm"));
+            let phrase = if let Some(stage_txt) = ms_bootstrap_stage {
+                format_granular_colab_stage(stage_txt, model_short.as_deref())
+            } else if detail_l.contains("xla")
+                || detail_l.contains("compil")
+                || msg_l.contains("xla")
+            {
+                model_short
+                    .as_deref()
+                    .map(|m| format!("XLA compiling {m}"))
+                    .unwrap_or_else(|| "XLA compiling".to_owned())
+            } else if detail_l.starts_with("downloading ")
+                || detail_l.starts_with("pre-downloading ")
+                || detail_l.contains("downloading ")
+            {
+                model_short
+                    .as_deref()
+                    .map(|m| format!("Downloading {m}"))
+                    .unwrap_or_else(|| "Downloading".to_owned())
+            } else if detail_l.starts_with("installing ") {
+                if detail_l.contains("vllm") {
+                    "Installing vLLM".to_owned()
+                } else if detail_l.contains("sglang") {
+                    "Installing SGLang".to_owned()
+                } else if detail_l.contains("llama") {
+                    "Installing llama.cpp".to_owned()
+                } else if detail_l.contains("ollama") {
+                    "Installing Ollama".to_owned()
+                } else {
+                    "Installing runtime".to_owned()
+                }
+            } else {
+                model_short
+                    .as_deref()
+                    .map(|m| format!("Loading {m}"))
+                    .unwrap_or_else(|| "Loading".to_owned())
+            };
+            (
+                format!("{phrase} · {concise_accel}"),
+                format!("{phrase} on {concise_accel}"),
+            )
+        }
+        "remote_ready" => {
+            if msg_l.contains("re-attaching") {
+                ("Re-attaching".to_owned(), "Re-attaching local bridge".to_owned())
+            } else {
+                ("Server ready".to_owned(), "Remote server ready".to_owned())
+            }
+        }
+        "bridge_reused" => ("Bridge ready".to_owned(), "Reused live bridge".to_owned()),
+        "bridge_ssh" => ("Opening tunnel".to_owned(), "Opening SSH tunnel".to_owned()),
+        "bridge_fallback" => (
+            "Proxy fallback".to_owned(),
+            "Falling back to kernel proxy".to_owned(),
+        ),
+        "bridge_proxy" => ("Opening proxy".to_owned(), "Opening kernel proxy".to_owned()),
+        "bridge_verify" => ("Verifying bridge".to_owned(), "Verifying Colab bridge".to_owned()),
+        "ready" => ("Ready".to_owned(), "Colab ready".to_owned()),
+        _ => {
+            if let Some(stage_txt) = ms_stage {
+                let phrase = format_granular_colab_stage(stage_txt, model_short.as_deref());
+                (
+                    format!("{phrase} · {concise_accel}"),
+                    format!("{phrase} on {concise_accel}"),
+                )
+            } else {
+                let cleaned = strip_trailing_timer_paren(msg);
+                if !cleaned.is_empty() {
+                    (cleaned.to_owned(), format!("Provisioning {concise_accel}"))
+                } else {
+                    let verb = if compact { "Booting" } else { "Provisioning" };
+                    (
+                        format!("{verb} {concise_accel}"),
+                        format!("Provisioning {concise_accel}"),
+                    )
+                }
+            }
+        }
+    };
+
+    let body = if suffix.is_none() && stage_l != "ready" && !pill_phase.ends_with('…') {
+        format!("Colab · {pill_phase}…")
+    } else {
+        format!("Colab · {pill_phase}")
+    };
+    ColabBootPillInfo {
+        label: clip_colab_progress_pill_label(&body, suffix.as_deref(), max_chars),
+        header_phase,
+        active_accel,
+        is_fallback,
+    }
+}
+
+fn build_colab_boot_tooltip(
+    requested_accel: ai_personas::colab_cli::ColabAccelerator,
+    requested_high_mem: bool,
+    progress: Option<&ai_personas::colab_cli::ColabProgress>,
+    boot_ms: Option<&ai_personas::colab_cli::runtime::ManagedColabState>,
+    phase_elapsed_s: Option<u64>,
+    configured_model: Option<&str>,
+) -> String {
+    let info = format_colab_boot_pill_info(
+        requested_accel,
+        requested_high_mem,
+        progress,
+        boot_ms,
+        configured_model,
+        phase_elapsed_s,
+        false,
+        54,
+    );
+    let pct_suffix = progress
+        .and_then(|p| p.pct)
+        .filter(|pct| pct.is_finite())
+        .map(|pct| format!(" ({:.0}%)", pct.clamp(0.0_f32, 1.0_f32) * 100.0_f32));
+    let mut tip = match pct_suffix {
+        Some(pct) => format!("Google Colab · {}{pct}", info.header_phase),
+        None => format!("Google Colab · {}…", info.header_phase),
+    };
+    let requested_compact = compact_colab_accel_label(requested_accel, requested_high_mem);
+    if info.active_accel != requested_compact {
+        tip.push_str(&format!(
+            "\nRequested accelerator: {}",
+            requested_accel.short_label(requested_high_mem)
+        ));
+    }
+    if let Some(model_name) = boot_ms
+        .map(|ms| ms.model_id.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| configured_model.map(str::trim).filter(|s| !s.is_empty()))
+    {
+        tip.push_str(&format!("\nModel: {model_name}"));
+    }
+    if let Some(stage_txt) = boot_ms
+        .and_then(|ms| ms.bootstrap_stage.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tip.push_str(&format!("\nBootstrap stage: {stage_txt}"));
+    }
+    if let Some(prog) = progress {
+        let msg = prog.message.trim();
+        if !msg.is_empty() {
+            tip.push_str(&format!("\n{msg}"));
+        }
+        if let Some(detail) = prog
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != msg)
+        {
+            let clean = sanitize_colab_tooltip_detail(detail, 220);
+            if !clean.is_empty() {
+                tip.push_str(&format!("\nDetail: {clean}"));
+            }
+        }
+        let stage = prog.stage.trim();
+        let has_msg_timer = extract_colab_progress_timer(msg).is_some();
+        if !stage.is_empty() {
+            if !has_msg_timer {
+                if let Some(elapsed) = phase_elapsed_s.filter(|&s| s >= 1) {
+                    tip.push_str(&format!("\nStage: {stage} · {elapsed}s elapsed"));
+                } else {
+                    tip.push_str(&format!("\nStage: {stage}"));
+                }
+            } else {
+                tip.push_str(&format!("\nStage: {stage}"));
+            }
+        }
+    } else {
+        tip.push_str("\nProvisioning remote runtime and loopback bridge in the background.");
+        if let Some(elapsed) = phase_elapsed_s.filter(|&s| s >= 1) {
+            tip.push_str(&format!("\nElapsed: {elapsed}s"));
+        }
+    }
+    tip.push_str("\nClick to inspect startup progress in Connection Settings");
+    tip
+}
+
+fn build_colab_starting_tooltip(
+    boot_ms: Option<&ai_personas::colab_cli::runtime::ManagedColabState>,
+    phase_elapsed_s: Option<u64>,
+    configured_model: Option<&str>,
+) -> String {
+    let mut tip = String::from("Google Colab · Starting…");
+    if let Some(cfg_model) = boot_ms
+        .map(|ms| ms.model_id.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| configured_model.map(str::trim).filter(|s| !s.is_empty()))
+    {
+        tip.push_str(&format!("\nTarget model: {cfg_model}"));
+    }
+    if let Some(stage_txt) = boot_ms
+        .and_then(|ms| ms.bootstrap_stage.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tip.push_str(&format!("\nBootstrap stage: {stage_txt}"));
+    }
+    tip.push_str("\nProvisioning remote runtime and loopback bridge.");
+    if let Some(elapsed) = phase_elapsed_s.filter(|&s| s >= 1) {
+        tip.push_str(&format!("\nElapsed: {elapsed}s"));
+    }
+    tip.push_str("\nClick to inspect startup progress in Connection Settings");
+    tip
+}
+
 /// Dynamic current-instance pill for Google Colab and Local LLM workspaces, reflecting
 /// live accelerator + model status, starting/stopping transitions, or stopped state.
 fn paint_route_pill(
@@ -3883,28 +5106,104 @@ fn paint_route_pill(
     dark: bool,
 ) -> bool {
     let is_colab = is_colab_route(route);
-    let wide = state.viewport_w >= 1260.0_f32 && ui.available_width() >= 340.0_f32;
-    let in_flight_boot = is_colab
-        .then(ai_personas::colab_cli::in_flight_colab_boot_status)
-        .flatten();
-    let (display_label, tone, dot_hollow) = if is_colab {
-        if let Some((accel_kind, high_mem, _)) = &in_flight_boot {
-            let accel = accel_kind.short_label(*high_mem);
-            (format!("Colab · Provisioning {accel}…"), p.accent, false)
+    let avail_w = ui.available_width();
+    let wide = state.viewport_w >= 1260.0_f32 && avail_w >= 340.0_f32;
+    let boot_max_chars = if wide {
+        54
+    } else if avail_w >= 240.0_f32 {
+        42
+    } else {
+        30
+    };
+    let configured_model = is_colab.then(|| configured_route_model(model, route)).flatten();
+    let boot_ms = state.booting_colab.or(state.live_colab);
+    let in_flight_boot = is_colab.then_some(state.in_flight_colab_boot).flatten();
+    let (display_label, tone, dot_hollow, dot_pulsing) = if is_colab {
+        if let Some((accel_kind, high_mem, progress)) = in_flight_boot {
+            let info = format_colab_boot_pill_info(
+                *accel_kind,
+                *high_mem,
+                progress.as_ref(),
+                boot_ms,
+                configured_model.as_deref(),
+                state.colab_boot_phase_elapsed_s,
+                !wide,
+                boot_max_chars,
+            );
+            let tone = if info.is_fallback { p.amber } else { p.accent };
+            (info.label, tone, false, true)
         } else if state.starting_colab {
-            ("Colab · Starting…".to_owned(), p.accent, false)
-        } else if state.stopping_colab {
-            ("Colab · Stopping…".to_owned(), p.amber, false)
-        } else if let Some(ms) = state.live_colab {
-            let accel = ms.accelerator.short_label(ms.high_mem);
-            let label = if wide {
-                format!("{accel} · {}", short_model_badge(&ms.model_id))
+            let suffix = state
+                .colab_boot_phase_elapsed_s
+                .filter(|&s| s >= 1)
+                .map(|s| format!("({s}s)"));
+            let body = if let Some(ms) = boot_ms {
+                if let Some(stage_txt) = ms
+                    .bootstrap_stage
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let model_short =
+                        resolve_colab_boot_model_short(Some(ms), None, configured_model.as_deref());
+                    let phrase = format_granular_colab_stage(stage_txt, model_short.as_deref());
+                    let accel = concise_colab_boot_accel(ms.accelerator, ms.high_mem);
+                    if suffix.is_some() {
+                        format!("Colab · {phrase} · {accel}")
+                    } else {
+                        format!("Colab · {phrase} · {accel}…")
+                    }
+                } else if suffix.is_some() {
+                    "Colab · Starting".to_owned()
+                } else {
+                    "Colab · Starting…".to_owned()
+                }
+            } else if suffix.is_some() {
+                "Colab · Starting".to_owned()
             } else {
-                format!("Colab · {accel}")
+                "Colab · Starting…".to_owned()
             };
-            (label, p.green, false)
+            let label = clip_colab_progress_pill_label(&body, suffix.as_deref(), boot_max_chars);
+            (label, p.accent, false, true)
+        } else if state.stopping_colab {
+            ("Colab · Stopping…".to_owned(), p.amber, false, true)
+        } else if let Some(ms) = state.live_colab {
+            if let Some(stage_txt) = ms
+                .bootstrap_stage
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let model_short =
+                    resolve_colab_boot_model_short(Some(ms), None, configured_model.as_deref());
+                let phrase = format_granular_colab_stage(stage_txt, model_short.as_deref());
+                let accel = concise_colab_boot_accel(ms.accelerator, ms.high_mem);
+                let elapsed_s = (ms.started_unix > 0).then(|| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    now.saturating_sub(ms.started_unix)
+                });
+                let suffix = elapsed_s.filter(|&s| s >= 1).map(|s| format!("({s}s)"));
+                let body = if suffix.is_some() {
+                    format!("Colab · {phrase} · {accel}")
+                } else {
+                    format!("Colab · {phrase} · {accel}…")
+                };
+                let label = clip_colab_progress_pill_label(&body, suffix.as_deref(), boot_max_chars);
+                (label, p.accent, false, true)
+            } else {
+                let accel = ms.accelerator.short_label(ms.high_mem);
+                let label = if wide {
+                    format!("{accel} · {}", short_model_badge(&ms.model_id))
+                } else {
+                    format!("Colab · {accel}")
+                };
+                (label, p.green, false, false)
+            }
         } else {
-            ("Colab · Stopped".to_owned(), p.amber, true)
+            ("Colab · Stopped".to_owned(), p.amber, true, false)
         }
     } else if let Some(ls) = state.live_local {
         let label = if wide {
@@ -3912,9 +5211,9 @@ fn paint_route_pill(
         } else {
             "Local · Live".to_owned()
         };
-        (label, p.green, false)
+        (label, p.green, false, false)
     } else {
-        ("Local · Stopped".to_owned(), p.amber, true)
+        ("Local · Stopped".to_owned(), p.amber, true, false)
     };
 
     let galley = egui::WidgetText::from(
@@ -3986,6 +5285,12 @@ fn paint_route_pill(
     if dot_hollow {
         painter.circle_filled(dot_c, 2.8_f32, ink.gamma_multiply(0.16_f32));
         painter.circle_stroke(dot_c, 2.8_f32, Stroke::new(1.3_f32, ink));
+    } else if dot_pulsing {
+        let phase = 0.45_f32
+            + 0.55_f32
+                * (((ui.input(|i| i.time) * 3.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+        painter.circle_filled(dot_c, 4.8_f32, ink.gamma_multiply(0.30_f32 * phase));
+        painter.circle_filled(dot_c, 2.5_f32, ink);
     } else {
         painter.circle_filled(dot_c, 4.6_f32, ink.gamma_multiply(0.26_f32));
         painter.circle_filled(dot_c, 2.5_f32, ink);
@@ -3999,29 +5304,51 @@ fn paint_route_pill(
     let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         let tip = if is_colab {
-            if let Some((accel_kind, high_mem, progress)) = &in_flight_boot {
-                let accel = accel_kind.short_label(*high_mem);
-                let mut tip = format!("Google Colab · Provisioning {accel}…");
-                if let Some(prog) = progress {
-                    let detail = prog.message.trim();
-                    if !detail.is_empty() {
-                        tip.push_str(&format!("\n{detail}"));
-                    }
-                } else {
-                    tip.push_str("\nProvisioning remote runtime and loopback bridge in the background.");
-                }
-                tip.push_str("\nClick to inspect startup progress in Connection Settings");
-                tip
+            if let Some((accel_kind, high_mem, progress)) = in_flight_boot {
+                build_colab_boot_tooltip(
+                    *accel_kind,
+                    *high_mem,
+                    progress.as_ref(),
+                    boot_ms,
+                    state.colab_boot_phase_elapsed_s,
+                    configured_model.as_deref(),
+                )
             } else if state.starting_colab {
-                "Google Colab · Starting…\nProvisioning remote runtime and loopback bridge.\nClick to inspect startup progress in Connection Settings".to_owned()
+                build_colab_starting_tooltip(
+                    boot_ms,
+                    state.colab_boot_phase_elapsed_s,
+                    configured_model.as_deref(),
+                )
             } else if state.stopping_colab {
                 "Google Colab · Stopping…\nReleasing remote Colab VM and shutting down loopback bridge.\nClick to inspect status in Connection Settings".to_owned()
             } else if let Some(ms) = state.live_colab {
-                build_colab_live_tooltip(ms, state.colab_live)
+                if ms
+                    .bootstrap_stage
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    let elapsed_s = (ms.started_unix > 0).then(|| {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        now.saturating_sub(ms.started_unix)
+                    });
+                    build_colab_boot_tooltip(
+                        ms.accelerator,
+                        ms.high_mem,
+                        None,
+                        Some(ms),
+                        elapsed_s,
+                        configured_model.as_deref(),
+                    )
+                } else {
+                    build_colab_live_tooltip(ms, state.colab_live)
+                }
             } else {
                 let mut tip =
                     String::from("Google Colab · Stopped (no active VM running)");
-                if let Some(cfg_model) = configured_route_model(model, route) {
+                if let Some(cfg_model) = configured_model {
                     tip.push_str(&format!("\nConfigured model: {cfg_model}"));
                 }
                 tip.push_str("\nClick to open Connection Settings & start Colab");
@@ -4359,28 +5686,52 @@ fn paint_focal_studio_nav(
             ui,
             "Work",
             work_active,
-            "Activity board, responsibilities & agreements",
+            if work_active {
+                "Return to Stage (close Activity board)"
+            } else {
+                "Activity board, responsibilities & agreements"
+            },
             p,
         ) {
-            actions.push(Action::OpenTool(Tool::Activity));
+            if work_active {
+                actions.push(Action::CloseTool);
+            } else {
+                actions.push(Action::OpenTool(Tool::Activity));
+            }
         }
         if paint_studio_nav_link(
             ui,
             "Characters",
             chars_active,
-            "Character Atlas, Character Lab & persona profiles",
+            if chars_active {
+                "Return to Stage (close Characters)"
+            } else {
+                "Character Atlas, Character Lab & persona profiles"
+            },
             p,
         ) {
-            actions.push(Action::OpenTool(Tool::Atlas));
+            if chars_active {
+                actions.push(Action::CloseTool);
+            } else {
+                actions.push(Action::OpenTool(Tool::Atlas));
+            }
         }
         if paint_studio_nav_link(
             ui,
             "Files",
             files_active,
-            "Workspace files & artifacts",
+            if files_active {
+                "Return to Stage (close Files)"
+            } else {
+                "Workspace files & artifacts"
+            },
             p,
         ) {
-            actions.push(Action::OpenTool(Tool::Artifacts));
+            if files_active {
+                actions.push(Action::CloseTool);
+            } else {
+                actions.push(Action::OpenTool(Tool::Artifacts));
+            }
         }
 
         // Calm borderless overflow trigger (`⋯`) for secondary spaces.
@@ -4444,7 +5795,11 @@ fn paint_focal_studio_nav(
                     None,
                     p,
                 ) {
-                    actions.push(Action::OpenTool(Tool::Delivery));
+                    if active_tool == Some(Tool::Delivery) {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Delivery));
+                    }
                     ui.close();
                 }
                 if paint_top_menu_item(
@@ -4456,7 +5811,11 @@ fn paint_focal_studio_nav(
                     Some(p.amber),
                     p,
                 ) {
-                    actions.push(Action::OpenTool(Tool::Inbox));
+                    if active_tool == Some(Tool::Inbox) {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Inbox));
+                    }
                     ui.close();
                 }
                 if paint_top_menu_item(ui, "Relationships", None, None, false, None, p) {
@@ -4569,7 +5928,11 @@ fn paint_focal_studio_nav(
                     ui.label(design::caption("Studio spaces", p.muted_subtle()));
                 });
                 if paint_top_menu_item(ui, "Work & activity", None, None, work_active, None, p) {
-                    actions.push(Action::OpenTool(Tool::Activity));
+                    if work_active {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Activity));
+                    }
                     ui.close();
                 }
                 if paint_top_menu_item(
@@ -4581,11 +5944,19 @@ fn paint_focal_studio_nav(
                     None,
                     p,
                 ) {
-                    actions.push(Action::OpenTool(Tool::Atlas));
+                    if chars_active {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Atlas));
+                    }
                     ui.close();
                 }
                 if paint_top_menu_item(ui, "Files & artifacts", None, None, files_active, None, p) {
-                    actions.push(Action::OpenTool(Tool::Artifacts));
+                    if files_active {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Artifacts));
+                    }
                     ui.close();
                 }
                 if paint_top_menu_item(
@@ -4597,7 +5968,11 @@ fn paint_focal_studio_nav(
                     None,
                     p,
                 ) {
-                    actions.push(Action::OpenTool(Tool::Delivery));
+                    if active_tool == Some(Tool::Delivery) {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Delivery));
+                    }
                     ui.close();
                 }
                 if paint_top_menu_item(
@@ -4609,7 +5984,11 @@ fn paint_focal_studio_nav(
                     Some(p.amber),
                     p,
                 ) {
-                    actions.push(Action::OpenTool(Tool::Inbox));
+                    if active_tool == Some(Tool::Inbox) {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Inbox));
+                    }
                     ui.close();
                 }
                 if paint_top_menu_item(ui, "Relationships", None, None, false, None, p) {

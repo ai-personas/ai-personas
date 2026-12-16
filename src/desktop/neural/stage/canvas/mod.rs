@@ -511,6 +511,7 @@ pub(crate) fn show(
                     &active_lit,
                     has_focus,
                     focus,
+                    actions,
                     &mut next_hovered,
                     &mut delivery_rects,
                     p,

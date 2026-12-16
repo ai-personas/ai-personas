@@ -548,6 +548,7 @@ fn paint_persona_alert_banner(
                                         .wrap_mode(egui::TextWrapMode::Extend)
                                         .selectable(true),
                                     );
+                                    ui.add_space(6.0_f32);
                                 });
                         });
                 }
@@ -1230,6 +1231,7 @@ fn paint_persona_chapter_voice_now(
 
     // In-Place Last Response & Command Output (rendered markdown + terminal + ↻ Next turn)
     paint_persona_last_response_and_output(ui, view, person, hue, state, actions, p, dark);
+    ui.add_space(12.0_f32);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1359,6 +1361,7 @@ fn paint_persona_chapter_work_deltas(
             }
         });
     }
+    ui.add_space(12.0_f32);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1543,6 +1546,7 @@ fn paint_persona_chapter_mind_peers(
         section(ui, "Recent activity");
         timeline_list(ui, view, recent_indices, focus);
     }
+    ui.add_space(12.0_f32);
 }
 
 pub(super) fn mini_mono_pill(ui: &mut Ui, text: &str, tone: Color32, max_h: f32) -> egui::Response {
@@ -2329,6 +2333,7 @@ pub(super) fn paint_command_terminal_card(
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 paint_well_contents(ui, false);
+                                ui.add_space(6.0_f32);
                             });
                     } else {
                         paint_well_contents(ui, true);
@@ -4099,6 +4104,7 @@ fn paint_narrow_inline_diff_inspector(
                             );
                         });
                     }
+                    ui.add_space(6.0_f32);
                 });
         });
 

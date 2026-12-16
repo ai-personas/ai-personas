@@ -18,6 +18,10 @@ import urllib.parse
 import urllib.request
 import zlib
 
+# Prevent cwd or the temp script directory from shadowing installed browser packages.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path = [p for p in sys.path if p not in ("", _SCRIPT_DIR)]
+
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -62,28 +66,297 @@ _META_CHARSET_RE = re.compile(
     re.IGNORECASE,
 )
 
-LINK_EXTRACTOR_JS = """(root) => {
-    if (!root) return [];
-    const seen = new Set();
-    const out = [];
-    const candidates = root.matches && root.matches('a[href]')
-        ? [root, ...root.querySelectorAll('a[href]')]
-        : root.querySelectorAll('a[href]');
-    for (const el of candidates) {
-        const rawHref = (el.getAttribute('href') || '').trim();
-        if (!rawHref || rawHref.startsWith('#') || rawHref.toLowerCase().startsWith('javascript:')) continue;
-        const href = (el.href || '').trim();
-        if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
-        if (el.offsetParent === null) continue;
-        const label = (el.innerText || el.getAttribute('aria-label') || el.title || '').replace(/\\s+/g, ' ').trim();
-        if (!label) continue;
-        const cappedHref = href.slice(0, 300).replace(/%[0-9a-fA-F]?$/, '');
-        if (!cappedHref || seen.has(cappedHref)) continue;
-        seen.add(cappedHref);
-        out.push({text: label.slice(0, 140), href: cappedHref});
-        if (out.length >= 400) break;
+_GENERIC_LINK_LABEL_RE = re.compile(
+    r"^(?:apply(?:\s+now)?|view(?:\s+(?:job|role|details|more))?|details|"
+    r"learn\s+more|read\s+more|see\s+more|more|open|visit|click\s+here|link|→|->|»)$",
+    re.IGNORECASE,
+)
+_SKIP_LINK_TEXT_RE = re.compile(r"^skip\s+to\s+(?:main\s+)?content$", re.IGNORECASE)
+
+TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
+    const body = document.body;
+    if (!body) return '';
+    const bodyLen = (body.innerText || '').trim().length;
+    if (!bodyLen) return '';
+
+    const isVisuallyHidden = (cs) => {
+        if (!cs) return false;
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return true;
+        if (cs.clip === 'rect(0px, 0px, 0px, 0px)' || cs.clipPath === 'inset(50%)') return true;
+        if (cs.overflow === 'hidden' && (cs.width === '1px' || cs.height === '1px') && cs.position === 'absolute') return true;
+        return false;
+    };
+
+    const pickPrimaryRoot = () => {
+        if (explicitRoot) return { root: explicitRoot, isMain: true };
+        const mains = Array.from(document.querySelectorAll('main, [role="main"]'));
+        let bestMain = null;
+        let bestLen = 0;
+        for (const el of mains) {
+            if (el.hidden) continue;
+            const cs = window.getComputedStyle(el);
+            if (isVisuallyHidden(cs)) continue;
+            const len = (el.innerText || '').trim().length;
+            if (len > bestLen) {
+                bestLen = len;
+                bestMain = el;
+            }
+        }
+        if (bestMain && bestLen >= 160 && (bestLen >= bodyLen * 0.20 || bodyLen <= 2000)) {
+            return { root: bestMain, isMain: true };
+        }
+        const articles = Array.from(document.querySelectorAll('article'));
+        if (articles.length === 1) {
+            const art = articles[0];
+            const cs = window.getComputedStyle(art);
+            if (!art.hidden && !isVisuallyHidden(cs)) {
+                const artLen = (art.innerText || '').trim().length;
+                if (artLen >= 200 && artLen >= bodyLen * 0.35) {
+                    return { root: art, isMain: true };
+                }
+            }
+        }
+        return { root: body, isMain: false };
+    };
+
+    const { root, isMain } = pickPrimaryRoot();
+    const SKIP_TAGS = new Set([
+        'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'HEAD',
+        'IFRAME', 'OBJECT', 'EMBED', 'OPTION', 'OPTGROUP', 'DATALIST',
+        'AUDIO', 'VIDEO', 'CANVAS',
+    ]);
+    const PARA_TAGS = new Set([
+        'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE',
+        'BLOCKQUOTE', 'PRE', 'HR',
+    ]);
+    const BLOCK_TAGS = new Set([
+        'DIV', 'LI', 'TR', 'HEADER', 'FOOTER', 'NAV', 'ASIDE',
+        'DT', 'DD', 'FIGCAPTION', 'TABLE', 'UL', 'OL', 'MAIN', 'FORM',
+    ]);
+    const BLOCK_DISPLAYS = new Set([
+        'block', 'flex', 'grid', 'table', 'table-row', 'table-row-group',
+        'list-item', 'flow-root',
+    ]);
+    const INLINE_SEP_DISPLAYS = new Set(['inline-block', 'inline-flex', 'inline-grid', 'table-cell']);
+    const CHROME_TAGS = new Set(['HEADER', 'NAV', 'FOOTER']);
+    const CHROME_ROLES = new Set(['banner', 'navigation', 'contentinfo']);
+    const COOKIE_RE = /(?:^|[\s_-])(cookie|cookies|onetrust|cookiebot|cc-window|cc-banner|gdpr|consent-banner|cookie-notice|cookie-consent)(?:$|[\s_-])/i;
+    const SKIP_LINK_RE = /^skip to (main )?content$/i;
+
+    const isCookieBanner = (el) => {
+        const idCls = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('aria-label') || ''}`;
+        if (COOKIE_RE.test(idCls)) {
+            const len = (el.innerText || '').trim().length;
+            if (len > 0 && len < 1200 && len < bodyLen * 0.25) return true;
+        }
+        return false;
+    };
+
+    const parts = [];
+    let trailingNL = 2;
+    let lastWasSpace = true;
+
+    const emitNewline = (count) => {
+        if (parts.length === 0) return;
+        while (trailingNL < count) {
+            parts.push('\n');
+            trailingNL += 1;
+            lastWasSpace = true;
+        }
+    };
+
+    const emitSpace = () => {
+        if (parts.length === 0 || lastWasSpace) return;
+        parts.push(' ');
+        lastWasSpace = true;
+    };
+
+    const emitText = (txt) => {
+        if (!txt) return;
+        const collapsed = txt.replace(/[ \t\r\n]+/g, ' ');
+        if (!collapsed.trim()) {
+            emitSpace();
+            return;
+        }
+        let s = collapsed;
+        if (lastWasSpace && s.startsWith(' ')) s = s.trimStart();
+        if (!s) return;
+        parts.push(s);
+        trailingNL = 0;
+        lastWasSpace = s.endsWith(' ');
+    };
+
+    const walk = (node) => {
+        if (!node) return;
+        const ntype = node.nodeType;
+        if (ntype === 3) {
+            emitText(node.nodeValue);
+            return;
+        }
+        if (ntype !== 1 && ntype !== 11) return;
+        if (ntype === 11) {
+            for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+            return;
+        }
+        const tag = node.tagName;
+        if (SKIP_TAGS.has(tag) || node.hidden) return;
+        if (tag === 'DIALOG' && !node.open) return;
+        if (tag === 'BR') {
+            emitNewline(1);
+            return;
+        }
+        const cs = window.getComputedStyle(node);
+        if (isVisuallyHidden(cs)) return;
+
+        if (node !== root) {
+            if (!isMain && (CHROME_TAGS.has(tag) || CHROME_ROLES.has((node.getAttribute('role') || '').toLowerCase()))) {
+                const len = (node.innerText || '').trim().length;
+                if (len < bodyLen * 0.35) return;
+            }
+            if (isCookieBanner(node)) return;
+            if (tag === 'A' && SKIP_LINK_RE.test((node.textContent || '').trim())) return;
+        }
+
+        if (tag === 'SELECT') {
+            const sel = node.selectedOptions && node.selectedOptions[0];
+            if (sel) {
+                const label = (sel.textContent || '').replace(/\s+/g, ' ').trim();
+                if (label) {
+                    emitSpace();
+                    emitText(label);
+                    emitNewline(1);
+                }
+            }
+            return;
+        }
+
+        const disp = cs.display;
+        const isPara = PARA_TAGS.has(tag);
+        const isBlock = isPara || BLOCK_TAGS.has(tag) || BLOCK_DISPLAYS.has(disp);
+        const isInlineSep = !isBlock && (tag === 'TD' || tag === 'TH' || INLINE_SEP_DISPLAYS.has(disp));
+        if (isPara) emitNewline(2);
+        else if (isBlock) emitNewline(1);
+        else if (isInlineSep) emitSpace();
+
+        if (node.shadowRoot) walk(node.shadowRoot);
+        for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+
+        if (isPara) emitNewline(2);
+        else if (isBlock) emitNewline(1);
+        else if (isInlineSep) emitSpace();
+    };
+
+    walk(root);
+    const out = parts.join('');
+    if (out.trim().length < 80 && bodyLen >= 200) {
+        return explicitRoot ? (explicitRoot.innerText || '') : (body.innerText || '');
     }
     return out;
+}"""
+
+LINK_EXTRACTOR_JS = r"""(explicitRoot) => {
+    const root = explicitRoot || document.body;
+    if (!root) return [];
+    const bodyLen = document.body ? (document.body.innerText || '').trim().length : 0;
+
+    let primaryRoot = null;
+    if (!explicitRoot) {
+        const mains = Array.from(document.querySelectorAll('main, [role="main"]'));
+        let bestLen = 0;
+        for (const el of mains) {
+            if (el.hidden) continue;
+            const cs = window.getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+            const len = (el.innerText || '').trim().length;
+            if (len > bestLen) {
+                bestLen = len;
+                primaryRoot = el;
+            }
+        }
+        if (!primaryRoot || bestLen < 160 || (bestLen < bodyLen * 0.20 && bodyLen > 2000)) {
+            primaryRoot = null;
+        }
+    }
+
+    const CHROME_SEL = 'header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"]';
+    const COOKIE_RE = /(?:^|[\s_-])(cookie|cookies|onetrust|cookiebot|cc-window|cc-banner|gdpr|consent-banner|cookie-notice|cookie-consent)(?:$|[\s_-])/i;
+    const GENERIC_LABEL_RE = /^(apply(\s+now)?|view(\s+(job|role|details|more))?|details|learn\s+more|read\s+more|see\s+more|more|open|visit|click\s+here|link|→|->|»)$/i;
+    const SKIP_LINK_RE = /^skip to (main )?content$/i;
+
+    const chromeCache = new WeakMap();
+    const isChromeAncestor = (el) => {
+        const anc = el.closest(CHROME_SEL);
+        if (!anc) return false;
+        if (chromeCache.has(anc)) return chromeCache.get(anc);
+        const res = (anc.innerText || '').trim().length < bodyLen * 0.35;
+        chromeCache.set(anc, res);
+        return res;
+    };
+
+    const isCookieLink = (el) => {
+        let cur = el;
+        for (let i = 0; i < 6 && cur && cur !== document.body; i++, cur = cur.parentElement) {
+            const idCls = `${cur.id || ''} ${typeof cur.className === 'string' ? cur.className : ''} ${cur.getAttribute('aria-label') || ''}`;
+            if (COOKIE_RE.test(idCls)) return true;
+        }
+        return false;
+    };
+
+    const shouldUpgradeLabel = (oldLabel, newLabel) => {
+        if (!newLabel || newLabel === oldLabel) return false;
+        const oldGeneric = GENERIC_LABEL_RE.test(oldLabel);
+        const newGeneric = GENERIC_LABEL_RE.test(newLabel);
+        if (oldGeneric && !newGeneric) return true;
+        if (!oldGeneric && newGeneric) return false;
+        if (oldLabel.length <= 24 && newLabel.length > oldLabel.length + 4) return true;
+        return false;
+    };
+
+    const byHref = new Map();
+    const primaryList = [];
+    const secondaryList = [];
+
+    const collectFrom = (container, forcePrimary) => {
+        const candidates = container.matches && container.matches('a[href]')
+            ? [container, ...container.querySelectorAll('a[href]')]
+            : container.querySelectorAll('a[href]');
+        for (const el of candidates) {
+            const rawHref = (el.getAttribute('href') || '').trim();
+            if (!rawHref || rawHref.startsWith('#') || rawHref.toLowerCase().startsWith('javascript:')) continue;
+            const href = (el.href || '').trim();
+            if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
+            if (el.getClientRects().length === 0) continue;
+            const label = (el.innerText || el.getAttribute('aria-label') || el.title || '').replace(/\s+/g, ' ').trim();
+            if (!label || SKIP_LINK_RE.test(label)) continue;
+            const cappedHref = href.slice(0, 300).replace(/%[0-9a-fA-F]?$/, '');
+            if (!cappedHref) continue;
+            const cappedLabel = label.slice(0, 140);
+
+            const existing = byHref.get(cappedHref);
+            if (existing) {
+                if (shouldUpgradeLabel(existing.text, cappedLabel)) existing.text = cappedLabel;
+                continue;
+            }
+            const isPrimary = forcePrimary !== null
+                ? (forcePrimary && !isCookieLink(el))
+                : (!isCookieLink(el) && !isChromeAncestor(el));
+            const entry = { text: cappedLabel, href: cappedHref };
+            byHref.set(cappedHref, entry);
+            if (isPrimary) primaryList.push(entry);
+            else secondaryList.push(entry);
+        }
+    };
+
+    if (explicitRoot) {
+        collectFrom(explicitRoot, true);
+    } else if (primaryRoot) {
+        collectFrom(primaryRoot, true);
+        collectFrom(root, false);
+    } else {
+        collectFrom(root, null);
+    }
+
+    return [...primaryList, ...secondaryList].slice(0, 400);
 }"""
 
 
@@ -568,8 +841,11 @@ def browse_with_playwright(req, deadline=None):
             http_status = response.status if response is not None else None
             content_type = response.headers.get("content-type") if response is not None else None
 
+            wait_selector_warning = None
+            wait_selector_elapsed_ms = 0
             if wait_selector:
-                ws_timeout = rem_ms()
+                ws_timeout = rem_ms(cap=6_000)
+                ws_started = time.monotonic()
                 try:
                     if ws_timeout <= 0:
                         raise TimeoutError(f"overall timeout ({timeout_secs}s) exceeded")
@@ -589,33 +865,39 @@ def browse_with_playwright(req, deadline=None):
                     except Exception:
                         pass
                     bot_challenge = detect_bot_challenge(title, sample_text, http_status)
-                    res = {
-                        "success": False,
-                        "engine": engine,
-                        "final_url": final_url,
-                        "http_status": http_status,
-                        "content_type": content_type,
-                        "title": title,
-                        "text": "",
-                        "links": [],
-                        "actions_executed": 0,
-                        "action_error": None,
-                        "bot_challenge_detected": bot_challenge,
-                        "screenshot_base64": None,
-                        "error": (
-                            "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
-                            if bot_challenge
-                            else f"wait_selector {wait_selector!r} failed: {exc}"
-                        ),
-                    }
-                    if sandbox_fallback:
-                        res["sandbox_fallback"] = True
-                    return res
+                    if bot_challenge:
+                        res = {
+                            "success": False,
+                            "engine": engine,
+                            "final_url": final_url,
+                            "http_status": http_status,
+                            "content_type": content_type,
+                            "title": title,
+                            "text": "",
+                            "links": [],
+                            "actions_executed": 0,
+                            "action_error": None,
+                            "bot_challenge_detected": True,
+                            "screenshot_base64": None,
+                            "error": "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly.",
+                        }
+                        if sandbox_fallback:
+                            res["sandbox_fallback"] = True
+                        return res
+                    # Page loaded without a bot challenge; guessed CSS selectors should not
+                    # discard an already-loaded page — fall through and extract body content.
+                    wait_selector_warning = (
+                        f"wait_selector {wait_selector!r} was not found within {max(1, ws_timeout // 1000)}s; "
+                        f"extracted loaded page content anyway (omit wait_selector unless you know the exact CSS selector)."
+                    )
+                finally:
+                    wait_selector_elapsed_ms = int((time.monotonic() - ws_started) * 1000)
 
-            if wait_ms > 0:
+            remaining_wait_ms = max(0, wait_ms - wait_selector_elapsed_ms)
+            if remaining_wait_ms > 0:
                 avail = rem_ms() - 1000
                 if avail > 0:
-                    page.wait_for_timeout(min(wait_ms, avail))
+                    page.wait_for_timeout(min(remaining_wait_ms, avail))
 
             actions_executed = 0
             action_error = None
@@ -678,31 +960,40 @@ def browse_with_playwright(req, deadline=None):
                 pass
 
             extraction_error = None
+            selector_warning = None
+            selector_matched = False
             if selector:
-                sel_timeout = rem_ms(cap=15_000)
-                if sel_timeout <= 0:
-                    extraction_error = (
-                        f"selector {selector!r} timed out: overall timeout ({timeout_secs}s) exceeded"
-                    )
-                    raw_text = ""
-                else:
+                sel_timeout = rem_ms(cap=6_000)
+                if sel_timeout > 0:
                     try:
                         loc = page.locator(selector).first
-                        raw_text = loc.inner_text(timeout=max(500, sel_timeout))
-                    except Exception as exc:
-                        extraction_error = f"selector {selector!r} failed: {exc}"
-                        raw_text = ""
-            else:
+                        try:
+                            raw_text = loc.evaluate(TEXT_EXTRACTOR_JS, timeout=max(500, sel_timeout))
+                        except Exception:
+                            raw_text = loc.inner_text(timeout=max(500, sel_timeout))
+                        selector_matched = True
+                    except Exception:
+                        selector_warning = (
+                            f"selector {selector!r} did not match; extracted full document body instead."
+                        )
+                else:
+                    selector_warning = (
+                        f"selector {selector!r} timed out; extracted full document body instead."
+                    )
+            if not selector_matched:
                 try:
-                    raw_text = page.evaluate("() => document.body ? document.body.innerText : ''")
-                except Exception as exc:
-                    extraction_error = f"Text extraction failed: {exc}"
-                    raw_text = ""
+                    raw_text = page.evaluate(f"() => ({TEXT_EXTRACTOR_JS})(null)")
+                except Exception:
+                    try:
+                        raw_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                    except Exception as exc:
+                        extraction_error = f"Text extraction failed: {exc}"
+                        raw_text = ""
             text = clean_text(raw_text)
 
             links = []
-            if extract_links and not (selector and extraction_error):
-                if selector:
+            if extract_links:
+                if selector and selector_matched:
                     link_timeout = max(500, rem_ms(cap=10_000))
                     try:
                         raw_links = page.locator(selector).first.evaluate(
@@ -712,14 +1003,14 @@ def browse_with_playwright(req, deadline=None):
                     except Exception:
                         try:
                             raw_links = page.evaluate(
-                                f"() => ({LINK_EXTRACTOR_JS})(document.body)"
+                                f"() => ({LINK_EXTRACTOR_JS})(null)"
                             )
                         except Exception:
                             raw_links = []
                 else:
                     try:
                         raw_links = page.evaluate(
-                            f"() => ({LINK_EXTRACTOR_JS})(document.body)"
+                            f"() => ({LINK_EXTRACTOR_JS})(null)"
                         )
                     except Exception:
                         raw_links = []
@@ -735,15 +1026,18 @@ def browse_with_playwright(req, deadline=None):
                     if extraction_error is None:
                         extraction_error = f"Screenshot failed: {exc}"
 
-            challenge_text = text
-            if not challenge_text:
+            bot_challenge = detect_bot_challenge(title, text, http_status)
+            if not bot_challenge and (
+                not text or len(text) < 2000 or (http_status in (403, 429))
+            ):
                 try:
-                    challenge_text = page.evaluate(
+                    body_sample = page.evaluate(
                         "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
                     ) or ""
                 except Exception:
-                    challenge_text = ""
-            bot_challenge = detect_bot_challenge(title, challenge_text, http_status)
+                    body_sample = ""
+                if body_sample:
+                    bot_challenge = detect_bot_challenge(title, body_sample, http_status)
             error = (
                 "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
                 if bot_challenge
@@ -772,6 +1066,9 @@ def browse_with_playwright(req, deadline=None):
                 "screenshot_base64": screenshot_b64,
                 "error": error,
             }
+            warnings = [w for w in (wait_selector_warning, selector_warning) if w]
+            if warnings:
+                res["warning"] = " ".join(warnings)
             if sandbox_fallback:
                 res["sandbox_fallback"] = True
             return res
@@ -779,33 +1076,116 @@ def browse_with_playwright(req, deadline=None):
             browser.close()
 
 
+def _should_upgrade_link_label(old_label, new_label):
+    if not new_label or new_label == old_label:
+        return False
+    old_generic = bool(_GENERIC_LINK_LABEL_RE.match(old_label))
+    new_generic = bool(_GENERIC_LINK_LABEL_RE.match(new_label))
+    if old_generic and not new_generic:
+        return True
+    if not old_generic and new_generic:
+        return False
+    return len(old_label) <= 24 and len(new_label) > len(old_label) + 4
+
+
+_HTML_SKIP_TAGS = frozenset({
+    "script", "style", "noscript", "svg", "template", "option", "optgroup", "datalist",
+})
+_HTML_PARA_TAGS = frozenset({
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "blockquote", "pre", "hr",
+})
+_HTML_BLOCK_TAGS = frozenset({
+    "div", "br", "li", "tr", "header", "footer", "nav", "aside", "main", "table", "ul", "ol",
+    "dt", "dd", "figcaption", "form",
+})
+_HTML_INLINE_SPACE_TAGS = frozenset({"a", "td", "th", "button", "label"})
+_HTML_CHROME_TAGS = frozenset({"header", "nav", "footer"})
+_HTML_CHROME_ROLES = frozenset({"banner", "navigation", "contentinfo"})
+_HTML_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+})
+
+
 class SimpleHtmlExtractor(HTMLParser):
     def __init__(self, base_url):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
-        self.skip_depth = 0
+        self.skip_stack = []
+        self.main_stack = []
+        self.chrome_stack = []
         self.in_title = False
         self.title_parts = []
         self.text_parts = []
+        self.main_text_parts = []
+        self.non_chrome_text_parts = []
         self.in_a = False
         self.a_href = None
         self.a_parts = []
+        self.a_in_main = False
+        self.a_in_chrome = False
         self.links = []
-        self.seen_links = set()
+        self._link_records = []
+        self._links_by_href = {}
+
+    def _append_text(self, chunk):
+        self.text_parts.append(chunk)
+        if self.main_stack:
+            self.main_text_parts.append(chunk)
+        if not self.chrome_stack:
+            self.non_chrome_text_parts.append(chunk)
+
+    @staticmethod
+    def _track_start(stack, t):
+        if stack and stack[-1]["tag"] == t:
+            stack[-1]["nested"] += 1
+
+    @staticmethod
+    def _track_end(stack, t):
+        if stack and stack[-1]["tag"] == t:
+            stack[-1]["nested"] -= 1
+            if stack[-1]["nested"] <= 0:
+                stack.pop()
 
     def handle_starttag(self, tag, attrs):
         t = tag.lower()
-        if t in ("script", "style", "noscript", "svg"):
-            self.skip_depth += 1
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        is_void = t in _HTML_VOID_TAGS
+
+        if self.skip_stack:
+            if not is_void:
+                self._track_start(self.skip_stack, t)
             return
-        if self.skip_depth:
+
+        is_hidden = "hidden" in attr_map
+        if t in _HTML_SKIP_TAGS or (is_hidden and not is_void):
+            if not is_void:
+                self.skip_stack.append({"tag": t, "nested": 1})
             return
+
+        role = attr_map.get("role", "").strip().lower()
+        if not is_void:
+            if t == "main" or role == "main":
+                self.main_stack.append({"tag": t, "nested": 1})
+            else:
+                self._track_start(self.main_stack, t)
+                if not self.main_stack:
+                    if t in _HTML_CHROME_TAGS or role in _HTML_CHROME_ROLES:
+                        self.chrome_stack.append({"tag": t, "nested": 1})
+                    else:
+                        self._track_start(self.chrome_stack, t)
+
         if t == "title":
             self.in_title = True
-        elif t in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"):
-            self.text_parts.append("\n")
-        elif t == "a":
-            raw_href = (dict(attrs).get("href") or "").strip()
+        elif t in _HTML_PARA_TAGS:
+            self._append_text("\n\n")
+        elif t in _HTML_BLOCK_TAGS:
+            self._append_text("\n")
+        elif t in _HTML_INLINE_SPACE_TAGS:
+            self._append_text(" ")
+
+        if t == "a":
+            raw_href = attr_map.get("href", "").strip()
             if (
                 raw_href
                 and not raw_href.startswith("#")
@@ -814,33 +1194,65 @@ class SimpleHtmlExtractor(HTMLParser):
                 self.in_a = True
                 self.a_href = urllib.parse.urljoin(self.base_url, raw_href)
                 self.a_parts = []
+                self.a_in_main = bool(self.main_stack)
+                self.a_in_chrome = bool(self.chrome_stack)
 
     def handle_endtag(self, tag):
         t = tag.lower()
-        if t in ("script", "style", "noscript", "svg") and self.skip_depth:
-            self.skip_depth -= 1
+        if self.skip_stack:
+            self._track_end(self.skip_stack, t)
             return
+
         if t == "title":
             self.in_title = False
         elif t == "a" and self.in_a:
             href = (self.a_href or "").strip()
             label = _WHITESPACE_RE.sub(" ", "".join(self.a_parts)).strip()[:MAX_LINK_TEXT_CHARS]
-            if label and (href.startswith("http://") or href.startswith("https://")):
+            if (
+                label
+                and not _SKIP_LINK_TEXT_RE.match(label)
+                and (href.startswith("http://") or href.startswith("https://"))
+            ):
                 capped_href = _TRAILING_PCT_RE.sub("", href[:MAX_LINK_HREF_CHARS])
-                if capped_href and capped_href not in self.seen_links and len(self.links) < MAX_LINKS:
-                    self.seen_links.add(capped_href)
-                    self.links.append({"text": label, "href": capped_href})
+                if capped_href:
+                    existing = self._links_by_href.get(capped_href)
+                    if existing is not None:
+                        if self.a_in_main and not existing["in_main"]:
+                            existing["in_main"] = True
+                        if not self.a_in_chrome and existing["in_chrome"]:
+                            existing["in_chrome"] = False
+                        if _should_upgrade_link_label(existing["text"], label):
+                            existing["text"] = label
+                    else:
+                        rec = {
+                            "text": label,
+                            "href": capped_href,
+                            "in_main": self.a_in_main,
+                            "in_chrome": self.a_in_chrome,
+                        }
+                        self._links_by_href[capped_href] = rec
+                        self._link_records.append(rec)
             self.in_a = False
             self.a_href = None
             self.a_parts = []
+            self._append_text(" ")
+        elif t in _HTML_PARA_TAGS:
+            self._append_text("\n\n")
+        elif t in _HTML_BLOCK_TAGS:
+            self._append_text("\n")
+        elif t in _HTML_INLINE_SPACE_TAGS:
+            self._append_text(" ")
+
+        self._track_end(self.main_stack, t)
+        self._track_end(self.chrome_stack, t)
 
     def handle_data(self, data):
-        if self.skip_depth:
+        if self.skip_stack:
             return
         if self.in_title:
             self.title_parts.append(data)
         else:
-            self.text_parts.append(data)
+            self._append_text(data)
             if self.in_a:
                 self.a_parts.append(data)
 
@@ -850,8 +1262,35 @@ def extract_html_document(html_text, base_url, extract_links=True):
     parser.feed(html_text)
     parser.close()
     title = _WHITESPACE_RE.sub(" ", "".join(parser.title_parts)).strip()
-    text = clean_text("".join(parser.text_parts))
-    links = parser.links if extract_links else []
+    all_text = clean_text("".join(parser.text_parts))
+    main_text = clean_text("".join(parser.main_text_parts))
+    non_chrome_text = clean_text("".join(parser.non_chrome_text_parts))
+
+    use_main = bool(
+        main_text
+        and len(main_text) >= 160
+        and (len(main_text) >= len(all_text) * 0.20 or len(all_text) <= 2000)
+    )
+    if use_main:
+        text = main_text
+    elif (
+        non_chrome_text
+        and len(non_chrome_text) >= 160
+        and len(non_chrome_text) >= len(all_text) * 0.50
+    ):
+        text = non_chrome_text
+    else:
+        text = all_text
+
+    if extract_links:
+        recs = parser._link_records
+        if use_main:
+            ordered = [r for r in recs if r["in_main"]] + [r for r in recs if not r["in_main"]]
+        else:
+            ordered = [r for r in recs if not r["in_chrome"]] + [r for r in recs if r["in_chrome"]]
+        links = [{"text": r["text"], "href": r["href"]} for r in ordered[:MAX_LINKS]]
+    else:
+        links = []
     return title, text, links
 
 

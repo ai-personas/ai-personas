@@ -36,6 +36,17 @@ pub const LOCAL_LLM_API_KEY_ENV: &str = "PERSONAS_LOCAL_LLM_API_KEY";
 
 static RUNTIME_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static PROBED_ENGINE_CACHE: OnceLock<Mutex<HashMap<String, LocalServingEngine>>> = OnceLock::new();
+static PROBE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+const LIVE_SERVER_STATE_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct LiveServerStateCache {
+    snapshot: Option<(PathBuf, Option<ManagedServerState>, Instant)>,
+    liveness: HashMap<(u32, u16), (bool, Instant)>,
+}
+
+static LIVE_SERVER_STATE_CACHE: OnceLock<Mutex<LiveServerStateCache>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +113,8 @@ pub struct ManagedServerState {
     pub threads: usize,
     pub ctx_size: u32,
     pub parallel_slots: u32,
+    #[serde(default)]
+    pub per_slot_context_tokens: Option<usize>,
     pub started_unix: u64,
     pub log_path: PathBuf,
     #[serde(default)]
@@ -609,28 +622,105 @@ fn remove_server_key() {
     }
 }
 
-pub fn load_server_state() -> Option<ManagedServerState> {
-    let path = server_state_path()?;
+fn live_server_state_cache() -> &'static Mutex<LiveServerStateCache> {
+    LIVE_SERVER_STATE_CACHE.get_or_init(|| Mutex::new(LiveServerStateCache::default()))
+}
+
+fn invalidate_live_server_state_cache_for(key: Option<(u32, u16)>) {
+    if let Some(lock) = LIVE_SERVER_STATE_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.snapshot = None;
+            match key {
+                Some(k) => {
+                    guard.liveness.remove(&k);
+                }
+                None => {
+                    guard.liveness.clear();
+                }
+            }
+        }
+    }
+}
+
+fn load_server_state_from_path(path: &Path) -> Option<ManagedServerState> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
+pub fn load_server_state() -> Option<ManagedServerState> {
+    let path = server_state_path()?;
+    load_server_state_from_path(&path)
+}
+
 /// Read-only liveness check for managed server state (never mutates/unlinks files without lock).
+/// Uses a short in-process TTL cache (2s, keyed by state path and `(pid, port)`) to avoid
+/// redundant disk reads, `/proc` probes, and `ps`/`tasklist` spawns during multi-persona turns.
 pub fn load_live_server_state() -> Option<ManagedServerState> {
-    let state = load_server_state()?;
-    process_alive(state.pid).then_some(state)
+    let path = server_state_path()?;
+    let now = Instant::now();
+    if let Ok(guard) = live_server_state_cache().lock() {
+        if let Some((cached_path, cached_state, checked_at)) = &guard.snapshot {
+            if cached_path == &path
+                && now.saturating_duration_since(*checked_at) < LIVE_SERVER_STATE_CACHE_TTL
+            {
+                return cached_state.clone();
+            }
+        }
+    }
+
+    let loaded = load_server_state_from_path(&path);
+    let (live_state, liveness_update) = match loaded {
+        Some(state) => {
+            let key = (state.pid, state.port);
+            let cached_alive = live_server_state_cache().lock().ok().and_then(|guard| {
+                guard.liveness.get(&key).and_then(|&(alive, checked_at)| {
+                    (now.saturating_duration_since(checked_at) < LIVE_SERVER_STATE_CACHE_TTL)
+                        .then_some(alive)
+                })
+            });
+            let (alive, did_probe) = match cached_alive {
+                Some(alive) => (alive, false),
+                None => (process_alive(state.pid), true),
+            };
+            (
+                alive.then_some(state),
+                did_probe.then_some((key, alive)),
+            )
+        }
+        None => (None, None),
+    };
+
+    let recorded_at = Instant::now();
+    if let Ok(mut guard) = live_server_state_cache().lock() {
+        if let Some((key, alive)) = liveness_update {
+            if guard.liveness.len() >= 16 && !guard.liveness.contains_key(&key) {
+                guard.liveness.retain(|_, &mut (_, ts)| {
+                    recorded_at.saturating_duration_since(ts) < LIVE_SERVER_STATE_CACHE_TTL
+                });
+                if guard.liveness.len() >= 16 {
+                    guard.liveness.clear();
+                }
+            }
+            guard.liveness.insert(key, (alive, recorded_at));
+        }
+        guard.snapshot = Some((path, live_state.clone(), recorded_at));
+    }
+    live_state
 }
 
 fn save_server_state(state: &ManagedServerState) -> Result<(), String> {
     let path = server_state_path().ok_or("Could not resolve local-llm state directory.")?;
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    write_file_atomic_private(&path, &bytes)
+    write_file_atomic_private(&path, &bytes)?;
+    invalidate_live_server_state_cache_for(Some((state.pid, state.port)));
+    Ok(())
 }
 
 fn remove_server_state() {
     if let Some(path) = server_state_path() {
         let _ = fs::remove_file(path);
     }
+    invalidate_live_server_state_cache_for(None);
 }
 
 pub fn resolve_local_api_key(endpoint_base: &str) -> ResolvedLocalApiKey {
@@ -883,6 +973,24 @@ pub fn stop_if_owned_by_pid(pid: u32) {
     }
 }
 
+fn probe_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(client) = PROBE_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .no_proxy()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(2))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Some(Duration::from_secs(30)))
+        .build()
+        .map_err(|e| format!("Failed initializing shared probe HTTP client: {e}"))?;
+    let _ = PROBE_HTTP_CLIENT.set(built);
+    PROBE_HTTP_CLIENT
+        .get()
+        .ok_or_else(|| "HTTP client unavailable".to_owned())
+}
+
 /// Query `/health` and `/v1/models` on a loopback endpoint.
 pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
     let base = match normalize_loopback_endpoint_base(endpoint_base) {
@@ -916,11 +1024,7 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
         _ => None,
     };
 
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-    else {
+    let Ok(client) = probe_http_client() else {
         return LocalServerStatus {
             healthy: false,
             managed,
@@ -936,7 +1040,12 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
     };
 
     let mut header_engine: Option<LocalServingEngine> = None;
-    let health_ok = match client.get(&health_url).send().await {
+    let health_ok = match client
+        .get(&health_url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             header_engine = classify_engine_from_headers(resp.headers());
             true
@@ -970,7 +1079,7 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
     let mut served_models = Vec::new();
     let mut models_unauthorized = false;
     let mut models_engine: Option<LocalServingEngine> = None;
-    let mut models_req = client.get(&models_url);
+    let mut models_req = client.get(&models_url).timeout(Duration::from_secs(3));
     if let Some(token) = bearer_token {
         models_req = models_req.bearer_auth(token);
     }
@@ -2910,6 +3019,7 @@ struct LaunchConfig {
     gpu_layers_arg: GpuLayersArg,
     recorded_gpu_layers: i32,
     threads: usize,
+    threads_batch: usize,
     ctx_size: u32,
     parallel_slots: u32,
     kv_unified_per_slot: Option<u32>,
@@ -2933,11 +3043,7 @@ struct LaunchAttempt {
 }
 
 fn estimate_f16_kv_bytes_per_token(spec: &LocalModelSpec) -> f64 {
-    if spec.kv_bytes_per_token_f16 > 0 {
-        f64::from(spec.kv_bytes_per_token_f16)
-    } else {
-        (28_000.0 + spec.total_params_b.max(0.5).sqrt() * 38_000.0).clamp(28_672.0, 360_000.0)
-    }
+    super::hardware::estimate_spec_kv_bytes_per_token_f16(spec)
 }
 
 fn compute_kv_gb(f16_bytes_per_tok: f64, ctx_tokens: u32, is_q8: bool) -> f64 {
@@ -3048,7 +3154,8 @@ fn build_cpu_launch_config(
     est: &ModelHardwareEstimate,
 ) -> LaunchConfig {
     let weights_gb = total_model_weights_gb(spec, model_path);
-    let fit_ctx = est.recommended_ctx_size.clamp(4096, spec.context_length.max(4096));
+    let model_max_ctx = spec.context_length.max(4096);
+    let fit_ctx = est.recommended_ctx_size.clamp(4096, model_max_ctx);
     let f16_bpt = estimate_f16_kv_bytes_per_token(spec);
     let f16_kv_gb = compute_kv_gb(f16_bpt, fit_ctx, false);
 
@@ -3061,38 +3168,69 @@ fn build_cpu_launch_config(
     } else {
         ("q8_0", "q8_0")
     };
-    // Leave 2 cores of headroom on >=8-core CPUs so OS + Persona Studio UI never
-    // stall ggml thread barriers during local CPU inference.
+    // Decode (`--threads`): physical/perf cores (leaving 2 cores headroom on >=8-core CPUs
+    // so OS + Persona Studio UI never stall ggml barriers).
+    // Prefill (`--threads-batch`): all available logical/perf threads for maximal GEMM ingestion.
     let threads = if hw.physical_cores >= 8 {
         (hw.physical_cores - 2).clamp(1, 30)
     } else {
         hw.physical_cores.clamp(1, 32)
     };
+    let threads_batch = hw.recommended_cpu_batch_threads().max(threads);
     let ubatch_size = if hw.ram_total_gb <= 12.0 { 256 } else { 512 };
     let cache_ram_mib = compute_cache_ram_mib(hw, est, false);
 
-    // On multi-core CPUs with ample RAM headroom, enable 2–3 unified-KV parallel slots
+    // On multi-core CPUs with ample RAM headroom, enable 2–4 unified-KV parallel slots
     // so multiple personas stream concurrently via llama-server continuous batching
-    // instead of queuing strictly 1-at-a-time.
-    let (parallel_slots, ctx_size, kv_unified_per_slot) = if hw.physical_cores >= 8
-        && avail_ram >= 12.0
-        && fit_ctx >= 32_768
+    // instead of queuing strictly 1-at-a-time. Scale the total pool ceiling by
+    // `model_max_ctx * slots` (not `model_max_ctx` alone) so 32K models never collapse to 1 slot.
+    let max_cpu_slots: u32 = if hw.physical_cores >= 24 && avail_ram >= 48.0 && weights_gb <= 20.0 {
+        4
+    } else if hw.physical_cores >= 14 && avail_ram >= 20.0 && weights_gb <= 8.0 {
+        3
+    } else if hw.physical_cores >= 8 && avail_ram >= 12.0 {
+        2
+    } else {
+        1
+    };
+
+    let (parallel_slots, ctx_size, kv_unified_per_slot) = if max_cpu_slots > 1
+        && fit_ctx >= 32_768u32.min(model_max_ctx)
+        && fit_ctx >= 16_384
     {
-        let desired_slots: u32 = if hw.physical_cores >= 14
-            && avail_ram >= 20.0
-            && weights_gb <= 6.0
-        {
-            3
-        } else {
-            2
-        };
-        let pool_ctx = fit_ctx.clamp(49_152, 98_304).min(spec.context_length.max(32_768));
-        let pool_kv_gb = compute_kv_gb(f16_bpt, pool_ctx, !use_f16_kv);
-        if (weights_gb + pool_kv_gb + 1.5) <= (avail_ram * 0.82) && pool_ctx >= 49_152 {
-            (desired_slots, pool_ctx, Some(32_768.min(pool_ctx)))
-        } else {
-            (1, fit_ctx, None)
+        let kv_budget_gb = (avail_ram * 0.82 - weights_gb - 1.5).max(0.0);
+        let bytes_per_tok = f16_bpt * if use_f16_kv { 1.0 } else { 34.0 / 64.0 };
+        let max_ram_kv_tokens =
+            ((kv_budget_gb * 1_073_741_824.0) / bytes_per_tok.max(1024.0)) as u64;
+        let max_ram_pool_ctx = ((max_ram_kv_tokens / 4096) * 4096).min(u32::MAX as u64) as u32;
+        let pool_cap: u32 = if max_cpu_slots >= 4 { 131_072 } else { 98_304 };
+        let min_per_slot = 24_576u32.min(model_max_ctx);
+        let target_per_slot = fit_ctx
+            .max(32_768u32.min(model_max_ctx))
+            .min(49_152u32.min(model_max_ctx));
+
+        let mut chosen = None;
+        for slots in (2..=max_cpu_slots).rev() {
+            let max_model_pool = model_max_ctx.saturating_mul(slots);
+            let slot_pool_cap = pool_cap.min(max_model_pool);
+            let min_pool = min_per_slot.saturating_mul(slots);
+            let desired_pool = target_per_slot.saturating_mul(slots).min(slot_pool_cap);
+            let pool_ctx = max_ram_pool_ctx.min(desired_pool);
+            let pool_kv_gb = compute_kv_gb(f16_bpt, pool_ctx, !use_f16_kv);
+            if pool_ctx >= min_pool
+                && min_pool >= 16_384
+                && (weights_gb + pool_kv_gb + 1.5) <= (avail_ram * 0.82)
+            {
+                let unified_cap = fit_ctx
+                    .max(pool_ctx / slots)
+                    .min(model_max_ctx)
+                    .min(pool_ctx / slots.clamp(1, 3))
+                    .max(pool_ctx / slots);
+                chosen = Some((slots, pool_ctx, Some(unified_cap)));
+                break;
+            }
         }
+        chosen.unwrap_or((1, fit_ctx, None))
     } else {
         (1, fit_ctx, None)
     };
@@ -3101,6 +3239,7 @@ fn build_cpu_launch_config(
         gpu_layers_arg: GpuLayersArg::Zero,
         recorded_gpu_layers: 0,
         threads,
+        threads_batch,
         ctx_size,
         parallel_slots,
         kv_unified_per_slot,
@@ -3143,29 +3282,14 @@ fn build_gpu_optimal_launch_config(
     let model_max_ctx = spec.context_length.max(4096);
     let per_slot_ctx = est.recommended_ctx_size.clamp(4096, model_max_ctx);
 
-    // Scale unified continuous-batching slots by VRAM tier while preserving >=24K context
-    // per slot so concurrent multi-persona Decision/Appraisal prompts batch cleanly without
-    // queueing or KV eviction:
-    // - >= 45 GB (48 GB-class RTX A6000/6000 Ada/PRO 6000, dual-24G, 64 GB+ Apple Silicon): up to 6 slots
-    // - >= 22 GB (24 GB-class L4, RTX 3090/4090/5090, 32 GB unified Mac): up to 4 slots
-    // - >= 14.5 GB (16 GB-class T4, RTX 4060 Ti/4080/5070 Ti/5080): up to 2 slots when unified KV fits
-    let max_parallel_slots: u32 = if hw.total_vram_gb >= 45.0 {
-        6
-    } else if hw.total_vram_gb >= 22.0 {
-        4
-    } else if hw.total_vram_gb >= 14.5 {
-        2
-    } else {
-        1
-    };
+    // Dynamic KV-headroom-driven slot scaling across all local GPU & Apple Silicon tiers
+    // (8 GB -> 2–3 slots, 12 GB / 16–18 GB Mac -> up to 4, 16 GB / 24 GB Mac -> 4,
+    // 24 GB / 32–36 GB Mac -> 6, 32 GB RTX 5090 / 48 GB Mac -> 8, 48–96+ GB / 64–128 GB Mac -> 8–10)
+    // with unified KV pool caps raised up to 131K–327K tokens so multi-slot personas get
+    // generous 32K–64K per-slot windows without starving or OOMing.
+    let (max_parallel_slots, pool_cap) = hw.gpu_slot_tier_limits();
 
     let (parallel_slots, ctx_size, kv_unified_per_slot) = if max_parallel_slots > 1 {
-        let pool_cap: u32 = if max_parallel_slots >= 6 {
-            196_608
-        } else {
-            131_072
-        };
-        let effective_max_pool = max_pool_ctx.min(pool_cap);
         let min_parallel_per_slot = 24_576u32.min(model_max_ctx);
         let target_per_slot = per_slot_ctx
             .max(32_768u32.min(model_max_ctx))
@@ -3173,15 +3297,21 @@ fn build_gpu_optimal_launch_config(
 
         let mut chosen = None;
         for slots in (2..=max_parallel_slots).rev() {
+            let max_model_pool = model_max_ctx.saturating_mul(slots);
+            let effective_max_pool = max_pool_ctx.min(pool_cap).min(max_model_pool);
             let min_pool = min_parallel_per_slot.saturating_mul(slots);
             if effective_max_pool >= min_pool && min_pool >= 16_384 {
-                let desired_pool = target_per_slot.saturating_mul(slots);
+                let desired_pool = target_per_slot
+                    .saturating_mul(slots)
+                    .min(pool_cap)
+                    .min(max_model_pool);
                 let pool = effective_max_pool.min(desired_pool);
                 if pool >= min_pool {
                     let unified_cap = per_slot_ctx
                         .max(pool / slots)
                         .min(model_max_ctx)
-                        .min(pool);
+                        .min(pool / slots.clamp(1, 3))
+                        .max(pool / slots);
                     chosen = Some((slots, pool, Some(unified_cap)));
                     break;
                 }
@@ -3197,11 +3327,12 @@ fn build_gpu_optimal_launch_config(
     };
 
     let threads = hw.physical_cores.clamp(1, 8);
+    let threads_batch = hw.recommended_cpu_batch_threads().clamp(threads, 16);
     let (batch_size, ubatch_size) = if hw.ram_total_gb <= 12.0 {
         (2048, 256)
-    } else if hw.total_vram_gb >= 45.0 {
+    } else if hw.total_vram_gb >= 30.0 {
         (4096, 1024)
-    } else if hw.total_vram_gb >= 22.0 {
+    } else if hw.total_vram_gb >= 21.5 {
         (2048, 1024)
     } else {
         (2048, 512)
@@ -3223,6 +3354,7 @@ fn build_gpu_optimal_launch_config(
         gpu_layers_arg: GpuLayersArg::All,
         recorded_gpu_layers,
         threads,
+        threads_batch,
         ctx_size,
         parallel_slots,
         kv_unified_per_slot,
@@ -3240,20 +3372,33 @@ fn build_gpu_optimal_launch_config(
 
 fn build_gpu_partial_launch_config(
     spec: &LocalModelSpec,
+    model_path: &Path,
     hw: &LocalHardwareProfile,
     est: &ModelHardwareEstimate,
     active_accel: &AcceleratorKind,
 ) -> LaunchConfig {
-    // Leave 2 cores of headroom on >=8-core CPUs so OS + Persona Studio UI never
-    // stall ggml thread barriers during local CPU inference.
+    // Decode (`--threads`): physical/perf cores (leaving 2 cores headroom on >=8-core CPUs).
+    // Prefill (`--threads-batch`): all available logical/perf threads for fast prompt ingestion.
     let threads = if hw.physical_cores >= 8 {
         (hw.physical_cores - 2).clamp(1, 30)
     } else {
         hw.physical_cores.clamp(1, 32)
     };
-    let ctx_size = est
-        .recommended_ctx_size
-        .clamp(4096, spec.context_length.max(4096));
+    let threads_batch = hw.recommended_cpu_batch_threads().max(threads);
+
+    let weights_gb = total_model_weights_gb(spec, model_path);
+    let f16_bpt = estimate_f16_kv_bytes_per_token(spec);
+    let q8_bpt = f16_bpt * (34.0 / 64.0);
+    let avail_ram = effective_available_ram_gb(hw);
+    let usable_vram = hw.total_vram_gb * 0.90;
+    let usable_ram = (hw.ram_total_gb * 0.82).min(avail_ram * 0.88);
+    let base_mem_gb = (weights_gb * 1.08) + 1.0;
+    let avail_kv_gb = (usable_vram + usable_ram - base_mem_gb).max(0.0);
+    let max_kv_tokens = ((avail_kv_gb * 1_073_741_824.0) / q8_bpt.max(1024.0)) as u64;
+    let max_pool_ctx = ((max_kv_tokens / 4096) * 4096).min(u32::MAX as u64) as u32;
+
+    let model_max_ctx = spec.context_length.max(4096);
+    let per_slot_ctx = est.recommended_ctx_size.clamp(4096, model_max_ctx);
     let ubatch_size = if hw.ram_total_gb <= 12.0 { 256 } else { 512 };
     let cache_ram_mib = compute_cache_ram_mib(hw, est, false);
     let total_layers = if spec.num_layers > 0 {
@@ -3265,24 +3410,46 @@ fn build_gpu_partial_launch_config(
         .round()
         .max(1.0) as i32;
 
-    let hybrid_parallel_slots =
-        if hw.physical_cores >= 8 && hw.ram_available_gb >= 16.0 && ctx_size >= 32_768 {
-            2
+    // Enable q8_0 KV cache on hybrid GPU+CPU offload and scale the 2-slot unified KV pool
+    // cleanly from combined VRAM + effective available RAM headroom so partial offload
+    // neither OOMs nor collapses to a single tiny slot.
+    let (hybrid_parallel_slots, ctx_size, hybrid_unified_cap) = if hw.physical_cores >= 6
+        && avail_ram >= 12.0
+        && per_slot_ctx >= 24_576u32.min(model_max_ctx)
+    {
+        let max_model_pool = model_max_ctx.saturating_mul(2);
+        let pool_cap = 131_072u32.min(max_model_pool);
+        let effective_max_pool = max_pool_ctx.min(pool_cap);
+        let min_per_slot = 24_576u32.min(model_max_ctx);
+        let min_pool = min_per_slot.saturating_mul(2);
+        let target_per_slot = per_slot_ctx
+            .max(32_768u32.min(model_max_ctx))
+            .min(49_152u32.min(model_max_ctx));
+        let desired_pool = target_per_slot.saturating_mul(2).min(pool_cap);
+        if effective_max_pool >= min_pool && min_pool >= 16_384 {
+            let pool = effective_max_pool.min(desired_pool);
+            let unified_cap = (pool / 2).min(model_max_ctx).max(min_per_slot.min(pool));
+            (2, pool, Some(unified_cap))
         } else {
-            1
-        };
-    let hybrid_unified_cap = (hybrid_parallel_slots > 1).then_some(ctx_size);
+            let single_ctx = per_slot_ctx.min(max_pool_ctx.max(8192)).min(model_max_ctx);
+            (1, single_ctx, None)
+        }
+    } else {
+        let single_ctx = per_slot_ctx.min(max_pool_ctx.max(8192)).min(model_max_ctx);
+        (1, single_ctx, None)
+    };
 
     LaunchConfig {
         gpu_layers_arg: GpuLayersArg::AutoFit,
         recorded_gpu_layers: est_layers,
         threads,
+        threads_batch,
         ctx_size,
         parallel_slots: hybrid_parallel_slots,
         kv_unified_per_slot: hybrid_unified_cap,
-        cache_type_k: "f16",
-        cache_type_v: "f16",
-        flash_attn: "auto",
+        cache_type_k: "q8_0",
+        cache_type_v: "q8_0",
+        flash_attn: "on",
         batch_size: 2048,
         ubatch_size,
         cache_ram_mib,
@@ -3312,7 +3479,7 @@ fn build_launch_attempt_ladder(
                 false,
             ),
             ExecutionFit::GpuPartial => {
-                build_gpu_partial_launch_config(spec, hw, est, active_accel)
+                build_gpu_partial_launch_config(spec, model_path, hw, est, active_accel)
             }
             ExecutionFit::CpuOptimal | ExecutionFit::CpuTight | ExecutionFit::TooLarge => {
                 build_cpu_launch_config(spec, model_path, hw, est)
@@ -3350,6 +3517,29 @@ fn build_launch_attempt_ladder(
 
     let primary_is_gpu = primary.recorded_gpu_layers > 0;
     if !primary_is_gpu {
+        // Multi-slot CPU OOM/startup fallback: step down cleanly to 1 CPU slot before failing.
+        if primary.parallel_slots > 1 {
+            let stepped_ctx = primary
+                .kv_unified_per_slot
+                .unwrap_or(primary.ctx_size / primary.parallel_slots.max(1))
+                .clamp(8192, 32_768)
+                .min(spec.context_length.max(4096));
+            let mut cpu_1slot = primary.clone();
+            cpu_1slot.parallel_slots = 1;
+            cpu_1slot.ctx_size = stepped_ctx;
+            cpu_1slot.kv_unified_per_slot = None;
+            cpu_1slot.ubatch_size = primary.ubatch_size.min(256);
+            cpu_1slot.enable_speculative = false;
+            attempts.push(LaunchAttempt {
+                label: format!("CPU 1-slot ({}K ctx)", cpu_1slot.ctx_size / 1024),
+                retry_reason: Some(format!(
+                    "CPU {}-slot startup failed ({{err}}); retrying CPU with 1 slot ({}K ctx)…",
+                    primary.parallel_slots,
+                    cpu_1slot.ctx_size / 1024
+                )),
+                config: cpu_1slot,
+            });
+        }
         return attempts;
     }
 
@@ -3383,7 +3573,7 @@ fn build_launch_attempt_ladder(
                 .max(8192);
             q4_cfg.parallel_slots = target_slots;
             q4_cfg.ctx_size = q4_pool;
-            q4_cfg.kv_unified_per_slot = Some(per_slot.min(q4_pool));
+            q4_cfg.kv_unified_per_slot = Some(per_slot.min(q4_pool / target_slots));
         }
 
         let slots_label = if q4_cfg.parallel_slots > 1 {
@@ -3407,37 +3597,47 @@ fn build_launch_attempt_ladder(
         });
     }
 
-    if matches!(est.fit, ExecutionFit::GpuPartial) && primary.parallel_slots > 1 {
-        let mut hybrid_1slot = primary.clone();
-        hybrid_1slot.parallel_slots = 1;
-        hybrid_1slot.kv_unified_per_slot = None;
-        hybrid_1slot.enable_speculative = false;
-        attempts.push(LaunchAttempt {
-            label: format!("Hybrid 1-slot ({}K ctx)", hybrid_1slot.ctx_size / 1024),
-            retry_reason: Some(format!(
-                "Hybrid {}-slot startup failed ({{err}}); retrying hybrid GPU+CPU with 1 slot ({}K ctx)…",
-                primary.parallel_slots,
-                hybrid_1slot.ctx_size / 1024
-            )),
-            config: hybrid_1slot,
-        });
-    }
-
-    if matches!(est.fit, ExecutionFit::CpuOptimal | ExecutionFit::CpuTight) && primary.parallel_slots > 1 {
-        let mut cpu_1slot = primary.clone();
-        cpu_1slot.parallel_slots = 1;
-        cpu_1slot.ctx_size = primary.ctx_size.min(32_768);
-        cpu_1slot.kv_unified_per_slot = None;
-        cpu_1slot.enable_speculative = false;
-        attempts.push(LaunchAttempt {
-            label: format!("CPU 1-slot ({}K ctx)", cpu_1slot.ctx_size / 1024),
-            retry_reason: Some(format!(
-                "CPU {}-slot startup failed ({{err}}); retrying CPU with 1 slot ({}K ctx)…",
-                primary.parallel_slots,
-                cpu_1slot.ctx_size / 1024
-            )),
-            config: cpu_1slot,
-        });
+    if matches!(est.fit, ExecutionFit::GpuPartial) {
+        let hybrid_per_slot_ctx = primary
+            .kv_unified_per_slot
+            .unwrap_or(primary.ctx_size / primary.parallel_slots.max(1))
+            .clamp(8192, 49_152)
+            .min(spec.context_length.max(4096));
+        if primary.parallel_slots > 1 {
+            let mut hybrid_1slot = primary.clone();
+            hybrid_1slot.parallel_slots = 1;
+            hybrid_1slot.ctx_size = hybrid_per_slot_ctx;
+            hybrid_1slot.kv_unified_per_slot = None;
+            hybrid_1slot.enable_speculative = false;
+            attempts.push(LaunchAttempt {
+                label: format!("Hybrid 1-slot ({}K ctx)", hybrid_1slot.ctx_size / 1024),
+                retry_reason: Some(format!(
+                    "Hybrid {}-slot startup failed ({{err}}); retrying hybrid GPU+CPU with 1 slot ({}K ctx)…",
+                    primary.parallel_slots,
+                    hybrid_1slot.ctx_size / 1024
+                )),
+                config: hybrid_1slot,
+            });
+        }
+        if primary.cache_type_k == "q8_0" {
+            let mut hybrid_f16 = primary.clone();
+            hybrid_f16.parallel_slots = 1;
+            hybrid_f16.ctx_size = hybrid_per_slot_ctx.min(32_768);
+            hybrid_f16.kv_unified_per_slot = None;
+            hybrid_f16.cache_type_k = "f16";
+            hybrid_f16.cache_type_v = "f16";
+            hybrid_f16.flash_attn = "auto";
+            hybrid_f16.ubatch_size = primary.ubatch_size.min(256);
+            hybrid_f16.enable_speculative = false;
+            attempts.push(LaunchAttempt {
+                label: format!("Hybrid 1-slot f16 KV ({}K ctx)", hybrid_f16.ctx_size / 1024),
+                retry_reason: Some(format!(
+                    "Hybrid q8_0 KV startup failed ({{err}}); retrying hybrid GPU+CPU with f16 KV ({}K ctx)…",
+                    hybrid_f16.ctx_size / 1024
+                )),
+                config: hybrid_f16,
+            });
+        }
     }
 
     // If a multi-slot GPU launch still fails (e.g. desktop VRAM contention on a local GPU),
@@ -3518,11 +3718,36 @@ fn build_launch_attempt_ladder(
     // Resilient CPU fallback (never uses speculative flags so startup stays rock-solid).
     let mut cpu_cfg = build_cpu_launch_config(spec, model_path, hw, est);
     cpu_cfg.enable_speculative = false;
+    let cpu_multi_slots = cpu_cfg.parallel_slots;
+    let cpu_1slot_fallback = if cpu_multi_slots > 1 {
+        let mut single = cpu_cfg.clone();
+        single.parallel_slots = 1;
+        single.ctx_size = cpu_cfg
+            .kv_unified_per_slot
+            .unwrap_or(cpu_cfg.ctx_size / cpu_multi_slots.max(1))
+            .clamp(8192, 32_768)
+            .min(spec.context_length.max(4096));
+        single.kv_unified_per_slot = None;
+        single.ubatch_size = cpu_cfg.ubatch_size.min(256);
+        Some(single)
+    } else {
+        None
+    };
     attempts.push(LaunchAttempt {
         label: "CPU fallback".into(),
         retry_reason: Some("GPU startup failed ({err}); falling back to CPU mode…".into()),
         config: cpu_cfg,
     });
+    if let Some(cpu_1slot) = cpu_1slot_fallback {
+        attempts.push(LaunchAttempt {
+            label: format!("CPU 1-slot fallback ({}K ctx)", cpu_1slot.ctx_size / 1024),
+            retry_reason: Some(format!(
+                "CPU {cpu_multi_slots}-slot fallback failed ({{err}}); retrying CPU with 1 slot ({}K ctx)…",
+                cpu_1slot.ctx_size / 1024
+            )),
+            config: cpu_1slot,
+        });
+    }
 
     attempts
 }
@@ -3791,7 +4016,7 @@ async fn launch_llama_server(
         .arg("--threads")
         .arg(cfg.threads.to_string())
         .arg("--threads-batch")
-        .arg(cfg.threads.to_string())
+        .arg(cfg.threads_batch.to_string())
         .arg("--batch-size")
         .arg(cfg.batch_size.to_string())
         .arg("--ubatch-size")
@@ -3827,13 +4052,13 @@ async fn launch_llama_server(
         cmd.arg("--cache-reuse").arg("256");
     }
     if supports_flag("--slot-prompt-similarity") {
-        cmd.arg("--slot-prompt-similarity").arg("0.50");
+        cmd.arg("--slot-prompt-similarity").arg("0.25");
     }
     if supports_flag("--checkpoint-min-step") {
         cmd.arg("--checkpoint-min-step").arg("1024");
     }
     if supports_flag("--ctx-checkpoints") {
-        cmd.arg("--ctx-checkpoints").arg("16");
+        cmd.arg("--ctx-checkpoints").arg("32");
     }
     if supports_flag("--jinja") {
         cmd.arg("--jinja");
@@ -3877,7 +4102,8 @@ async fn launch_llama_server(
         }
     }
 
-    if supports_flag("--kv-unified") {
+    let kv_unified_enabled = supports_flag("--kv-unified");
+    if kv_unified_enabled {
         cmd.arg("--kv-unified");
         if let Some(per_slot) = cfg.kv_unified_per_slot {
             if supports_flag("--kv-unified-per-slot") {
@@ -3950,6 +4176,25 @@ async fn launch_llama_server(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let model_max_ctx = spec.context_length.max(4096);
+    let per_slot_context_tokens = if cfg.ctx_size == 0 {
+        None
+    } else if cfg.parallel_slots <= 1 {
+        Some(cfg.ctx_size.min(model_max_ctx) as usize)
+    } else if kv_unified_enabled {
+        let cap = cfg
+            .kv_unified_per_slot
+            .unwrap_or_else(|| (cfg.ctx_size / cfg.parallel_slots.clamp(1, 2)).max(1))
+            .min(cfg.ctx_size)
+            .min(model_max_ctx)
+            .max(1);
+        Some(cap as usize)
+    } else {
+        let divided = (cfg.ctx_size / cfg.parallel_slots.max(1))
+            .min(model_max_ctx)
+            .max(1);
+        Some(divided as usize)
+    };
     let mut state = ManagedServerState {
         pid,
         host: "127.0.0.1".into(),
@@ -3965,6 +4210,7 @@ async fn launch_llama_server(
         threads: cfg.threads,
         ctx_size: cfg.ctx_size,
         parallel_slots: cfg.parallel_slots,
+        per_slot_context_tokens,
         started_unix,
         log_path: log_path.clone(),
         auth_enabled: true,
@@ -3977,10 +4223,7 @@ async fn launch_llama_server(
 
     let health_url = format!("http://127.0.0.1:{port}/health");
     let models_url = format!("http://127.0.0.1:{port}/v1/models");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
+    let client = probe_http_client()
         .map_err(|e| format!("Failed initializing health check client: {e}"))?;
 
     // Wait up to 180 seconds for large models to finish loading weights into RAM/VRAM.
@@ -3995,7 +4238,12 @@ async fn launch_llama_server(
                 "llama-server exited prematurely ({exit}). Log tail:\n{tail}"
             ));
         }
-        if let Ok(resp) = client.get(&health_url).send().await {
+        if let Ok(resp) = client
+            .get(&health_url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 break;
             }
@@ -4033,6 +4281,7 @@ async fn launch_llama_server(
         }
         match client
             .get(&models_url)
+            .timeout(Duration::from_secs(2))
             .bearer_auth(&api_key)
             .send()
             .await

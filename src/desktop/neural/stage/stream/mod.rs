@@ -46,9 +46,19 @@ const INDIGO_AGREEMENT: Color32 = Color32::from_rgb(142, 152, 232);
 
 pub(crate) const WAVE_SAMPLES: usize = 28;
 
-const SAMPLE_INTERVAL_SECS: f64 = 0.5_f64;
+/// Uniform fixed-width sparkline & sliding-window ring-bucket width (`0.25s`).
+const SAMPLE_BUCKET_SECS: f64 = 0.25_f64;
 
-const DECAY_WINDOW_SECS: f64 = 1.6_f64;
+/// Number of `0.25s` buckets in the sliding throughput window (`8 * 0.25s = 2.0s`).
+const WINDOW_BUCKETS: usize = 8;
+
+/// Full sliding-window span (`2.0s`): velocity decays smoothly to `0.0`
+/// only after `>= 2.0s` without new bytes.
+const WINDOW_SECS: f64 = WINDOW_BUCKETS as f64 * SAMPLE_BUCKET_SECS;
+
+/// Post-completion settling window so finished calls scroll off smoothly before
+/// dropping back to strict `0.0 Hz` idle.
+const DECAY_WINDOW_SECS: f64 = 2.0_f64;
 
 /// Discrete real-time execution phase for an active persona turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,10 +85,15 @@ impl MindPhase {
         {
             Some(Self::Tool)
         } else if person.state == NowState::Thinking {
-            if person.live_draft.is_some() {
-                Some(Self::Composing)
-            } else if person.call_stage == "appraisal" {
+            if person.call_stage == "appraisal" {
                 Some(Self::Appraising)
+            } else if person.live_draft.is_some()
+                && person
+                    .active_phase_detail
+                    .as_deref()
+                    .is_none_or(|d| d == "Streaming response")
+            {
+                Some(Self::Composing)
             } else {
                 Some(Self::Reasoning)
             }
@@ -124,16 +139,30 @@ impl MindPhase {
     }
 }
 
-/// Per-persona rolling ring buffer of real `stream_bytes` velocity samples.
+/// Per-persona rolling fixed-width `0.25s` ring-bucket & `2.0s` sliding-window
+/// estimator of real `stream_bytes` throughput.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PersonaStreamTrace {
     call_id: Option<String>,
+    /// `ui_time` when this call was first observed live.
+    first_observed_t: f64,
+    /// Most recent `ui_time` when this live call still had `stream_bytes == 0`.
+    last_zero_t: f64,
+    /// True once at least one non-zero `stream_bytes` burst was observed for this call.
+    has_received_bytes: bool,
     last_bytes: u64,
-    last_sample_t: f64,
+    /// Start timestamp of the currently accumulating `0.25s` bucket.
+    bucket_start_t: f64,
+    /// Timestamp of the previous `record_sample` tick for this call.
+    last_update_t: f64,
+    /// Bytes accumulated inside the currently open `0.25s` bucket.
+    current_bucket_bytes: f64,
+    /// Ring of completed `0.25s` byte counts covering up to `WINDOW_SECS` (`2.0s`).
+    byte_buckets: VecDeque<f64>,
     last_byte_arrival_t: f64,
     last_active_t: f64,
     was_live: bool,
-    /// Smoothed real bytes/sec throughput observed for the active call.
+    /// Smoothed real bytes/sec throughput observed over the sliding window.
     pub bytes_per_sec: f32,
     samples: VecDeque<f32>,
     window_peak: f32,
@@ -151,7 +180,7 @@ impl PersonaStreamTrace {
     pub(crate) fn recently_received(&self, ui_time: f64) -> bool {
         self.last_byte_arrival_t > 0.0_f64
             && ui_time >= self.last_byte_arrival_t
-            && (ui_time - self.last_byte_arrival_t) < 1.25_f64
+            && (ui_time - self.last_byte_arrival_t) < WINDOW_SECS
     }
 
     fn push_sample(&mut self, value: f32) {
@@ -169,6 +198,245 @@ impl PersonaStreamTrace {
             .iter()
             .copied()
             .fold(0.0_f32, f32::max);
+    }
+
+    fn reset_for_call(
+        &mut self,
+        call_id: Option<String>,
+        ui_time: f64,
+        is_live: bool,
+        initial_bytes: u64,
+    ) {
+        self.call_id = call_id;
+        self.first_observed_t = ui_time;
+        self.last_zero_t = if initial_bytes == 0 { ui_time } else { 0.0_f64 };
+        self.has_received_bytes = false;
+        self.last_bytes = 0;
+        self.bucket_start_t = ui_time;
+        self.last_update_t = ui_time;
+        self.current_bucket_bytes = 0.0_f64;
+        self.byte_buckets.clear();
+        self.last_byte_arrival_t = 0.0_f64;
+        self.bytes_per_sec = 0.0_f32;
+        if is_live {
+            self.last_active_t = ui_time;
+        }
+    }
+
+    fn window_rate_from_closed(&self) -> f32 {
+        let n = self.byte_buckets.len();
+        if n == 0 {
+            return 0.0_f32;
+        }
+        let sum: f64 = self.byte_buckets.iter().copied().sum();
+        if !sum.is_finite() || sum <= 0.0_f64 {
+            return 0.0_f32;
+        }
+        let rate = (sum / (n as f64 * SAMPLE_BUCKET_SECS)) as f32;
+        if rate.is_finite() && rate >= 1.0_f32 {
+            rate
+        } else {
+            0.0_f32
+        }
+    }
+
+    fn close_bucket(&mut self, bytes: f64) {
+        let clamped = if bytes.is_finite() && bytes > 0.0_f64 {
+            bytes
+        } else {
+            0.0_f64
+        };
+        if self.byte_buckets.len() >= WINDOW_BUCKETS {
+            self.byte_buckets.pop_front();
+        }
+        self.byte_buckets.push_back(clamped);
+        let rate = self.window_rate_from_closed();
+        self.push_sample(rate);
+    }
+
+    fn compute_window_rate(&self, ui_time: f64) -> f32 {
+        if !self.has_received_bytes {
+            return 0.0_f32;
+        }
+        if self.last_byte_arrival_t > 0.0_f64
+            && (ui_time - self.last_byte_arrival_t) >= WINDOW_SECS
+        {
+            return 0.0_f32;
+        }
+        let partial = (ui_time - self.bucket_start_t).clamp(0.0_f64, SAMPLE_BUCKET_SECS);
+        let n = self.byte_buckets.len();
+        if n == 0 {
+            return if self.current_bucket_bytes > 0.0_f64 {
+                let r = (self.current_bucket_bytes / partial.max(SAMPLE_BUCKET_SECS)) as f32;
+                if r.is_finite() && r >= 1.0_f32 {
+                    r
+                } else {
+                    0.0_f32
+                }
+            } else {
+                0.0_f32
+            };
+        }
+        let (window_bytes, window_secs) = if n >= WINDOW_BUCKETS {
+            let oldest_keep = (1.0_f64 - partial / SAMPLE_BUCKET_SECS).clamp(0.0_f64, 1.0_f64);
+            let oldest = self.byte_buckets.front().copied().unwrap_or(0.0_f64);
+            let rest: f64 = self.byte_buckets.iter().skip(1).copied().sum();
+            (
+                oldest * oldest_keep + rest + self.current_bucket_bytes,
+                WINDOW_SECS,
+            )
+        } else {
+            let completed_sum: f64 = self.byte_buckets.iter().copied().sum();
+            (
+                completed_sum + self.current_bucket_bytes,
+                (n as f64) * SAMPLE_BUCKET_SECS + partial,
+            )
+        };
+        if window_secs <= 0.0_f64 || !window_bytes.is_finite() {
+            return 0.0_f32;
+        }
+        let rate = (window_bytes / window_secs) as f32;
+        if rate.is_finite() && rate >= 1.0_f32 {
+            rate
+        } else {
+            0.0_f32
+        }
+    }
+
+    fn seed_first_burst(&mut self, bytes: u64, call_started_at: Option<i64>, ui_time: f64) {
+        let first_dt = if self.last_zero_t > 0.0_f64 && ui_time >= self.last_zero_t {
+            let since_zero = ui_time - self.last_zero_t;
+            let call_open = (ui_time - self.first_observed_t).max(0.0_f64);
+            let floor = if call_open >= 0.5_f64 {
+                0.5_f64
+            } else {
+                call_open.max(SAMPLE_BUCKET_SECS)
+            };
+            since_zero.clamp(floor, WINDOW_SECS)
+        } else if let Some(started) = call_started_at.filter(|&ts| ts > 0) {
+            let now_unix = current_unix_secs();
+            let wall_elapsed = if now_unix > started {
+                (now_unix - started) as f64
+            } else {
+                0.5_f64
+            };
+            wall_elapsed.clamp(0.5_f64, WINDOW_SECS)
+        } else {
+            0.5_f64
+        };
+
+        let n_buckets =
+            ((first_dt / SAMPLE_BUCKET_SECS).round() as usize).clamp(1, WINDOW_BUCKETS);
+        let per_bucket = (bytes as f64) / (n_buckets as f64);
+        self.byte_buckets.clear();
+        for _ in 0..n_buckets {
+            self.byte_buckets.push_back(per_bucket);
+        }
+        self.current_bucket_bytes = 0.0_f64;
+        self.bucket_start_t = ui_time;
+        self.last_update_t = ui_time;
+        self.last_bytes = bytes;
+        self.last_byte_arrival_t = ui_time;
+        self.has_received_bytes = true;
+
+        let rate = self.window_rate_from_closed();
+        self.bytes_per_sec = rate;
+        self.push_sample(rate);
+    }
+
+    fn advance_streaming(&mut self, bytes: u64, ui_time: f64) {
+        let delta = bytes.saturating_sub(self.last_bytes) as f64;
+        if bytes > self.last_bytes {
+            self.last_bytes = bytes;
+            self.last_byte_arrival_t = ui_time;
+        }
+        if self.bucket_start_t <= 0.0_f64 || ui_time < self.bucket_start_t {
+            self.bucket_start_t = ui_time;
+            self.last_update_t = ui_time;
+        }
+
+        let elapsed = (ui_time - self.bucket_start_t).max(0.0_f64);
+        if elapsed < SAMPLE_BUCKET_SECS {
+            self.current_bucket_bytes += delta;
+            self.last_update_t = ui_time.max(self.last_update_t);
+            self.bytes_per_sec = self.compute_window_rate(ui_time);
+            return;
+        }
+
+        let full_buckets = (elapsed / SAMPLE_BUCKET_SECS).floor() as usize;
+        if full_buckets > WAVE_SAMPLES {
+            self.byte_buckets.clear();
+            self.current_bucket_bytes = 0.0_f64;
+            for _ in 0..WAVE_SAMPLES {
+                self.push_sample(0.0_f32);
+            }
+            self.bucket_start_t = ui_time;
+            self.last_update_t = ui_time;
+            if delta > 0.0_f64 {
+                let per_bucket = delta / (WINDOW_BUCKETS as f64);
+                for _ in 0..WINDOW_BUCKETS {
+                    self.byte_buckets.push_back(per_bucket);
+                }
+                let rate = self.window_rate_from_closed();
+                self.bytes_per_sec = rate;
+                self.push_sample(rate);
+            } else {
+                self.bytes_per_sec = 0.0_f32;
+            }
+            return;
+        }
+
+        let prev_t = self.last_update_t.clamp(self.bucket_start_t, ui_time);
+        let step_dt = (ui_time - prev_t).max(1e-6_f64);
+        let new_bucket_start = self.bucket_start_t + (full_buckets as f64) * SAMPLE_BUCKET_SECS;
+
+        let first_end = self.bucket_start_t + SAMPLE_BUCKET_SECS;
+        let ov0 = (first_end - prev_t).clamp(0.0_f64, step_dt);
+        let first_bytes = self.current_bucket_bytes + delta * (ov0 / step_dt);
+        self.close_bucket(first_bytes);
+
+        if full_buckets > 1 {
+            let mid_bytes = delta * (SAMPLE_BUCKET_SECS / step_dt);
+            for _ in 1..full_buckets {
+                self.close_bucket(mid_bytes);
+            }
+        }
+
+        let rem = (ui_time - new_bucket_start).clamp(0.0_f64, step_dt);
+        self.current_bucket_bytes = if delta > 0.0_f64 {
+            delta * (rem / step_dt)
+        } else {
+            0.0_f64
+        };
+        self.bucket_start_t = new_bucket_start;
+        self.last_update_t = ui_time;
+        self.bytes_per_sec = self.compute_window_rate(ui_time);
+    }
+
+    fn advance_idle_zeros(&mut self, ui_time: f64) {
+        if self.window_peak <= 0.5_f32 {
+            self.bucket_start_t = ui_time;
+            self.last_update_t = ui_time;
+            return;
+        }
+        if self.bucket_start_t <= 0.0_f64 || ui_time < self.bucket_start_t {
+            self.bucket_start_t = ui_time;
+            self.last_update_t = ui_time;
+            return;
+        }
+        let elapsed = ui_time - self.bucket_start_t;
+        if elapsed >= SAMPLE_BUCKET_SECS {
+            let steps = ((elapsed / SAMPLE_BUCKET_SECS).floor() as usize).min(WAVE_SAMPLES);
+            for _ in 0..steps {
+                self.push_sample(0.0_f32);
+            }
+            self.bucket_start_t = if steps >= WAVE_SAMPLES {
+                ui_time
+            } else {
+                self.bucket_start_t + (steps as f64) * SAMPLE_BUCKET_SECS
+            };
+            self.last_update_t = ui_time;
+        }
     }
 }
 
@@ -470,11 +738,15 @@ impl StreamMonitorState {
     /// Sample real `stream_bytes` progression for every persona in `model`.
     /// Performs zero work on completely static idle workspaces.
     pub(crate) fn record_sample(&mut self, model: &StageModel, ui_time: f64) {
+        if !ui_time.is_finite() || ui_time < 0.0_f64 {
+            return;
+        }
         let gen_changed = model.generation != self.last_generation;
         let any_live = model.personas.iter().any(|p| p.state.is_live());
         let any_decaying = self.personas.values().any(|t| {
             t.was_live
-                || (t.last_active_t > 0.0_f64
+                || (t.window_peak > 0.5_f32
+                    && t.last_active_t > 0.0_f64
                     && ui_time >= t.last_active_t
                     && (ui_time - t.last_active_t) < DECAY_WINDOW_SECS)
         });
@@ -490,58 +762,58 @@ impl StreamMonitorState {
             let Some(trace) = self.personas.get_mut(person.id.as_str()) else {
                 continue;
             };
+            let is_live = person.state.is_live();
             if person.call_id != trace.call_id {
-                trace.call_id = person.call_id.clone();
-                trace.last_bytes = person.stream_bytes;
-                trace.last_sample_t = ui_time;
-                trace.bytes_per_sec = 0.0_f32;
-                if person.state.is_live() {
-                    trace.last_active_t = ui_time;
-                }
+                trace.reset_for_call(
+                    person.call_id.clone(),
+                    ui_time,
+                    is_live,
+                    person.stream_bytes,
+                );
             }
 
-            if person.state.is_live() {
+            if is_live {
                 trace.was_live = true;
                 trace.last_active_t = ui_time;
-                if person.stream_bytes > trace.last_bytes {
-                    let delta = person.stream_bytes.saturating_sub(trace.last_bytes) as f32;
-                    let dt = (ui_time - trace.last_sample_t).max(0.12_f64) as f32;
-                    let rate = delta / dt;
-                    trace.push_sample(rate);
-                    trace.bytes_per_sec = if trace.bytes_per_sec <= 0.5_f32 {
-                        rate
+                if person.stream_bytes < trace.last_bytes {
+                    trace.reset_for_call(
+                        person.call_id.clone(),
+                        ui_time,
+                        true,
+                        person.stream_bytes,
+                    );
+                }
+                if !trace.has_received_bytes {
+                    if person.stream_bytes > 0 {
+                        trace.seed_first_burst(
+                            person.stream_bytes,
+                            person.call_started_at,
+                            ui_time,
+                        );
                     } else {
-                        trace.bytes_per_sec * 0.42_f32 + rate * 0.58_f32
-                    };
-                    trace.last_bytes = person.stream_bytes;
-                    trace.last_sample_t = ui_time;
-                    trace.last_byte_arrival_t = ui_time;
-                } else if person.stream_bytes < trace.last_bytes {
-                    trace.last_bytes = person.stream_bytes;
-                    trace.last_sample_t = ui_time;
-                    trace.bytes_per_sec = 0.0_f32;
-                } else if trace.last_sample_t <= 0.0_f64 {
-                    trace.last_sample_t = ui_time;
-                } else if (ui_time - trace.last_sample_t) >= SAMPLE_INTERVAL_SECS {
-                    trace.push_sample(0.0_f32);
-                    trace.bytes_per_sec *= 0.62_f32;
-                    if trace.bytes_per_sec < 1.0_f32 {
+                        trace.last_zero_t = ui_time;
+                        trace.advance_idle_zeros(ui_time);
                         trace.bytes_per_sec = 0.0_f32;
                     }
-                    trace.last_sample_t = ui_time;
+                } else {
+                    trace.advance_streaming(person.stream_bytes, ui_time);
                 }
             } else {
                 if trace.was_live {
                     trace.was_live = false;
                     trace.last_active_t = ui_time;
                     trace.bytes_per_sec = 0.0_f32;
+                    trace.byte_buckets.clear();
+                    trace.current_bucket_bytes = 0.0_f64;
+                    trace.has_received_bytes = false;
+                    trace.bucket_start_t = ui_time;
+                    trace.last_update_t = ui_time;
                     trace.push_sample(0.0_f32);
                 } else if trace.last_active_t > 0.0_f64
+                    && ui_time >= trace.last_active_t
                     && (ui_time - trace.last_active_t) < DECAY_WINDOW_SECS
-                    && (ui_time - trace.last_sample_t) >= SAMPLE_INTERVAL_SECS
                 {
-                    trace.push_sample(0.0_f32);
-                    trace.last_sample_t = ui_time;
+                    trace.advance_idle_zeros(ui_time);
                 }
                 trace.bytes_per_sec = 0.0_f32;
             }

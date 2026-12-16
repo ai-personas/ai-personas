@@ -6,7 +6,160 @@ use crate::neural::{
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+const RESOLVABLE_OBJECT_KEYS: &[&str] = &[
+    "reference",
+    "references",
+    "companions",
+    "sources",
+    "context_sources",
+    "base",
+    "artifacts",
+    "review",
+    "reviews",
+    "inputs",
+    "review_inputs",
+    "delivery",
+    "deliveries",
+    "evidence",
+    "development",
+    "agreement",
+    "previous",
+];
+
+fn collect_value_alias_refs(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(s) if s.starts_with('$') && s.len() > 1 => {
+            out.insert(s[1..].to_owned());
+        }
+        Value::Array(a) => {
+            for v in a {
+                collect_value_alias_refs(v, out);
+            }
+        }
+        Value::Object(m) => {
+            for (key, v) in m {
+                if key == "parameters" {
+                    continue;
+                }
+                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
+                    collect_value_alias_refs(v, out);
+                } else if v.is_object() {
+                    collect_value_alias_refs(v, out);
+                } else if let Value::Array(items) = v {
+                    for item in items.iter().filter(|item| item.is_object()) {
+                        collect_value_alias_refs(item, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_operation_alias_refs(raw: &Value) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    let tool = raw["tool"].as_str().unwrap_or("");
+    let input = &raw["input"];
+    if matches!(tool, "command.run" | "command.local") {
+        if let Some(delivery) = input.get("receiving").and_then(|s| s.get("delivery")) {
+            collect_value_alias_refs(delivery, &mut refs);
+        }
+        if let Some(files) = input.get("files").and_then(Value::as_object) {
+            for reference in files.values() {
+                collect_value_alias_refs(reference, &mut refs);
+            }
+        }
+        if let Some(stdin) = input.get("stdin") {
+            collect_value_alias_refs(stdin, &mut refs);
+        }
+    } else if tool == "command.install" {
+        if let Some(source) = input.get("source") {
+            collect_value_alias_refs(source, &mut refs);
+        }
+    } else {
+        collect_value_alias_refs(input, &mut refs);
+    }
+    refs
+}
+
+fn can_bind_same_turn_alias(raw: &Value) -> bool {
+    let Some(tool) = raw["tool"].as_str() else {
+        return false;
+    };
+    if operations::returns_alias(tool) {
+        return true;
+    }
+    if tool == "workspace.write" {
+        return serde_json::from_value::<tools::WorkspaceWrite>(raw["input"].clone())
+            .is_ok_and(|w| w.overwrite && w.expected_sha256.is_none());
+    }
+    false
+}
+
+/// Mirror `operations::adopt`'s stable topological `$id` ordering (Kahn's
+/// algorithm with a min-heap on original ordinal) so proof replay inspects
+/// operations in the exact producer-first order in which they were adopted.
+fn execution_order(ops: &[Value]) -> Result<Vec<usize>> {
+    let n = ops.len();
+    if n <= 1 {
+        return Ok((0..n).collect());
+    }
+    let mut id_to_index: BTreeMap<&str, Option<usize>> = BTreeMap::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if let Some(id) = op["id"].as_str().filter(|s| !s.trim().is_empty()) {
+            id_to_index
+                .entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(idx));
+        }
+    }
+    let first_leave_idx = ops.iter().position(|op| op["tool"] == "work.leave");
+    let mut adj = vec![Vec::<usize>::new(); n];
+    let mut indegree = vec![0usize; n];
+    for (consumer_idx, raw) in ops.iter().enumerate() {
+        for ref_name in collect_operation_alias_refs(raw) {
+            let Some(&Some(producer_idx)) = id_to_index.get(ref_name.as_str()) else {
+                continue;
+            };
+            if producer_idx == consumer_idx {
+                continue;
+            }
+            if !can_bind_same_turn_alias(&ops[producer_idx]) {
+                continue;
+            }
+            if first_leave_idx
+                .is_some_and(|leave_idx| producer_idx > leave_idx && consumer_idx <= leave_idx)
+            {
+                continue;
+            }
+            adj[producer_idx].push(consumer_idx);
+            indegree[consumer_idx] += 1;
+        }
+    }
+    let mut heap = BinaryHeap::new();
+    for (idx, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(idx));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(idx)) = heap.pop() {
+        order.push(idx);
+        for &next in &adj[idx] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                heap.push(Reverse(next));
+            }
+        }
+    }
+    if order.len() != n {
+        return Err(failure("Cyclic same-turn $id dependency among operations"));
+    }
+    Ok(order)
+}
 
 /// Compare a queued document effect with its exact position in the accepted
 /// response. A source or attached file may name an earlier synchronous result.
@@ -29,6 +182,13 @@ pub(super) fn matches_document_effect(
     if queued["id"] != op.id || queued["tool"] != op.tool {
         return Ok(false);
     }
+    let Ok(order) = execution_order(ops) else {
+        return Ok(false);
+    };
+    let Some(exec_pos) = order.iter().position(|&idx| idx == ordinal) else {
+        return Ok(false);
+    };
+    let prior_ops = &order[..exec_pos];
     let mut aliases = BTreeMap::new();
     let mut issued = None;
     let files = op.input["resources"]
@@ -51,7 +211,10 @@ pub(super) fn matches_document_effect(
         if aliases.contains_key(alias) {
             continue;
         }
-        let mut earlier = ops[..ordinal].iter().filter(|o| o["id"] == alias);
+        let mut earlier = prior_ops
+            .iter()
+            .map(|&idx| &ops[idx])
+            .filter(|o| o["id"] == alias);
         let Some(prior) = earlier.next() else {
             return Ok(false);
         };
@@ -208,7 +371,7 @@ impl Choice {
     }
 
     fn match_operation(&self, db: &Connection, tool: &str, by: ResultMatch<'_>) -> Result<(Operation, Value, i64)> {
-        let (found, _) = self.resolve_prefix(db, usize::MAX, Some((tool, by)))?;
+        let (found, _) = self.resolve_prefix(db, None, Some((tool, by)))?;
         found.ok_or_else(|| {
             failure("The accepted operation and its retained result do not identify this event")
         })
@@ -217,18 +380,19 @@ impl Choice {
     pub(super) fn aliases_before(
         &self,
         db: &Connection,
-        count: usize,
+        ordinal: usize,
     ) -> Result<BTreeMap<String, String>> {
-        let (_, aliases) = self.resolve_prefix(db, count, None)?;
+        let (_, aliases) = self.resolve_prefix(db, Some(ordinal), None)?;
         Ok(aliases)
     }
 
     /// The accepting transaction replaced aliases with earlier synchronous
-    /// results. Replay that substitution, not the operation in today's outbox.
+    /// results in stable topological `$id` dependency order. Replay that exact
+    /// substitution, not the operation in today's outbox.
     fn resolve_prefix(
         &self,
         db: &Connection,
-        count: usize,
+        stop_before_ordinal: Option<usize>,
         wanted: Option<(&str, ResultMatch<'_>)>,
     ) -> Result<(Option<(Operation, Value, i64)>, BTreeMap<String, String>)> {
         let s = &self.accepted.snapshot;
@@ -262,10 +426,19 @@ impl Choice {
         let ops = self.accepted.response["operations"]
             .as_array()
             .ok_or_else(|| failure("Missing accepted operations"))?;
+        let order = execution_order(ops)?;
+        let limit = match stop_before_ordinal {
+            Some(ordinal) => order
+                .iter()
+                .position(|&idx| idx == ordinal)
+                .unwrap_or(order.len()),
+            None => order.len(),
+        };
         let mut aliases = BTreeMap::new();
         let mut found = None;
         let mut preceding = self.first;
-        for raw in ops.iter().take(count) {
+        for &idx in &order[..limit] {
+            let raw = &ops[idx];
             if let Some((write_id, reference)) = operations::same_turn_write_alias(db, raw)? {
                 aliases.insert(write_id, reference);
                 continue;
@@ -526,8 +699,14 @@ fn same_turn_write_matches(
     let Some(ordinal) = ops.iter().position(|o| o["id"] == op_id) else {
         return Ok(false);
     };
-    for prior in &ops[..ordinal] {
-        if let Some((_, write_ref)) = operations::same_turn_write_alias(db, prior)? {
+    let Ok(order) = execution_order(ops) else {
+        return Ok(false);
+    };
+    let Some(exec_pos) = order.iter().position(|&idx| idx == ordinal) else {
+        return Ok(false);
+    };
+    for &prior_idx in &order[..exec_pos] {
+        if let Some((_, write_ref)) = operations::same_turn_write_alias(db, &ops[prior_idx])? {
             if write_ref == reference {
                 return Ok(true);
             }

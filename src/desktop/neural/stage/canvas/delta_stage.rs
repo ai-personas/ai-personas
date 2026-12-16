@@ -1884,6 +1884,7 @@ fn paint_delta_filmstrip(
                     nudge_id,
                     tone: TEAL,
                     bg: p.plinth,
+                    top_lane_h: None,
                 },
                 p,
                 dark,

@@ -374,6 +374,7 @@ pub(super) fn work(
     // Work Timeline (last 30 non-quiet events)
     section(ui, "Timeline");
     timeline_for_node(ui, view, state, &Node::Work(id.to_owned()), focus, 30);
+    ui.add_space(12.0_f32);
     });
 }
 
@@ -794,5 +795,6 @@ pub(super) fn outcome(
         },
     );
     timeline_list(ui, view, indices, focus);
+    ui.add_space(12.0_f32);
     });
 }

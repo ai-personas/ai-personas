@@ -102,6 +102,102 @@ pub(in crate::desktop::neural) struct PendingConnectionOverride {
     pub effort: Option<String>,
     pub reason: String,
 }
+pub(in crate::desktop::neural) struct ColabLaunchNotice {
+    pub target_hw: String,
+    pub short_model: String,
+    pub already_running_match: bool,
+    pub is_switch: bool,
+    pub same_vm_switch: bool,
+}
+pub(in crate::desktop::neural) fn colab_short_model_label(
+    model_id: &str,
+    hf_file: Option<&str>,
+) -> String {
+    if let Some(file) = hf_file.map(str::trim).filter(|f| !f.is_empty()) {
+        let base = file.rsplit('/').next().unwrap_or(file);
+        if let Some(stripped) = base
+            .strip_suffix(".gguf")
+            .or_else(|| base.strip_suffix(".GGUF"))
+        {
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+        return base.to_owned();
+    }
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_hf = trimmed
+        .strip_prefix("hf/")
+        .or_else(|| trimmed.strip_prefix("HF/"))
+        .unwrap_or(trimmed);
+    without_hf
+        .rsplit('/')
+        .next()
+        .unwrap_or(without_hf)
+        .to_owned()
+}
+fn query_runtime_paused_persona_scopes(root: &std::path::Path) -> (bool, Vec<String>) {
+    let Ok(db) = data::open(root) else {
+        return (false, Vec::new());
+    };
+    let mut global_paused = false;
+    let mut scopes = Vec::new();
+    let Ok(mut stmt) = db.prepare(
+        "SELECT c.scope, c.state,
+                json_extract(CAST(o.bytes AS TEXT), '$.origin.kind')
+         FROM controls c
+         LEFT JOIN heads h ON h.kind = 'control' AND h.id = c.scope
+         LEFT JOIN objects o ON o.digest = h.digest
+         WHERE c.state != 'running'
+         ORDER BY c.scope",
+    ) else {
+        return (false, Vec::new());
+    };
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    }) {
+        for row in rows.flatten() {
+            let (scope, state, origin_kind) = row;
+            if matches!(scope.as_str(), "global" | "admission") {
+                global_paused = true;
+            } else if scope.starts_with("persona:")
+                && state == "paused"
+                && origin_kind.as_deref() == Some("runtime")
+            {
+                scopes.push(scope);
+            }
+        }
+    }
+    (global_paused, scopes)
+}
+fn query_paused_controls_json(root: &std::path::Path) -> Vec<Value> {
+    let Ok(db) = data::open(root) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = db.prepare(
+        "SELECT scope, state FROM controls WHERE state != 'running' ORDER BY scope",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| {
+        Ok(serde_json::json!({
+            "scope": r.get::<_, String>(0)?,
+            "state": r.get::<_, String>(1)?,
+        }))
+    })
+    .ok()
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect()
+}
 enum PollSignal {
     WakeNow,
     Prioritize(data::BackfillPriority),
@@ -219,7 +315,7 @@ impl RunnerSig {
         }
     }
 }
-type StreamSig = Vec<(String, u64, i64, Option<(String, bool)>)>;
+type StreamSig = Vec<(String, u64, i64, Option<(String, bool)>, Option<String>)>;
 fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) -> StreamSig {
     streams
         .iter()
@@ -231,6 +327,7 @@ fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) 
                 p.reply_draft
                     .as_ref()
                     .map(|d| (d.text.clone(), d.truncated)),
+                p.live_preview.clone(),
             )
         })
         .collect()
@@ -244,6 +341,7 @@ enum Update {
     RunDone(Result<Value, String>),
     Preview(u64, Result<data::Preview, String>),
     Saved(u64, Result<String, String>),
+    ColabModelSynced { changed: bool, ready_notice: Option<String> },
 }
 pub struct App {
     pub(super) show_library: bool,
@@ -308,6 +406,17 @@ pub struct App {
     submitting_dialog: bool,
     submitting_dialog_variant: Option<std::mem::Discriminant<Dialog>>,
     pub(in crate::desktop::neural) pending_connection_override: Option<PendingConnectionOverride>,
+    pub(in crate::desktop::neural) pending_colab_launch_info: Option<ColabLaunchNotice>,
+    pub(in crate::desktop::neural) restore_global_after_colab_switch: bool,
+    colab_boot_was_in_flight: bool,
+    colab_launch_dispatched_at: Option<Instant>,
+    colab_launch_prior_started_unix: Option<u64>,
+    colab_sync_last_checked: Option<Instant>,
+    colab_sync_in_flight: bool,
+    last_synced_colab_session: Option<(u64, String, String)>,
+    last_synced_colab_started_unix: Option<u64>,
+    last_synced_colab_endpoint_id: Option<String>,
+    last_synced_colab_model_id: Option<String>,
     asset_filter: String,
     asset_owner: String,
     asset_work: String,
@@ -489,6 +598,17 @@ impl App {
             submitting_dialog: false,
             submitting_dialog_variant: None,
             pending_connection_override: None,
+            pending_colab_launch_info: None,
+            restore_global_after_colab_switch: false,
+            colab_boot_was_in_flight: false,
+            colab_launch_dispatched_at: None,
+            colab_launch_prior_started_unix: None,
+            colab_sync_last_checked: None,
+            colab_sync_in_flight: false,
+            last_synced_colab_session: None,
+            last_synced_colab_started_unix: None,
+            last_synced_colab_endpoint_id: None,
+            last_synced_colab_model_id: None,
             asset_filter: String::new(),
             asset_owner: String::new(),
             asset_work: String::new(),
@@ -931,8 +1051,12 @@ impl App {
         self.following=Some((work.clone(),finish.clone()));
         self.nudge_monitor();
         std::thread::spawn(move ||{
+            let worker_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(4, 8);
             let result = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(3)
+                .worker_threads(worker_threads)
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
@@ -977,6 +1101,393 @@ impl App {
         }
     }
 
+    pub(super) fn request_cancel_active_run_for_switch(&mut self, ctx: &egui::Context) {
+        let already_global_paused = self.records("controls").iter().any(|c| {
+            c["state"] != "running" && matches!(s(c, "scope"), "global")
+        });
+        if !already_global_paused {
+            self.restore_global_after_colab_switch = true;
+        }
+        self.finish_following();
+        let external_session = if self.following.is_none() {
+            match &self.runner_observation {
+                ai_personas::neural::live::RunnerObservation::Observed {
+                    session,
+                    finish_requested_by: None,
+                    ..
+                } => Some(session.id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let operator = self.operator.trim().to_owned();
+        if operator.is_empty() {
+            return;
+        }
+        let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
+        self.busy = true;
+        self.error = None;
+        std::thread::spawn(move || {
+            if let Some(session) = external_session {
+                let _ = operator_call(&root, &operator, Command::FinishRun { session }, None);
+            }
+            let result = operator_call(
+                &root,
+                &operator,
+                Command::Control {
+                    scope: "global".to_owned(),
+                    state: "paused".to_owned(),
+                    reason: "Cancelled in-flight turns to switch Google Colab immediately"
+                        .to_owned(),
+                },
+                None,
+            );
+            let _ = tx.send(Update::Done {
+                result,
+                start_workspace: false,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn restore_global_scheduling_async(&mut self, ctx: &egui::Context) {
+        self.restore_global_after_colab_switch = false;
+        let operator = self.operator.trim().to_owned();
+        if operator.is_empty() {
+            return;
+        }
+        let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = operator_call(
+                &root,
+                &operator,
+                Command::Control {
+                    scope: "global".to_owned(),
+                    state: "running".to_owned(),
+                    reason: "Restored global scheduling after cancelling immediate Google Colab switch"
+                        .to_owned(),
+                },
+                None,
+            );
+            let _ = tx.send(Update::ColabModelSynced {
+                changed: true,
+                ready_notice: None,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::Settings(mut form)) = self.dialog.take() else {
+            self.dialog_scroll_identity = None;
+            return;
+        };
+        let (keep_open, command, start_workspace) = form.show_modal(ctx, self);
+        if keep_open {
+            self.dialog = Some(Dialog::Settings(form));
+            if let Some(command) = command {
+                self.submitting_dialog = true;
+                self.dispatch(ctx, command, None, start_workspace);
+            }
+        } else {
+            if self.restore_global_after_colab_switch {
+                self.restore_global_scheduling_async(ctx);
+            }
+            self.dialog_scroll_identity = None;
+            self.save_layout();
+        }
+    }
+
+    fn remember_observed_colab_boot(
+        &mut self,
+        live: &ai_personas::colab_cli::ManagedColabState,
+    ) {
+        let live_model = live.model_id.trim();
+        let should_update = match self.last_synced_colab_started_unix {
+            None => true,
+            Some(prev) => {
+                live.started_unix > prev
+                    || (live.started_unix == prev
+                        && (self.last_synced_colab_endpoint_id != live.colab_endpoint_id
+                            || self
+                                .last_synced_colab_model_id
+                                .as_deref()
+                                .is_none_or(|m| !m.eq_ignore_ascii_case(live_model))))
+            }
+        };
+        if should_update {
+            self.last_synced_colab_started_unix = Some(live.started_unix);
+            self.last_synced_colab_endpoint_id = live.colab_endpoint_id.clone();
+            self.last_synced_colab_model_id =
+                (!live_model.is_empty()).then(|| live_model.to_owned());
+        }
+    }
+
+    fn poll_colab_boot_and_sync(&mut self, ctx: &egui::Context) {
+        let in_flight = ai_personas::colab_cli::in_flight_colab_boot_status();
+        if in_flight.is_some() {
+            if !self.colab_boot_was_in_flight {
+                if let Some(prev_live) = ai_personas::colab_cli::load_live_colab_state()
+                    .filter(|s| s.status.eq_ignore_ascii_case("running"))
+                {
+                    self.remember_observed_colab_boot(&prev_live);
+                    if self.colab_launch_prior_started_unix.is_none() {
+                        self.colab_launch_prior_started_unix = Some(prev_live.started_unix);
+                    }
+                }
+            }
+            self.colab_boot_was_in_flight = true;
+            self.colab_launch_dispatched_at = None;
+            return;
+        }
+        let boot_just_finished = std::mem::take(&mut self.colab_boot_was_in_flight);
+        if self.snapshot.status.is_null() || self.colab_sync_in_flight {
+            return;
+        }
+        let has_colab_personas = self.records("personas").iter().any(|p| {
+            serde_json::from_value::<ai_personas::provider::AccessMode>(
+                p["body"]["provider"]["mode"].clone(),
+            )
+            .ok()
+                == Some(ai_personas::provider::AccessMode::ColabCli)
+        });
+        if !has_colab_personas && !boot_just_finished {
+            return;
+        }
+        let awaiting_launch_register = self
+            .colab_launch_dispatched_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let due = boot_just_finished
+            || awaiting_launch_register
+            || self
+                .colab_sync_last_checked
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+        if !due {
+            return;
+        }
+        let Some(live) = ai_personas::colab_cli::load_live_colab_state() else {
+            self.colab_sync_last_checked = Some(Instant::now());
+            return;
+        };
+        if awaiting_launch_register
+            && !boot_just_finished
+            && self.colab_launch_prior_started_unix == Some(live.started_unix)
+        {
+            return;
+        }
+        let prior_started_unix = match (
+            self.last_synced_colab_started_unix,
+            self.colab_launch_prior_started_unix,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.colab_launch_dispatched_at = None;
+        self.colab_launch_prior_started_unix = None;
+        self.colab_sync_last_checked = Some(Instant::now());
+        if !live.status.eq_ignore_ascii_case("running") {
+            return;
+        }
+        let live_model = live.model_id.trim();
+        if live_model.is_empty() {
+            return;
+        }
+        let endpoint_changed = match (
+            self.last_synced_colab_endpoint_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            live.colab_endpoint_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(prev_ep), Some(cur_ep)) => prev_ep != cur_ep,
+            _ => false,
+        };
+        let model_changed = self
+            .last_synced_colab_model_id
+            .as_deref()
+            .is_some_and(|m| !m.eq_ignore_ascii_case(live_model));
+        let is_newer_boot = match prior_started_unix {
+            None => true,
+            Some(prev_unix) => {
+                live.started_unix > prev_unix
+                    || (live.started_unix == prev_unix && (endpoint_changed || model_changed))
+            }
+        };
+        // Never re-sync personas back to an unchanged pre-switch VM when an upgrade
+        // attempt failed or timed out under make-before-break.
+        if !is_newer_boot {
+            return;
+        }
+        let live_hw = live.accelerator.short_label(live.high_mem);
+        let short_model = colab_short_model_label(live_model, live.hf_file.as_deref());
+        let fallback_from = live
+            .requested_accelerator
+            .filter(|&ra| {
+                ra != live.accelerator
+                    || (ra.supports_high_mem()
+                        && live.requested_high_mem.unwrap_or(live.high_mem) != live.high_mem)
+            })
+            .map(|ra| ra.short_label(live.requested_high_mem.unwrap_or(false)));
+        let ready_notice = if boot_just_finished
+            || self.notice.starts_with("Starting Google Colab")
+            || self.notice.starts_with("Switching Google Colab")
+        {
+            Some(match fallback_from {
+                Some(req_hw) => format!(
+                    "Google Colab connected ({live_hw} · {short_model}, fell back from {req_hw}) — ready."
+                ),
+                None => format!("Google Colab connected ({live_hw} · {short_model}) — ready."),
+            })
+        } else {
+            None
+        };
+        let requested_model = live
+            .requested_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_fallback = fallback_from.is_some()
+            || requested_model.is_some_and(|rm| !rm.eq_ignore_ascii_case(live_model))
+            || live
+                .fallback_note
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty());
+
+        let stale_personas: Vec<String> = self
+            .records("personas")
+            .iter()
+            .filter_map(|p| {
+                let body = &p["body"];
+                if body["lifecycle"] == "retired" {
+                    return None;
+                }
+                let mode = serde_json::from_value::<ai_personas::provider::AccessMode>(
+                    body["provider"]["mode"].clone(),
+                )
+                .ok()?;
+                if mode != ai_personas::provider::AccessMode::ColabCli {
+                    return None;
+                }
+                let ep = s(&body["provider"], "endpoint_url");
+                if !ep.is_empty()
+                    && !ai_personas::colab_cli::endpoint_matches_managed(&live, ep)
+                {
+                    return None;
+                }
+                let stored_model = s(&body["provider"], "model").trim();
+                if stored_model.eq_ignore_ascii_case(live_model) {
+                    return None;
+                }
+                let should_sync = boot_just_finished
+                    || is_fallback
+                    || requested_model
+                        .is_some_and(|rm| rm.eq_ignore_ascii_case(stored_model));
+                if !should_sync {
+                    return None;
+                }
+                let id = s(body, "id").trim();
+                (!id.is_empty()).then(|| id.to_owned())
+            })
+            .collect();
+
+        let sync_key = (
+            live.started_unix,
+            live.endpoint_base.clone(),
+            live_model.to_owned(),
+        );
+        let needs_model_sync = !stale_personas.is_empty()
+            && self.last_synced_colab_session.as_ref() != Some(&sync_key);
+
+        if !needs_model_sync {
+            self.remember_observed_colab_boot(&live);
+            if let Some(msg) = ready_notice {
+                if self.notice.starts_with("Starting Google Colab")
+                    || self.notice.starts_with("Switching Google Colab")
+                {
+                    self.notice = msg;
+                }
+            }
+            return;
+        }
+        let operator = self.operator.trim().to_owned();
+        if operator.is_empty() {
+            return;
+        }
+        self.remember_observed_colab_boot(&live);
+        self.last_synced_colab_session = Some(sync_key);
+        self.colab_sync_in_flight = true;
+        let can_try_connect = !self.running && !self.runner_observed() && !self.busy;
+        let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
+        let live_clone = live.clone();
+        std::thread::spawn(move || {
+            let mut changed = false;
+            let mut synced_via_connect = false;
+            if can_try_connect {
+                let (gpu, tpu) = match live_clone.accelerator.cli_flag_pair() {
+                    Some(("--gpu", v)) => (Some(v.to_owned()), None),
+                    Some(("--tpu", v)) => (None, Some(v.to_owned())),
+                    _ => (Some("cpu".to_owned()), None),
+                };
+                let hf_repo = (!live_clone.hf_repo.trim().is_empty())
+                    .then(|| live_clone.hf_repo.trim().to_owned());
+                let hf_file = live_clone
+                    .hf_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .map(ToOwned::to_owned);
+                let connect_cmd = Command::ConnectColab {
+                    endpoint: Some(live_clone.endpoint_base.clone()),
+                    model: Some(live_clone.model_id.trim().to_owned()),
+                    gpu,
+                    tpu,
+                    high_mem: live_clone.high_mem,
+                    engine: Some(live_clone.engine.as_str().to_owned()),
+                    auth_mode: Some(live_clone.auth_mode.cli_value().to_owned()),
+                    session: Some(live_clone.colab_session_name.clone()),
+                    colab_bin: (!live_clone.colab_binary.trim().is_empty())
+                        .then(|| live_clone.colab_binary.clone()),
+                    hf_repo,
+                    hf_file,
+                    auto_start: false,
+                    auto_stop_on_exit: Some(live_clone.auto_stop_on_exit),
+                    strict_accelerator: false,
+                };
+                if operator_call(&root, &operator, connect_cmd, None).is_ok() {
+                    synced_via_connect = true;
+                    changed = true;
+                }
+            }
+            if !synced_via_connect {
+                let reason = format!(
+                    "Synced active Google Colab model ({}) after runtime fallback/startup",
+                    live_clone.accelerator.short_label(live_clone.high_mem)
+                );
+                for persona in stale_personas {
+                    let cfg_cmd = Command::Configure {
+                        persona,
+                        model: Some(live_clone.model_id.trim().to_owned()),
+                        effort: None,
+                        expected: None,
+                        reason: reason.clone(),
+                    };
+                    if operator_call(&root, &operator, cfg_cmd, None).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+            let _ = tx.send(Update::ColabModelSynced {
+                changed,
+                ready_notice,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     fn command(&mut self, ctx: &egui::Context, command: Command) {
         self.command_with_request(ctx, command, None);
     }
@@ -988,6 +1499,20 @@ impl App {
         let run = matches!(command, Command::Run { .. });
         let bench = matches!(&command,Command::InstallCommand{..}|Command::RunCommand{..}|Command::CommandHistory(_));
         let role = matches!(&command, Command::TaskRole { .. });
+        let is_connect_colab = matches!(&command, Command::ConnectColab { .. });
+        if is_connect_colab {
+            if let Some(prev_live) = ai_personas::colab_cli::load_live_colab_state()
+                .filter(|s| s.status.eq_ignore_ascii_case("running"))
+            {
+                self.remember_observed_colab_boot(&prev_live);
+            }
+        }
+        let start_workspace = start_workspace || matches!(&command, Command::Message { .. });
+        let restore_global_after_colab = if is_connect_colab {
+            std::mem::take(&mut self.restore_global_after_colab_switch)
+        } else {
+            false
+        };
         if self.submitting_dialog {
             self.submitting_dialog_variant = self.dialog.as_ref().map(std::mem::discriminant);
         }
@@ -1011,7 +1536,7 @@ impl App {
         self.error = None;
         let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = if let Some(overrides) = connection_override {
+            let mut result = if let Some(overrides) = connection_override {
                 (|| -> Result<Value, String> {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -1053,6 +1578,50 @@ impl App {
             } else {
                 operator_call(&root, &operator, command, request.as_deref())
             };
+            if is_connect_colab {
+                if restore_global_after_colab {
+                    let _ = operator_call(
+                        &root,
+                        &operator,
+                        Command::Control {
+                            scope: "global".to_owned(),
+                            state: "running".to_owned(),
+                            reason: "Restored global scheduling after immediate Google Colab switch"
+                                .to_owned(),
+                        },
+                        None,
+                    );
+                }
+                if let Ok(ref mut value) = result {
+                    let mut auto_resumed: u64 = 0;
+                    if start_workspace {
+                        let (global_paused, runtime_paused) =
+                            query_runtime_paused_persona_scopes(&root);
+                        if !global_paused {
+                            for scope in runtime_paused {
+                                if operator_call(
+                                    &root,
+                                    &operator,
+                                    Command::Control {
+                                        scope,
+                                        state: "running".to_owned(),
+                                        reason: "Auto-resumed persona after switching Google Colab runtime/model"
+                                            .to_owned(),
+                                    },
+                                    None,
+                                )
+                                .is_ok()
+                                {
+                                    auto_resumed += 1;
+                                }
+                            }
+                        }
+                    }
+                    value["auto_resumed_personas"] = serde_json::json!(auto_resumed);
+                    value["scheduling_controls"] =
+                        serde_json::json!(query_paused_controls_json(&root));
+                }
+            }
             let _ = tx.send(if run {
                 Update::RunDone(result)
             } else if bench {
@@ -1395,6 +1964,7 @@ impl App {
                 for call in &mut app.snapshot.active {
                     if let Some(fields) = call.as_object_mut() {
                         fields.remove("reply_draft");
+                        fields.remove("live_preview");
                     }
                 }
                 app.error = Some(e);
@@ -1409,12 +1979,16 @@ impl App {
                     for call in &mut app.snapshot.active {
                         if let Some(fields) = call.as_object_mut() {
                             fields.remove("reply_draft");
+                            fields.remove("live_preview");
                         }
                         if let Some(progress) = streams.get(s(call, "id")) {
                             call["stream_bytes"] = serde_json::json!(progress.stream_bytes);
                             call["observed_at"] = serde_json::json!(progress.observed_at);
                             if let Some(draft) = &progress.reply_draft {
                                 call["reply_draft"] = serde_json::json!(draft);
+                            }
+                            if let Some(preview) = &progress.live_preview {
+                                call["live_preview"] = serde_json::json!(preview);
                             }
                         }
                     }
@@ -1532,6 +2106,35 @@ impl App {
                         Update::LiveMessage(result) => {
                             if self.live_composer.receive(result) {
                                 self.last_poll = Instant::now() - Duration::from_secs(3);
+                                let global_paused = self.records("controls").iter().any(|c| {
+                                    c["state"] != "running"
+                                        && matches!(s(c, "scope"), "global" | "admission")
+                                });
+                                if !self.closing
+                                    && !global_paused
+                                    && !self.running
+                                    && !self.runner_observed()
+                                {
+                                    self.spawn_follow(ctx, None);
+                                    self.notice = "Message sent — workspace runner started.".into();
+                                }
+                            }
+                        }
+                        Update::ColabModelSynced {
+                            changed,
+                            ready_notice,
+                        } => {
+                            self.colab_sync_in_flight = false;
+                            if changed {
+                                self.last_poll = Instant::now() - Duration::from_secs(3);
+                                self.nudge_monitor();
+                            }
+                            if let Some(msg) = ready_notice {
+                                if self.notice.starts_with("Starting Google Colab")
+                                    || self.notice.starts_with("Switching Google Colab")
+                                {
+                                    self.notice = msg;
+                                }
                             }
                         }
                         Update::BenchDone(result) => {
@@ -1578,6 +2181,9 @@ impl App {
                             let is_resume = result.as_ref().is_ok_and(|v| {
                                 v["decision_requests"].is_array() || v["resumed"].is_string()
                             });
+                            let is_colab_connect = result
+                                .as_ref()
+                                .is_ok_and(|v| v["workspace_connection"] == "colab_cli");
                             let paused_scopes = result
                                 .as_ref()
                                 .map(|v| self.paused_scopes_from_result(v))
@@ -1586,6 +2192,9 @@ impl App {
                                 .iter()
                                 .any(|scope| matches!(scope.as_str(), "global" | "admission"));
                             self.command_finished(result);
+                            let colab_still_booting = is_colab_connect
+                                && (self.notice.starts_with("Starting Google Colab")
+                                    || self.notice.starts_with("Switching Google Colab"));
                             if succeeded && !self.closing {
                                 let notice_before = self.notice.clone();
                                 if start_workspace {
@@ -1613,6 +2222,8 @@ impl App {
                                                     "{notice_before} - workspace runner started, but scheduling is paused ({hold})."
                                                 )
                                             };
+                                        } else if colab_still_booting {
+                                            self.notice = notice_before;
                                         } else if !notice_before.is_empty() {
                                             self.notice = format!(
                                                 "{notice_before} - workspace runner started."
@@ -1751,11 +2362,99 @@ impl App {
                         "Local LLM connected · personas configured for local inference".into()
                     }
                 } else if v["workspace_connection"] == "colab_cli" {
-                    if v["changed"] == false {
+                    let launch = self.pending_colab_launch_info.take();
+                    let colab_booting =
+                        ai_personas::colab_cli::in_flight_colab_boot_status().is_some();
+                    let colab_live = ai_personas::colab_cli::load_live_colab_state()
+                        .filter(|s| s.status.eq_ignore_ascii_case("running"));
+                    let auto_resumed = v["auto_resumed_personas"].as_u64().unwrap_or(0);
+                    let actually_ready = !colab_booting
+                        && colab_live.is_some()
+                        && launch.as_ref().is_none_or(|l| l.already_running_match);
+                    if let Some(live_ref) = colab_live.as_ref() {
+                        if !actually_ready
+                            || launch.as_ref().is_some_and(|l| l.already_running_match)
+                        {
+                            self.remember_observed_colab_boot(live_ref);
+                        }
+                    }
+                    if !actually_ready {
+                        self.colab_launch_dispatched_at = Some(Instant::now());
+                        self.colab_launch_prior_started_unix =
+                            colab_live.as_ref().map(|s| s.started_unix);
+                        if colab_booting {
+                            self.colab_boot_was_in_flight = true;
+                        }
+                        let resume_tail = if auto_resumed > 0 {
+                            format!(
+                                "{} auto-resumed and will run as soon as ready.",
+                                counted(auto_resumed, "persona", "personas")
+                            )
+                        } else {
+                            "personas will run as soon as ready.".to_owned()
+                        };
+                        match launch {
+                            Some(info) if info.same_vm_switch && !info.short_model.is_empty() => {
+                                format!(
+                                    "Switching Google Colab model to {} on {} — {resume_tail}",
+                                    info.short_model, info.target_hw
+                                )
+                            }
+                            Some(info) if info.is_switch => {
+                                if info.short_model.is_empty() {
+                                    format!(
+                                        "Switching Google Colab to {} — {resume_tail}",
+                                        info.target_hw
+                                    )
+                                } else {
+                                    format!(
+                                        "Switching Google Colab to {} · {} — {resume_tail}",
+                                        info.target_hw, info.short_model
+                                    )
+                                }
+                            }
+                            Some(info) => {
+                                if info.short_model.is_empty() {
+                                    format!(
+                                        "Starting Google Colab ({}) — {resume_tail}",
+                                        info.target_hw
+                                    )
+                                } else {
+                                    format!(
+                                        "Starting Google Colab ({} · {}) — {resume_tail}",
+                                        info.target_hw, info.short_model
+                                    )
+                                }
+                            }
+                            None => format!("Starting Google Colab — {resume_tail}"),
+                        }
+                    } else if v["changed"] == false && auto_resumed == 0 {
                         "Google Colab settings unchanged".into()
                     } else {
-                        "Google Colab connected · personas configured for Colab CLI inference"
-                            .into()
+                        let detail = launch.map(|info| {
+                            if info.short_model.is_empty() {
+                                info.target_hw
+                            } else {
+                                format!("{} · {}", info.target_hw, info.short_model)
+                            }
+                        });
+                        match (detail, auto_resumed) {
+                            (Some(desc), n) if n > 0 => format!(
+                                "Google Colab connected ({desc}) · auto-resumed {}",
+                                counted(n, "persona", "personas")
+                            ),
+                            (Some(desc), _) => format!(
+                                "Google Colab connected ({desc}) · personas configured for Colab CLI inference"
+                            ),
+                            (None, n) if n > 0 => format!(
+                                "Google Colab connected · auto-resumed {}",
+                                counted(n, "persona", "personas")
+                            ),
+                            (None, _) => {
+                                "Google Colab connected · personas configured for Colab CLI inference"
+                                    .into()
+                            }
+                        }
                     }
                 } else if v["operator_receipt"].is_string() {
                     if v["success"]!=true {"Render failed · compiler receipt opened".into()}
@@ -2025,6 +2724,7 @@ impl eframe::App for App {
         let _timing = super::timings::frame(ctx, frame);
         self.drain(ctx);
         self.poll(ctx);
+        self.poll_colab_boot_and_sync(ctx);
         if DeferredWorker::is_live(&self.delta_service) {
             self.delta_service.begin_frame();
             self.delta_service.poll_results();
@@ -2134,7 +2834,11 @@ impl eframe::App for App {
         let mut bench = std::mem::take(&mut self.command_bench);
         bench.window(ctx,self);
         self.command_bench = bench;
-        self.dialogs(ctx);
+        if matches!(self.dialog, Some(Dialog::Settings(_))) {
+            self.settings_dialog(ctx);
+        } else {
+            self.dialogs(ctx);
+        }
         if self.dialog.is_none() && self.submitting_dialog {
             self.submitting_dialog = false;
             self.submitting_dialog_variant = None;

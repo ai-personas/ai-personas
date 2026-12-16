@@ -13,7 +13,8 @@ use crate::persona_model::{Appraisal, FeatureContract, ModelPackage};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 fn decode<T: DeserializeOwned>(value: &Value) -> Result<T> {
     Ok(serde_json::from_value(value.clone())?)
@@ -105,6 +106,31 @@ pub(super) fn delivery_body(declared: &tools::Deliver, snapshot: &Snapshot) -> R
     Ok(body)
 }
 
+fn looks_like_workspace_path(reference: &str) -> bool {
+    let trimmed = reference.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains(':')
+        && !trimmed.contains('@')
+        && !trimmed.starts_with('$')
+}
+
+fn workspace_path_asset_hint(reference: &str) -> String {
+    format!(
+        "Invalid asset reference {reference:?}: reference requires kind:id@revision (cannot pass a workspace file path directly where an asset:<id>@<rev> handle is required). To publish and deliver a file in one turn, chain workspace.write(id:\"w1\", path:..., text:..., overwrite:true) -> asset.register(id:\"a1\", reference:\"$w1\", path:..., cues:[...]) (with asset_maintenance:{{\"kind\":\"change\",\"operations\":[\"a1\"],\"reason\":\"...\"}}) -> result.deliver(artifacts:[\"$a1\"], ...). To deliver an existing file already on disk (e.g. from command.local), first call asset.import(id:\"imp1\", host_path:{reference:?}, path:...) (listed in asset_maintenance.operations), then pass its returned asset:<id>@1 handle in result.deliver on the next turn."
+    )
+}
+
+fn check_delivery_evidence(db: &Connection, refs: &[String]) -> Result<()> {
+    for r in refs {
+        if looks_like_workspace_path(r) {
+            return Err(failure(format!(
+                "Invalid exact reference {r}: reference requires kind:id@revision (result.deliver.evidence requires retained handles such as experience:event-<seq>@1, asset:<id>@<rev>, or object:<sha256>, or [] when none — never a raw workspace file path). To publish and deliver a file in one turn, chain workspace.write(id:\"w1\", path:..., text:..., overwrite:true) -> asset.register(id:\"a1\", reference:\"$w1\", path:..., cues:[...]) (with asset_maintenance:{{\"kind\":\"change\",\"operations\":[\"a1\"],\"reason\":\"...\"}}) -> result.deliver(artifacts:[\"$a1\"], ...); for an existing file on disk, first call asset.import(id:\"imp1\", host_path:{r:?}, path:...) (in asset_maintenance.operations) and pass the returned asset:<id>@1 handle on the next turn."
+            )));
+        }
+    }
+    check_references(db, refs)
+}
+
 /// A delivery is a coherent file tree. Keep different deliveries separate, but
 /// preserve relative references among files within one delivered package.
 pub fn package_paths(
@@ -114,7 +140,17 @@ pub fn package_paths(
     use std::path::PathBuf;
     let mut paths = BTreeMap::<PathBuf, String>::new();
     for reference in references {
-        let asset = store::exact(db, reference)?;
+        let asset = store::exact(db, reference).map_err(|error| {
+            if looks_like_workspace_path(reference) {
+                failure(workspace_path_asset_hint(reference))
+            } else if reference.trim().starts_with("object:") {
+                failure(format!(
+                    "Invalid asset reference {reference:?}: reference requires an exact revision — object:<sha256> (or $<write_op_id> from workspace.write) is a raw byte object, not a registered asset:<id>@<rev> handle. Insert asset.register(id:\"a1\", reference:\"$<write_op_id>\" or {reference:?}, path:..., cues:[...]) (listed in asset_maintenance:{{\"kind\":\"change\",\"operations\":[\"a1\"],\"reason\":\"...\"}}) BEFORE result.deliver(artifacts:[\"$a1\"], ...)."
+                ))
+            } else {
+                error
+            }
+        })?;
         if asset.reference.kind != "asset" || asset.reference.handle() != *reference {
             return Err(failure("delivery artifacts must be exact retained assets"));
         }
@@ -148,6 +184,26 @@ pub fn package_paths(
     }
     Ok(paths)
 }
+const RESOLVABLE_OBJECT_KEYS: &[&str] = &[
+    "reference",
+    "references",
+    "companions",
+    "sources",
+    "context_sources",
+    "base",
+    "artifacts",
+    "review",
+    "reviews",
+    "inputs",
+    "review_inputs",
+    "delivery",
+    "deliveries",
+    "evidence",
+    "development",
+    "agreement",
+    "previous",
+];
+
 fn resolve_value(
     value: &mut Value,
     aliases: &BTreeMap<String, String>,
@@ -168,27 +224,7 @@ fn resolve_value(
         Value::Object(m) => {
             for (key, v) in m.iter_mut() {
                 if key == "parameters" { continue; }
-                if [
-                    "reference",
-                    "references",
-                    "companions",
-                    "sources",
-                    "context_sources",
-                    "base",
-                    "artifacts",
-                    "review",
-                    "reviews",
-                    "inputs",
-                    "review_inputs",
-                    "delivery",
-                    "deliveries",
-                    "evidence",
-                    "development",
-                    "agreement",
-                    "previous",
-                ]
-                .contains(&key.as_str())
-                {
+                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
                     resolve_value(v, aliases, missing)?;
                 } else if v.is_object() {
                     resolve_value(v, aliases, missing)?;
@@ -203,6 +239,139 @@ fn resolve_value(
     }
     Ok(())
 }
+
+fn collect_value_alias_refs(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(s) if s.starts_with('$') && s.len() > 1 => {
+            out.insert(s[1..].to_owned());
+        }
+        Value::Array(a) => {
+            for v in a {
+                collect_value_alias_refs(v, out);
+            }
+        }
+        Value::Object(m) => {
+            for (key, v) in m {
+                if key == "parameters" {
+                    continue;
+                }
+                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
+                    collect_value_alias_refs(v, out);
+                } else if v.is_object() {
+                    collect_value_alias_refs(v, out);
+                } else if let Value::Array(items) = v {
+                    for item in items.iter().filter(|item| item.is_object()) {
+                        collect_value_alias_refs(item, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_operation_alias_refs(op: &Operation) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    if matches!(op.tool.as_str(), "command.run" | "command.local") {
+        if let Some(delivery) = op.input.get("receiving").and_then(|s| s.get("delivery")) {
+            collect_value_alias_refs(delivery, &mut refs);
+        }
+        if let Some(files) = op.input.get("files").and_then(Value::as_object) {
+            for reference in files.values() {
+                collect_value_alias_refs(reference, &mut refs);
+            }
+        }
+        if let Some(stdin) = op.input.get("stdin") {
+            collect_value_alias_refs(stdin, &mut refs);
+        }
+    } else if op.tool == "command.install" {
+        if let Some(source) = op.input.get("source") {
+            collect_value_alias_refs(source, &mut refs);
+        }
+    } else {
+        collect_value_alias_refs(&op.input, &mut refs);
+    }
+    refs
+}
+
+fn can_bind_same_turn_alias(op: &Operation) -> bool {
+    if returns_alias(&op.tool) {
+        return true;
+    }
+    if op.tool == "workspace.write" {
+        return decode::<tools::WorkspaceWrite>(&op.input)
+            .is_ok_and(|w| w.overwrite && w.expected_sha256.is_none());
+    }
+    false
+}
+
+/// Stable topological ordering over same-turn `$id` dependencies between
+/// alias-producing operations. Uses Kahn's algorithm with a min-heap on original
+/// ordinal so responses with no forward dependencies execute in exact `0..n`
+/// order, while reversed chains (e.g. `[result.deliver($a1), asset.register($w1),
+/// workspace.write(w1)]`) automatically execute producer-first (`[2, 1, 0]`).
+fn order_operations_for_aliases(operations: &[Operation]) -> Result<Vec<usize>> {
+    let n = operations.len();
+    if n <= 1 {
+        return Ok((0..n).collect());
+    }
+    let mut id_to_index = BTreeMap::new();
+    for (idx, op) in operations.iter().enumerate() {
+        id_to_index.insert(op.id.as_str(), idx);
+    }
+    let first_leave_idx = operations.iter().position(|op| op.tool == "work.leave");
+    let mut adj = vec![Vec::<usize>::new(); n];
+    let mut indegree = vec![0usize; n];
+    for (consumer_idx, op) in operations.iter().enumerate() {
+        for ref_name in collect_operation_alias_refs(op) {
+            let Some(&producer_idx) = id_to_index.get(ref_name.as_str()) else {
+                continue;
+            };
+            if producer_idx == consumer_idx {
+                continue;
+            }
+            if !can_bind_same_turn_alias(&operations[producer_idx]) {
+                continue;
+            }
+            if first_leave_idx
+                .is_some_and(|leave_idx| producer_idx > leave_idx && consumer_idx <= leave_idx)
+            {
+                continue;
+            }
+            adj[producer_idx].push(consumer_idx);
+            indegree[consumer_idx] += 1;
+        }
+    }
+    let mut heap = BinaryHeap::new();
+    for (idx, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(idx));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(idx)) = heap.pop() {
+        order.push(idx);
+        for &next in &adj[idx] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                heap.push(Reverse(next));
+            }
+        }
+    }
+    if order.len() != n {
+        let cyclic_ids: Vec<&str> = operations
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| indegree[*idx] > 0)
+            .map(|(_, op)| op.id.as_str())
+            .collect();
+        return Err(failure(format!(
+            "Cyclic same-turn $id dependency among operations: {} (break the cycle so each $id references a producer that does not depend back on it)",
+            serde_json::to_string(&cyclic_ids)?
+        )));
+    }
+    Ok(order)
+}
 fn resolve(value: &mut Value, aliases: &BTreeMap<String, String>) -> Result<()> {
     resolve_value(value, aliases, &|s| {
         format!("unavailable local reference {s}; use the ID of an earlier operation that returned a reusable reference")
@@ -210,6 +379,7 @@ fn resolve(value: &mut Value, aliases: &BTreeMap<String, String>) -> Result<()> 
 }
 fn unavailable_alias_diagnostic(
     raw_ref: &str,
+    aliases: &BTreeMap<String, String>,
     operations: &[Operation],
     current_ordinal: Option<usize>,
 ) -> String {
@@ -219,9 +389,26 @@ fn unavailable_alias_diagnostic(
         .enumerate()
         .find(|(_, op)| op.id == id)
     else {
-        return format!(
+        let mut msg = format!(
             "unavailable local reference {raw_ref}: no operation with ID {id:?} exists in this decision; use the ID of an earlier alias-returning internal operation or an earlier unconditional workspace.write (overwrite=true, no expected_sha256)"
         );
+        if matches!(id, "op_id" | "operation_id" | "<op_id>" | "<your_op_id>") {
+            msg.push_str(&format!(
+                ". Note: {raw_ref:?} is a documentation placeholder, not a literal operation ID — substitute $<id> using the exact \"id\" of an earlier operation in this decision"
+            ));
+        }
+        let available: Vec<String> = aliases.keys().map(|k| format!("${k}")).collect();
+        if !available.is_empty() {
+            let list = serde_json::to_string(&available).unwrap_or_else(|_| format!("{available:?}"));
+            msg.push_str(&format!(
+                ". Available earlier aliasable operation IDs in this decision: {list}"
+            ));
+        } else {
+            msg.push_str(
+                ". No earlier operation in this decision bound a same-turn $id alias (place an unconditional workspace.write with overwrite=true and no expected_sha256, or an internal write like asset.save / asset.register, earlier in operations[]). Note: same-turn $id aliases do NOT persist across turns — to register bytes written or opened on a previous turn, pass the exact object:<sha256> from decision_continuity.recent_workspace_objects or that prior tool_result, or use asset.import(host_path:..., path:...)",
+            );
+        }
+        return msg;
     };
     if let Some(cur) = current_ordinal {
         if target_ordinal == cur {
@@ -272,7 +459,7 @@ fn resolve_with_diagnostics(
     current_ordinal: Option<usize>,
 ) -> Result<()> {
     resolve_value(value, aliases, &|s| {
-        unavailable_alias_diagnostic(s, operations, current_ordinal)
+        unavailable_alias_diagnostic(s, aliases, operations, current_ordinal)
     })
 }
 pub(super) fn resolve_operation(op: &mut Operation, aliases: &BTreeMap<String, String>) -> Result<()> {
@@ -365,6 +552,96 @@ pub(super) fn apply_organization(body: &mut Value, previous: &str, actor: &str, 
     body["organized_in_work"] = json!(work);
     body["previous_revision"] = json!(previous);
 }
+/// Auto-reconcile `asset_maintenance` bookkeeping against the actual operations
+/// in this decision so valid asset/workspace/research turns are never rejected
+/// for habit-filled dangling IDs (e.g. `["a1"]` when only `w1` exists), `$`
+/// prefixes, duplicate IDs, or omitted required IDs. Genuine tool parameter,
+/// path, and reference invariants remain strictly enforced by operation validation.
+fn reconcile_asset_maintenance(
+    value: &mut Maintenance,
+    operations: &[Operation],
+    fallback_reason: &str,
+) {
+    let channel = tools::Channel::AssetMaintenance;
+    let mut required_ids = Vec::new();
+    let mut required_seen = BTreeSet::new();
+    let mut applicable_ids = Vec::new();
+    let mut applicable_seen = BTreeSet::new();
+    for op in operations {
+        if op.id.trim().is_empty() {
+            continue;
+        }
+        if channel.required(&op.tool) && required_seen.insert(op.id.as_str()) {
+            required_ids.push(op.id.clone());
+        }
+        if channel.applicable(&op.tool) && applicable_seen.insert(op.id.as_str()) {
+            applicable_ids.push(op.id.clone());
+        }
+    }
+    let existing_reason = match value {
+        Maintenance::Change { reason, .. }
+        | Maintenance::NoChange { reason }
+        | Maintenance::Defer { reason, .. } => reason.trim(),
+    };
+    let effective_reason = if !existing_reason.is_empty() {
+        existing_reason.to_owned()
+    } else if !fallback_reason.trim().is_empty() {
+        fallback_reason.trim().to_owned()
+    } else {
+        "Reconciled asset maintenance with decision operations".to_owned()
+    };
+    let replacement = match value {
+        Maintenance::NoChange { reason } | Maintenance::Defer { reason, .. } => {
+            if !required_ids.is_empty() {
+                Some(Maintenance::Change {
+                    operations: required_ids,
+                    reason: effective_reason,
+                })
+            } else {
+                if reason.trim().is_empty() {
+                    *reason = effective_reason;
+                }
+                None
+            }
+        }
+        Maintenance::Change {
+            operations: ids,
+            reason,
+        } => {
+            if reason.trim().is_empty() {
+                *reason = effective_reason.clone();
+            }
+            let mut normalized = Vec::new();
+            let mut seen = BTreeSet::new();
+            for raw_id in ids.iter() {
+                let clean = raw_id.trim().trim_start_matches('$');
+                if applicable_seen.contains(clean) && seen.insert(clean.to_owned()) {
+                    normalized.push(clean.to_owned());
+                }
+            }
+            for req_id in &required_ids {
+                if seen.insert(req_id.clone()) {
+                    normalized.push(req_id.clone());
+                }
+            }
+            if !normalized.is_empty() {
+                *ids = normalized;
+                None
+            } else if !applicable_ids.is_empty() {
+                *ids = applicable_ids;
+                None
+            } else {
+                Some(Maintenance::NoChange {
+                    reason: effective_reason,
+                })
+            }
+        }
+    };
+    if let Some(new_value) = replacement {
+        *value = new_value;
+    }
+}
+
 fn maintenance(
     value: &Maintenance,
     operations: &[Operation],
@@ -398,12 +675,31 @@ fn maintenance(
             if !missing.is_empty() {
                 return Err(failure(format!("Add the missing local operation IDs to operations: {}", serde_json::to_string(&missing)?)));
             }
-            let unknown = named.iter().filter(|id| !operations.iter().any(|op| op.id == **id)).collect::<Vec<_>>();
-            if !unknown.is_empty() {
-                return Err(failure(format!("These IDs have no operation in this response: {}", serde_json::to_string(&unknown)?)));
-            }
             let applicable = operations.iter().filter(|op| channel.applicable(&op.tool))
                 .map(|op| (op.id.as_str(), op.tool.as_str())).collect::<BTreeMap<_, _>>();
+            let unknown = named.iter().filter(|id| !operations.iter().any(|op| op.id == **id)).collect::<Vec<_>>();
+            if !unknown.is_empty() {
+                let all_ops = operations
+                    .iter()
+                    .map(|op| (op.id.as_str(), op.tool.as_str()))
+                    .collect::<BTreeMap<_, _>>();
+                let mut msg = format!(
+                    "These IDs have no operation in this response: {}. Operation IDs present in this response: {}; applicable IDs for this channel: {} (use raw operation IDs without a \"$\" prefix).",
+                    serde_json::to_string(&unknown)?,
+                    serde_json::to_string(&all_ops)?,
+                    serde_json::to_string(&applicable)?,
+                );
+                if applicable.is_empty() && !model_switch {
+                    msg.push_str(
+                        " With no applicable operations in this response, choose kind \"no_change\" or \"defer\" instead of \"change\".",
+                    );
+                } else if model_switch {
+                    msg.push_str(
+                        " Activation or rollback requires kind \"change\" with an empty operations list [].",
+                    );
+                }
+                return Err(failure(msg));
+            }
             if !model_switch && !applicable.keys().any(|id| named.contains(id)) {
                 return Err(failure(format!("A change needs an applicable local operation ID. Available in this response: {}. With no applicable operations, choose no_change or defer.", serde_json::to_string(&applicable)?)));
             }
@@ -435,7 +731,11 @@ pub fn save_asset(
     check_library_path(path, cues)?;
     if let Some(description)=resource {
         if description.kind.trim().is_empty() {return Err(failure("Give the resource a type or omit its classification"));}
-        check_references(db,&description.sources)?;
+        check_references(db,&description.sources).map_err(|error| {
+            failure(format!(
+                "{error} (asset resource.sources only accepts exact retained handles like experience:event-<seq>@1, asset:<id>@<rev>, or object:<sha256> — pass sources: [] or omit resource completely instead of workspace file paths or tool names)"
+            ))
+        })?;
     }
     let work:String=db.query_row("SELECT work FROM invocations WHERE id=?1",[invocation],|r|r.get(0))?;
     let (asset_id, revision, creator, prior_resource) = if let Some(base) = base {
@@ -727,12 +1027,14 @@ fn check_duplicate_peer_message(
     ))
 }
 
-fn check_duplicate_user_reply(
+const DUPLICATE_USER_REPLY_ERROR: &str = "You already sent an essentially identical reply to the user with no user response since. Do not repeat the same unanswered reply: set reply to null, and either advance conditional craft with continuation 'ready' (under explicit [unverified premise] markers), reach out to peers directly via peer.message, or if genuinely blocked on outside input use continuation 'wait' with wake_at_unix: null and on_events: [\"user_message\", \"peer_message\"].";
+
+fn is_duplicate_user_reply(
     db: &Connection,
     work: &str,
     actor: &str,
     reply: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let last_operator_seq: i64 = db.query_row(
         "SELECT COALESCE(MAX(seq), 0) FROM events
          WHERE work = ?1
@@ -758,14 +1060,10 @@ fn check_duplicate_user_reply(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(Some(prior_text)) = last_outgoing {
-        if texts_substantially_duplicate(reply, &prior_text) {
-            return Err(failure(
-                "You already sent an essentially identical reply to the user with no user response since. Do not repeat the same unanswered reply: set reply to null, and either advance conditional craft with continuation 'ready' (under explicit [unverified premise] markers), reach out to peers directly via peer.message, or if genuinely blocked on outside input use continuation 'wait' with wake_at_unix: null and on_events: [\"user_message\", \"peer_message\"].",
-            ));
-        }
-    }
-    Ok(())
+    Ok(matches!(
+        last_outgoing,
+        Some(Some(prior_text)) if texts_substantially_duplicate(reply, &prior_text)
+    ))
 }
 
 fn internal(
@@ -915,7 +1213,9 @@ fn internal(
         "asset.register" => {
             let x: tools::Register = decode(input)?;
             if !x.reference.starts_with("object:") {
-                return Err(failure("Register the exact object reference returned with the retained bytes"));
+                return Err(failure(
+                    "Register the exact object reference returned with the retained bytes (use object:<sha256> from a receipt or \"$<write_op_id>\" from an earlier same-turn unconditional workspace.write; to import an existing workspace file on disk directly, use asset.import instead)",
+                ));
             }
             let previous = if snapshot.supplied_references.contains(&x.reference)
                 || same_turn_writes.contains(&x.reference)
@@ -1464,7 +1764,7 @@ fn internal(
                     "delivery requires a non-empty title, at least one artifact reference, and non-empty supported_use",
                 ));
             }
-            check_references(db, &x.evidence)?;
+            check_delivery_evidence(db, &x.evidence)?;
             x.validate_dispatches()?;
             super::human_requests::files(db, &x.artifacts)?;
             check_shared_evidence(db,Some(actor),&x.review_inputs)?;
@@ -2556,24 +2856,150 @@ fn validate_workspace_relative_path(path: &str, tool: &str) -> Result<()> {
 /// Read both authorities inside the same transaction that records their effects.
 /// Reopening an already adopted call returns its original choice.
 pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
-    store.transaction(|db|{
-        let (work,actor,state,source,response,receipt):(String,String,String,String,Option<String>,Option<String>)=db.query_row(
-            "SELECT work,actor,state,snapshot,response,receipt FROM invocations WHERE id=?1", [call],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-        if !matches!(state.as_str(),"responded"|"accepted") {return Err(failure("invocation has no adoptable retained response"));}
-        let snapshot=&store::object::<Snapshot>(db,&source)?;
-        if snapshot.invocation!=call || snapshot.work!=work || snapshot.actor!=actor {return Err(failure("retained snapshot does not own this invocation"));}
-        let response=response.ok_or_else(|| failure("missing retained response"))?;
-        let bytes=store::bytes(db,&response)?;
-        if snapshot.development_version>=3 {
-            let receipt=receipt.ok_or_else(||failure("Missing completed provider receipt"))?;
-            store::verify_completion(db,call,&actor,&work,&source,&response,&receipt,"responded")?;
-            super::provider_evidence::check_final(db,&receipt,&store::object(db,&receipt)?,&bytes)?;
+    // Phase 1 (`BEGIN DEFERRED` read snapshot — zero SQLite write lock):
+    // deserialize the retained snapshot, verify completion + provider_outputs
+    // (zstd decompression + SHA-256 + JSON verification), and parse DecisionV4.
+    let (work, actor, state, source, response, receipt, snapshot, mut retained) =
+        store.snapshot(|db| {
+            let (work, actor, state, source, response, receipt): (
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+            ) = db.query_row(
+                "SELECT work,actor,state,snapshot,response,receipt FROM invocations WHERE id=?1",
+                [call],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
+            if !matches!(state.as_str(), "responded" | "accepted") {
+                return Err(failure("invocation has no adoptable retained response"));
+            }
+            let snapshot = store::object::<Snapshot>(db, &source)?;
+            if snapshot.invocation != call || snapshot.work != work || snapshot.actor != actor {
+                return Err(failure("retained snapshot does not own this invocation"));
+            }
+            let response = response.ok_or_else(|| failure("missing retained response"))?;
+            let bytes = store::bytes(db, &response)?;
+            if snapshot.development_version >= 3 {
+                let receipt_digest = receipt
+                    .as_deref()
+                    .ok_or_else(|| failure("Missing completed provider receipt"))?;
+                store::verify_completion(
+                    db,
+                    call,
+                    &actor,
+                    &work,
+                    &source,
+                    &response,
+                    receipt_digest,
+                    "responded",
+                )?;
+                let receipt_body: Value = store::object(db, receipt_digest)?;
+                super::provider_evidence::check_final(db, receipt_digest, &receipt_body, &bytes)?;
+            }
+            let retained = parse_decision(&bytes)?;
+            if retained.invocation != call {
+                return Err(failure("response must name the invocation that produced it"));
+            }
+            Ok((work, actor, state, source, response, receipt, snapshot, retained))
+        })?;
+    if state == "accepted" {
+        return Ok(retained);
+    }
+
+    // Pure CPU pre-validation outside any SQLite transaction. Results are stored
+    // and checked at their original positions inside `BEGIN IMMEDIATE` so every
+    // freshness/control error retains exact precedence.
+    let pre_stance_result: Result<()> = if snapshot.model.is_some() {
+        let stance_required = snapshot.development_version >= 19
+            && snapshot.data["active_character_cue"].is_object();
+        if let Some(stance) = &retained.character_stance {
+            validate_character_stance(&snapshot, &retained, stance)
+        } else if stance_required {
+            Err(failure(
+                "Active-character decisions require character_stance ({leading_drives, restrained_axes, discretionary_effect}) reflecting character_state",
+            ))
+        } else {
+            Ok(())
         }
-        let retained=parse_decision(&bytes)?;
-        let decision=&retained;
-        if decision.invocation!=call {return Err(failure("response must name the invocation that produced it"));}
-        if state=="accepted" {return Ok(retained);}
+    } else {
+        Ok(())
+    };
+    let pre_ops_validation: Result<Vec<usize>> = (|| {
+        let mut ids = BTreeSet::new();
+        for (ordinal, op) in retained.operations.iter().enumerate() {
+            if op.id.trim().is_empty() || !ids.insert(&op.id) {
+                return Err(failure(format!(
+                    "operations[{ordinal}].id is duplicate or blank"
+                )));
+            }
+            if op.id == "trial_auto_assess" {
+                return Err(failure(
+                    "Operation ID trial_auto_assess is reserved for runtime-queued personal trial assessments",
+                ));
+            }
+            tools::validate(&op.tool, &op.input)
+                .map_err(|error| failure(format!("operations[{ordinal}] ({}): {error}", op.tool)))?;
+        }
+        order_operations_for_aliases(&retained.operations)
+    })();
+    let pre_next_tools_result: Result<()> = (|| {
+        for name in &retained.next_context.tools {
+            tools::describe(name)?;
+        }
+        Ok(())
+    })();
+
+    // Phase 2 (`BEGIN IMMEDIATE`): re-verify invocation row atomically and commit effects.
+    store.transaction(|db| {
+        let (work_tx, actor_tx, state_tx, source_tx, response_tx, receipt_tx): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = db.query_row(
+            "SELECT work,actor,state,snapshot,response,receipt FROM invocations WHERE id=?1",
+            [call],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+        if !matches!(state_tx.as_str(), "responded" | "accepted") {
+            return Err(failure("invocation has no adoptable retained response"));
+        }
+        if work_tx != work
+            || actor_tx != actor
+            || source_tx != source
+            || response_tx.as_deref() != Some(response.as_str())
+            || receipt_tx != receipt
+        {
+            return Err(failure("invocation record changed before adoption"));
+        }
+        if state_tx == "accepted" {
+            return Ok(retained);
+        }
+        let snapshot = &snapshot;
+        let decision = &mut retained;
         let first_event_exclusive:i64=db.query_row("SELECT COALESCE(MAX(seq),0) FROM events",[],|r|r.get(0))?;
         if store::stopped(db,&snapshot.work,&snapshot.actor)?.is_some(){return Err(failure("control changed before adoption"));}
         if snapshot.data["control_versions"]!=store::control_versions(db,&snapshot.work,&snapshot.actor)?{
@@ -2609,17 +3035,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         if p.reference.revision!=snapshot.persona_revision||part_record.reference.revision!=snapshot.participation_revision||persona.epoch!=snapshot.epoch||persona.model!=snapshot.model {return Err(failure("stale decision authority"));}
         if decision.version!=4{return Err(failure("DecisionV4.version must be 4 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
         if decision.work.reason.trim().is_empty(){return Err(failure("work judgment needs a reason"));}
-        if snapshot.model.is_some() {
-            let stance_required = snapshot.development_version >= 19
-                && snapshot.data["active_character_cue"].is_object();
-            if let Some(stance) = &decision.character_stance {
-                validate_character_stance(snapshot, decision, stance)?;
-            } else if stance_required {
-                return Err(failure(
-                    "Active-character decisions require character_stance ({leading_drives, restrained_axes, discretionary_effect}) reflecting character_state",
-                ));
-            }
-        }
+        pre_stance_result?;
         check_references(db,&decision.work.evidence)?;
         super::work_choice::validate(db, snapshot, decision)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
@@ -2675,28 +3091,52 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 auto_assess = assess_input;
             }
         }
+        reconcile_asset_maintenance(
+            &mut decision.asset_maintenance,
+            &decision.operations,
+            &decision.work.reason,
+        );
         maintenance(&decision.asset_maintenance,&decision.operations,tools::Channel::AssetMaintenance,false)
             .map_err(|e|failure(format!("asset_maintenance: {e}")))?;
         super::development::practice::consider(db,snapshot,decision,part.accepted && !part.declined)?;
         super::development::record_applications(db,snapshot,decision)?;
         super::development::consider(db,snapshot,decision)?;
-        let mut ids=BTreeSet::new();
-        for (ordinal, op) in decision.operations.iter().enumerate() {
-            if op.id.trim().is_empty() || !ids.insert(&op.id) {
-                return Err(failure(format!("operations[{ordinal}].id is duplicate or blank")));
+        let execution_order = pre_ops_validation?;
+        // When a decision includes substantive operations, suppress a duplicate
+        // unanswered user-facing reply up front rather than rejecting the turn
+        // or tripping room-broadcast duplicate checks against a reply we will drop.
+        if !decision.operations.is_empty() && snapshot.model.is_some() {
+            let suppress_before_ops = if let Some(reply) =
+                decision.reply.as_deref().filter(|t| !t.trim().is_empty())
+            {
+                let origin_before = super::activity_requests::origin(db, &snapshot.work)?;
+                let targets_user = origin_before.is_none()
+                    || decision.reply_to.as_deref().is_some_and(|parent| {
+                        super::experience::check_reply(
+                            db,
+                            &snapshot.work,
+                            Some(&snapshot.actor),
+                            "user",
+                            parent,
+                        )
+                        .is_ok()
+                    });
+                targets_user && is_duplicate_user_reply(db, &snapshot.work, &snapshot.actor, reply)?
+            } else {
+                false
+            };
+            if suppress_before_ops {
+                decision.reply = None;
+                decision.reply_to = None;
             }
-            if op.id == "trial_auto_assess" {
-                return Err(failure("Operation ID trial_auto_assess is reserved for runtime-queued personal trial assessments"));
-            }
-            tools::validate(&op.tool, &op.input)
-                .map_err(|error| failure(format!("operations[{ordinal}] ({}): {error}", op.tool)))?;
         }
         let mut aliases=BTreeMap::new();
         let mut same_turn_writes=BTreeSet::new();
         let mut described_tools: Vec<String> = Vec::new();
-        for (ordinal,raw) in decision.operations.iter().enumerate() {
+        for &orig_ordinal in &execution_order {
+            let raw = &decision.operations[orig_ordinal];
             let mut op=raw.clone();
-            resolve_operation_with_diagnostics(&mut op,&aliases,&decision.operations,Some(ordinal))?;
+            resolve_operation_with_diagnostics(&mut op,&aliases,&decision.operations,Some(orig_ordinal))?;
             if part.departure.is_some(){return Err(failure("work.leave ends your operations in this activity; issue it last and stop"));}
             if persona.model.is_none()&&!matches!(op.tool.as_str(),"persona.initialize"|"persona.read"|"tools.search"|"tools.describe"|"asset.read") {return Err(failure("initialize and activate your character before accepting or doing work"));}
             if persona.model.is_some()&&!part.accepted&&!matches!(op.tool.as_str(),"human.requests"|"peer.respond"|"persona.read"|"persona.evaluate"|"tools.search"|"tools.describe"|"asset.read"|"asset.list"|"asset.search"|"asset.history"|"asset.deliveries"|"asset.find"|"asset.zip_members"|"asset.read_zip_text"|"asset.compare_zips"|"history.search"|"experience.search"|"experience.images"|"development.search"|"relationship.contacts"|"relationship.history"|"persona.revision_uses"|"persona.paths"|"persona.replay_input"|"peer.message"|"work.briefs"|"work.requests"|"work.sources"|"work.agreements"|"work.outcomes"|"work.deliveries"|"result.reviews"|"result.prior_checks"|"result.after_issue") {return Err(failure("accept your invitation before ordinary work"));}
@@ -2709,7 +3149,10 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             if tools::is_external(&op.tool) {
                 validate_external(db,&persona,&op,snapshot.development_version)?;
                 let operation=store::put(db,&op)?;
-                db.execute("INSERT INTO outbox VALUES(?1,?2,?3,?4,?5,?6,'pending',NULL)",params![id("effect")?,snapshot.invocation,ordinal as i64,snapshot.work,snapshot.actor,operation])?;
+                // Insert in dependency order so runner.rs (`ORDER BY rowid`) executes
+                // effects producer-first while keeping `ordinal` aligned with
+                // `decision.operations[orig_ordinal]` for capture/audit provenance.
+                db.execute("INSERT INTO outbox VALUES(?1,?2,?3,?4,?5,?6,'pending',NULL)",params![id("effect")?,snapshot.invocation,orig_ordinal as i64,snapshot.work,snapshot.actor,operation])?;
                 if op.tool == "workspace.write" {
                     let w: tools::WorkspaceWrite = decode(&op.input)?;
                     if w.overwrite && w.expected_sha256.is_none() {
@@ -2744,7 +3187,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             }
             context::read_selection(db,&snapshot.actor,selection)?;
         }
-        for name in &decision.next_context.tools{tools::describe(name)?;}
+        pre_next_tools_result?;
         part.tools=decision.next_context.tools.clone();
         // Preserve any tools explicitly described in this decision so tools.describe is never wiped out.
         for name in described_tools {
@@ -2763,17 +3206,36 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         let mut recipient = origin.as_ref().map_or("user", |o| o.requester.as_str());
         if let Some(parent)=&decision.reply_to {
             if snapshot.model.is_none() || decision.reply.as_deref().is_none_or(|text|text.trim().is_empty()) {
-                return Err(failure("A direct reply needs an active character and message text"));
+                return Err(failure(
+                    "A direct reply needs an active character and message text; set reply_to to null whenever reply is null or empty",
+                ));
             }
             if super::experience::check_reply(db,&snapshot.work,Some(&snapshot.actor),"user",parent).is_ok() {
                 recipient="user";
             }
             check_observed_reply(db,snapshot,recipient,parent)?;
         }
-        if let Some(reply)=&decision.reply{
-            if recipient == "user" && snapshot.model.is_some() && !reply.trim().is_empty() {
-                check_duplicate_user_reply(db, &snapshot.work, &snapshot.actor, reply)?;
+        let suppress_duplicate_reply = if let Some(reply) = decision
+            .reply
+            .as_deref()
+            .filter(|t| recipient == "user" && snapshot.model.is_some() && !t.trim().is_empty())
+        {
+            if is_duplicate_user_reply(db, &snapshot.work, &snapshot.actor, reply)? {
+                if decision.operations.is_empty() {
+                    return Err(failure(DUPLICATE_USER_REPLY_ERROR));
+                }
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if suppress_duplicate_reply {
+            decision.reply = None;
+            decision.reply_to = None;
+        }
+        if let Some(reply)=&decision.reply{
             let kind=if snapshot.model.is_some(){"reply"}else{"initialization_note"};
             let mut body=json!({"text":reply,"operational_persona":snapshot.model.is_some()});
             if let Some(parent)=&decision.reply_to {body["reply_to"]=json!(parent);}

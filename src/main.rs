@@ -29,6 +29,7 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Subcommand)]
 enum LocalLlmCommand {
     /// Detect local GPU/VRAM, CPU cores/SIMD, RAM, and accelerator profile.
     Hardware,
@@ -832,10 +833,10 @@ fn parse_colab_accelerator(
     let gpu = gpu.map(str::trim).filter(|s| !s.is_empty());
     let tpu = tpu.map(str::trim).filter(|s| !s.is_empty());
     if gpu.is_some() && tpu.is_some() {
-        return Err((
+        return Err(
             "Cannot specify both --gpu and --tpu at the same time. Pass either --gpu or --tpu."
                 .to_owned(),
-        ));
+        );
     }
     if let Some(raw) = tpu {
         let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
@@ -1070,7 +1071,7 @@ fn format_colab_hardware_human(
     } else {
         "CPU only".to_owned()
     };
-    let default_engine = ColabServingEngine::Auto.resolve(selected, !selected.is_tpu(), "");
+    let default_engine = ColabServingEngine::Auto.resolve(selected, false, "");
     let mut lines = vec![
         "Google Colab Accelerator Profile".to_owned(),
         format!(
@@ -2014,8 +2015,8 @@ async fn resolve_colab_start_model(
         colab_cli::{
             self,
             accelerators::{
-                merge_colab_presets, preset_from_hf_safetensors, rank_models_for_colab,
-                ColabServingEngine,
+                default_t4_gguf_spec, merge_colab_presets, preset_from_hf_safetensors,
+                rank_models_for_colab, ColabAccelerator, ColabServingEngine,
             },
         },
         local_llm,
@@ -2023,9 +2024,7 @@ async fn resolve_colab_start_model(
     let req_repo = hf_repo.map(str::trim).filter(|s| !s.is_empty());
     let req_file = hf_file.map(str::trim).filter(|s| !s.is_empty());
     if req_file.is_some() && req_repo.is_none() {
-        return Err((
-            "Supply --hf-repo together with --hf-file.".into(),
-        ));
+        return Err("Supply --hf-repo together with --hf-file.".into());
     }
     let explicit_model = model
         .map(str::trim)
@@ -2179,8 +2178,7 @@ async fn resolve_colab_start_model(
             validate_colab_ollama_tag(sel).map_err(|e| e.to_string())?;
             return Ok((sel.to_owned(), None, None));
         }
-        let prefer_preset = (accel.is_tpu() && engine == ColabServingEngine::Auto)
-            || engine.is_vllm_or_sglang();
+        let prefer_preset = engine.auto_prefers_safetensors_preset(accel);
         let (repo_part, requested_quant) = local_llm::catalog::parse_hf_selector_quant(sel);
         let mut preset_match = merge_colab_presets(&[]).into_iter().find(|p| {
             p.model_id.eq_ignore_ascii_case(sel)
@@ -2208,7 +2206,10 @@ async fn resolve_colab_start_model(
         }
         if repo_part.contains('/') {
             let mut safetensors_err: Option<String> = None;
-            if prefer_preset && requested_quant.is_none() {
+            if prefer_preset
+                && requested_quant.is_none()
+                && !colab_cli::looks_like_gguf_selector(sel)
+            {
                 local_llm::validate_hf_repo(repo_part).map_err(|e| e.to_string())?;
                 match race_with_signal(
                     local_llm::inspect_huggingface_safetensors_repo(repo_part),
@@ -2221,7 +2222,7 @@ async fn resolve_colab_start_model(
                         return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
                     }
                     Err(err) => {
-                        if accel.is_tpu() && engine == ColabServingEngine::Auto {
+                        if engine == ColabServingEngine::Auto {
                             safetensors_err = Some(err);
                         } else {
                             return Err((err));
@@ -2286,7 +2287,7 @@ async fn resolve_colab_start_model(
     if engine == ColabServingEngine::Ollama {
         return Ok(("qwen2.5:7b".to_owned(), None, None));
     }
-    if (accel.is_tpu() && engine == ColabServingEngine::Auto) || engine.is_vllm_or_sglang() {
+    if engine.auto_prefers_safetensors_preset(accel) {
         let chosen = colab_cli::default_preset_for_accelerator(accel, high_mem, engine)
             .ok_or_else(|| {
                 (format!(
@@ -2295,6 +2296,11 @@ async fn resolve_colab_start_model(
                 ))
             })?;
         return Ok((chosen.model_id, Some(chosen.hf_repo), chosen.hf_file));
+    }
+    if accel == ColabAccelerator::T4 {
+        if let Some(chosen) = default_t4_gguf_spec() {
+            return Ok((chosen.model_id, Some(chosen.hf_repo), Some(chosen.hf_file)));
+        }
     }
     let ranked = rank_models_for_colab(accel, high_mem, &[]);
     let chosen = ranked
@@ -2497,9 +2503,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let req_repo = hf_repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let req_file = hf_file.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 if req_repo.is_some() != req_file.is_some() {
-                    return Err((
-                        "Supply both --hf-repo and --hf-file together.".into(),
-                    ));
+                    return Err("Supply both --hf-repo and --hf-file together.".into());
                 }
                 let spec = if let (Some(r), Some(f)) = (req_repo, req_file) {
                     let explicit_model = model
@@ -2570,9 +2574,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                         .or_else(|| ranked.iter().find(|m| m.estimate.fit.runnable()))
                         .map(|m| m.spec.clone())
                         .ok_or_else(|| {
-                            (
-                                "No runnable model fits this machine's hardware profile".into(),
-                            )
+                            "No runnable model fits this machine's hardware profile".to_owned()
                         })?
                 };
                 let (cancel, cancel_guard) = LocalLlmSignalCancelGuard::spawn();

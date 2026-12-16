@@ -15,6 +15,12 @@ pub(super) struct SseEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SseEventRef<'b> {
+    pub(super) event: Option<&'b str>,
+    pub(super) data: &'b str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SseFrameError {
     StreamByteCountOverflow,
     StreamLimitExceeded,
@@ -91,6 +97,110 @@ impl SseFrameParser {
             return Err(SseFrameError::StreamLimitExceeded);
         }
         Ok(())
+    }
+
+    /// Zero-allocation fast-path for complete single-line `data: ...\n\n` and
+    /// two-line `event: ...\ndata: ...\n\n` (LF or CRLF) frames. Returns
+    /// `Ok(Some(SseEventRef))` tied directly to `'b` (releasing `&mut self`
+    /// immediately), or `Ok(None)` when the caller should fall back to
+    /// `next_event` (preserving exact error diagnostics, BOM handling, and
+    /// multi-line `data:` concatenation).
+    pub(super) fn try_next_direct_frame<'b>(
+        &mut self,
+        remaining: &mut &'b [u8],
+    ) -> Result<Option<SseEventRef<'b>>, SseFrameError> {
+        if !self.line.is_empty() || self.saw_data || self.event_name.is_some() {
+            return Ok(None);
+        }
+        if remaining.starts_with(b"data:") {
+            let Some(nl) = remaining.iter().position(|&b| b == b'\n') else {
+                return Ok(None);
+            };
+            let advance = if remaining.get(nl + 1) == Some(&b'\n') {
+                nl + 2
+            } else if remaining.get(nl + 1) == Some(&b'\r') && remaining.get(nl + 2) == Some(&b'\n')
+            {
+                nl + 3
+            } else {
+                return Ok(None);
+            };
+            if self.frame_bytes.saturating_add(advance) > self.max_frame_bytes {
+                return Ok(None);
+            }
+            let line_end = if remaining[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
+            let mut val_bytes = &remaining[5..line_end];
+            if val_bytes.first() == Some(&b' ') {
+                val_bytes = &val_bytes[1..];
+            }
+            let Ok(data) = std::str::from_utf8(val_bytes) else {
+                return Ok(None);
+            };
+            *remaining = &remaining[advance..];
+            self.first_line = false;
+            self.frame_bytes = 0;
+            return Ok(Some(SseEventRef { event: None, data }));
+        }
+        if remaining.starts_with(b"event:") {
+            let Some(nl1) = remaining.iter().position(|&b| b == b'\n') else {
+                return Ok(None);
+            };
+            let line2_start = nl1 + 1;
+            if !remaining[line2_start..].starts_with(b"data:") {
+                return Ok(None);
+            }
+            let Some(rel_nl2) = remaining[line2_start..].iter().position(|&b| b == b'\n') else {
+                return Ok(None);
+            };
+            let nl2 = line2_start + rel_nl2;
+            let advance = if remaining.get(nl2 + 1) == Some(&b'\n') {
+                nl2 + 2
+            } else if remaining.get(nl2 + 1) == Some(&b'\r')
+                && remaining.get(nl2 + 2) == Some(&b'\n')
+            {
+                nl2 + 3
+            } else {
+                return Ok(None);
+            };
+            if self.frame_bytes.saturating_add(advance) > self.max_frame_bytes {
+                return Ok(None);
+            }
+            let ev_end = if remaining[nl1 - 1] == b'\r' {
+                nl1 - 1
+            } else {
+                nl1
+            };
+            let mut ev_bytes = &remaining[6..ev_end];
+            if ev_bytes.first() == Some(&b' ') {
+                ev_bytes = &ev_bytes[1..];
+            }
+            let Ok(event) = std::str::from_utf8(ev_bytes) else {
+                return Ok(None);
+            };
+            let data_end = if remaining[nl2 - 1] == b'\r' {
+                nl2 - 1
+            } else {
+                nl2
+            };
+            let mut data_bytes = &remaining[line2_start + 5..data_end];
+            if data_bytes.first() == Some(&b' ') {
+                data_bytes = &data_bytes[1..];
+            }
+            let Ok(data) = std::str::from_utf8(data_bytes) else {
+                return Ok(None);
+            };
+            *remaining = &remaining[advance..];
+            self.first_line = false;
+            self.frame_bytes = 0;
+            return Ok(Some(SseEventRef {
+                event: Some(event),
+                data,
+            }));
+        }
+        Ok(None)
     }
 
     /// Zero-allocation fast-path for complete single-line `data: ...\n\n` (or `\r\n\r\n`)
@@ -217,6 +327,12 @@ impl SseFrameParser {
         &mut self,
         remaining: &mut &[u8],
     ) -> Result<Option<SseEvent>, SseFrameError> {
+        if let Some(frame) = self.try_next_direct_frame(remaining)? {
+            return Ok(Some(SseEvent {
+                event: frame.event.map(str::to_owned),
+                data: frame.data.to_owned(),
+            }));
+        }
         if self.step_to_ready(remaining)? {
             return Ok(Some(SseEvent {
                 event: self.ready_event.take(),

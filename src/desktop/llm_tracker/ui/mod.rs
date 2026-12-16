@@ -61,11 +61,15 @@ pub fn paint_topbar_pill(
     dark: bool,
 ) -> bool {
     super::register_repaint_ctx(ui.ctx());
-    let has_alert = summary.active_quota_alert.is_some();
-    let alert_is_disconnect = summary.active_quota_alert.as_deref().is_some_and(|msg| {
-        let low = msg.to_ascii_lowercase();
-        low.contains("502") || low.contains("disconnect")
-    });
+    let colab_low_cu = summary.colab_low_cu_alert;
+    let actionable_alert = summary.has_actionable_quota_alert(global_label);
+    let alert_is_disconnect = !colab_low_cu
+        && !global_label
+        && summary.active_quota_alert.as_deref().is_some_and(|msg| {
+            let low = msg.to_ascii_lowercase();
+            low.contains("502") || low.contains("disconnect")
+        });
+    let has_alert = actionable_alert || alert_is_disconnect;
     let alert_tone = if alert_is_disconnect { p.amber } else { p.coral };
     let local_hint = topbar_local_hint(global_label, summary.calls, summary.total_tokens);
     let colab_hint = topbar_colab_hint(global_label, summary.calls, summary.total_tokens);
@@ -73,6 +77,18 @@ pub fn paint_topbar_pill(
     let is_local_empty = local_hint.is_some_and(|h| h.local_configured_empty);
     let is_colab_only = colab_hint.as_ref().is_some_and(|h| h.colab_only);
     let is_colab_empty = colab_hint.as_ref().is_some_and(|h| h.colab_configured_empty);
+    let is_open_weight = summary.is_open_weight_zero_billed();
+    let colab_bal = summary
+        .colab_live_balance_cu
+        .or_else(|| colab_hint.as_ref().and_then(|h| h.live_balance_cu))
+        .filter(|b| b.is_finite());
+    let colab_est_cu = if summary.colab_estimated_cu_burned.is_finite()
+        && summary.colab_estimated_cu_burned > 0.005
+    {
+        summary.colab_estimated_cu_burned
+    } else {
+        0.0
+    };
     let tone = if has_alert {
         alert_tone
     } else if summary.has_data && is_colab_only {
@@ -86,23 +102,34 @@ pub fn paint_topbar_pill(
     };
 
     let text = if has_alert {
-        let alert_prefix = if alert_is_disconnect {
-            "502 disconnect"
-        } else {
-            "Quota alert"
-        };
-        if compact {
-            format!("{alert_prefix} · {}", compact_tokens(summary.total_tokens))
-        } else {
+        if colab_low_cu {
+            if compact {
+                colab_bal
+                    .map(|bal| format!("Low CU · {bal:.1}"))
+                    .unwrap_or_else(|| format!("Low CU · {}", compact_tokens(summary.total_tokens)))
+            } else {
+                colab_bal
+                    .map(|bal| format!("Low Colab CU · {bal:.1} CU left"))
+                    .unwrap_or_else(|| {
+                        format!("Low Colab CU · {} tok", compact_tokens(summary.total_tokens))
+                    })
+            }
+        } else if alert_is_disconnect {
+            format!("502 disconnect · {}", compact_tokens(summary.total_tokens))
+        } else if compact {
+            format!("Quota alert · {}", compact_tokens(summary.total_tokens))
+        } else if summary.actual_usd > 0.0005 {
             format!(
-                "{alert_prefix} · {} tok · ~{} eq",
+                "Quota alert · {} tok · {} billed",
                 compact_tokens(summary.total_tokens),
-                fmt_usd_short(summary.market_equiv_usd)
+                fmt_usd_short(summary.actual_usd)
             )
+        } else {
+            format!("Quota alert · {} tok", compact_tokens(summary.total_tokens))
         }
     } else if !summary.has_data {
         if is_colab_empty {
-            if let Some(cu) = colab_hint.as_ref().and_then(|h| h.live_balance_cu) {
+            if let Some(cu) = colab_bal {
                 if compact {
                     format!("Colab · {cu:.1} CU")
                 } else {
@@ -125,18 +152,24 @@ pub fn paint_topbar_pill(
             "API · 0 tok".to_owned()
         }
     } else if compact {
-        let prefix = if is_colab_only {
-            "Colab · "
-        } else if is_local_only {
-            "Local · "
-        } else if global_label {
-            "API "
-        } else {
-            ""
-        };
         if is_colab_only {
-            if let Some(cu) = colab_hint.as_ref().and_then(|h| h.live_balance_cu) {
-                format!("{prefix}{} · {cu:.1} CU", compact_tokens(summary.total_tokens))
+            if let Some(cu) = colab_bal {
+                format!("Colab · {} · {cu:.1} CU", compact_tokens(summary.total_tokens))
+            } else {
+                format!("Colab · {}", compact_tokens(summary.total_tokens))
+            }
+        } else if is_local_only {
+            format!("Local · {}", compact_tokens(summary.total_tokens))
+        } else if is_open_weight {
+            format!("Open-weight · {}", compact_tokens(summary.total_tokens))
+        } else {
+            let prefix = if global_label { "API " } else { "" };
+            if summary.actual_usd > 0.0005 {
+                format!(
+                    "{prefix}{} · {}",
+                    compact_tokens(summary.total_tokens),
+                    fmt_usd_short(summary.actual_usd)
+                )
             } else {
                 format!(
                     "{prefix}{} · ~{}",
@@ -144,61 +177,40 @@ pub fn paint_topbar_pill(
                     fmt_usd_short(summary.market_equiv_usd)
                 )
             }
-        } else {
-            format!(
-                "{prefix}{} · ~{}",
-                compact_tokens(summary.total_tokens),
-                fmt_usd_short(summary.market_equiv_usd)
-            )
         }
     } else {
-        let prefix = if is_colab_only {
-            "Colab · "
-        } else if is_local_only {
-            "Local · "
-        } else if global_label {
-            "API · "
-        } else {
-            ""
-        };
+        let tok = compact_tokens(summary.total_tokens);
         let cache_part = summary
             .cache_hit_pct
             .map(|pct| format!(" · {:.0}% cache", pct))
             .unwrap_or_default();
-        let cost_part = if is_colab_only {
-            if let Some(h) = &colab_hint {
-                if let Some(bal) = h.live_balance_cu {
-                    format!(
-                        "{bal:.1} CU left · ~{} eq",
-                        fmt_usd_short(summary.market_equiv_usd)
-                    )
-                } else if h.estimated_cu_burned > 0.005 {
-                    format!(
-                        "~{:.2} CU · ~{} eq",
-                        h.estimated_cu_burned,
-                        fmt_usd_short(summary.market_equiv_usd)
-                    )
-                } else {
-                    format!("~{} eq", fmt_usd_short(summary.market_equiv_usd))
-                }
+        if is_colab_only {
+            if let Some(bal) = colab_bal {
+                format!("Colab · {tok} tok{cache_part} · {bal:.1} CU left")
+            } else if colab_est_cu > 0.005 {
+                format!("Colab · {tok} tok{cache_part} · ~{colab_est_cu:.2} CU")
             } else {
-                format!("~{} eq", fmt_usd_short(summary.market_equiv_usd))
+                format!("Colab · {tok} tok{cache_part} · $0 API")
             }
-        } else if summary.actual_usd > 0.0005
-            && (summary.actual_usd - summary.market_equiv_usd).abs() < 0.01
-        {
-            fmt_usd_short(summary.actual_usd)
+        } else if is_local_only {
+            format!("Local · {tok} tok{cache_part} · $0 API")
+        } else if is_open_weight {
+            format!("Open-weight · {tok} tok{cache_part} · $0 API")
         } else {
-            format!(
-                "{} / ~{} eq",
-                fmt_usd_short(summary.actual_usd),
-                fmt_usd_short(summary.market_equiv_usd)
-            )
-        };
-        format!(
-            "{prefix}{} tok{cache_part} · {cost_part}",
-            compact_tokens(summary.total_tokens)
-        )
+            let prefix = if global_label { "API · " } else { "" };
+            let cost_part = if summary.actual_usd > 0.0005
+                && (summary.actual_usd - summary.market_equiv_usd).abs() < 0.01
+            {
+                fmt_usd_short(summary.actual_usd)
+            } else {
+                format!(
+                    "{} / ~{} eq",
+                    fmt_usd_short(summary.actual_usd),
+                    fmt_usd_short(summary.market_equiv_usd)
+                )
+            };
+            format!("{prefix}{tok} tok{cache_part} · {cost_part}")
+        }
     };
 
     let fill = if has_alert {
@@ -277,36 +289,50 @@ pub fn paint_topbar_pill(
                 "Live Google Colab CLI Tracker"
             } else if is_local_only || is_local_empty {
                 "Live Local LLM Tracker"
+            } else if is_open_weight {
+                "Live Open-Weight LLM Tracker"
             } else {
                 "Live LLM API Tracker"
             };
-            let spend_label = if is_colab_only || is_colab_empty {
+            let spend_label = if is_colab_only
+                || is_colab_empty
+                || is_local_only
+                || is_local_empty
+                || is_open_weight
+            {
                 "Direct API billed"
             } else {
                 "Actual paid"
             };
             let mut tip = format!(
-                "{title} ({} {})\nTokens: {}\n{spend_label}: {}\nCommercial API market value: ~{}",
+                "{title} ({} {})\nTokens: {}\n{spend_label}: {}\nCommercial API market value (hypothetical): ~{}",
                 fmt_int(summary.calls),
                 plural(summary.calls, "call", "calls"),
                 fmt_int(summary.total_tokens),
                 fmt_usd(summary.actual_usd),
                 fmt_usd(summary.market_equiv_usd),
             );
-            if is_colab_only || is_colab_empty {
+            if is_colab_only || is_colab_empty || colab_bal.is_some() || colab_est_cu > 0.005 {
                 if let Some(h) = &colab_hint {
                     if let Some(accel) = &h.accelerator_label {
                         tip.push_str(&format!("\nColab runtime: {accel}"));
                     }
-                    if h.estimated_cu_burned > 0.001 {
-                        tip.push_str(&format!(
-                            "\nEstimated Colab CU burned: ~{:.2} CU",
-                            h.estimated_cu_burned
-                        ));
-                    }
-                    if let Some(bal) = h.live_balance_cu {
-                        tip.push_str(&format!("\nLive Colab CU balance: {bal:.1} CU"));
-                    }
+                }
+                if let Some(obs) = summary
+                    .colab_observed_cu_delta
+                    .filter(|d| d.is_finite() && *d > 0.005)
+                {
+                    tip.push_str(&format!("\nObserved Colab CU delta: {obs:.2} CU"));
+                }
+                if colab_est_cu > 0.005 {
+                    tip.push_str(&format!(
+                        "\nEstimated Colab CU burned: ~{colab_est_cu:.2} CU"
+                    ));
+                }
+                if let Some(bal) = colab_bal {
+                    tip.push_str(&format!("\nLive Colab CU balance: {bal:.1} CU"));
+                }
+                if let Some(h) = &colab_hint {
                     if let Some(rate) = h
                         .live_consumption_rate_hourly
                         .filter(|r| r.is_finite() && *r > 0.0)
@@ -332,7 +358,7 @@ pub fn paint_topbar_pill(
             if let Some(pct) = summary.cache_hit_pct {
                 tip.push_str(&format!("\nPrompt cache hit: {pct:.1}%"));
             }
-            if !is_colab_only && !is_colab_empty {
+            if !is_colab_only && !is_colab_empty && !is_open_weight {
                 if let Some((used, cap, hit)) = summary.free_reqs_today {
                     let note = if hit && used < cap {
                         format!(
@@ -346,17 +372,28 @@ pub fn paint_topbar_pill(
                     tip.push_str(&format!("\nOpenRouter free tier today (UTC): {note}"));
                 }
             }
+            if colab_low_cu {
+                if let Some(bal) = colab_bal {
+                    tip.push_str(&format!(
+                        "\n\nLOW COLAB CU BALANCE:\nOnly {bal:.1} Compute Units remaining."
+                    ));
+                }
+            }
             if let Some(alert) = &summary.active_quota_alert {
                 let prov = summary
                     .active_quota_provider
                     .as_deref()
                     .unwrap_or("Account");
-                let heading = if alert_is_disconnect {
-                    "ACTIVE COLAB DISCONNECT"
+                if has_alert && !colab_low_cu {
+                    let heading = if alert_is_disconnect {
+                        "ACTIVE COLAB DISCONNECT"
+                    } else {
+                        "ACTIVE QUOTA ALERT"
+                    };
+                    tip.push_str(&format!("\n\n{heading} ({prov}):\n{alert}"));
                 } else {
-                    "ACTIVE QUOTA ALERT"
-                };
-                tip.push_str(&format!("\n\n{heading} ({prov}):\n{alert}"));
+                    tip.push_str(&format!("\n\nProvider note ({prov}):\n{alert}"));
+                }
             }
             tip.push_str("\n\nClick to inspect Accounts, Purposes, Timelines & Economics");
             ui.label(tip);

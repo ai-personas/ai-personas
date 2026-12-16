@@ -912,7 +912,7 @@ fn show_flow_docked_ribbon(
 ) {
     let total = filtered.len();
     let avail_h = ui.available_height().max(1.0_f32);
-    let rail_h = 16.0_f32;
+    let rail_h = 19.0_f32;
     let rail_gap = 3.0_f32;
     let card_h = (avail_h - rail_h - rail_gap - 4.0_f32)
         .max(72.0_f32)
@@ -1102,6 +1102,7 @@ fn show_flow_docked_ribbon(
             nudge_id,
             tone: p.blue,
             bg: p.panel,
+            top_lane_h: Some(rail_h),
         },
         p,
         dark,
@@ -2141,6 +2142,7 @@ fn show_flow_expanded_diagram(
                             nudge_id,
                             tone: p.blue,
                             bg: canvas_bg,
+                            top_lane_h: None,
                         },
                         p,
                         dark,

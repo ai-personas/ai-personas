@@ -584,6 +584,79 @@ fn is_persona_actor(actor: &str, from_is_operator: bool) -> bool {
         && !actor.starts_with("operator:")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SelfLoopTurnKey {
+    Invocation(String),
+    Turn(u64),
+    Relay(u64),
+}
+
+#[derive(Clone, Debug, Default)]
+struct SelfLoopStreakState {
+    seen_turns: HashSet<SelfLoopTurnKey>,
+}
+
+impl SelfLoopStreakState {
+    fn streak(&self) -> u32 {
+        u32::try_from(self.seen_turns.len()).unwrap_or(u32::MAX)
+    }
+
+    fn record_turn(&mut self, key: SelfLoopTurnKey) -> u32 {
+        self.seen_turns.insert(key);
+        self.streak()
+    }
+
+    fn reset(&mut self) {
+        self.seen_turns.clear();
+    }
+}
+
+fn self_loop_turn_key(relay: &FlowRelay) -> SelfLoopTurnKey {
+    if let Some(inv) = relay
+        .command
+        .as_ref()
+        .and_then(|c| c.invocation_id.as_deref())
+        .or_else(|| relay.response.as_ref().map(|r| r.invocation_id.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return SelfLoopTurnKey::Invocation(inv.to_owned());
+    }
+    if let RelayTarget::SelfLoop { turn, .. } = relay.to {
+        if turn > 0 {
+            return SelfLoopTurnKey::Turn(turn);
+        }
+    }
+    SelfLoopTurnKey::Relay(relay.id)
+}
+
+fn update_self_loop_streak(
+    streak_by_persona: &mut HashMap<String, SelfLoopStreakState>,
+    relay: &mut FlowRelay,
+) {
+    if !is_persona_actor(&relay.from_actor, relay.from_is_operator) {
+        return;
+    }
+    if relay.is_self_loop {
+        let key = self_loop_turn_key(relay);
+        let current_streak = streak_by_persona
+            .entry(relay.from_actor.clone())
+            .or_default()
+            .record_turn(key);
+        if let RelayTarget::SelfLoop { turn, .. } = relay.to {
+            relay.to = RelayTarget::SelfLoop {
+                turn,
+                streak: current_streak,
+            };
+        }
+    } else {
+        streak_by_persona
+            .entry(relay.from_actor.clone())
+            .or_default()
+            .reset();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Custom low-allocation Serde helpers
 // ---------------------------------------------------------------------------
@@ -4259,7 +4332,7 @@ impl FlowEngine {
         let mut relay_indices_by_work: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut by_persona: BTreeMap<String, PersonaFlowSummary> = BTreeMap::new();
         let mut pair_edges: BTreeMap<(String, String), PairFlowEdge> = BTreeMap::new();
-        let mut streak_by_persona: HashMap<String, u32> = HashMap::new();
+        let mut streak_by_persona: HashMap<String, SelfLoopStreakState> = HashMap::new();
 
         let mut total_commands = 0usize;
         let mut total_passing = 0usize;
@@ -4270,21 +4343,7 @@ impl FlowEngine {
                 is_persona_actor(&item.relay.from_actor, item.relay.from_is_operator);
 
             if from_is_persona {
-                if item.relay.is_self_loop {
-                    let st = streak_by_persona
-                        .entry(item.relay.from_actor.clone())
-                        .or_insert(0);
-                    *st = st.saturating_add(1);
-                    let current_streak = *st;
-                    if let RelayTarget::SelfLoop { turn, .. } = item.relay.to {
-                        item.relay.to = RelayTarget::SelfLoop {
-                            turn,
-                            streak: current_streak,
-                        };
-                    }
-                } else {
-                    streak_by_persona.insert(item.relay.from_actor.clone(), 0);
-                }
+                update_self_loop_streak(&mut streak_by_persona, &mut item.relay);
             }
 
             if item.relay.kind == FlowRelayKind::Command {
@@ -4418,9 +4477,9 @@ impl FlowEngine {
         }
 
         // Apply final self_iteration_streak to each persona summary.
-        for (actor, streak) in streak_by_persona {
+        for (actor, state) in streak_by_persona {
             if let Some(summary) = by_persona.get_mut(&actor) {
-                summary.self_iteration_streak = streak;
+                summary.self_iteration_streak = state.streak();
             }
         }
 

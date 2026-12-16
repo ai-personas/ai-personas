@@ -23,7 +23,7 @@ use pricing::{
     CodexAccountInfo, EconomicsConfig, PricingCatalogCache,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, Sender, TryRecvError},
@@ -149,13 +149,52 @@ pub enum TrackerAction {
 pub struct TopBarSummary {
     pub has_data: bool,
     pub total_tokens: u64,
+    pub open_weight_tokens: u64,
     pub cache_hit_pct: Option<f64>,
     pub actual_usd: f64,
     pub market_equiv_usd: f64,
     pub active_quota_alert: Option<String>,
     pub active_quota_provider: Option<String>,
+    /// True only when `active_quota_alert` originates from a paid/billed API account
+    /// (never open-weight Local/Colab runs or $0 free-tier caps).
+    pub quota_alert_is_paid_api: bool,
+    /// True when live Google Colab Compute Units balance is genuinely critically low (`< 10 CU`).
+    pub colab_low_cu_alert: bool,
+    /// Merged non-overlapping wall-clock estimate of Google Colab CU burned in scope.
+    pub colab_estimated_cu_burned: f64,
+    /// Observed Google Colab CU balance drop across live receipt snapshots in contiguous sessions.
+    pub colab_observed_cu_delta: Option<f64>,
+    /// Live Google Colab CU balance if known.
+    pub colab_live_balance_cu: Option<f64>,
     pub free_reqs_today: Option<(u64, u64, bool)>,
     pub calls: u64,
+}
+
+impl TopBarSummary {
+    /// True when usage is $0 direct-billed API and predominantly open-weight (Local LLM / Colab).
+    pub fn is_open_weight_zero_billed(&self) -> bool {
+        self.has_data
+            && self.actual_usd <= 0.0005
+            && self.open_weight_tokens > 0
+            && self.open_weight_tokens.saturating_mul(2) >= self.total_tokens
+    }
+
+    /// Whether the topbar should render an urgent red quota alert badge/banner.
+    /// Open-weight ($0 billed) Local/Colab runs only alert when Colab CU balance is critically low (< 10 CU).
+    pub fn has_actionable_quota_alert(&self, global: bool) -> bool {
+        if self.colab_low_cu_alert {
+            return true;
+        }
+        if self.active_quota_alert.is_some() {
+            if self.quota_alert_is_paid_api {
+                return true;
+            }
+            if !global && !self.is_open_weight_zero_billed() {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 enum LocalCmd {
@@ -349,7 +388,7 @@ fn spawn_local_worker(
                         if !console_open {
                             let (rollup, workspace_summary, global_summary) =
                                 if let Some(ws) = &current_workspace {
-                                    let ws_rollup = compute_rollup(
+                                    let ws_rollup = compute_rollup_normalized(
                                         &workspaces,
                                         &TrackerScope::Workspace(ws.clone()),
                                         TimeWindow::AllTime,
@@ -363,7 +402,7 @@ fn spawn_local_worker(
                                     );
                                     (None, Some(summary_from_rollup(&ws_rollup)), None)
                                 } else {
-                                    let gl_rollup = compute_rollup(
+                                    let gl_rollup = compute_rollup_normalized(
                                         &workspaces,
                                         &TrackerScope::Global,
                                         TimeWindow::AllTime,
@@ -418,7 +457,7 @@ fn spawn_local_worker(
                             }
                         }
 
-                        let rollup = Arc::new(compute_rollup(
+                        let rollup = Arc::new(compute_rollup_normalized(
                             &workspaces,
                             &scope,
                             window,
@@ -441,7 +480,7 @@ fn spawn_local_worker(
                             {
                                 workspace_summary = Some(summary_from_rollup(&rollup));
                             } else {
-                                let ws_rollup = compute_rollup(
+                                let ws_rollup = compute_rollup_normalized(
                                     &workspaces,
                                     &TrackerScope::Workspace(ws.clone()),
                                     TimeWindow::AllTime,
@@ -469,7 +508,7 @@ fn spawn_local_worker(
                         {
                             global_summary = Some(summary_from_rollup(&rollup));
                         } else {
-                            let gl_rollup = compute_rollup(
+                            let gl_rollup = compute_rollup_normalized(
                                 &workspaces,
                                 &TrackerScope::Global,
                                 TimeWindow::AllTime,
@@ -1694,23 +1733,466 @@ impl TrackerController {
     }
 }
 
+/// Merge overlapping `[start_ms, end_ms]` wall-clock intervals so concurrent personas
+/// sharing one VM never multiply billed wall-time, without bridging multi-minute idle gaps.
+fn merge_wall_clock_hours_ms(intervals: &mut [(u64, u64)]) -> f64 {
+    if intervals.is_empty() {
+        return 0.0;
+    }
+    intervals.sort_unstable_by_key(|&(s, _)| s);
+    let mut total_ms: u64 = 0;
+    let mut cur_s = intervals[0].0;
+    let mut cur_e = intervals[0].1;
+    for &(s, e) in &intervals[1..] {
+        if s <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            total_ms = total_ms.saturating_add(cur_e.saturating_sub(cur_s));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    total_ms = total_ms.saturating_add(cur_e.saturating_sub(cur_s));
+    (total_ms as f64) / 3_600_000.0
+}
+
+#[derive(Default)]
+struct ColabVmWallClockAcc {
+    intervals: Vec<(u64, u64)>,
+    live_rate_sum: f64,
+    live_rate_count: u64,
+    ref_rate_sum: f64,
+    ref_rate_count: u64,
+    accel: String,
+    high_mem: bool,
+}
+
+/// Compute `compute_rollup` and normalize Colab CU burn using merged non-overlapping
+/// wall-clock intervals per VM/endpoint (so 4 concurrent personas sharing 1 VM consume
+/// 1× VM wall-time rather than 4× or gap-bridged inflation) and contiguous-session
+/// observed balance deltas.
+#[allow(clippy::too_many_arguments)]
+fn compute_rollup_normalized(
+    workspaces: &[Arc<WorkspaceTelemetry>],
+    scope: &TrackerScope,
+    window: TimeWindow,
+    filter_account: Option<&str>,
+    filter_day_utc: Option<u64>,
+    catalog: &PricingCatalogCache,
+    config: &EconomicsConfig,
+    plan_store: &AccountPlanStore,
+    openrouter_quotas: &[OpenRouterKeyQuota],
+    colab_live: Option<&ColabLiveSnapshot>,
+) -> TrackerRollup {
+    let mut rollup = compute_rollup(
+        workspaces,
+        scope,
+        window,
+        filter_account,
+        filter_day_utc,
+        catalog,
+        config,
+        plan_store,
+        openrouter_quotas,
+        colab_live,
+    );
+    normalize_colab_rollup(&mut rollup, workspaces, config, colab_live);
+    rollup
+}
+
+fn normalize_colab_rollup(
+    rollup: &mut TrackerRollup,
+    workspaces: &[Arc<WorkspaceTelemetry>],
+    config: &EconomicsConfig,
+    colab_live: Option<&ColabLiveSnapshot>,
+) {
+    let ws_routes: BTreeMap<&Path, &store::ColabRouteInfo> = workspaces
+        .iter()
+        .filter_map(|w| w.colab_route.as_ref().map(|r| (w.dir.as_path(), r)))
+        .collect();
+
+    let mut by_vm: BTreeMap<String, ColabVmWallClockAcc> = BTreeMap::new();
+    let mut by_rt_key: BTreeMap<(String, bool, String), Vec<(u64, u64)>> = BTreeMap::new();
+    let mut by_acct_vm: BTreeMap<String, BTreeMap<String, ColabVmWallClockAcc>> = BTreeMap::new();
+    let mut all_intervals: Vec<(u64, u64)> = Vec::new();
+    let mut balance_points: Vec<(u64, f64)> = Vec::new();
+
+    for ec in &rollup.recent_calls {
+        if ec.billing_mode != pricing::BillingMode::ColabCompute {
+            continue;
+        }
+        let c = ec.raw.as_ref();
+        if let Some(bal) = c
+            .colab_runtime
+            .as_ref()
+            .and_then(|rt| rt.cu_balance_snapshot)
+            .filter(|b| b.is_finite() && *b >= 0.0)
+        {
+            let ts = c.updated_unix.max(c.created_unix);
+            if ts > 0 {
+                balance_points.push((ts, bal));
+            }
+        }
+        if !c.counts_for_inference_timing() || c.created_unix == 0 {
+            continue;
+        }
+        let dur_ms = if c.elapsed_ms > 0 {
+            c.elapsed_ms
+        } else {
+            c.updated_unix
+                .saturating_sub(c.created_unix)
+                .min(300)
+                .saturating_mul(1000)
+        };
+        if dur_ms == 0 {
+            continue;
+        }
+        let start_ms = c.created_unix.saturating_mul(1000);
+        let end_ms = start_ms.saturating_add(dur_ms);
+        all_intervals.push((start_ms, end_ms));
+
+        let fallback_route = ws_routes.get(c.workspace_dir.as_path()).copied();
+        let (accel_code, high_mem, engine_norm, vm_key, cu_rate, cu_rate_is_live) =
+            if let Some(rt) = &c.colab_runtime {
+                let preset = pricing::colab_preset_for(&rt.accelerator, rt.high_mem);
+                let code = preset
+                    .map(|p| p.code.to_owned())
+                    .unwrap_or_else(|| rt.accelerator.to_ascii_uppercase());
+                let eng = rt
+                    .engine
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("auto")
+                    .to_ascii_lowercase();
+                let key = if let Some(ep) = rt
+                    .endpoint_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("ep:{ep}")
+                } else if let Some(sess) = rt
+                    .session_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!(
+                        "sess:{sess}::{code}::{}",
+                        if rt.high_mem { "hm" } else { "std" }
+                    )
+                } else if let Some(lep) = c
+                    .local_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!(
+                        "local:{lep}::{code}::{}",
+                        if rt.high_mem { "hm" } else { "std" }
+                    )
+                } else {
+                    format!(
+                        "accel:{code}::{}",
+                        if rt.high_mem { "hm" } else { "std" }
+                    )
+                };
+                (
+                    code,
+                    rt.high_mem,
+                    eng,
+                    key,
+                    rt.cu_rate_per_hour,
+                    rt.cu_rate_is_live,
+                )
+            } else if let Some(route) = fallback_route {
+                let preset = pricing::colab_preset_for(&route.accelerator, route.high_mem);
+                let code = preset
+                    .map(|p| p.code.to_owned())
+                    .unwrap_or_else(|| route.accelerator.to_ascii_uppercase());
+                let eng = route.engine.trim().to_ascii_lowercase();
+                let key = if let Some(sess) = route
+                    .session_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!(
+                        "sess:{sess}::{code}::{}",
+                        if route.high_mem { "hm" } else { "std" }
+                    )
+                } else {
+                    format!(
+                        "route:{}::{code}::{}",
+                        route.endpoint_base,
+                        if route.high_mem { "hm" } else { "std" }
+                    )
+                };
+                (code, route.high_mem, eng, key, None, false)
+            } else {
+                let key = c
+                    .local_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|ep| format!("local:{ep}"))
+                    .unwrap_or_else(|| "colab:default".to_owned());
+                ("GPU".to_owned(), false, "auto".to_owned(), key, None, false)
+            };
+
+        by_rt_key
+            .entry((accel_code.to_ascii_uppercase(), high_mem, engine_norm))
+            .or_default()
+            .push((start_ms, end_ms));
+
+        let record_vm = |acc: &mut ColabVmWallClockAcc| {
+            acc.intervals.push((start_ms, end_ms));
+            if acc.accel.is_empty() {
+                acc.accel = accel_code.clone();
+                acc.high_mem = high_mem;
+            }
+            if let Some(rate) = cu_rate.filter(|r| r.is_finite() && *r > 0.0) {
+                if cu_rate_is_live {
+                    acc.live_rate_sum += rate;
+                    acc.live_rate_count += 1;
+                } else {
+                    acc.ref_rate_sum += rate;
+                    acc.ref_rate_count += 1;
+                }
+            }
+        };
+
+        record_vm(by_vm.entry(vm_key.clone()).or_default());
+        record_vm(
+            by_acct_vm
+                .entry(c.account_key.clone())
+                .or_default()
+                .entry(vm_key)
+                .or_default(),
+        );
+    }
+
+    // Recompute observed CU delta across contiguous sessions (ignores top-ups and multi-hour gaps
+    // where unrelated workspaces may have consumed CU on the same Google account).
+    if balance_points.len() >= 2 {
+        balance_points.sort_by_key(|&(ts, _)| ts);
+        let first_ts = balance_points.first().map(|p| p.0).unwrap_or(0);
+        let last_ts = balance_points.last().map(|p| p.0).unwrap_or(0);
+        if last_ts > first_ts {
+            const MAX_SESSION_GAP_SECS: u64 = 7200;
+            let mut drop_sum = 0.0_f64;
+            let mut prev = balance_points[0];
+            for &cur in &balance_points[1..] {
+                if cur.0.saturating_sub(prev.0) <= MAX_SESSION_GAP_SECS && cur.1 <= prev.1 {
+                    drop_sum += prev.1 - cur.1;
+                }
+                prev = cur;
+            }
+            if drop_sum.is_finite() {
+                rollup.colab_summary.observed_cu_delta = Some(drop_sum.max(0.0));
+            }
+        }
+    }
+
+    if config.colab_hosting.use_manual_hours || all_intervals.is_empty() {
+        return;
+    }
+
+    let live_rate_opt = colab_live
+        .filter(|s| s.connected)
+        .and_then(|s| s.consumption_rate_hourly)
+        .filter(|r| r.is_finite() && *r > 0.0);
+    let vm_count = by_vm.len();
+    let resolve_vm_rate = |vm: &ColabVmWallClockAcc, single_vm: bool| -> f64 {
+        if vm.live_rate_count > 0 {
+            vm.live_rate_sum / vm.live_rate_count as f64
+        } else if single_vm && live_rate_opt.is_some() {
+            live_rate_opt.unwrap_or(0.0)
+        } else if vm.ref_rate_count > 0 {
+            vm.ref_rate_sum / vm.ref_rate_count as f64
+        } else {
+            pricing::colab_preset_for(&vm.accel, vm.high_mem)
+                .map(|p| p.ref_cu_per_hour)
+                .unwrap_or(0.0)
+        }
+    };
+
+    let mut merged_cu = 0.0_f64;
+    for vm in by_vm.values_mut() {
+        let hrs = merge_wall_clock_hours_ms(&mut vm.intervals);
+        let rate = resolve_vm_rate(vm, vm_count == 1);
+        merged_cu += hrs * rate;
+    }
+    if !merged_cu.is_finite() || merged_cu.abs() < 1e-9 {
+        merged_cu = 0.0;
+    }
+
+    let merged_active_hours = merge_wall_clock_hours_ms(&mut all_intervals);
+    let is_free_plan = rollup
+        .colab_summary
+        .plan_monthly_usd
+        .is_some_and(|m| m <= 0.0);
+    let usd_per_cu = config.colab_hosting.effective_usd_per_cu();
+    let merged_cost_usd = if is_free_plan {
+        0.0
+    } else {
+        merged_cu * usd_per_cu
+    };
+
+    rollup.colab_summary.active_hours = merged_active_hours;
+    rollup.colab_summary.billed_hours = merged_active_hours;
+    rollup.colab_summary.estimated_cu_burned = merged_cu;
+    rollup.colab_summary.estimated_cu_cost_usd = merged_cost_usd;
+    rollup.colab_summary.savings_vs_api_usd =
+        rollup.colab_summary.hypothetical_api_usd - merged_cost_usd;
+    rollup.colab_summary.effective_usd_per_m_tokens = (rollup.colab_summary.total_tokens > 0)
+        .then_some(merged_cost_usd * 1_000_000.0 / rollup.colab_summary.total_tokens as f64);
+
+    for rt in &mut rollup.colab_summary.runtimes {
+        let key = (
+            rt.accelerator.to_ascii_uppercase(),
+            rt.high_mem,
+            rt.engine.to_ascii_lowercase(),
+        );
+        if let Some(intervals) = by_rt_key.get_mut(&key) {
+            let hrs = merge_wall_clock_hours_ms(intervals);
+            rt.active_hours = hrs;
+            rt.estimated_cu_burned = hrs * rt.cu_rate_per_hour;
+            rt.estimated_cu_cost_usd = if is_free_plan {
+                0.0
+            } else {
+                rt.estimated_cu_burned * usd_per_cu
+            };
+        }
+    }
+
+    for acct in &mut rollup.accounts {
+        if acct.billing_mode != pricing::BillingMode::ColabCompute {
+            continue;
+        }
+        if let Some(vm_map) = by_acct_vm.get_mut(&acct.account_key) {
+            let single = vm_map.len() == 1 && vm_count == 1;
+            let mut acct_cu = 0.0_f64;
+            for vm in vm_map.values_mut() {
+                let hrs = merge_wall_clock_hours_ms(&mut vm.intervals);
+                let rate = resolve_vm_rate(vm, single);
+                acct_cu += hrs * rate;
+            }
+            if !acct_cu.is_finite() || acct_cu.abs() < 1e-9 {
+                acct_cu = 0.0;
+            }
+            acct.colab_estimated_cu_burned = acct_cu;
+            acct.colab_estimated_cu_cost_usd = if is_free_plan {
+                0.0
+            } else {
+                acct_cu * usd_per_cu
+            };
+        }
+    }
+}
+
+fn is_alert_from_paid_api(
+    a: &store::QuotaAlert,
+    accounts: &[store::AccountRow],
+    is_global: bool,
+    now: u64,
+) -> bool {
+    if a.is_colab_disconnect || a.is_daily_free_limit || a.http_status == 502 {
+        return false;
+    }
+    let recent = a.last_seen_unix == 0 || now.saturating_sub(a.last_seen_unix) <= 86_400;
+    if let Some(acct) = accounts.iter().find(|acc| acc.display_name == a.account_display) {
+        return match acct.billing_mode {
+            pricing::BillingMode::PayPerToken => {
+                !is_global || recent || (acct.metrics.actual_billed_usd > 0.0005 && a.is_quota_exhausted)
+            }
+            pricing::BillingMode::SubscriptionOAuth => !is_global || recent,
+            pricing::BillingMode::LocalSelfHosted
+            | pricing::BillingMode::ColabCompute
+            | pricing::BillingMode::CloudSelfHosted
+            | pricing::BillingMode::FreeApi => false,
+        };
+    }
+    let low = a.account_display.to_ascii_lowercase();
+    if low.contains("local") || low.contains("colab") || low.contains("free") {
+        return false;
+    }
+    !is_global || recent
+}
+
 fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
-    let active_alert = r
+    let is_global = matches!(r.scope, TrackerScope::Global);
+    let now = now_unix();
+    let paid_alert = r.quota_alerts.iter().find(|a| {
+        a.active_now
+            && !a.is_colab_disconnect
+            && a.http_status != 502
+            && is_alert_from_paid_api(a, &r.accounts, is_global, now)
+    });
+    let fallback_alert = r
         .quota_alerts
         .iter()
         .find(|a| a.active_now && !a.is_colab_disconnect && a.http_status != 502);
-    let show_openrouter_free = matches!(r.scope, TrackerScope::Global)
+    let (active_alert, quota_alert_is_paid_api) = match paid_alert {
+        Some(a) => (Some(a), true),
+        None => (fallback_alert, false),
+    };
+
+    let open_weight_tokens = r
+        .by_billing
+        .get(&pricing::BillingMode::LocalSelfHosted)
+        .map_or(0, |b| b.total_tokens)
+        .saturating_add(
+            r.by_billing
+                .get(&pricing::BillingMode::ColabCompute)
+                .map_or(0, |b| b.total_tokens),
+        )
+        .saturating_add(
+            r.by_billing
+                .get(&pricing::BillingMode::CloudSelfHosted)
+                .filter(|b| b.actual_billed_usd <= 0.0005)
+                .map_or(0, |b| b.total_tokens),
+        );
+
+    let colab_is_free_plan = r
+        .colab_summary
+        .plan_monthly_usd
+        .is_some_and(|m| m <= 0.0);
+    let colab_exhausted_alert = r.quota_alerts.iter().any(|a| {
+        a.active_now
+            && a.is_quota_exhausted
+            && a.account_display.to_ascii_lowercase().contains("colab")
+    });
+    let colab_low_cu_alert = !colab_is_free_plan
+        && r.colab_summary.live_balance_cu.is_some_and(|b| {
+            b.is_finite()
+                && b < 10.0
+                && (b > 0.0
+                    || r.colab_summary
+                        .cu_balance_first
+                        .is_some_and(|first| first > 0.0)
+                    || colab_exhausted_alert)
+        });
+
+    let show_openrouter_free = is_global
         || r.accounts
             .iter()
             .any(|a| a.provider_label.to_ascii_lowercase().contains("openrouter"));
     TopBarSummary {
         has_data: r.total.calls > 0,
         total_tokens: r.total.total_tokens,
+        open_weight_tokens,
         cache_hit_pct: r.total.cache_hit_ratio().map(|v| v * 100.0),
         actual_usd: r.total.actual_billed_usd,
         market_equiv_usd: r.total.market_equiv_usd,
         active_quota_alert: active_alert.map(|a| a.message.clone()),
         active_quota_provider: active_alert.map(|a| a.account_display.clone()),
+        quota_alert_is_paid_api,
+        colab_low_cu_alert,
+        colab_estimated_cu_burned: r.colab_summary.estimated_cu_burned,
+        colab_observed_cu_delta: r.colab_summary.observed_cu_delta,
+        colab_live_balance_cu: r.colab_summary.live_balance_cu,
         free_reqs_today: show_openrouter_free
             .then_some(r.openrouter_free.as_ref())
             .flatten()

@@ -1,11 +1,15 @@
 //! Ephemeral projection of the requester-facing field of an ordinary decision.
-//! The collector establishes the carrier. This parser checks the invocation
-//! and JSON path before exposing even a prefix of the reply. It never returns
-//! a decision or participates in transport, validation, or adoption.
+//! The collector establishes the carrier. This parser streams `"reply"` live as
+//! soon as it arrives while validating `version == 4`, `invocation == expected`,
+//! and JSON structure whenever those fields appear (immediately withdrawing on
+//! any mismatch or invalid completion). It never returns a decision or
+//! participates in transport, validation, or adoption.
 use std::collections::{hash_map::RandomState, HashSet};
 use std::hash::{BuildHasher, DefaultHasher, Hasher};
+use std::time::{Duration, Instant};
 
-const EXCERPT_BYTES: usize = 2048;
+const EXCERPT_BYTES: usize = 4096;
+const EXCERPT_COMPACT_THRESHOLD: usize = EXCERPT_BYTES * 2;
 // Scratch budgets apply only to this optional preview. Total decision length,
 // strings, arrays and the number of sequential containers have no such limit.
 const OPEN_CONTAINERS: usize = 512;
@@ -25,6 +29,7 @@ pub(super) struct PublicReply {
     key_hash: DefaultHasher,
     open_keys: usize,
     excerpt: String,
+    excerpt_revision: u64,
     truncated: bool,
 }
 
@@ -91,50 +96,73 @@ impl PublicReply {
             hash_builder,
             open_keys: 0,
             excerpt: String::new(),
+            excerpt_revision: 0,
             truncated: false,
         }
     }
 
     pub(super) fn current(&self) -> Option<(&str, bool)> {
-        (self.cursor != Cursor::Invalid
-            && self.version_seen
-            && self.invocation_seen
-            && !self.excerpt.is_empty())
-        .then_some((&self.excerpt, self.truncated))
+        (self.cursor != Cursor::Invalid && !self.excerpt.is_empty())
+            .then_some((&self.excerpt, self.truncated))
     }
 
-    // A single candidate's visible text only grows, or disappears entirely.
-    fn visible_size(&self) -> Option<(usize, bool)> {
+    fn visible_state(&self) -> Option<(u64, bool)> {
         self.current()
-            .map(|(text, truncated)| (text.len(), truncated))
+            .map(|(_, truncated)| (self.excerpt_revision, truncated))
     }
 
     pub(super) fn push(&mut self, fragment: impl AsRef<[u8]>) -> bool {
         if self.cursor == Cursor::Invalid {
             return false;
         }
-        let before = self.visible_size();
+        let before = self.visible_state();
         for &byte in fragment.as_ref() {
             if self.consume(byte).is_err() {
                 self.invalidate();
                 break;
             }
         }
-        before != self.visible_size()
+        if self.cursor != Cursor::Invalid && self.excerpt.len() > EXCERPT_BYTES {
+            self.trim_excerpt_to_tail();
+        }
+        before != self.visible_state()
     }
 
     pub(super) fn finish(&mut self) -> bool {
-        let before = self.visible_size();
+        let before = self.visible_state();
         if self.cursor != Cursor::Done || !self.version_seen || !self.invocation_seen {
             self.invalidate();
         }
-        before != self.visible_size()
+        before != self.visible_state()
     }
 
     fn invalidate(&mut self) {
         self.cursor = Cursor::Invalid;
         self.excerpt.clear();
+        self.excerpt_revision = self.excerpt_revision.wrapping_add(1);
         self.frames.clear();
+    }
+
+    fn trim_excerpt_to_tail(&mut self) {
+        if self.excerpt.len() <= EXCERPT_BYTES {
+            return;
+        }
+        let mut start = self.excerpt.len() - EXCERPT_BYTES;
+        while start < self.excerpt.len() && !self.excerpt.is_char_boundary(start) {
+            start += 1;
+        }
+        let bytes = self.excerpt.as_bytes();
+        let lookahead_end = (start + 32).min(bytes.len());
+        if let Some(rel_ws) = bytes[start..lookahead_end]
+            .iter()
+            .position(|&b| matches!(b, b' ' | b'\n' | b'\t'))
+        {
+            let after_ws = start + rel_ws + 1;
+            if after_ws < bytes.len() && self.excerpt.is_char_boundary(after_ws) {
+                start = after_ws;
+            }
+        }
+        self.excerpt.drain(..start);
     }
 
     fn consume(&mut self, byte: u8) -> Result<(), ()> {
@@ -292,14 +320,16 @@ impl PublicReply {
                 }
                 self.invocation_bytes += part.len();
             }
-            Text::Reply if !self.truncated => {
-                if self.excerpt.len() + ch.len_utf8() <= EXCERPT_BYTES {
-                    self.excerpt.push(ch);
-                } else {
+            Text::Reply => {
+                self.excerpt.push(ch);
+                self.excerpt_revision = self.excerpt_revision.wrapping_add(1);
+                if self.excerpt.len() > EXCERPT_BYTES {
                     self.truncated = true;
+                    if self.excerpt.len() > EXCERPT_COMPACT_THRESHOLD {
+                        self.trim_excerpt_to_tail();
+                    }
                 }
             }
-            Text::Reply => {}
         }
         Ok(())
     }
@@ -491,4 +521,432 @@ impl Decoder {
         }
         Ok(More)
     }
+}
+
+const LIVE_PREVIEW_MAX_CHARS: usize = 240;
+const LIVE_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
+const LIVE_PREVIEW_MIN_NEW_BYTES: usize = 64;
+
+/// Locate an in-progress (unclosed) inline `<think>` block tail — including
+/// chat-template-prefilled reasoning emitted before `</think>` — so models that
+/// stream thinking tokens inside `delta.content` still provide live previews.
+pub(super) fn streaming_inline_think_tail(raw: &str) -> Option<&str> {
+    let s = raw.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with("<think>") {
+        let last_open = s.rfind("<think>")?;
+        let tail = &s[last_open + "<think>".len()..];
+        return (!tail.contains("</think>")).then_some(tail);
+    }
+    if "<think>".starts_with(s) {
+        return None;
+    }
+    if !s.starts_with('{') && !s.starts_with('`') && !s.contains("</think>") {
+        return Some(s);
+    }
+    None
+}
+
+/// Throttled, sanitized live activity preview tracker for reasoning traces,
+/// Phase-1 appraisals, pre-reply JSON tokens, and tool-only turns.
+pub(super) struct LivePreviewTracker {
+    last_published_at: Option<Instant>,
+    last_source_bytes: usize,
+    last_kind: u8,
+    last_snippet: String,
+    reply_cleared: bool,
+}
+
+impl LivePreviewTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            last_published_at: None,
+            last_source_bytes: 0,
+            last_kind: 0,
+            last_snippet: String::new(),
+            reply_cleared: false,
+        }
+    }
+
+    fn should_emit(&self, kind: u8, source_bytes: usize) -> bool {
+        let Some(last_at) = self.last_published_at else {
+            return true;
+        };
+        if kind != self.last_kind {
+            return true;
+        }
+        source_bytes.abs_diff(self.last_source_bytes) >= LIVE_PREVIEW_MIN_NEW_BYTES
+            || last_at.elapsed() >= LIVE_PREVIEW_MIN_INTERVAL
+    }
+
+    fn emit(
+        &mut self,
+        cancellation: &super::Cancellation,
+        kind: u8,
+        source_bytes: usize,
+        snippet: String,
+    ) {
+        if snippet.is_empty() {
+            return;
+        }
+        if snippet != self.last_snippet {
+            cancellation.record_live_preview(snippet.as_str());
+            self.last_snippet = snippet;
+        }
+        self.last_published_at = Some(Instant::now());
+        self.last_source_bytes = source_bytes;
+        self.last_kind = kind;
+    }
+
+    pub(super) fn note_reply_streaming(&mut self, cancellation: &super::Cancellation) {
+        if !self.reply_cleared {
+            self.reply_cleared = true;
+            if !self.last_snippet.is_empty() {
+                self.last_snippet.clear();
+                cancellation.clear_live_preview();
+            }
+        }
+    }
+
+    pub(super) fn observe_reasoning(
+        &mut self,
+        cancellation: &super::Cancellation,
+        raw_reasoning: &str,
+    ) {
+        let source_bytes = raw_reasoning.len();
+        if source_bytes == 0 || !self.should_emit(1, source_bytes) {
+            return;
+        }
+        if let Some(snippet) =
+            format_tail_preview("Thinking: ", raw_reasoning, LIVE_PREVIEW_MAX_CHARS)
+        {
+            self.emit(cancellation, 1, source_bytes, snippet);
+        }
+    }
+
+    pub(super) fn observe_json(&mut self, cancellation: &super::Cancellation, json_buf: &str) {
+        let source_bytes = json_buf.len();
+        if source_bytes == 0 || !self.should_emit(2, source_bytes) {
+            return;
+        }
+        if let Some(snippet) = extract_json_live_preview(json_buf, LIVE_PREVIEW_MAX_CHARS) {
+            self.emit(cancellation, 2, source_bytes, snippet);
+        }
+    }
+}
+
+fn utf8_tail_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn collapse_sanitized(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(512));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn format_tail_preview(prefix: &str, raw: &str, max_chars: usize) -> Option<String> {
+    let window = utf8_tail_slice(raw, max_chars * 8);
+    let cleaned = collapse_sanitized(window);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let prefix_chars = prefix.chars().count();
+    let budget = max_chars.saturating_sub(prefix_chars);
+    if budget == 0 {
+        return None;
+    }
+    let total_chars = cleaned.chars().count();
+    let truncated_front = window.len() < raw.len() || total_chars > budget;
+    let mut out = String::with_capacity(prefix.len() + cleaned.len().min(max_chars * 4) + 4);
+    out.push_str(prefix);
+    if !truncated_front {
+        out.push_str(&cleaned);
+        return Some(out);
+    }
+    let tail_budget = budget.saturating_sub(1);
+    if tail_budget == 0 {
+        return None;
+    }
+    let skip = total_chars.saturating_sub(tail_budget);
+    let mut byte_idx = cleaned
+        .char_indices()
+        .nth(skip)
+        .map_or(cleaned.len(), |(i, _)| i);
+    if tail_budget > 32 {
+        let remaining_bytes = &cleaned.as_bytes()[byte_idx..];
+        let lookahead = remaining_bytes.len().min(20);
+        if let Some(ws) = remaining_bytes[..lookahead]
+            .iter()
+            .position(|&b| b == b' ')
+        {
+            let next = byte_idx + ws + 1;
+            if next < cleaned.len() && cleaned.is_char_boundary(next) {
+                byte_idx = next;
+            }
+        }
+    }
+    out.push('…');
+    out.push_str(&cleaned[byte_idx..]);
+    Some(out)
+}
+
+#[derive(Clone, Copy)]
+enum WatchedJsonKey {
+    Tool,
+    Kind,
+    Summary,
+    Reason,
+    WorkingNote,
+    Purpose,
+    Interpretation,
+    Condition,
+}
+
+fn skip_json_string(bytes: &[u8], start_quote: usize) -> (usize, bool) {
+    let mut i = start_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return (i + 1, true),
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), false)
+}
+
+fn decode_json_string_bounded(
+    json: &str,
+    start_quote: usize,
+    max_tail_bytes: usize,
+) -> (String, bool, usize) {
+    let bytes = json.as_bytes();
+    let mut out = String::new();
+    let mut p = start_quote + 1;
+    let mut closed = false;
+    while p < bytes.len() {
+        let b = bytes[p];
+        if b == b'"' {
+            closed = true;
+            p += 1;
+            break;
+        }
+        if b == b'\\' {
+            if p + 1 >= bytes.len() {
+                p = bytes.len();
+                break;
+            }
+            match bytes[p + 1] {
+                b'"' => {
+                    out.push('"');
+                    p += 2;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    p += 2;
+                }
+                b'/' => {
+                    out.push('/');
+                    p += 2;
+                }
+                b'n' | b'r' | b't' => {
+                    out.push(' ');
+                    p += 2;
+                }
+                b'b' | b'f' => {
+                    p += 2;
+                }
+                b'u' => {
+                    if p + 6 > bytes.len() {
+                        p = bytes.len();
+                        break;
+                    }
+                    if let Ok(hex_str) = std::str::from_utf8(&bytes[p + 2..p + 6]) {
+                        if let Ok(code) = u16::from_str_radix(hex_str, 16) {
+                            p += 6;
+                            if (0xd800..=0xdbff).contains(&code) {
+                                if p + 6 <= bytes.len()
+                                    && bytes[p] == b'\\'
+                                    && bytes[p + 1] == b'u'
+                                {
+                                    if let Ok(low_hex) = std::str::from_utf8(&bytes[p + 2..p + 6]) {
+                                        if let Ok(low) = u16::from_str_radix(low_hex, 16) {
+                                            if (0xdc00..=0xdfff).contains(&low) {
+                                                let scalar = 0x10000
+                                                    + (u32::from(code - 0xd800) << 10)
+                                                    + u32::from(low - 0xdc00);
+                                                if let Some(ch) = char::from_u32(scalar) {
+                                                    out.push(ch);
+                                                }
+                                                p += 6;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                                out.push(ch);
+                            }
+                            continue;
+                        }
+                    }
+                    p += 2;
+                }
+                _ => {
+                    p += 1;
+                    if let Some(ch) = json[p..].chars().next() {
+                        p += ch.len_utf8();
+                    }
+                }
+            }
+        } else if b < 0x80 {
+            if b >= 0x20 {
+                out.push(b as char);
+            }
+            p += 1;
+        } else if let Some(ch) = json[p..].chars().next() {
+            out.push(ch);
+            p += ch.len_utf8();
+        } else {
+            break;
+        }
+        if out.len() > max_tail_bytes * 2 {
+            let mut cut = out.len() - max_tail_bytes;
+            while cut < out.len() && !out.is_char_boundary(cut) {
+                cut += 1;
+            }
+            out.drain(..cut);
+        }
+    }
+    (out, closed, p)
+}
+
+fn is_safe_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
+}
+
+fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut tools: Vec<String> = Vec::new();
+    let mut is_appraisal = false;
+    let mut latest_text: Option<String> = None;
+
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let (after_str, closed) = skip_json_string(bytes, i);
+        if !closed {
+            break;
+        }
+        let raw_inner = &bytes[i + 1..after_str - 1];
+        let mut j = after_str;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            let mut v = j + 1;
+            while v < bytes.len() && matches!(bytes[v], b' ' | b'\t' | b'\r' | b'\n') {
+                v += 1;
+            }
+            if v < bytes.len() && bytes[v] == b'"' {
+                let watched = match raw_inner {
+                    b"tool" => Some(WatchedJsonKey::Tool),
+                    b"kind" => Some(WatchedJsonKey::Kind),
+                    b"summary" => Some(WatchedJsonKey::Summary),
+                    b"reason" => Some(WatchedJsonKey::Reason),
+                    b"working_note" => Some(WatchedJsonKey::WorkingNote),
+                    b"purpose" => Some(WatchedJsonKey::Purpose),
+                    b"interpretation" => Some(WatchedJsonKey::Interpretation),
+                    b"condition" => Some(WatchedJsonKey::Condition),
+                    _ => None,
+                };
+                if let Some(key) = watched {
+                    let (val_str, val_closed, after_val) = decode_json_string_bounded(json, v, 1024);
+                    match key {
+                        WatchedJsonKey::Tool => {
+                            if val_closed
+                                && is_safe_tool_name(&val_str)
+                                && !tools.iter().any(|t| t == &val_str)
+                            {
+                                if tools.len() >= 4 {
+                                    tools.remove(0);
+                                }
+                                tools.push(val_str);
+                            }
+                        }
+                        WatchedJsonKey::Kind => {
+                            if val_closed && matches!(val_str.as_str(), "appraise" | "baseline") {
+                                is_appraisal = true;
+                            }
+                        }
+                        WatchedJsonKey::Summary
+                        | WatchedJsonKey::Reason
+                        | WatchedJsonKey::WorkingNote
+                        | WatchedJsonKey::Purpose
+                        | WatchedJsonKey::Interpretation
+                        | WatchedJsonKey::Condition => {
+                            let cleaned = collapse_sanitized(&val_str);
+                            if !cleaned.is_empty() {
+                                latest_text = Some(cleaned);
+                            }
+                        }
+                    }
+                    i = after_val;
+                    continue;
+                }
+                let (after_val, _) = skip_json_string(bytes, v);
+                i = after_val;
+                continue;
+            }
+            i = v;
+            continue;
+        }
+        i = after_str;
+    }
+
+    if !tools.is_empty() {
+        let tools_label = tools.join(", ");
+        if let Some(text) = latest_text {
+            let prefix = format!("Tools: {tools_label} · ");
+            if prefix.chars().count() + 24 <= max_chars {
+                return format_tail_preview(&prefix, &text, max_chars);
+            }
+        }
+        return format_tail_preview("Tools: ", &tools_label, max_chars);
+    }
+    if is_appraisal {
+        return match latest_text {
+            Some(text) => format_tail_preview("Appraising: ", &text, max_chars),
+            None => Some("Appraising…".to_owned()),
+        };
+    }
+    latest_text.and_then(|text| format_tail_preview("", &text, max_chars))
 }

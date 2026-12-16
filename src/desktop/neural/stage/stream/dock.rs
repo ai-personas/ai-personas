@@ -224,6 +224,71 @@ fn latest_scoped_for_persona<'a>(
     }
 }
 
+const LATEST_CHANGES_COLLAPSED_ID: &str = "stage-dock-latest-changes-collapsed";
+
+fn is_latest_changes_collapsed(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new(LATEST_CHANGES_COLLAPSED_ID))
+            .unwrap_or(false)
+    })
+}
+
+fn set_latest_changes_collapsed(ctx: &egui::Context, collapsed: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(LATEST_CHANGES_COLLAPSED_ID), collapsed));
+}
+
+fn scoped_total_bps(ordered: &[&PersonaNow], state: &StreamMonitorState) -> f32 {
+    ordered
+        .iter()
+        .filter(|pr| pr.state.is_live())
+        .filter_map(|pr| state.trace(&pr.id))
+        .map(|t| t.bytes_per_sec)
+        .filter(|v| v.is_finite() && *v > 0.0_f32)
+        .sum()
+}
+
+fn paint_live_overflow_header_pill(
+    ui: &mut Ui,
+    hidden_live: usize,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let label = format!("+{hidden_live} live ›");
+    let fill = widgets::dual_wash(p, dark, TEAL);
+    let ink = p.ink_on(TEAL, fill);
+    let g = WidgetText::from(design::mono_bold(label, 9.2_f32).color(ink)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let sz = g.size();
+    let (r, resp) = ui.allocate_exact_size(vec2((sz.x + 10.0_f32).ceil(), 15.5_f32), Sense::click());
+    let hovered = resp.hovered();
+    let draw_fill = if hovered {
+        p.panel
+            .lerp_to_gamma(TEAL, if dark { 0.28_f32 } else { 0.18_f32 })
+    } else {
+        fill
+    };
+    let draw_ink = p.ink_on(TEAL, draw_fill);
+    ui.painter().rect(
+        r,
+        CornerRadius::same(7),
+        draw_fill,
+        Stroke::new(0.8_f32, p.border_for(TEAL)),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(r.center().x - sz.x * 0.5_f32, r.center().y - sz.y * 0.5_f32),
+        g,
+        draw_ink,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("Scroll to see {hidden_live} more live personas"))
+        .clicked()
+}
+
 fn ordered_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
     let mut ordered = scoped_personas(view);
     ordered.sort_by(|a, b| {
@@ -266,9 +331,16 @@ fn show_ticker_bar(
     let flow_count = scoped_flow_count(view);
     let hottest_handoff = view.flow.hottest_for_work(view.scope_work);
     let hottest_live = ordered.first().copied().filter(|pr| pr.state.is_live());
+    let total_bps = scoped_total_bps(&ordered, state);
+    let total_stream_bytes: u64 = ordered
+        .iter()
+        .filter(|pr| pr.state.is_live())
+        .map(|pr| pr.stream_bytes)
+        .sum();
     let hottest_rate = hottest_live
         .and_then(|pr| state.trace(&pr.id))
         .map(|t| t.bytes_per_sec)
+        .filter(|v| v.is_finite() && *v > 0.0_f32)
         .unwrap_or(0.0_f32);
     let current_mode = state.mode;
     let total_w = ui.available_width();
@@ -399,7 +471,78 @@ fn show_ticker_bar(
                     latest_rev.is_none_or(|rev| hh.created >= rev.created)
                 });
 
-                if let Some(person) = hottest_live {
+                if live_n > 0 {
+                    let full_agg = if total_bps > 0.0_f32 {
+                        format!("{live_n} live · {}", format_rate(total_bps.max(1.0_f32)))
+                    } else if total_stream_bytes > 0 {
+                        format!("{live_n} live · {}", format_bytes(total_stream_bytes))
+                    } else {
+                        format!("{live_n} live")
+                    };
+                    let pill_fill = widgets::dual_wash(p, dark, TEAL);
+                    let pill_ink = p.ink_on(TEAL, pill_fill);
+                    let mut pill_g =
+                        WidgetText::from(design::mono_bold(full_agg, 10.0_f32).color(pill_ink))
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            );
+                    let mut pill_w = (pill_g.size().x + 12.0_f32).ceil();
+                    if pill_w > ui.available_width() {
+                        let short_agg = format!("{live_n} live");
+                        pill_g = WidgetText::from(
+                            design::mono_bold(short_agg, 10.0_f32).color(pill_ink),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Small,
+                        );
+                        pill_w = (pill_g.size().x + 10.0_f32).ceil();
+                    }
+                    if ui.available_width() >= pill_w {
+                        let psz = pill_g.size();
+                        let (pr, presp) =
+                            ui.allocate_exact_size(vec2(pill_w, 19.0_f32), Sense::click());
+                        ui.painter().rect(
+                            pr,
+                            CornerRadius::same(7),
+                            pill_fill,
+                            Stroke::new(0.8_f32, p.border_for(TEAL)),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                pr.center().x - psz.x * 0.5_f32,
+                                pr.center().y - psz.y * 0.5_f32,
+                            ),
+                            pill_g,
+                            pill_ink,
+                        );
+                        let tip = if total_bps > 0.0_f32 {
+                            format!(
+                                "{live_n} live personas streaming · {} aggregate\nClick to open Live & Changes dock",
+                                format_rate(total_bps.max(1.0_f32))
+                            )
+                        } else {
+                            format!(
+                                "{live_n} live personas active\nClick to open Live & Changes dock"
+                            )
+                        };
+                        if presp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            left_open_mode = Some(DockMode::LiveAndChanges);
+                        }
+                    }
+                }
+
+                if let Some(person) = hottest_live.filter(|_| ui.available_width() >= 48.0_f32) {
                     let hue = view.color(&person.id);
                     let ink = p.ink_on(hue, bg);
                     if ui.available_width() >= 96.0_f32 {
@@ -491,10 +634,10 @@ fn show_ticker_bar(
                         left_open_mode = Some(DockMode::LiveAndChanges);
                     }
 
-                    if hottest_rate >= 1.0_f32 {
+                    if live_n > 1 && hottest_rate > 0.0_f32 {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format_rate(hottest_rate))
+                                RichText::new(format_rate(hottest_rate.max(1.0_f32)))
                                     .monospace()
                                     .size(9.5_f32)
                                     .color(p.ink_on(TEAL, bg)),
@@ -502,7 +645,7 @@ fn show_ticker_bar(
                             .extend()
                             .selectable(false),
                         );
-                    } else if person.stream_bytes > 0 {
+                    } else if live_n > 1 && person.stream_bytes > 0 {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format_bytes(person.stream_bytes))
@@ -736,7 +879,7 @@ fn show_live_dock_body(
     let ordered = ordered_personas(view);
     let live_n = ordered.iter().filter(|pr| pr.state.is_live()).count();
     let any_live = live_n > 0;
-    let total_bps = state.total_bytes_per_sec(model);
+    let total_bps = scoped_total_bps(&ordered, state);
     let now_unix = frame_unix_secs(ui.ctx());
     let time = if state.is_animating(model, ui.input(|i| i.time)) {
         ui.input(|i| i.time)
@@ -1040,11 +1183,15 @@ fn show_live_dock_body(
                         }
 
                         // Live throughput / flow / visual changes meta readout when space remains
-                        if ui.available_width() >= 112.0_f32 {
+                        let meta_min_w = if live_n > 0 { 76.0_f32 } else { 112.0_f32 };
+                        if ui.available_width() >= meta_min_w {
                             let (status_meta, status_col) =
-                                if live_n > 0 && total_bps >= 1.0_f32 {
+                                if live_n > 0 && total_bps > 0.0_f32 {
                                     (
-                                        format!("{live_n} live · {}", format_rate(total_bps)),
+                                        format!(
+                                            "{live_n} live · {}",
+                                            format_rate(total_bps.max(1.0_f32))
+                                        ),
                                         p.ink_on(TEAL, bg),
                                     )
                                 } else if live_n > 0 {
@@ -1312,13 +1459,13 @@ fn dock_tab_btn(
 }
 
 fn mind_card_width_for_row(avail_w: f32, count: usize, gap: f32, single_max: f32) -> f32 {
-    let usable_w = (avail_w - 4.0_f32).max(200.0_f32);
-    let soft_floor = 244.0_f32;
+    let usable_w = (avail_w - 4.0_f32).max(196.0_f32);
+    let compact_floor = 196.0_f32;
     if count <= 1 {
-        return usable_w.floor().min(single_max).max(soft_floor.min(usable_w));
+        return usable_w.floor().min(single_max).max(compact_floor.min(usable_w));
     }
     let all_w = ((avail_w - gap * (count - 1) as f32 - 4.0_f32) / count as f32).floor();
-    if all_w >= soft_floor {
+    if all_w >= compact_floor {
         let max_w = if count == 2 { 440.0_f32 } else { 404.0_f32 };
         return all_w.min(max_w);
     }
@@ -1327,7 +1474,7 @@ fn mind_card_width_for_row(avail_w: f32, count: usize, gap: f32, single_max: f32
             continue;
         }
         let w = ((avail_w - gap * (cols - 1) as f32 - 4.0_f32) / cols as f32).floor();
-        if w >= 252.0_f32 {
+        if w >= compact_floor {
             let max_w = match cols {
                 1 => single_max,
                 2 => 440.0_f32,
@@ -1336,7 +1483,21 @@ fn mind_card_width_for_row(avail_w: f32, count: usize, gap: f32, single_max: f32
             return w.min(max_w);
         }
     }
-    usable_w.floor().min(single_max).max(soft_floor.min(usable_w))
+    usable_w.floor().min(single_max).max(compact_floor.min(usable_w))
+}
+
+fn expanded_mind_card_height(avail_scroll_h: f32, row_count: usize) -> f32 {
+    let gap_y = 8.0_f32;
+    let floor_h = 320.0_f32;
+    match row_count {
+        0 | 1 => (avail_scroll_h - 6.0_f32).floor().max(floor_h),
+        2 => ((avail_scroll_h - gap_y - 6.0_f32) * 0.5_f32)
+            .floor()
+            .max(floor_h),
+        _ => ((avail_scroll_h - gap_y - 6.0_f32) * 0.48_f32)
+            .floor()
+            .clamp(floor_h, 460.0_f32),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1763,39 +1924,58 @@ fn paint_latest_change_card(
                                 let src_w = measure_delta_micro_pill_w(ui, src_label);
                                 let rem_after_dot = ui.available_width();
 
-                                let (show_rev_pill, eff_src_label): (bool, String) =
+                                let (show_rev_pill, show_src_pill, eff_src_label): (
+                                    bool,
+                                    bool,
+                                    String,
+                                ) = {
+                                    let full_w = fmt_w + rev_w + src_w + 10.5_f32;
+                                    let combined_w = fmt_w + src_w + 7.0_f32;
                                     match card.source_tag {
                                         LatestChangeSourceTag::Shared
                                         | LatestChangeSourceTag::Asset => {
-                                            (true, src_label.to_owned())
-                                        }
-                                        LatestChangeSourceTag::SharedAndAsset => {
-                                            let full_w = fmt_w + rev_w + src_w + 10.5_f32;
-                                            let combined_w = fmt_w + src_w + 7.0_f32;
-                                            if rem_after_dot - full_w >= 56.0_f32 {
-                                                (true, src_label.to_owned())
-                                            } else if rem_after_dot - combined_w >= 44.0_f32 {
-                                                (false, src_label.to_owned())
-                                            } else if rev_badge.len() <= 5 {
-                                                (false, format!("{rev_badge} · Shared"))
+                                            if rem_after_dot - full_w >= 54.0_f32 {
+                                                (true, true, src_label.to_owned())
+                                            } else if rem_after_dot - combined_w >= 54.0_f32 {
+                                                (false, true, src_label.to_owned())
                                             } else {
-                                                (false, src_label.to_owned())
+                                                (false, false, String::new())
                                             }
                                         }
-                                    };
-                                let eff_src_w = if eff_src_label == src_label {
+                                        LatestChangeSourceTag::SharedAndAsset => {
+                                            if rem_after_dot - full_w >= 56.0_f32 {
+                                                (true, true, src_label.to_owned())
+                                            } else if rem_after_dot - combined_w >= 54.0_f32 {
+                                                (false, true, src_label.to_owned())
+                                            } else {
+                                                let compact_src = "Shared+";
+                                                let compact_src_w =
+                                                    measure_delta_micro_pill_w(ui, compact_src);
+                                                if rem_after_dot
+                                                    - (fmt_w + compact_src_w + 7.0_f32)
+                                                    >= 54.0_f32
+                                                {
+                                                    (false, true, compact_src.to_owned())
+                                                } else {
+                                                    (false, false, String::new())
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+                                let eff_src_w = if !show_src_pill {
+                                    0.0_f32
+                                } else if eff_src_label == src_label {
                                     src_w
                                 } else {
                                     measure_delta_micro_pill_w(ui, &eff_src_label)
                                 };
                                 let pills_reserve = fmt_w
-                                    + eff_src_w
-                                    + if show_rev_pill {
-                                        rev_w + 10.5_f32
-                                    } else {
-                                        7.0_f32
-                                    };
-                                let name_cap = (rem_after_dot - pills_reserve).max(28.0_f32);
+                                    + if show_rev_pill { rev_w + 3.5_f32 } else { 0.0_f32 }
+                                    + if show_src_pill { eff_src_w + 3.5_f32 } else { 0.0_f32 }
+                                    + 3.5_f32;
+                                let name_cap = (rem_after_dot - pills_reserve)
+                                    .max(48.0_f32.min((rem_after_dot - fmt_w - 3.5_f32).max(28.0_f32)));
                                 paint_bounded_change_label(
                                     ui,
                                     design::medium(name_disp, 11.0_f32).color(p.text),
@@ -1808,7 +1988,9 @@ fn paint_latest_change_card(
                                 if show_rev_pill {
                                     paint_delta_micro_pill(ui, &rev_badge, p.muted, p);
                                 }
-                                paint_delta_micro_pill(ui, &eff_src_label, src_tone, p);
+                                if show_src_pill {
+                                    paint_delta_micro_pill(ui, &eff_src_label, src_tone, p);
+                                }
                             },
                             |ui| {
                                 ui.add(
@@ -2031,13 +2213,56 @@ fn show_mode_live_and_changes(
     } else {
         ui.available_height().max(1.0_f32)
     };
+    let live_n = visible.iter().filter(|pr| pr.state.is_live()).count();
+    let total_bps = scoped_total_bps(&visible, state);
     let use_split = avail_w >= 960.0_f32 && !latest_cards.is_empty() && !visible.is_empty();
     let mut card_interactions: Vec<(String, MindCardInteraction)> = Vec::new();
 
     if use_split {
+        let changes_collapsed = is_latest_changes_collapsed(ui.ctx());
+        let mut toggle_changes_collapsed = false;
         let sep_w = 11.0_f32;
-        let left_w = ((avail_w - sep_w) * 0.56_f32).floor().max(320.0_f32);
-        let right_w = (avail_w - left_w - sep_w).max(260.0_f32);
+        let collapsed_rail_w = 34.0_f32;
+        let (left_w, right_w) = if changes_collapsed {
+            let lw = (avail_w - sep_w - collapsed_rail_w).max(320.0_f32);
+            (lw, (avail_w - lw - sep_w).max(28.0_f32))
+        } else {
+            let usable_split_w = (avail_w - sep_w).max(520.0_f32);
+            let card_count = visible.len().max(live_n);
+            let left_frac = if card_count >= 4 {
+                if live_n >= 4 {
+                    0.72_f32
+                } else {
+                    0.70_f32
+                }
+            } else if card_count == 3 {
+                if live_n >= 3 {
+                    0.70_f32
+                } else {
+                    0.68_f32
+                }
+            } else if card_count == 2 {
+                0.62_f32
+            } else {
+                0.54_f32
+            };
+            let right_min = if card_count >= 3 { 258.0_f32 } else { 268.0_f32 };
+            let target_cols = card_count.clamp(1, 4);
+            let per_card_target = if target_cols >= 4 { 200.0_f32 } else { 208.0_f32 };
+            let cards_min_left = (target_cols as f32) * per_card_target
+                + (target_cols.saturating_sub(1) as f32) * 8.0_f32
+                + 10.0_f32;
+            let max_left = (usable_split_w - right_min).max(320.0_f32);
+            let base_left = usable_split_w * left_frac;
+            let desired_left = if cards_min_left <= max_left {
+                base_left.max(cards_min_left)
+            } else {
+                base_left
+            };
+            let lw = desired_left.floor().clamp(320.0_f32, max_left);
+            let rw = (usable_split_w - lw).max(180.0_f32);
+            (lw, rw)
+        };
         let sub_hdr_h = 16.0_f32;
         let mut jump_to_sequence = false;
 
@@ -2047,7 +2272,7 @@ fn show_mode_live_and_changes(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0_f32;
 
-                // Left 56%: Live Persona Streams
+                // Left pane: Adaptive live-weighted Live Persona Streams (up to ~95% when Latest Changes collapsed)
                 ui.allocate_ui_with_layout(
                     vec2(left_w, avail_h),
                     egui::Layout::top_down(Align::Min),
@@ -2057,94 +2282,158 @@ fn show_mode_live_and_changes(
                         ui.set_max_height(avail_h);
                         ui.spacing_mut().item_spacing.y = 4.0_f32;
 
-                        ui.allocate_ui_with_layout(
-                            vec2(left_w, sub_hdr_h),
-                            egui::Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_width(left_w);
-                                ui.set_min_height(sub_hdr_h);
-                                ui.set_max_height(sub_hdr_h);
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                ui.label(
-                                    design::mono_bold(
-                                        format!("LIVE MINDS · {}", visible.len()),
-                                        9.5_f32,
-                                    )
-                                    .extra_letter_spacing(0.8_f32)
-                                    .color(if any_live {
-                                        p.ink_on(TEAL, bg)
+                        let est_pane_scroll_h = (avail_h - sub_hdr_h - 4.0_f32).max(0.0_f32);
+                        let expanded_vgrid = in_central_panel && est_pane_scroll_h >= 320.0_f32;
+                        let expanded_cols: usize = if visible.len() >= 4 && left_w >= 818.0_f32 {
+                            4
+                        } else if visible.len() >= 3 && left_w >= 614.0_f32 {
+                            3
+                        } else if visible.len() >= 2 && left_w >= 410.0_f32 {
+                            2
+                        } else {
+                            1
+                        };
+                        let expanded_rows = visible.len().div_ceil(expanded_cols.max(1)).max(1);
+                        let expanded_card_h =
+                            expanded_mind_card_height(est_pane_scroll_h, expanded_rows);
+                        let expanded_vnudge_id =
+                            egui::Id::new("stage-live-minds-expanded-vnudge");
+                        let expanded_voff_id = egui::Id::new("stage-live-minds-expanded-voff");
+                        let prev_voff = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f32>(expanded_voff_id).unwrap_or(0.0_f32));
+                        let row_stride_y = expanded_card_h + 8.0_f32;
+                        let hidden_live_below = if expanded_vgrid && live_n > 0 {
+                            let vis_bottom = prev_voff + est_pane_scroll_h;
+                            visible
+                                .iter()
+                                .enumerate()
+                                .filter(|&(idx, pr)| {
+                                    let row = idx / expanded_cols.max(1);
+                                    pr.state.is_live()
+                                        && (row as f32) * row_stride_y + expanded_card_h * 0.78_f32
+                                            > vis_bottom
+                                })
+                                .count()
+                        } else {
+                            0
+                        };
+
+                        egui::Sides::new()
+                            .height(sub_hdr_h)
+                            .spacing(6.0_f32)
+                            .shrink_left()
+                            .show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    let minds_lbl = if live_n > 0 && total_bps > 0.0_f32 {
+                                        format!(
+                                            "LIVE MINDS · {} · {}",
+                                            visible.len(),
+                                            format_rate(total_bps.max(1.0_f32))
+                                        )
                                     } else {
-                                        p.muted
-                                    }),
-                                );
-                            },
-                        );
+                                        format!("LIVE MINDS · {}", visible.len())
+                                    };
+                                    ui.label(
+                                        design::mono_bold(minds_lbl, 9.5_f32)
+                                            .extra_letter_spacing(0.8_f32)
+                                            .color(if any_live {
+                                                p.ink_on(TEAL, bg)
+                                            } else {
+                                                p.muted
+                                            }),
+                                    );
+                                },
+                                |ui| {
+                                    if hidden_live_below > 0
+                                        && paint_live_overflow_header_pill(
+                                            ui,
+                                            hidden_live_below,
+                                            p,
+                                            dark,
+                                        )
+                                    {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                expanded_vnudge_id,
+                                                prev_voff + row_stride_y,
+                                            );
+                                        });
+                                        ui.ctx().request_repaint();
+                                    }
+                                },
+                            );
 
                         let pane_scroll_h = ui.available_height().max(0.0_f32);
-                        if in_central_panel && pane_scroll_h >= 360.0_f32 {
-                            let cols: usize = if left_w >= 680.0_f32 && visible.len() >= 2 {
-                                2
-                            } else {
-                                1
-                            };
+                        if expanded_vgrid {
+                            let cols = expanded_cols;
                             let gap_x = 8.0_f32;
-                            let card_h = 264.0_f32;
-                            let card_w = ((left_w - 10.0_f32 - gap_x * cols.saturating_sub(1) as f32)
+                            let card_h = expanded_mind_card_height(pane_scroll_h, expanded_rows);
+                            let card_w = ((left_w
+                                - 10.0_f32
+                                - gap_x * cols.saturating_sub(1) as f32)
                                 / cols.max(1) as f32)
-                                .max(280.0_f32);
-                            egui::ScrollArea::vertical()
+                                .floor()
+                                .max(196.0_f32);
+                            let mut vscroll = egui::ScrollArea::vertical()
                                 .id_salt("stage-live-minds-expanded-vscroll")
                                 .max_height(pane_scroll_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 8.0_f32;
-                                    for chunk in visible.chunks(cols.max(1)) {
-                                        ui.horizontal_top(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap_x;
-                                            for &person in chunk {
-                                                let pred = Rect::from_min_size(
-                                                    ui.cursor().min,
-                                                    vec2(card_w, card_h),
-                                                );
-                                                let p_rev = if ui.is_rect_visible(pred) {
-                                                    latest_scoped_for_persona(view, ledger, &person.id)
-                                                } else {
-                                                    None
-                                                };
-                                                let rev_cnt =
-                                                    ledger.persona_revision_count(&person.id);
-                                                let pref =
-                                                    state.card_strip_pref.get(&person.id).copied();
-                                                let inter = paint_mind_card_with_delta(
-                                                    ui,
-                                                    view,
-                                                    person,
-                                                    state.trace(&person.id),
-                                                    p_rev,
-                                                    rev_cnt,
-                                                    Some(delta_service),
-                                                    pref,
-                                                    card_w,
-                                                    card_h,
-                                                    true,
-                                                    time,
-                                                    now_unix,
-                                                    focus,
-                                                    p,
-                                                    dark,
-                                                );
-                                                card_interactions.push((person.id.clone(), inter));
-                                            }
-                                        });
-                                    }
-                                });
+                                .auto_shrink([false, false]);
+                            if let Some(off) = ui
+                                .ctx()
+                                .data_mut(|d| d.remove_temp::<f32>(expanded_vnudge_id))
+                            {
+                                vscroll = vscroll.vertical_scroll_offset(off);
+                            }
+                            let vscroll_out = vscroll.show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0_f32;
+                                for chunk in visible.chunks(cols.max(1)) {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap_x;
+                                        for &person in chunk {
+                                            let pred = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                vec2(card_w, card_h),
+                                            );
+                                            let p_rev = if ui.is_rect_visible(pred) {
+                                                latest_scoped_for_persona(view, ledger, &person.id)
+                                            } else {
+                                                None
+                                            };
+                                            let rev_cnt =
+                                                ledger.persona_revision_count(&person.id);
+                                            let pref =
+                                                state.card_strip_pref.get(&person.id).copied();
+                                            let inter = paint_mind_card_with_delta(
+                                                ui,
+                                                view,
+                                                person,
+                                                state.trace(&person.id),
+                                                p_rev,
+                                                rev_cnt,
+                                                Some(delta_service),
+                                                pref,
+                                                card_w,
+                                                card_h,
+                                                true,
+                                                time,
+                                                now_unix,
+                                                focus,
+                                                p,
+                                                dark,
+                                            );
+                                            card_interactions.push((person.id.clone(), inter));
+                                        }
+                                    });
+                                }
+                            });
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(expanded_voff_id, vscroll_out.state.offset.y);
+                            });
                         } else {
-                            let raw_h = (pane_scroll_h - 4.0_f32).max(80.0_f32).min(pane_scroll_h);
-                            let card_h = if in_central_panel {
-                                raw_h.min(280.0_f32)
-                            } else {
-                                raw_h
-                            };
+                            let card_h = (pane_scroll_h - 4.0_f32).max(80.0_f32).min(pane_scroll_h);
                             let card_gap = 8.0_f32;
                             let card_w = mind_card_width_for_row(
                                 left_w,
@@ -2203,7 +2492,21 @@ fn show_mode_live_and_changes(
                                     ui.add_space(2.0_f32);
                                 });
                             });
-                            paint_hscroll_overflow_controls(
+                            let stride = (card_w + card_gap).max(1.0_f32);
+                            let vis_right =
+                                minds_scroll.state.offset.x + minds_scroll.inner_rect.width();
+                            let hidden_live_right = visible
+                                .iter()
+                                .enumerate()
+                                .filter(|&(i, pr)| {
+                                    pr.state.is_live()
+                                        && 2.0_f32 + (i as f32) * stride + card_w * 0.78_f32
+                                            > vis_right
+                                })
+                                .count();
+                            let live_overflow_lbl = (hidden_live_right > 0)
+                                .then(|| format!("+{hidden_live_right} live ›"));
+                            paint_hscroll_overflow_controls_labeled(
                                 ui,
                                 HScrollOverflowSpec {
                                     viewport: minds_scroll.inner_rect,
@@ -2216,7 +2519,9 @@ fn show_mode_live_and_changes(
                                     nudge_id: minds_nudge_id,
                                     tone: if any_live { TEAL } else { p.accent },
                                     bg,
+                                    top_lane_h: None,
                                 },
+                                live_overflow_lbl.as_deref(),
                                 p,
                                 dark,
                             );
@@ -2234,153 +2539,269 @@ fn show_mode_live_and_changes(
                     Stroke::new(1.0_f32, p.hairline),
                 );
 
-                // Right 44%: Latest Visual Deltas
-                ui.allocate_ui_with_layout(
-                    vec2(right_w, avail_h),
-                    egui::Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(right_w);
-                        ui.set_min_height(avail_h);
-                        ui.set_max_height(avail_h);
-                        ui.spacing_mut().item_spacing.y = 4.0_f32;
-
-                        egui::Sides::new()
-                            .height(sub_hdr_h)
-                            .spacing(6.0_f32)
-                            .shrink_left()
-                            .show(
-                                ui,
-                                |ui| {
-                                    ui.label(
-                                        design::mono_bold(
-                                            format!("LATEST CHANGES · {latest_changes_count}"),
-                                            9.5_f32,
-                                        )
-                                        .extra_letter_spacing(0.8_f32)
-                                        .color(p.ink_on(p.amber, bg)),
-                                    );
-                                },
-                                |ui| {
-                                    let seq_btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Sequence →")
-                                                    .monospace()
-                                                    .size(9.8_f32)
-                                                    .color(p.muted),
-                                            )
-                                            .small()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text("Open full Delta Sequence filmstrip");
-                                    if seq_btn.clicked() {
-                                        jump_to_sequence = true;
-                                    }
-                                },
-                            );
-
-                        let pane_scroll_h = ui.available_height().max(0.0_f32);
-                        if in_central_panel && pane_scroll_h >= 360.0_f32 {
-                            let cols: usize = if right_w >= 480.0_f32 { 2 } else { 1 };
-                            let gap_x = 8.0_f32;
-                            let card_w = ((right_w - 10.0_f32 - gap_x * cols.saturating_sub(1) as f32)
-                                / cols.max(1) as f32)
-                                .max(180.0_f32);
-                            let card_h = 176.0_f32;
-                            egui::ScrollArea::vertical()
-                                .id_salt("stage-latest-changes-expanded-vscroll")
-                                .max_height(pane_scroll_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 8.0_f32;
-                                    for chunk in latest_cards.chunks(cols.max(1)) {
-                                        ui.horizontal_top(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap_x;
-                                            for card in chunk {
-                                                paint_latest_change_card(
-                                                    ui,
-                                                    view,
-                                                    card,
-                                                    delta_service,
-                                                    card.is_selected(active_selected_rev),
-                                                    card_w,
-                                                    card_h,
-                                                    now_unix,
-                                                    focus,
-                                                    output,
-                                                    p,
-                                                    dark,
-                                                );
-                                            }
-                                        });
-                                    }
-                                });
-                        } else {
-                            let card_h = (pane_scroll_h - 4.0_f32).max(0.0_f32);
-                            let card_w = if latest_cards.len() == 1 {
-                                (right_w - 4.0_f32).clamp(220.0_f32, 320.0_f32)
-                            } else {
-                                244.0_f32.min((right_w - 4.0_f32).max(180.0_f32))
-                            };
-                            let changes_nudge_id =
-                                egui::Id::new("stage-latest-changes-split-nudge");
-                            let mut changes_area = egui::ScrollArea::horizontal()
-                                .id_salt("stage-latest-changes-split-hscroll")
-                                .max_height(pane_scroll_h)
-                                .auto_shrink([false, false]);
-                            if let Some(off) = ui
-                                .ctx()
-                                .data_mut(|d| d.remove_temp::<f32>(changes_nudge_id))
+                // Right pane: Latest Visual Deltas (collapsible rail to give Live Minds ~95% width)
+                if changes_collapsed {
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, avail_h),
+                        egui::Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.set_width(right_w);
+                            ui.set_min_height(avail_h);
+                            ui.set_max_height(avail_h);
+                            ui.spacing_mut().item_spacing.y = 6.0_f32;
+                            let expand_btn = egui::Button::new(
+                                design::semibold("‹", 13.0_f32).color(p.ink_on(p.amber, p.field)),
+                            )
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.8_f32, p.border_for(p.amber)))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(24.0_f32, 22.0_f32));
+                            if ui
+                                .add(expand_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Expand Latest Changes ({latest_changes_count})"
+                                ))
+                                .clicked()
                             {
-                                changes_area = changes_area.horizontal_scroll_offset(off);
+                                toggle_changes_collapsed = true;
                             }
-                            let scroll_out = changes_area.show(ui, |ui| {
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                    ui.add_space(2.0_f32);
-                                    for card in &latest_cards {
-                                        paint_latest_change_card(
-                                            ui,
-                                            view,
-                                            card,
-                                            delta_service,
-                                            card.is_selected(active_selected_rev),
-                                            card_w,
-                                            card_h,
-                                            now_unix,
-                                            focus,
-                                            output,
-                                            p,
-                                            dark,
-                                        );
-                                    }
-                                    ui.add_space(2.0_f32);
-                                });
-                            });
-                            paint_hscroll_overflow_controls(
-                                ui,
-                                HScrollOverflowSpec {
-                                    viewport: scroll_out.inner_rect,
-                                    offset_x: scroll_out.state.offset.x,
-                                    content_w: scroll_out.content_size.x,
-                                    item_count: latest_cards.len(),
-                                    card_w,
-                                    gap: 8.0_f32,
-                                    edge_pad_x: 2.0_f32,
-                                    nudge_id: changes_nudge_id,
-                                    tone: p.amber,
-                                    bg,
-                                },
-                                p,
-                                dark,
+                            let badge_fill = widgets::dual_wash(p, dark, p.amber);
+                            let badge_ink = p.ink_on(p.amber, badge_fill);
+                            let (br, bresp) = ui.allocate_exact_size(
+                                vec2(28.0_f32, 42.0_f32.min(ui.available_height().max(26.0_f32))),
+                                Sense::click(),
                             );
-                        }
-                    },
-                );
+                            ui.painter().rect(
+                                br,
+                                CornerRadius::same(6),
+                                badge_fill,
+                                Stroke::new(0.75_f32, p.border_for(p.amber)),
+                                StrokeKind::Inside,
+                            );
+                            let g1 = WidgetText::from(
+                                design::mono_bold("Δ", 10.5_f32).color(badge_ink),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            );
+                            let g2 = WidgetText::from(
+                                design::mono_bold(latest_changes_count.to_string(), 9.5_f32)
+                                    .color(badge_ink),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            );
+                            let s1 = g1.size();
+                            let s2 = g2.size();
+                            ui.painter().galley(
+                                pos2(br.center().x - s1.x * 0.5_f32, br.top() + 6.0_f32),
+                                g1,
+                                badge_ink,
+                            );
+                            ui.painter().galley(
+                                pos2(br.center().x - s2.x * 0.5_f32, br.bottom() - s2.y - 6.0_f32),
+                                g2,
+                                badge_ink,
+                            );
+                            if bresp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Show Latest Changes ({latest_changes_count} visual deltas)"
+                                ))
+                                .clicked()
+                            {
+                                toggle_changes_collapsed = true;
+                            }
+                        },
+                    );
+                } else {
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, avail_h),
+                        egui::Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right_w);
+                            ui.set_min_height(avail_h);
+                            ui.set_max_height(avail_h);
+                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+                            let compact_changes_hdr = right_w < 252.0_f32;
+                            egui::Sides::new()
+                                .height(sub_hdr_h)
+                                .spacing(4.0_f32)
+                                .shrink_left()
+                                .show(
+                                    ui,
+                                    |ui| {
+                                        let title = if compact_changes_hdr {
+                                            format!("CHANGES · {latest_changes_count}")
+                                        } else {
+                                            format!("LATEST CHANGES · {latest_changes_count}")
+                                        };
+                                        ui.label(
+                                            design::mono_bold(title, 9.5_f32)
+                                                .extra_letter_spacing(0.8_f32)
+                                                .color(p.ink_on(p.amber, bg)),
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        let collapse_btn = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    design::semibold("›", 11.5_f32).color(p.muted),
+                                                )
+                                                .fill(p.field)
+                                                .stroke(Stroke::new(0.7_f32, p.hairline))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(17.0_f32, 15.0_f32)),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(
+                                                "Collapse Latest Changes to widen Live Minds",
+                                            );
+                                        if collapse_btn.clicked() {
+                                            toggle_changes_collapsed = true;
+                                        }
+                                        let seq_lbl = if compact_changes_hdr {
+                                            "Seq →"
+                                        } else {
+                                            "Sequence →"
+                                        };
+                                        let seq_btn = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(seq_lbl)
+                                                        .monospace()
+                                                        .size(9.8_f32)
+                                                        .color(p.muted),
+                                                )
+                                                .small()
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Open full Delta Sequence filmstrip");
+                                        if seq_btn.clicked() {
+                                            jump_to_sequence = true;
+                                        }
+                                    },
+                                );
+
+                            let pane_scroll_h = ui.available_height().max(0.0_f32);
+                            if in_central_panel && pane_scroll_h >= 360.0_f32 {
+                                let cols: usize = if right_w >= 480.0_f32 { 2 } else { 1 };
+                                let gap_x = 8.0_f32;
+                                let card_w = ((right_w
+                                    - 10.0_f32
+                                    - gap_x * cols.saturating_sub(1) as f32)
+                                    / cols.max(1) as f32)
+                                    .max(180.0_f32);
+                                let card_h = 176.0_f32;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("stage-latest-changes-expanded-vscroll")
+                                    .max_height(pane_scroll_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 8.0_f32;
+                                        for chunk in latest_cards.chunks(cols.max(1)) {
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap_x;
+                                                for card in chunk {
+                                                    paint_latest_change_card(
+                                                        ui,
+                                                        view,
+                                                        card,
+                                                        delta_service,
+                                                        card.is_selected(active_selected_rev),
+                                                        card_w,
+                                                        card_h,
+                                                        now_unix,
+                                                        focus,
+                                                        output,
+                                                        p,
+                                                        dark,
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    });
+                            } else {
+                                let card_h = (pane_scroll_h - 4.0_f32).max(0.0_f32);
+                                let card_w = if latest_cards.len() == 1 {
+                                    (right_w - 4.0_f32).clamp(180.0_f32, 320.0_f32)
+                                } else {
+                                    244.0_f32.min((right_w - 4.0_f32).max(180.0_f32))
+                                };
+                                let changes_nudge_id =
+                                    egui::Id::new("stage-latest-changes-split-nudge");
+                                let mut changes_area = egui::ScrollArea::horizontal()
+                                    .id_salt("stage-latest-changes-split-hscroll")
+                                    .max_height(pane_scroll_h)
+                                    .auto_shrink([false, false]);
+                                if let Some(off) = ui
+                                    .ctx()
+                                    .data_mut(|d| d.remove_temp::<f32>(changes_nudge_id))
+                                {
+                                    changes_area = changes_area.horizontal_scroll_offset(off);
+                                }
+                                let scroll_out = changes_area.show(ui, |ui| {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                        ui.add_space(2.0_f32);
+                                        for card in &latest_cards {
+                                            paint_latest_change_card(
+                                                ui,
+                                                view,
+                                                card,
+                                                delta_service,
+                                                card.is_selected(active_selected_rev),
+                                                card_w,
+                                                card_h,
+                                                now_unix,
+                                                focus,
+                                                output,
+                                                p,
+                                                dark,
+                                            );
+                                        }
+                                        ui.add_space(2.0_f32);
+                                    });
+                                });
+                                paint_hscroll_overflow_controls(
+                                    ui,
+                                    HScrollOverflowSpec {
+                                        viewport: scroll_out.inner_rect,
+                                        offset_x: scroll_out.state.offset.x,
+                                        content_w: scroll_out.content_size.x,
+                                        item_count: latest_cards.len(),
+                                        card_w,
+                                        gap: 8.0_f32,
+                                        edge_pad_x: 2.0_f32,
+                                        nudge_id: changes_nudge_id,
+                                        tone: p.amber,
+                                        bg,
+                                        top_lane_h: None,
+                                    },
+                                    p,
+                                    dark,
+                                );
+                            }
+                        },
+                    );
+                }
             },
         );
 
+        if toggle_changes_collapsed {
+            set_latest_changes_collapsed(ui.ctx(), !changes_collapsed);
+            ui.ctx().request_repaint();
+        }
         for (pid, inter) in card_interactions {
             apply_mind_card_interaction(&pid, inter, view, state, focus, actions, Some(output));
         }
@@ -2393,32 +2814,110 @@ fn show_mode_live_and_changes(
         return;
     }
 
-    // Expanded unified view: bounded 2-col (or 1-col) vertical grid — NEVER a 540px black void!
+    // Expanded unified view: up to 4-col vertical grid so all 4+ live personas are visible side-by-side!
     if in_central_panel {
         let gap_x = 8.0_f32;
-        let card_h = (avail_h - 8.0_f32).clamp(168.0_f32, 272.0_f32);
-        let cols: usize = if avail_w >= 640.0_f32 && visible.len() >= 2 {
+        let cols: usize = if visible.len() >= 4 && avail_w >= 818.0_f32 {
+            4
+        } else if visible.len() >= 3 && avail_w >= 614.0_f32 {
+            3
+        } else if visible.len() >= 2 && avail_w >= 410.0_f32 {
             2
         } else {
             1
         };
+        let row_count = visible.len().div_ceil(cols.max(1)).max(1);
+        let card_h = if latest_cards.is_empty() {
+            expanded_mind_card_height(avail_h, row_count)
+        } else {
+            expanded_mind_card_height((avail_h - 216.0_f32).max(320.0_f32), row_count)
+        };
         let mind_card_w = if cols == 1 {
-            (avail_w - 10.0_f32).clamp(260.0_f32, 680.0_f32)
+            (avail_w - 10.0_f32).clamp(196.0_f32, 680.0_f32)
         } else {
             ((avail_w - 10.0_f32 - gap_x * cols.saturating_sub(1) as f32) / cols as f32)
-                .max(260.0_f32)
+                .floor()
+                .max(196.0_f32)
         };
-        let delta_cols: usize = if avail_w >= 540.0_f32 { 2 } else { 1 };
+        let delta_cols: usize = if avail_w >= 860.0_f32 {
+            3
+        } else if avail_w >= 540.0_f32 {
+            2
+        } else {
+            1
+        };
         let delta_card_w = ((avail_w - 10.0_f32 - gap_x * delta_cols.saturating_sub(1) as f32)
             / delta_cols.max(1) as f32)
             .clamp(180.0_f32, 360.0_f32);
         let delta_card_h = 176.0_f32;
+        let unified_vnudge_id = egui::Id::new("stage-live-unified-expanded-vnudge");
+        let unified_voff_id = egui::Id::new("stage-live-unified-expanded-voff");
+        let prev_voff = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(unified_voff_id).unwrap_or(0.0_f32));
+        let row_stride_y = card_h + 8.0_f32;
+        let hidden_live_below = if live_n > 0 {
+            let vis_bottom = prev_voff + avail_h;
+            visible
+                .iter()
+                .enumerate()
+                .filter(|&(idx, pr)| {
+                    let row = idx / cols.max(1);
+                    pr.state.is_live()
+                        && (row as f32) * row_stride_y + card_h * 0.78_f32 > vis_bottom
+                })
+                .count()
+        } else {
+            0
+        };
+        let mut scroll_h = avail_h;
+        if hidden_live_below > 0 {
+            egui::Sides::new()
+                .height(18.0_f32)
+                .spacing(6.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        let lbl = if total_bps > 0.0_f32 {
+                            format!(
+                                "LIVE MINDS · {} · {}",
+                                visible.len(),
+                                format_rate(total_bps.max(1.0_f32))
+                            )
+                        } else {
+                            format!("LIVE MINDS · {}", visible.len())
+                        };
+                        ui.label(
+                            design::mono_bold(lbl, 9.5_f32)
+                                .extra_letter_spacing(0.8_f32)
+                                .color(p.ink_on(TEAL, bg)),
+                        );
+                    },
+                    |ui| {
+                        if paint_live_overflow_header_pill(ui, hidden_live_below, p, dark) {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(unified_vnudge_id, prev_voff + row_stride_y);
+                            });
+                            ui.ctx().request_repaint();
+                        }
+                    },
+                );
+            ui.add_space(4.0_f32);
+            scroll_h = ui.available_height().max(80.0_f32);
+        }
 
-        egui::ScrollArea::vertical()
+        let mut unified_vscroll = egui::ScrollArea::vertical()
             .id_salt("stage-live-unified-expanded-vscroll")
-            .max_height(avail_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .max_height(scroll_h)
+            .auto_shrink([false, false]);
+        if let Some(off) = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<f32>(unified_vnudge_id))
+        {
+            unified_vscroll = unified_vscroll.vertical_scroll_offset(off);
+        }
+        let unified_vout = unified_vscroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0_f32;
                 for chunk in visible.chunks(cols.max(1)) {
                     ui.horizontal_top(|ui| {
@@ -2493,6 +2992,9 @@ fn show_mode_live_and_changes(
                     }
                 }
             });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(unified_voff_id, unified_vout.state.offset.y);
+        });
 
         for (pid, inter) in card_interactions {
             apply_mind_card_interaction(&pid, inter, view, state, focus, actions, Some(output));
@@ -2597,7 +3099,19 @@ fn show_mode_live_and_changes(
     } else {
         (mind_card_w + delta_card_w) * 0.5_f32
     };
-    paint_hscroll_overflow_controls(
+    let mind_stride = (mind_card_w + card_gap).max(1.0_f32);
+    let vis_right = unified_scroll.state.offset.x + unified_scroll.inner_rect.width();
+    let hidden_live_right = visible
+        .iter()
+        .enumerate()
+        .filter(|&(i, pr)| {
+            pr.state.is_live()
+                && 2.0_f32 + (i as f32) * mind_stride + mind_card_w * 0.78_f32 > vis_right
+        })
+        .count();
+    let live_overflow_lbl =
+        (hidden_live_right > 0).then(|| format!("+{hidden_live_right} live ›"));
+    paint_hscroll_overflow_controls_labeled(
         ui,
         HScrollOverflowSpec {
             viewport: unified_scroll.inner_rect,
@@ -2610,7 +3124,9 @@ fn show_mode_live_and_changes(
             nudge_id: unified_nudge_id,
             tone: if any_live { TEAL } else { p.accent },
             bg,
+            top_lane_h: None,
         },
+        live_overflow_lbl.as_deref(),
         p,
         dark,
     );
@@ -2634,6 +3150,9 @@ pub(crate) struct HScrollOverflowSpec {
     pub nudge_id: egui::Id,
     pub tone: Color32,
     pub bg: Color32,
+    /// When set, anchors the `‹ +N` / `+N ›` pills cleanly inside the top timeline/connector
+    /// lane of height `lane_h` with an opaque lane backing so card body text is never overlapped.
+    pub top_lane_h: Option<f32>,
 }
 
 /// Paint smooth left/right edge fades and interactive `‹ +N` / `+N more ›` overflow
@@ -2641,6 +3160,16 @@ pub(crate) struct HScrollOverflowSpec {
 pub(crate) fn paint_hscroll_overflow_controls(
     ui: &mut Ui,
     spec: HScrollOverflowSpec,
+    p: theme::Palette,
+    dark: bool,
+) {
+    paint_hscroll_overflow_controls_labeled(ui, spec, None, p, dark);
+}
+
+fn paint_hscroll_overflow_controls_labeled(
+    ui: &mut Ui,
+    spec: HScrollOverflowSpec,
+    right_override_label: Option<&str>,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -2661,10 +3190,16 @@ pub(crate) fn paint_hscroll_overflow_controls(
             spec.edge_pad_x + (i as f32) * stride + spec.card_w * 0.78_f32 > vis_right
         })
         .count();
-    let can_scroll_right = spec.offset_x < max_offset - 6.0_f32 && hidden_right > 0;
+    let can_scroll_right =
+        spec.offset_x < max_offset - 6.0_f32 && (hidden_right > 0 || right_override_label.is_some());
+    let edge_fade_w = if spec.top_lane_h.is_some() {
+        24.0_f32
+    } else {
+        48.0_f32
+    };
 
     if can_scroll_left {
-        paint_edge_fade(ui, viewport, spec.bg, true);
+        paint_edge_fade(ui, viewport, spec.bg, true, edge_fade_w);
         let hidden_left = (0..spec.item_count)
             .filter(|&i| {
                 spec.edge_pad_x + (i as f32) * stride + spec.card_w * 0.35_f32 < spec.offset_x
@@ -2678,6 +3213,8 @@ pub(crate) fn paint_hscroll_overflow_controls(
             true,
             &label,
             spec.tone,
+            spec.bg,
+            spec.top_lane_h,
             spec.nudge_id.with("left"),
             "Scroll left to earlier cards",
             p,
@@ -2692,11 +3229,18 @@ pub(crate) fn paint_hscroll_overflow_controls(
     }
 
     if can_scroll_right {
-        paint_edge_fade(ui, viewport, spec.bg, false);
-        let label = if viewport.width() < 220.0_f32 {
+        paint_edge_fade(ui, viewport, spec.bg, false, edge_fade_w);
+        let label = if let Some(override_lbl) = right_override_label {
+            override_lbl.to_owned()
+        } else if viewport.width() < 220.0_f32 {
             format!("+{hidden_right} ›")
         } else {
             format!("+{hidden_right} more ›")
+        };
+        let tip = if right_override_label.is_some() {
+            "Scroll right to see more live personas"
+        } else {
+            "Scroll right to see more cards"
         };
         if paint_overflow_nudge_pill(
             ui,
@@ -2704,8 +3248,10 @@ pub(crate) fn paint_hscroll_overflow_controls(
             false,
             &label,
             spec.tone,
+            spec.bg,
+            spec.top_lane_h,
             spec.nudge_id.with("right"),
-            "Scroll right to see more cards",
+            tip,
             p,
             dark,
         ) {
@@ -2722,8 +3268,8 @@ pub(crate) fn paint_hscroll_overflow_controls(
     }
 }
 
-fn paint_edge_fade(ui: &Ui, viewport: Rect, bg: Color32, is_left: bool) {
-    let fade_w = 24.0_f32.min(viewport.width() * 0.24_f32);
+fn paint_edge_fade(ui: &Ui, viewport: Rect, bg: Color32, is_left: bool, max_fade_w: f32) {
+    let fade_w = max_fade_w.min(viewport.width() * 0.24_f32);
     if fade_w < 6.0_f32 || viewport.height() < 6.0_f32 {
         return;
     }
@@ -2775,18 +3321,22 @@ fn paint_edge_fade(ui: &Ui, viewport: Rect, bg: Color32, is_left: bool) {
     painter.rect_filled(cap_rect, CornerRadius::ZERO, solid_bg);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_overflow_nudge_pill(
     ui: &mut Ui,
     viewport: Rect,
     is_left: bool,
     label: &str,
     tone: Color32,
+    bg: Color32,
+    top_lane_h: Option<f32>,
     id: egui::Id,
     tip: &str,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let galley = WidgetText::from(design::mono_bold(label, 9.8_f32)).into_galley(
+    let font_sz = if top_lane_h.is_some() { 9.5_f32 } else { 9.8_f32 };
+    let galley = WidgetText::from(design::mono_bold(label, font_sz)).into_galley(
         ui,
         Some(TextWrapMode::Extend),
         f32::INFINITY,
@@ -2794,36 +3344,106 @@ fn paint_overflow_nudge_pill(
     );
     let gsz = galley.size();
     let pill_w = (gsz.x + 14.0_f32).ceil();
-    let pill_h = 21.0_f32;
-    let x = if is_left {
-        viewport.left() + 6.0_f32
+    let (pill_h, x, y) = if let Some(lane_h) = top_lane_h {
+        let ph = (lane_h - 1.0_f32).clamp(16.0_f32, 19.0_f32);
+        let px = if is_left {
+            viewport.left() + 2.0_f32
+        } else {
+            (viewport.right() - pill_w - 2.0_f32).max(viewport.left() + 2.0_f32)
+        };
+        let py = viewport.top() + (lane_h - ph) * 0.5_f32;
+        (ph, px, py)
     } else {
-        (viewport.right() - pill_w - 6.0_f32).max(viewport.left() + 4.0_f32)
+        let ph = 21.0_f32;
+        let px = if is_left {
+            viewport.left() + 6.0_f32
+        } else {
+            (viewport.right() - pill_w - 6.0_f32).max(viewport.left() + 4.0_f32)
+        };
+        let py = (viewport.center().y - ph * 0.5_f32).clamp(
+            viewport.top() + 4.0_f32,
+            (viewport.bottom() - ph - 4.0_f32).max(viewport.top() + 4.0_f32),
+        );
+        (ph, px, py)
     };
-    let y = (viewport.center().y - pill_h * 0.5_f32)
-        .clamp(viewport.top() + 4.0_f32, (viewport.bottom() - pill_h - 4.0_f32).max(viewport.top() + 4.0_f32));
     let rect = Rect::from_min_size(pos2(x, y), vec2(pill_w, pill_h));
     let resp = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tip);
     let hovered = resp.hovered();
-    let base_fill = p
-        .panel
-        .lerp_to_gamma(tone, if hovered { if dark { 0.24_f32 } else { 0.16_f32 } } else if dark { 0.14_f32 } else { 0.09_f32 });
+    let raw_fill = p.panel.lerp_to_gamma(
+        tone,
+        if hovered {
+            if dark { 0.28_f32 } else { 0.18_f32 }
+        } else if dark {
+            0.18_f32
+        } else {
+            0.11_f32
+        },
+    );
+    let base_fill = Color32::from_rgb(raw_fill.r(), raw_fill.g(), raw_fill.b());
     let ink = p.ink_on(tone, base_fill);
     let border = if hovered {
-        ink.gamma_multiply(0.75_f32)
+        ink.gamma_multiply(0.85_f32)
     } else {
         p.border_for(tone)
     };
+    let solid_bg = Color32::from_rgb(bg.r(), bg.g(), bg.b());
     let painter = ui.painter().with_clip_rect(viewport.expand(4.0_f32));
-    painter.add(p.shadow().as_shape(rect, CornerRadius::same(10)));
+
+    if let Some(lane_h) = top_lane_h {
+        // Opaque backing + smooth feather fade confined strictly to the top timeline lane
+        // so scrolled `#N · HH:MM` labels never clash with the pill and card text below is untouched.
+        let lane_top = viewport.top() - 1.0_f32;
+        let lane_bot = (viewport.top() + lane_h + 1.0_f32).min(viewport.bottom());
+        let feather_w = 18.0_f32;
+        let (solid_r, fade_r, l_col, r_col) = if is_left {
+            let s_right = (rect.right() + 4.0_f32).min(viewport.right());
+            (
+                Rect::from_min_max(pos2(viewport.left() - 2.0_f32, lane_top), pos2(s_right, lane_bot)),
+                Rect::from_min_max(
+                    pos2(s_right, lane_top),
+                    pos2((s_right + feather_w).min(viewport.right()), lane_bot),
+                ),
+                solid_bg,
+                Color32::TRANSPARENT,
+            )
+        } else {
+            let s_left = (rect.left() - 4.0_f32).max(viewport.left());
+            (
+                Rect::from_min_max(pos2(s_left, lane_top), pos2(viewport.right() + 2.0_f32, lane_bot)),
+                Rect::from_min_max(
+                    pos2((s_left - feather_w).max(viewport.left()), lane_top),
+                    pos2(s_left, lane_bot),
+                ),
+                Color32::TRANSPARENT,
+                solid_bg,
+            )
+        };
+        painter.rect_filled(solid_r, CornerRadius::ZERO, solid_bg);
+        if fade_r.width() >= 2.0_f32 {
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(fade_r.left_top(), l_col);
+            mesh.colored_vertex(fade_r.right_top(), r_col);
+            mesh.colored_vertex(fade_r.right_bottom(), r_col);
+            mesh.colored_vertex(fade_r.left_bottom(), l_col);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
+        }
+    } else {
+        // Opaque backdrop cushion around floating pill so underlying card text never collides with borders.
+        painter.rect_filled(rect.expand(2.5_f32), CornerRadius::same(12), solid_bg);
+        painter.add(p.shadow().as_shape(rect, CornerRadius::same(10)));
+    }
+
+    let radius = if top_lane_h.is_some() { 9 } else { 10 };
     painter.rect(
         rect,
-        CornerRadius::same(10),
+        CornerRadius::same(radius),
         base_fill,
-        Stroke::new(if hovered { 1.05_f32 } else { 0.85_f32 }, border),
+        Stroke::new(if hovered { 1.15_f32 } else { 0.95_f32 }, border),
         StrokeKind::Inside,
     );
     painter.galley(

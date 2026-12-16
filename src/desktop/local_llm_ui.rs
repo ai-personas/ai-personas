@@ -90,6 +90,7 @@ pub(crate) struct LocalLlmPanel {
     trending_refreshing: bool,
     trending_started: bool,
     trending_status: Option<String>,
+    show_all_models: bool,
 }
 
 impl Drop for LocalLlmPanel {
@@ -176,6 +177,7 @@ impl LocalLlmPanel {
             trending_refreshing: false,
             trending_started: false,
             trending_status: None,
+            show_all_models: false,
         }
     }
 
@@ -293,6 +295,7 @@ impl LocalLlmPanel {
             .and_then(|s| s.active_model.as_deref())
             .or_else(|| self.cached_live_state.as_ref().map(|s| s.model_id.as_str()));
         self.ranked = local_llm::rank_models_for_hardware(&self.hw, &self.extra_models, active);
+        sanitize_local_suggested_best(&mut self.ranked);
     }
 
     pub fn select_model(&mut self, spec: &LocalModelSpec) {
@@ -732,7 +735,20 @@ impl LocalLlmPanel {
                             let default_pick = live_state
                                 .as_ref()
                                 .and_then(|s| self.ranked.iter().find(|m| m.spec.model_id == s.model_id))
-                                .or_else(|| self.ranked.iter().find(|m| m.is_suggested_best))
+                                .or_else(|| {
+                                    self.ranked.iter().find(|m| {
+                                        m.is_suggested_best
+                                            && m.estimate.fit.runnable()
+                                            && !is_filtered_local_spec(&m.spec)
+                                    })
+                                })
+                                .or_else(|| {
+                                    self.ranked.iter().find(|m| {
+                                        m.estimate.fit.runnable()
+                                            && !is_filtered_local_spec(&m.spec)
+                                    })
+                                })
+                                .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
                                 .or_else(|| self.ranked.first())
                                 .map(|m| m.spec.clone());
                             if let Some(spec) = default_pick {
@@ -944,7 +960,16 @@ impl LocalLlmPanel {
             .or_else(|| {
                 self.ranked
                     .iter()
-                    .find(|m| m.is_suggested_best)
+                    .find(|m| {
+                        m.is_suggested_best
+                            && m.estimate.fit.runnable()
+                            && !is_filtered_local_spec(&m.spec)
+                    })
+                    .or_else(|| {
+                        self.ranked
+                            .iter()
+                            .find(|m| m.estimate.fit.runnable() && !is_filtered_local_spec(&m.spec))
+                    })
                     .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
                     .map(|m| m.estimate.clone())
             });
@@ -1172,9 +1197,11 @@ impl LocalLlmPanel {
         );
         if do_refresh {
             self.trigger_hw_refresh(ctx);
+            ui.ctx().request_repaint();
         }
         if do_stop {
             self.trigger_stop(ctx);
+            ui.ctx().request_repaint();
         }
 
         // 1b. Unexposed Host GPU / CPU Fallback Banner (compact, zero repeated GPU names)
@@ -1318,6 +1345,7 @@ impl LocalLlmPanel {
                                 {
                                     self.select_external_model_from_user(served_id.clone());
                                     changed = true;
+                                    ui.ctx().request_repaint();
                                 }
                             }
                         });
@@ -1369,7 +1397,12 @@ impl LocalLlmPanel {
             if let Some(best) = self
                 .ranked
                 .iter()
-                .find(|m| m.is_suggested_best && m.spec.model_id != self.selected_model_id)
+                .find(|m| {
+                    m.is_suggested_best
+                        && m.estimate.fit.runnable()
+                        && !is_filtered_local_spec(&m.spec)
+                        && m.spec.model_id != self.selected_model_id
+                })
                 .cloned()
             {
                 ui.add_space(6.0_f32);
@@ -1390,7 +1423,7 @@ impl LocalLlmPanel {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 if best_running {
                                     design::pill_tag(ui, "LIVE NOW", p.green, true, true);
-                                } else if !self.is_non_managed_endpoint() {
+                                } else if standalone_cta && !self.is_non_managed_endpoint() {
                                     if ui
                                         .add_enabled_ui(
                                             editable && !self.busy_pulling && endpoint_ok,
@@ -1466,7 +1499,7 @@ impl LocalLlmPanel {
                             egui::Label::new(RichText::new(meta).size(11.0_f32).color(p.muted))
                                 .wrap(),
                         )
-                        .on_hover_ui(|ui| show_benchmark_tooltip(ui, &best));
+                        .on_hover_ui(|ui| show_benchmark_tooltip(ui, &best, true));
                     })
                     .response;
                 design::specimen_card_chrome(
@@ -1481,9 +1514,11 @@ impl LocalLlmPanel {
                     self.select_model_from_user(&best.spec);
                     changed = true;
                     self.trigger_pull_and_start(ctx);
+                    ui.ctx().request_repaint();
                 } else if select_best_only {
                     self.select_model_from_user(&best.spec);
                     changed = true;
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -1572,9 +1607,11 @@ impl LocalLlmPanel {
         });
         if do_search {
             self.trigger_hf_search(ctx);
+            ui.ctx().request_repaint();
         }
         if do_trending_refresh {
             self.trigger_trending_refresh(ctx);
+            ui.ctx().request_repaint();
         }
 
         ui.add_space(3.0_f32);
@@ -1615,7 +1652,7 @@ impl LocalLlmPanel {
         ui.add_space(5.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-            design::segmented_tabs(
+            if design::segmented_tabs(
                 ui,
                 "local-llm-sort-tabs",
                 &mut self.sort_mode,
@@ -1626,7 +1663,9 @@ impl LocalLlmPanel {
                     (SortMode::Smallest, "Smallest", None),
                 ],
                 None,
-            );
+            ) {
+                ui.ctx().request_repaint();
+            }
             if toggle_chip_sized(
                 ui,
                 if self.runnable_only {
@@ -1659,6 +1698,7 @@ impl LocalLlmPanel {
             .clicked()
             {
                 self.runnable_only = !self.runnable_only;
+                ui.ctx().request_repaint();
             }
         });
 
@@ -1671,7 +1711,7 @@ impl LocalLlmPanel {
             .ranked
             .iter()
             .enumerate()
-            .filter(|(_, m)| !self.runnable_only || m.estimate.fit.runnable())
+            .filter(|(_, m)| !self.runnable_only || local_model_is_runnable(m, &self.hw))
             .filter(|(_, m)| {
                 tokens.is_empty()
                     || (match_live_search_ids && self.last_search_ids.contains(&m.spec.model_id))
@@ -1730,18 +1770,23 @@ impl LocalLlmPanel {
 
         let mut picked_spec: Option<LocalModelSpec> = None;
         let hw_ref = &self.hw;
-        let render_rows = |ui: &mut Ui, picked: &mut Option<LocalModelSpec>| {
-            for (row_idx, &idx) in indices.iter().enumerate() {
-                if row_idx > 0 {
-                    ui.add_space(4.0_f32);
-                }
-                let m = &self.ranked[idx];
-                let selected = self.selected_model_id == m.spec.model_id;
-                if paint_model_specimen_row(ui, m, selected, editable, hw_ref, p, dark) {
-                    *picked = Some(m.spec.clone());
-                }
+        let visible_cap = if max_list_height.is_some() { 6usize } else { 8usize };
+        let filtering_by_search = !tokens.is_empty();
+        let total_models = indices.len();
+        let show_expand_toggle = !filtering_by_search && total_models > visible_cap;
+        let mut visible_indices: Vec<usize> = if show_expand_toggle && !self.show_all_models {
+            let mut slice = indices[..visible_cap].to_vec();
+            if let Some(&sel_idx) = indices[visible_cap..]
+                .iter()
+                .find(|&&i| self.ranked[i].spec.model_id == self.selected_model_id)
+            {
+                slice.push(sel_idx);
             }
+            slice
+        } else {
+            indices
         };
+        let mut toggle_expand_models = false;
 
         if !self.hw_ready {
             design::state_card(
@@ -1751,7 +1796,7 @@ impl LocalLlmPanel {
                 "Inspecting CPU, RAM, and GPU memory bandwidth in the background.",
                 |_| {},
             );
-        } else if indices.is_empty() {
+        } else if visible_indices.is_empty() {
             design::state_card(
                 ui,
                 design::StateKind::Empty,
@@ -1768,22 +1813,39 @@ impl LocalLlmPanel {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 0.0_f32;
-                    if let Some(max_h) = max_list_height {
-                        let capped_height = max_h.clamp(220.0_f32, 340.0_f32);
-                        egui::ScrollArea::vertical()
-                            .id_salt(ui.id().with("local-llm-model-scroll"))
-                            .min_scrolled_height(capped_height)
-                            .max_height(capped_height)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| render_rows(ui, &mut picked_spec));
-                    } else {
-                        render_rows(ui, &mut picked_spec);
+                    for (row_idx, idx) in visible_indices.drain(..).enumerate() {
+                        if row_idx > 0 {
+                            ui.add_space(4.0_f32);
+                        }
+                        let m = &self.ranked[idx];
+                        let selected = self.selected_model_id == m.spec.model_id;
+                        if paint_model_specimen_row(ui, m, selected, editable, hw_ref, p, dark) {
+                            picked_spec = Some(m.spec.clone());
+                        }
+                    }
+                    if show_expand_toggle {
+                        ui.add_space(6.0_f32);
+                        ui.horizontal(|ui| {
+                            let lbl = if self.show_all_models {
+                                "Show fewer ▴".to_owned()
+                            } else {
+                                format!("Show all {total_models} models ▾")
+                            };
+                            if theme::ghost_btn(ui, &lbl).clicked() {
+                                toggle_expand_models = true;
+                            }
+                        });
                     }
                 });
+        }
+        if toggle_expand_models {
+            self.show_all_models = !self.show_all_models;
+            ui.ctx().request_repaint();
         }
         if let Some(spec) = picked_spec {
             self.select_model_from_user(&spec);
             changed = true;
+            ui.ctx().request_repaint();
         }
 
         // 5. TooLarge Advisory Banner (semantic coral wash + left spine)
@@ -1791,10 +1853,26 @@ impl LocalLlmPanel {
             .ranked
             .iter()
             .find(|m| m.spec.model_id == self.selected_model_id)
-            .filter(|m| m.estimate.fit == ExecutionFit::TooLarge)
+            .filter(|m| !local_model_is_runnable(m, &self.hw))
             .map(|m| m.estimate.fit_note.clone());
         if let Some(note) = &selected_too_large_note {
             ui.add_space(6.0_f32);
+            let best_fit_spec = self
+                .ranked
+                .iter()
+                .find(|m| {
+                    m.is_suggested_best
+                        && local_model_is_runnable(m, &self.hw)
+                        && !is_filtered_local_spec(&m.spec)
+                })
+                .or_else(|| {
+                    self.ranked.iter().find(|m| {
+                        local_model_is_runnable(m, &self.hw) && !is_filtered_local_spec(&m.spec)
+                    })
+                })
+                .or_else(|| self.ranked.iter().find(|m| local_model_is_runnable(m, &self.hw)))
+                .map(|m| m.spec.clone());
+            let mut pick_best_fit = false;
             let warn_fill = p.wash(p.coral);
             let coral_ink = p.ink_on(p.coral, warn_fill);
             let warn_resp = egui::Frame::new()
@@ -1822,6 +1900,18 @@ impl LocalLlmPanel {
                             )
                             .wrap(),
                         );
+                        if let Some(best) = &best_fit_spec {
+                            let btn_lbl = format!("Pick Best Fit ({})", best.display_name);
+                            if ui
+                                .add_enabled_ui(editable, |ui| {
+                                    theme::tinted_btn(ui, &btn_lbl, p.teal)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                pick_best_fit = true;
+                            }
+                        }
                     });
                 })
                 .response;
@@ -1832,6 +1922,13 @@ impl LocalLlmPanel {
                     Pos2::new(wr.left() + 4.5_f32, wr.bottom() - 5.0_f32),
                 );
                 ui.painter().rect_filled(spine, 1.5_f32, coral_ink);
+            }
+            if pick_best_fit {
+                if let Some(best) = best_fit_spec {
+                    self.select_model_from_user(&best);
+                    changed = true;
+                    ui.ctx().request_repaint();
+                }
             }
         }
 
@@ -1875,6 +1972,7 @@ impl LocalLlmPanel {
                     .on_disabled_hover_text(hover_hint);
                 if btn_resp.clicked() {
                     self.trigger_pull_and_start(ctx);
+                    ui.ctx().request_repaint();
                 }
                 let selected_display = if self.selected_model_id.trim().is_empty() {
                     "(none)".to_owned()
@@ -1899,6 +1997,7 @@ impl LocalLlmPanel {
             let cancelling = self.cancel.load(Ordering::Acquire);
             if paint_download_progress_card(ui, &prog, cancelling, p, dark) {
                 self.cancel_pull();
+                ui.ctx().request_repaint();
             }
         }
 
@@ -1974,11 +2073,14 @@ impl LocalLlmPanel {
             );
             if retry_clicked {
                 self.trigger_pull_and_start(ctx);
+                ui.ctx().request_repaint();
             } else if reprobe_clicked {
                 self.error = None;
                 self.trigger_probe(ctx);
+                ui.ctx().request_repaint();
             } else if dismiss_clicked {
                 self.error = None;
+                ui.ctx().request_repaint();
             }
         }
 
@@ -2012,6 +2114,7 @@ impl LocalLlmPanel {
                             self.on_endpoint_edited();
                             self.trigger_probe(ctx);
                             changed = true;
+                            ui.ctx().request_repaint();
                         }
                     }
                 });
@@ -2058,6 +2161,7 @@ impl LocalLlmPanel {
                 });
                 if do_probe {
                     self.trigger_probe(ctx);
+                    ui.ctx().request_repaint();
                 }
 
                 if let Err(err) =
@@ -2120,6 +2224,9 @@ impl LocalLlmPanel {
             },
         );
 
+        if changed {
+            ui.ctx().request_repaint();
+        }
         changed
     }
 }
@@ -2613,7 +2720,8 @@ fn paint_model_specimen_row(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let runnable = m.estimate.fit.runnable();
+    let runnable = local_model_is_runnable(m, hw);
+    let clickable = editable && runnable;
     let fit_tone = match m.estimate.fit {
         ExecutionFit::GpuOptimal => p.green,
         ExecutionFit::CpuOptimal => p.teal,
@@ -2646,6 +2754,9 @@ fn paint_model_specimen_row(
 
     let base_fill = if selected {
         p.wash(p.teal)
+    } else if !runnable {
+        p.panel
+            .gamma_multiply(if dark { 0.45_f32 } else { 0.55_f32 })
     } else if m.is_suggested_best {
         p.field
             .lerp_to_gamma(p.green, if dark { 0.055_f32 } else { 0.038_f32 })
@@ -2654,6 +2765,8 @@ fn paint_model_specimen_row(
     };
     let base_stroke = if selected {
         Stroke::new(1.1_f32, p.border_for(p.teal))
+    } else if !runnable {
+        Stroke::new(0.65_f32, p.hairline.gamma_multiply(0.7_f32))
     } else if m.is_suggested_best {
         Stroke::new(0.9_f32, p.border_for(p.green))
     } else {
@@ -2768,7 +2881,7 @@ fn paint_model_specimen_row(
                         m.spec.size_gb(),
                         m.estimate.recommended_ctx_size / 1024
                     );
-                    if !runnable {
+                    if !runnable && !m.estimate.fit_note.is_empty() {
                         detail_line.push_str(" · ");
                         detail_line.push_str(&m.estimate.fit_note);
                     } else if m.measured_decode_tok_s.is_some() {
@@ -2819,9 +2932,13 @@ fn paint_model_specimen_row(
         let mut interact = ui.interact(
             row_resp.rect,
             ui.id().with("specimen-row-click"),
-            Sense::click(),
+            if clickable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
-        if editable {
+        if clickable {
             interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
             if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
                 prepared.frame.fill = p.hover.gamma_multiply(if dark { 0.78_f32 } else { 0.68_f32 });
@@ -2830,6 +2947,8 @@ fn paint_model_specimen_row(
                     p.border.lerp_to_gamma(p.muted, 0.45_f32),
                 );
             }
+        } else if editable && !runnable {
+            interact = interact.on_hover_cursor(egui::CursorIcon::NotAllowed);
         }
         prepared.paint(ui);
         if (m.is_suggested_best || selected) && row_resp.rect.height() > 14.0_f32 {
@@ -2847,8 +2966,12 @@ fn paint_model_specimen_row(
             );
             ui.painter().rect_filled(spine, 1.5_f32, spine_col);
         }
-        interact = interact.on_hover_ui(|ui| show_benchmark_tooltip(ui, m));
-        editable && interact.clicked()
+        interact = interact.on_hover_ui(|ui| show_benchmark_tooltip(ui, m, runnable));
+        let clicked = clickable && interact.clicked();
+        if clicked {
+            ui.ctx().request_repaint();
+        }
+        clicked
     })
     .inner
 }
@@ -3209,9 +3332,27 @@ fn benchmark_tooltip(m: &RankedLocalModel) -> String {
     lines.join("\n")
 }
 
-fn show_benchmark_tooltip(ui: &mut Ui, m: &RankedLocalModel) {
+fn show_benchmark_tooltip(ui: &mut Ui, m: &RankedLocalModel, runnable: bool) {
     let tip_p = theme::palette(ui);
     ui.set_max_width(340.0_f32);
+    if !runnable {
+        let reason = if m.estimate.fit_note.trim().is_empty() {
+            format!(
+                "Cannot select: requires {:.1} GB, which exceeds your detected hardware memory.",
+                m.estimate.required_memory_gb.max(m.spec.size_gb())
+            )
+        } else {
+            format!(
+                "Cannot select: {} — choose a smaller quantization or enable 'Runnable only'.",
+                m.estimate.fit_note.trim()
+            )
+        };
+        ui.add(
+            egui::Label::new(design::semibold(reason, 11.5_f32).color(tip_p.ink(tip_p.coral)))
+                .wrap(),
+        );
+        ui.add_space(4.0_f32);
+    }
     ui.add(
         egui::Label::new(
             RichText::new(benchmark_tooltip(m))
@@ -3220,6 +3361,91 @@ fn show_benchmark_tooltip(ui: &mut Ui, m: &RankedLocalModel) {
         )
         .wrap(),
     );
+}
+
+fn contains_rp_tag(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (idx, _) in lower.match_indices("rp") {
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let next_is_sep_or_end = bytes
+            .get(idx + 2)
+            .is_none_or(|&b| !b.is_ascii_alphanumeric());
+        if prev_ok && next_is_sep_or_end {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_filtered_recommendation_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const BLOCKED: [&str; 7] = [
+        "abliterated",
+        "uncensored",
+        "heretic",
+        "unbound",
+        "nsfw",
+        "roleplay",
+        "erotica",
+    ];
+    BLOCKED.iter().any(|kw| lower.contains(kw)) || contains_rp_tag(&lower)
+}
+
+fn is_filtered_local_spec(spec: &LocalModelSpec) -> bool {
+    is_filtered_recommendation_text(&spec.model_id)
+        || is_filtered_recommendation_text(&spec.display_name)
+        || is_filtered_recommendation_text(&spec.hf_repo)
+        || is_filtered_recommendation_text(&spec.hf_file)
+        || is_filtered_recommendation_text(&spec.notes)
+}
+
+fn sanitize_local_suggested_best(ranked: &mut [RankedLocalModel]) {
+    let mut has_clean_best = false;
+    for item in ranked.iter_mut() {
+        if item.is_suggested_best {
+            if !item.estimate.fit.runnable() || is_filtered_local_spec(&item.spec) {
+                item.is_suggested_best = false;
+                if item.badge.as_deref() == Some("SUGGESTED BEST") {
+                    item.badge = None;
+                }
+            } else {
+                has_clean_best = true;
+            }
+        }
+    }
+    if !has_clean_best {
+        if let Some(best) = ranked
+            .iter_mut()
+            .find(|m| m.estimate.fit.runnable() && !is_filtered_local_spec(&m.spec))
+        {
+            best.is_suggested_best = true;
+            best.badge = Some("SUGGESTED BEST".into());
+        }
+    }
+}
+
+fn local_model_is_runnable(m: &RankedLocalModel, hw: &LocalHardwareProfile) -> bool {
+    if !m.estimate.fit.runnable() {
+        return false;
+    }
+    let req = m.estimate.required_memory_gb.max(m.spec.size_gb());
+    if !req.is_finite() || req <= 0.0 {
+        return true;
+    }
+    let is_unified = !hw.gpus.is_empty() && hw.gpus.iter().all(|g| g.unified_memory);
+    let max_usable = if hw.has_gpu() && hw.total_vram_gb > 0.5 {
+        if is_unified {
+            hw.total_vram_gb
+        } else {
+            hw.total_vram_gb + hw.ram_available_gb.max(hw.ram_total_gb * 0.86)
+        }
+    } else {
+        hw.ram_available_gb.max(hw.ram_total_gb * 0.86)
+    };
+    max_usable <= 0.5 || req <= max_usable
 }
 
 /// High-contrast opaque 1-click toggle chip (for served models and endpoint presets).
@@ -3275,6 +3501,9 @@ fn toggle_chip_sized(
         .min_size(egui::vec2(0.0_f32, min_h))
         .wrap_mode(egui::TextWrapMode::Extend);
     let resp = ui.add_enabled(enabled, btn);
+    if resp.clicked() {
+        ui.ctx().request_repaint();
+    }
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {

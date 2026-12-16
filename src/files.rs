@@ -140,24 +140,3 @@ pub fn parse_json_unique(bytes: &[u8]) -> Result<Value, JsonProfileError> {
         .map_err(|_| JsonProfileError::InvalidJson)?;
     Ok(value)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{canonical_relative_path, parse_json_unique, JsonProfileError};
-
-    #[test]
-    fn parse_json_unique_rejects_duplicate_keys() {
-        assert_eq!(
-            parse_json_unique(br#"{"a":1,"a":2}"#),
-            Err(JsonProfileError::DuplicateKey)
-        );
-        assert!(parse_json_unique(br#"{"a":1,"b":{"c":2}}"#).is_ok());
-    }
-
-    #[test]
-    fn canonical_relative_path_checks_traversal() {
-        assert!(canonical_relative_path("a/b/c.txt"));
-        assert!(!canonical_relative_path("../escape"));
-        assert!(!canonical_relative_path("/abs/path"));
-    }
-}

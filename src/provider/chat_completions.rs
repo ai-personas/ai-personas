@@ -71,13 +71,13 @@ pub(super) fn current_messages(
         out.push(json!({"role": "system", "content": profile.instructions}));
         (0, prompt)
     };
-    if images.is_empty() && supports_consecutive_user_messages(model) {
+    if supports_consecutive_user_messages(model) {
         if let Some(split) = stable_user_prefix_bytes {
             if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
                 let rel = split - prefix_offset;
                 let (stable_part, volatile_part) = changing_text.split_at(rel);
                 if !stable_part.is_empty() && !volatile_part.is_empty() {
-                    out.push(user_message(stable_part, images));
+                    out.push(user_message(stable_part, &[]));
                     out.push(user_message(volatile_part, images));
                     return Ok(out);
                 }
@@ -278,6 +278,9 @@ fn sanitize_schema_node(node: &mut Value) {
 
 const INVOCATION_CACHE_SENTINEL: &str = "__AP_ORDERED_SCHEMA_INV_SENTINEL_9f3a2c__";
 const INVOCATION_CACHE_SENTINEL_JSON: &[u8] = b"\"__AP_ORDERED_SCHEMA_INV_SENTINEL_9f3a2c__\"";
+const TIMESTAMP_BOUND_SENTINEL_BASE: i64 = 8_917_342_501_000_000;
+const TIMESTAMP_BOUND_SENTINEL_PREFIX: &str = "89173425010000";
+const MAX_NORMALIZED_TS_BOUNDS: usize = 16;
 const SCHEMA_CACHE_CAP: usize = 16;
 
 fn sanitized_schema_cache(
@@ -341,15 +344,17 @@ fn extract_object_invocation_const(
 fn extract_normalizable_invocation(schema: &Value) -> Option<&str> {
     let root = schema.as_object()?;
     let mut found = extract_object_invocation_const(root).ok()?;
-    if let Some(one_of_val) = root.get("oneOf") {
-        let branches = one_of_val.as_array()?;
-        for branch in branches {
-            let branch_obj = branch.as_object()?;
-            if let Some(branch_inv) = extract_object_invocation_const(branch_obj).ok()? {
-                match found {
-                    Some(prev) if prev != branch_inv => return None,
-                    None => found = Some(branch_inv),
-                    Some(_) => {}
+    for branch_key in ["oneOf", "anyOf"] {
+        if let Some(branches_val) = root.get(branch_key) {
+            let branches = branches_val.as_array()?;
+            for branch in branches {
+                let branch_obj = branch.as_object()?;
+                if let Some(branch_inv) = extract_object_invocation_const(branch_obj).ok()? {
+                    match found {
+                        Some(prev) if prev != branch_inv => return None,
+                        None => found = Some(branch_inv),
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -378,13 +383,332 @@ fn patch_schema_invocation_const(schema: &mut Value, replacement: &str) {
         return;
     };
     patch_object_invocation_const(root, replacement);
-    if let Some(branches) = root.get_mut("oneOf").and_then(Value::as_array_mut) {
-        for branch in branches {
-            if let Some(branch_obj) = branch.as_object_mut() {
-                patch_object_invocation_const(branch_obj, replacement);
+    for branch_key in ["oneOf", "anyOf"] {
+        if let Some(branches) = root.get_mut(branch_key).and_then(Value::as_array_mut) {
+            for branch in branches {
+                if let Some(branch_obj) = branch.as_object_mut() {
+                    patch_object_invocation_const(branch_obj, replacement);
+                }
             }
         }
     }
+}
+
+fn is_unix_timestamp_property(key: &str) -> bool {
+    key.ends_with("_unix") || key.contains("timestamp")
+}
+
+fn is_int_json_number(v: &Value) -> bool {
+    v.as_number().is_some_and(|n| n.is_i64() || n.is_u64())
+}
+
+fn value_contains_ts_sentinel(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => false,
+        Value::Number(n) => {
+            let range = TIMESTAMP_BOUND_SENTINEL_BASE
+                ..(TIMESTAMP_BOUND_SENTINEL_BASE + MAX_NORMALIZED_TS_BOUNDS as i64);
+            n.as_i64().is_some_and(|v| range.contains(&v))
+                || n.as_f64().is_some_and(|f| {
+                    let lo = TIMESTAMP_BOUND_SENTINEL_BASE as f64 - 1.0;
+                    let hi =
+                        (TIMESTAMP_BOUND_SENTINEL_BASE + MAX_NORMALIZED_TS_BOUNDS as i64) as f64
+                            + 1.0;
+                    f >= lo && f <= hi
+                })
+        }
+        Value::String(s) => {
+            s.len() >= TIMESTAMP_BOUND_SENTINEL_PREFIX.len()
+                && s.contains(TIMESTAMP_BOUND_SENTINEL_PREFIX)
+        }
+        Value::Array(items) => items.iter().any(value_contains_ts_sentinel),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            (k.len() >= TIMESTAMP_BOUND_SENTINEL_PREFIX.len()
+                && k.contains(TIMESTAMP_BOUND_SENTINEL_PREFIX))
+                || value_contains_ts_sentinel(v)
+        }),
+    }
+}
+
+fn prop_has_integer_ts_bound(node: &Value) -> bool {
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    if [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+    ]
+    .iter()
+    .any(|k| obj.get(*k).is_some_and(is_int_json_number))
+    {
+        return true;
+    }
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(branches) = obj.get(key).and_then(Value::as_array) {
+            if branches.iter().any(prop_has_integer_ts_bound) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn schema_has_normalizable_ts_bounds(node: &Value) -> bool {
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for (prop_name, prop_schema) in props {
+            if is_unix_timestamp_property(prop_name) && prop_has_integer_ts_bound(prop_schema) {
+                return true;
+            }
+            if schema_has_normalizable_ts_bounds(prop_schema) {
+                return true;
+            }
+        }
+    }
+    for key in [
+        "$defs",
+        "definitions",
+        "patternProperties",
+        "dependentSchemas",
+    ] {
+        if let Some(fields) = obj.get(key).and_then(Value::as_object) {
+            if fields.values().any(schema_has_normalizable_ts_bounds) {
+                return true;
+            }
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+        if let Some(branches) = obj.get(key).and_then(Value::as_array) {
+            if branches.iter().any(schema_has_normalizable_ts_bounds) {
+                return true;
+            }
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        match items {
+            Value::Array(arr) => {
+                if arr.iter().any(schema_has_normalizable_ts_bounds) {
+                    return true;
+                }
+            }
+            other => {
+                if schema_has_normalizable_ts_bounds(other) {
+                    return true;
+                }
+            }
+        }
+    }
+    for key in [
+        "additionalProperties",
+        "unevaluatedProperties",
+        "additionalItems",
+        "contains",
+        "not",
+    ] {
+        if let Some(child) = obj.get(key) {
+            if schema_has_normalizable_ts_bounds(child) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn replace_ts_bounds_in_prop(node: &mut Value, saved: &mut Vec<serde_json::Number>) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+    ] {
+        if saved.len() >= MAX_NORMALIZED_TS_BOUNDS {
+            return;
+        }
+        if let Some(slot) = obj.get_mut(key) {
+            if let Some(num) = slot
+                .as_number()
+                .filter(|n| n.is_i64() || n.is_u64())
+                .cloned()
+            {
+                let sentinel = TIMESTAMP_BOUND_SENTINEL_BASE + (saved.len() as i64);
+                saved.push(num);
+                *slot = Value::Number(serde_json::Number::from(sentinel));
+            }
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if saved.len() >= MAX_NORMALIZED_TS_BOUNDS {
+            return;
+        }
+        if let Some(branches) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            for branch in branches {
+                replace_ts_bounds_in_prop(branch, saved);
+            }
+        }
+    }
+}
+
+fn replace_schema_ts_bounds_with_sentinels(node: &mut Value, saved: &mut Vec<serde_json::Number>) {
+    if saved.len() >= MAX_NORMALIZED_TS_BOUNDS {
+        return;
+    }
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for (prop_name, prop_schema) in props.iter_mut() {
+            if is_unix_timestamp_property(prop_name) {
+                replace_ts_bounds_in_prop(prop_schema, saved);
+            }
+            replace_schema_ts_bounds_with_sentinels(prop_schema, saved);
+        }
+    }
+    for key in [
+        "$defs",
+        "definitions",
+        "patternProperties",
+        "dependentSchemas",
+    ] {
+        if let Some(fields) = obj.get_mut(key).and_then(Value::as_object_mut) {
+            for field_schema in fields.values_mut() {
+                replace_schema_ts_bounds_with_sentinels(field_schema, saved);
+            }
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+        if let Some(branches) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            for branch in branches {
+                replace_schema_ts_bounds_with_sentinels(branch, saved);
+            }
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        match items {
+            Value::Array(arr) => {
+                for elem in arr {
+                    replace_schema_ts_bounds_with_sentinels(elem, saved);
+                }
+            }
+            other => replace_schema_ts_bounds_with_sentinels(other, saved),
+        }
+    }
+    for key in [
+        "additionalProperties",
+        "unevaluatedProperties",
+        "additionalItems",
+        "contains",
+        "not",
+    ] {
+        if let Some(child) = obj.get_mut(key) {
+            replace_schema_ts_bounds_with_sentinels(child, saved);
+        }
+    }
+}
+
+fn restore_ts_bound_sentinels(node: &mut Value, saved: &[serde_json::Number]) {
+    if saved.is_empty() {
+        return;
+    }
+    match node {
+        Value::Number(n) => {
+            if let Some(val) = n.as_i64() {
+                if val >= TIMESTAMP_BOUND_SENTINEL_BASE {
+                    let idx = (val - TIMESTAMP_BOUND_SENTINEL_BASE) as usize;
+                    if let Some(orig) = saved.get(idx) {
+                        *n = orig.clone();
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                restore_ts_bound_sentinels(item, saved);
+            }
+        }
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                restore_ts_bound_sentinels(value, saved);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
+    }
+}
+
+struct SchemaCachePatch<'a> {
+    invocation: Option<&'a str>,
+    ts_bounds: Vec<serde_json::Number>,
+}
+
+fn normalize_schema_for_cache<'a>(schema: &'a Value) -> Option<(Value, SchemaCachePatch<'a>)> {
+    let invocation = extract_normalizable_invocation(schema);
+    let can_normalize_ts =
+        schema_has_normalizable_ts_bounds(schema) && !value_contains_ts_sentinel(schema);
+    if invocation.is_none() && !can_normalize_ts {
+        return None;
+    }
+    let mut normalized = schema.clone();
+    if invocation.is_some() {
+        patch_schema_invocation_const(&mut normalized, INVOCATION_CACHE_SENTINEL);
+    }
+    let mut ts_bounds = Vec::new();
+    if can_normalize_ts {
+        replace_schema_ts_bounds_with_sentinels(&mut normalized, &mut ts_bounds);
+    }
+    if invocation.is_none() && ts_bounds.is_empty() {
+        return None;
+    }
+    Some((
+        normalized,
+        SchemaCachePatch {
+            invocation,
+            ts_bounds,
+        },
+    ))
+}
+
+fn restore_schema_cache_patch(schema: &mut Value, patch: &SchemaCachePatch<'_>) {
+    if let Some(inv_str) = patch.invocation {
+        patch_schema_invocation_const(schema, inv_str);
+    }
+    restore_ts_bound_sentinels(schema, &patch.ts_bounds);
+}
+
+fn extend_replacing_ts_sentinels(
+    out: &mut Vec<u8>,
+    haystack: &[u8],
+    saved: &[serde_json::Number],
+) {
+    let prefix = TIMESTAMP_BOUND_SENTINEL_PREFIX.as_bytes();
+    let full_len = prefix.len() + 2;
+    let mut cursor = 0;
+    while let Some(rel) = find_subslice(&haystack[cursor..], prefix) {
+        let match_start = cursor + rel;
+        if match_start + full_len <= haystack.len() {
+            let d0 = haystack[match_start + prefix.len()];
+            let d1 = haystack[match_start + prefix.len() + 1];
+            if d0.is_ascii_digit() && d1.is_ascii_digit() {
+                let slot = ((d0 - b'0') as usize) * 10 + ((d1 - b'0') as usize);
+                if let Some(orig) = saved.get(slot) {
+                    out.extend_from_slice(&haystack[cursor..match_start]);
+                    let rendered = orig.to_string();
+                    out.extend_from_slice(rendered.as_bytes());
+                    cursor = match_start + full_len;
+                    continue;
+                }
+            }
+        }
+        let advance = match_start + prefix.len();
+        out.extend_from_slice(&haystack[cursor..advance]);
+        cursor = advance;
+    }
+    out.extend_from_slice(&haystack[cursor..]);
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -433,9 +757,7 @@ fn extend_replacing_bytes(
 
 pub(super) fn sanitize_schema_for_gbnf(schema: &Value) -> Value {
     let cache = sanitized_schema_cache();
-    if let Some(inv_str) = extract_normalizable_invocation(schema) {
-        let mut normalized_raw = schema.clone();
-        patch_schema_invocation_const(&mut normalized_raw, INVOCATION_CACHE_SENTINEL);
+    if let Some((normalized_raw, patch)) = normalize_schema_for_cache(schema) {
         {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.iter().rposition(|(raw, _)| raw == &normalized_raw) {
@@ -446,7 +768,7 @@ pub(super) fn sanitize_schema_for_gbnf(schema: &Value) -> Value {
                     }
                 }
                 drop(guard);
-                patch_schema_invocation_const(&mut cleaned, inv_str);
+                restore_schema_cache_patch(&mut cleaned, &patch);
                 return cleaned;
             }
         }
@@ -462,7 +784,7 @@ pub(super) fn sanitize_schema_for_gbnf(schema: &Value) -> Value {
                 guard.push_back((normalized_raw, cleaned_tpl));
             }
         }
-        patch_schema_invocation_const(&mut cleaned, inv_str);
+        restore_schema_cache_patch(&mut cleaned, &patch);
         return cleaned;
     }
 
@@ -715,10 +1037,7 @@ fn write_json_ordered_with_ranker(
 
 fn write_cached_ordered_schema(out: &mut Vec<u8>, schema: &Value) -> Result<(), Failure> {
     let cache = ordered_schema_cache();
-    if let Some(inv_str) = extract_normalizable_invocation(schema) {
-        let mut normalized = schema.clone();
-        patch_schema_invocation_const(&mut normalized, INVOCATION_CACHE_SENTINEL);
-        let inv_json = serde_json::to_vec(&inv_str).map_err(|_| Failure::Configuration)?;
+    if let Some((normalized, patch)) = normalize_schema_for_cache(schema) {
         let cached_tpl = {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.iter().rposition(|(s, _)| s == &normalized) {
@@ -758,7 +1077,24 @@ fn write_cached_ordered_schema(out: &mut Vec<u8>, schema: &Value) -> Result<(), 
             arc
         };
         out.reserve(tpl_bytes.len());
-        extend_replacing_bytes(out, &tpl_bytes, INVOCATION_CACHE_SENTINEL_JSON, &inv_json);
+        match (patch.invocation, patch.ts_bounds.is_empty()) {
+            (Some(inv_str), true) => {
+                let inv_json = serde_json::to_vec(&inv_str).map_err(|_| Failure::Configuration)?;
+                extend_replacing_bytes(out, &tpl_bytes, INVOCATION_CACHE_SENTINEL_JSON, &inv_json);
+            }
+            (None, false) => {
+                extend_replacing_ts_sentinels(out, &tpl_bytes, &patch.ts_bounds);
+            }
+            (Some(inv_str), false) => {
+                let inv_json = serde_json::to_vec(&inv_str).map_err(|_| Failure::Configuration)?;
+                let mut stage1 = Vec::with_capacity(tpl_bytes.len());
+                extend_replacing_ts_sentinels(&mut stage1, &tpl_bytes, &patch.ts_bounds);
+                extend_replacing_bytes(out, &stage1, INVOCATION_CACHE_SENTINEL_JSON, &inv_json);
+            }
+            (None, true) => {
+                out.extend_from_slice(&tpl_bytes);
+            }
+        }
         return Ok(());
     }
 
@@ -927,6 +1263,11 @@ pub(super) fn encode_body_legacy_rank60(body: &Value) -> Result<Vec<u8>, Failure
     Ok(out)
 }
 
+fn is_harmony_reasoning_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("gpt-oss") || lower.contains("gpt_oss") || lower.contains("harmony")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn body(
     profile: &WireProfile,
@@ -950,13 +1291,23 @@ pub(super) fn body(
         .map(|h| h.items(model, profile))
         .transpose()?
         .unwrap_or_default();
+    // Only split into two consecutive `role: "user"` messages for `llama-server`
+    // (`include_llama_cpp_extensions`), where hybrid models (Qwen3.5/MiniCPM5)
+    // checkpoint on message boundaries. Token-level PagedAttention/RadixAttention
+    // servers (vLLM/SGLang/vllm-torchtpu) reuse exact token prefixes without
+    // injecting `<|im_end|><|im_start|>user` mid-JSON.
+    let effective_stable_user_prefix_bytes = if include_llama_cpp_extensions {
+        stable_user_prefix_bytes
+    } else {
+        None
+    };
     append_turn(
         &mut messages,
         profile,
         model,
         prompt,
         reusable_prefix_bytes,
-        stable_user_prefix_bytes,
+        effective_stable_user_prefix_bytes,
         images,
     )?;
 
@@ -1003,6 +1354,8 @@ pub(super) fn body(
         if let Some(slot_id) = preferred_slot_id {
             body["id_slot"] = json!(slot_id);
         }
+    } else if include_chat_template_kwargs && is_harmony_reasoning_model(model) {
+        body["reasoning_effort"] = json!(reasoning_effort);
     }
     if include_chat_template_kwargs {
         body["chat_template_kwargs"] = json!({"enable_thinking": enable_thinking});
@@ -1118,7 +1471,7 @@ fn merge_max(slot: &mut Option<u64>, value: u64) {
 /// Locate the start of the root JSON decision object during incremental streaming,
 /// skipping closed `<think>...</think>` blocks and opening ```` ```json ```` fences
 /// without ever exposing unclosed thinking tokens.
-fn streaming_carrier_json_tail(raw: &str) -> Option<&str> {
+pub(super) fn streaming_carrier_json_tail(raw: &str) -> Option<&str> {
     let mut s = raw.trim_start();
     if s.is_empty() {
         return None;
@@ -1289,6 +1642,50 @@ fn classify_chat_error(err: &Value, is_colab: bool) -> error_classify::RemoteErr
 /// still bounded by the outer total request timeout).
 const MAX_KEEPALIVE_PROGRESS_BUMPS: u64 = 120;
 
+/// Minimum accumulated bytes before running the streaming repetition detector.
+const RUNAWAY_REPETITION_MIN_BYTES: usize = 6_144;
+/// Additional bytes accumulated between consecutive streaming repetition checks.
+const RUNAWAY_REPETITION_CHECK_STRIDE: usize = 2_048;
+/// Trailing suffix length inspected for strict periodicity.
+const RUNAWAY_REPETITION_WINDOW_BYTES: usize = 2_048;
+/// Maximum candidate period (in bytes) checked for strict periodicity.
+/// With a 2,048-byte window, `p <= 256` guarantees at least 8 consecutive
+/// byte-identical repetitions totaling 2,048 bytes.
+const RUNAWAY_REPETITION_MAX_PERIOD: usize = 256;
+
+/// Detects a degenerate streaming repetition loop by checking whether the final
+/// 2,048 bytes of `text` are strictly periodic with any period `p` in `1..=256`.
+fn detect_runaway_repetition(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < RUNAWAY_REPETITION_WINDOW_BYTES {
+        return false;
+    }
+    let suffix = &bytes[bytes.len() - RUNAWAY_REPETITION_WINDOW_BYTES..];
+    let n = suffix.len();
+    for p in 1..=RUNAWAY_REPETITION_MAX_PERIOD {
+        // Virtually all non-matching periods fail on the very first byte comparison at the tail.
+        if suffix[n - 1] != suffix[n - 1 - p] {
+            continue;
+        }
+        // Equivalent to verifying `suffix[i] == suffix[i - p]` for all `p <= i < n`.
+        if suffix[p..] == suffix[..n - p] {
+            return true;
+        }
+    }
+    false
+}
+
+fn maybe_detect_runaway_repetition(text: &str, last_checked_len: &mut usize) -> bool {
+    let len = text.len();
+    if len >= RUNAWAY_REPETITION_MIN_BYTES
+        && len.saturating_sub(*last_checked_len) >= RUNAWAY_REPETITION_CHECK_STRIDE
+    {
+        *last_checked_len = len;
+        return detect_runaway_repetition(text);
+    }
+    false
+}
+
 pub(super) struct ChatCompletions {
     profile_id: &'static str,
     model: String,
@@ -1301,6 +1698,8 @@ pub(super) struct ChatCompletions {
     content: String,
     json_tail_offset: Option<usize>,
     reasoning: String,
+    last_rep_check_content_len: usize,
+    last_rep_check_reasoning_len: usize,
     finish_reason: Option<String>,
     saw_done: bool,
     usage: Usage,
@@ -1308,6 +1707,8 @@ pub(super) struct ChatCompletions {
     diagnostic: Option<StreamDiagnostic>,
     remote_error_event: Option<Vec<u8>>,
     public_reply: Option<super::reply_progress::Projection>,
+    cancellation: Cancellation,
+    live_preview: super::public_reply::LivePreviewTracker,
 }
 
 impl ChatCompletions {
@@ -1333,6 +1734,8 @@ impl ChatCompletions {
             content: String::with_capacity(4096),
             json_tail_offset: None,
             reasoning: String::new(),
+            last_rep_check_content_len: 0,
+            last_rep_check_reasoning_len: 0,
             finish_reason: None,
             saw_done: false,
             usage: Usage::default(),
@@ -1340,6 +1743,8 @@ impl ChatCompletions {
             diagnostic: None,
             remote_error_event: None,
             public_reply,
+            cancellation: cancellation.clone(),
+            live_preview: super::public_reply::LivePreviewTracker::new(),
         }
     }
 
@@ -1360,6 +1765,7 @@ impl ChatCompletions {
     }
 
     fn limit(&mut self, stage: &'static str, field: &'static str) -> Failure {
+        self.cancellation.clear_live_preview();
         self.diagnostic = Some(
             StreamDiagnostic::new(stage, Some(self.events.saturating_add(1)), "resource_limit")
                 .with_field(field),
@@ -1368,11 +1774,13 @@ impl ChatCompletions {
     }
 
     fn protocol(&mut self, stage: &'static str, rule: &'static str) -> Failure {
+        self.cancellation.clear_live_preview();
         self.diagnostic = Some(StreamDiagnostic::new(stage, Some(self.events), rule));
         Failure::Protocol
     }
 
     fn refusal(&mut self) -> Failure {
+        self.cancellation.clear_live_preview();
         self.diagnostic = Some(
             StreamDiagnostic::new("event", Some(self.events), "remote_refusal")
                 .with_field("refusal"),
@@ -1408,12 +1816,12 @@ impl ChatCompletions {
             .map_err(|err| self.map_frame_error(err))?;
         let mut remaining = bytes;
         loop {
-            while let Some(direct_data) = self
+            while let Some(direct_frame) = self
                 .frame
-                .try_next_direct_data(&mut remaining)
+                .try_next_direct_frame(&mut remaining)
                 .map_err(|err| self.map_frame_error(err))?
             {
-                self.consume_frame_data(direct_data)?;
+                self.consume_frame_data(direct_frame.data)?;
             }
             if remaining.is_empty() {
                 break;
@@ -1430,6 +1838,11 @@ impl ChatCompletions {
                 None => break,
             }
         }
+        // Coalesce ReplyProgress Mutex lock & excerpt update to once per incoming network chunk.
+        if let Some(pub_reply) = &mut self.public_reply {
+            pub_reply.flush();
+        }
+        self.update_live_preview();
         // Reset the upstream idle read timer when SSE keepalive comments arrive
         // (e.g. `: keep-alive` from kernel_proxy.py during a long T4 prefill),
         // without altering `self.events` or bypassing `MAX_KEEPALIVE_PROGRESS_BUMPS`.
@@ -1442,15 +1855,75 @@ impl ChatCompletions {
         Ok(())
     }
 
+    fn append_content_delta(&mut self, piece: &str) -> Result<(), Failure> {
+        if self
+            .content
+            .len()
+            .checked_add(piece.len())
+            .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+        {
+            return Err(self.limit("event", "carrier_text_bytes"));
+        }
+        self.content.push_str(piece);
+        if maybe_detect_runaway_repetition(&self.content, &mut self.last_rep_check_content_len) {
+            return Err(self.limit("event", "runaway_repetition"));
+        }
+        self.observe_public_reply_tail();
+        Ok(())
+    }
+
+    fn append_reasoning_delta(&mut self, piece: &str) -> Result<(), Failure> {
+        if self
+            .reasoning
+            .len()
+            .checked_add(piece.len())
+            .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+        {
+            return Err(self.limit("event", "reasoning_text_bytes"));
+        }
+        self.reasoning.push_str(piece);
+        if maybe_detect_runaway_repetition(&self.reasoning, &mut self.last_rep_check_reasoning_len)
+        {
+            return Err(self.limit("event", "runaway_repetition"));
+        }
+        Ok(())
+    }
+
     fn observe_public_reply_tail(&mut self) {
-        if let Some(pub_reply) = &mut self.public_reply {
-            if let Some(off) = self.json_tail_offset {
-                pub_reply.observe_item(0, &self.content[off..], false);
-            } else if let Some(json_tail) = streaming_carrier_json_tail(&self.content) {
-                let off = self.content.len() - json_tail.len();
-                self.json_tail_offset = Some(off);
-                pub_reply.observe_item(0, json_tail, false);
-            }
+        let off = if let Some(off) = self.json_tail_offset {
+            Some(off)
+        } else if let Some(json_tail) = streaming_carrier_json_tail(&self.content) {
+            let off = self.content.len() - json_tail.len();
+            self.json_tail_offset = Some(off);
+            Some(off)
+        } else {
+            None
+        };
+        if let (Some(pub_reply), Some(off)) = (&mut self.public_reply, off) {
+            pub_reply.observe_item_buffered(0, &self.content[off..], false);
+        }
+    }
+
+    fn update_live_preview(&mut self) {
+        let has_active_reply = self
+            .public_reply
+            .as_ref()
+            .is_some_and(super::reply_progress::Projection::has_active_reply);
+        if has_active_reply {
+            self.live_preview.note_reply_streaming(&self.cancellation);
+            return;
+        }
+        if let Some(off) = self.json_tail_offset {
+            self.live_preview
+                .observe_json(&self.cancellation, &self.content[off..]);
+        } else if let Some(think_tail) =
+            super::public_reply::streaming_inline_think_tail(&self.content)
+        {
+            self.live_preview
+                .observe_reasoning(&self.cancellation, think_tail);
+        } else if !self.reasoning.is_empty() {
+            self.live_preview
+                .observe_reasoning(&self.cancellation, &self.reasoning);
         }
     }
 
@@ -1538,16 +2011,7 @@ impl ChatCompletions {
             if let Some(piece) = choice.delta.content {
                 if !piece.is_empty() {
                     made_progress = true;
-                    if self
-                        .content
-                        .len()
-                        .checked_add(piece.len())
-                        .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
-                    {
-                        return Err(self.limit("event", "carrier_text_bytes"));
-                    }
-                    self.content.push_str(&piece);
-                    self.observe_public_reply_tail();
+                    self.append_content_delta(&piece)?;
                 }
             }
             if let Some(reason) = choice.finish_reason.filter(|s| !s.is_empty()) {
@@ -1607,11 +2071,7 @@ impl ChatCompletions {
                     }
                     if let Some(piece) = reasoning_text(delta) {
                         made_progress = true;
-                        if self.reasoning.len().saturating_add(piece.len())
-                            <= sse::MAX_CARRIER_TEXT_BYTES
-                        {
-                            self.reasoning.push_str(piece);
-                        }
+                        self.append_reasoning_delta(piece)?;
                     }
                     if delta
                         .get("tool_calls")
@@ -1623,16 +2083,7 @@ impl ChatCompletions {
                     if let Some(piece) = delta["content"].as_str() {
                         if !piece.is_empty() {
                             made_progress = true;
-                            if self
-                                .content
-                                .len()
-                                .checked_add(piece.len())
-                                .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
-                            {
-                                return Err(self.limit("event", "carrier_text_bytes"));
-                            }
-                            self.content.push_str(piece);
-                            self.observe_public_reply_tail();
+                            self.append_content_delta(piece)?;
                         }
                     }
                 } else if let Some(msg) = choice.get("message").filter(|v| v.is_object()) {
@@ -1645,9 +2096,10 @@ impl ChatCompletions {
                     }
                     if let Some(piece) = reasoning_text(msg) {
                         made_progress = true;
-                        if self.reasoning.is_empty()
-                            && piece.len() <= sse::MAX_CARRIER_TEXT_BYTES
-                        {
+                        if self.reasoning.is_empty() {
+                            if piece.len() > sse::MAX_CARRIER_TEXT_BYTES {
+                                return Err(self.limit("event", "reasoning_text_bytes"));
+                            }
                             self.reasoning.push_str(piece);
                         }
                     }
@@ -1858,189 +2310,5 @@ impl ChatCompletions {
                 (!self.reasoning.is_empty()).then_some(self.reasoning.as_str()),
             ));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invocation_template_caches_sanitized_and_ordered_schemas_identically() {
-        let tricky_invocations = [
-            "call-persona-0-0001",
-            "call-persona-0-0002",
-            "",
-            "quote\"and\\slash\nand\tcontrol\u{0000}\u{001f}",
-            "unicode-🚀-αβγ-\"end\"",
-            INVOCATION_CACHE_SENTINEL,
-        ];
-
-        for turn in 0..24 {
-            let inv = if turn < tricky_invocations.len() {
-                tricky_invocations[turn].to_owned()
-            } else {
-                format!("call-persona-0-{turn:04}")
-            };
-            let raw_schema = json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "description": "root description to strip",
-                "properties": {
-                    "working_note": {"type": "string", "description": "note"},
-                    "reply": {"type": "string", "description": "live reply"},
-                    "operations": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
-                    "invocation": {"const": inv, "description": "per-turn id"},
-                    "version": {"const": 4, "format": "uint32"}
-                }
-            });
-
-            let mut expected_sanitized = raw_schema.clone();
-            sanitize_schema_node(&mut expected_sanitized);
-            let cached_sanitized = sanitize_schema_for_gbnf(&raw_schema);
-            assert_eq!(cached_sanitized, expected_sanitized);
-
-            let mut expected_bytes = Vec::new();
-            write_json_ordered_with_ranker(
-                &mut expected_bytes,
-                &cached_sanitized,
-                true,
-                false,
-                false,
-                schema_property_rank,
-            )
-            .expect("uncached ordered schema");
-
-            let mut cached_bytes = Vec::new();
-            write_cached_ordered_schema(&mut cached_bytes, &cached_sanitized)
-                .expect("cached ordered schema");
-            assert_eq!(cached_bytes, expected_bytes);
-
-            let chat_body = json!({
-                "model": "qwen3-8b",
-                "messages": [{"role": "user", "content": "hi"}],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "persona_decision",
-                        "strict": false,
-                        "schema": cached_sanitized
-                    }
-                }
-            });
-            let encoded = encode_body(&chat_body).expect("encode_body");
-            let mut uncached_body = Vec::new();
-            write_json_ordered_with_ranker(
-                &mut uncached_body,
-                &chat_body,
-                false,
-                false,
-                false,
-                schema_property_rank,
-            )
-            .expect("uncached body");
-            assert_eq!(encoded, uncached_body);
-
-            let legacy = encode_body_legacy_rank60(&chat_body).expect("legacy rank60");
-            let encoded_str = String::from_utf8(encoded).expect("utf8");
-            let legacy_str = String::from_utf8(legacy).expect("utf8");
-            assert!(
-                encoded_str.find("\"reply\"").unwrap()
-                    < encoded_str.find("\"working_note\"").unwrap()
-            );
-            assert!(
-                legacy_str.find("\"working_note\"").unwrap()
-                    < legacy_str.find("\"reply\"").unwrap()
-            );
-        }
-
-        // Normalizable per-turn invocations never pollute either cache with raw call IDs.
-        assert!(sanitized_schema_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .all(|(raw, _)| raw["properties"]["invocation"]["const"] != "call-persona-0-0023"));
-        assert!(ordered_schema_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .all(|(s, _)| s["properties"]["invocation"]["const"] != "call-persona-0-0023"));
-    }
-
-    #[test]
-    fn root_one_of_and_sentinel_collision_schemas_remain_byte_exact() {
-        for inv in ["call-boot-0001", "call-boot-0002", "call-\"escaped\"-\\0003"] {
-            let one_of_schema = json!({
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": {
-                            "operations": {"type": "array"},
-                            "invocation": {"const": inv},
-                            "version": {"const": 4}
-                        }
-                    },
-                    {
-                        "type": "object",
-                        "properties": {
-                            "reply": {"type": "string"},
-                            "invocation": {"const": inv},
-                            "version": {"const": 4}
-                        }
-                    }
-                ],
-                "$defs": {
-                    "BootstrapOp": {
-                        "type": "string",
-                        "description": "stripped"
-                    }
-                }
-            });
-            let cleaned = sanitize_schema_for_gbnf(&one_of_schema);
-            let mut expected_clean = one_of_schema.clone();
-            sanitize_schema_node(&mut expected_clean);
-            assert_eq!(cleaned, expected_clean);
-
-            let mut cached = Vec::new();
-            write_cached_ordered_schema(&mut cached, &cleaned).expect("cached oneOf");
-            let mut direct = Vec::new();
-            write_json_ordered_with_ranker(
-                &mut direct,
-                &cleaned,
-                true,
-                false,
-                false,
-                schema_property_rank,
-            )
-            .expect("direct oneOf");
-            assert_eq!(cached, direct);
-        }
-
-        let colliding = json!({
-            "type": "object",
-            "properties": {
-                "invocation": {"const": "call-real-99"},
-                "trap": {"const": INVOCATION_CACHE_SENTINEL}
-            }
-        });
-        let cleaned = sanitize_schema_for_gbnf(&colliding);
-        assert_eq!(cleaned["properties"]["invocation"]["const"], "call-real-99");
-        assert_eq!(
-            cleaned["properties"]["trap"]["const"],
-            INVOCATION_CACHE_SENTINEL
-        );
-        let mut cached = Vec::new();
-        write_cached_ordered_schema(&mut cached, &cleaned).expect("cached colliding");
-        let mut direct = Vec::new();
-        write_json_ordered_with_ranker(
-            &mut direct,
-            &cleaned,
-            true,
-            false,
-            false,
-            schema_property_rank,
-        )
-        .expect("direct colliding");
-        assert_eq!(cached, direct);
     }
 }

@@ -5,6 +5,47 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+/// Cap Anthropic catalog default `max_tokens` to avoid reserving 32K-64K OTPM
+/// per concurrent persona turn and tripping Anthropic rate limits.
+const ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8192;
+
+static PROVIDER_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static PROVIDER_HTTP_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn provider_http_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = PROVIDER_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "Could not initialize provider connection.")?;
+    let _ = PROVIDER_HTTP_CLIENT.set(client);
+    PROVIDER_HTTP_CLIENT
+        .get()
+        .ok_or_else(|| "Could not initialize provider connection.".into())
+}
+
+fn provider_http_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    if let Some(runtime) = PROVIDER_HTTP_RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("desktop-provider-http")
+        .enable_all()
+        .build()
+        .map_err(journal::io)?;
+    let _ = PROVIDER_HTTP_RUNTIME.set(runtime);
+    PROVIDER_HTTP_RUNTIME
+        .get()
+        .ok_or_else(|| "Could not initialize provider runtime.".into())
+}
 
 /// Name only a recognized transport profile, not a credential file or account.
 /// Unknown or historical profiles can still be inspected on the exact receipt.
@@ -139,15 +180,13 @@ impl Configuration {
 
 /// Metadata only; does not generate tokens or treat model listing as inference verification.
 pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Cancel) -> Result<Value> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(journal::io)?;
+    let client = provider_http_client()?;
+    let runtime = provider_http_runtime()?;
     runtime.block_on(async move {
       tokio::select! {
         biased;
         _ = async { while !cancel.load(std::sync::atomic::Ordering::Acquire) { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => Err("Model loading cancelled.".into()),
         result = async {
-        let client = reqwest::Client::builder().https_only(true).no_proxy()
-            .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-            .build().map_err(|_| "Could not initialize provider connection.")?;
         let mut models = Vec::new();
         if provider == ApiProvider::OpenRouter {
             // The model catalogue is public; verify this key separately.
@@ -174,13 +213,25 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
                     && (id.ends_with(":free")
                         || (parse_per_token_to_per_m(&m["pricing"]["prompt"]) == Some(0.0)
                             && parse_per_token_to_per_m(&m["pricing"]["completion"]) == Some(0.0)));
+                let max_output_tokens = if provider == ApiProvider::Anthropic {
+                    Value::from(
+                        m["max_tokens"]
+                            .as_u64()
+                            .filter(|&n| n > 0)
+                            .map_or(ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS, |n| {
+                                n.min(ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS)
+                            }),
+                    )
+                } else {
+                    m["max_tokens"].clone()
+                };
                 models.push(json!({
                     "slug": id,
                     "display_name": m["display_name"].as_str().or(m["name"].as_str()).unwrap_or(id),
                     "description": m["description"].as_str().unwrap_or("Listed by provider"),
                     "default_effort": "default",
                     "efforts": [],
-                    "max_output_tokens": m["max_tokens"],
+                    "max_output_tokens": max_output_tokens,
                     "context_length": m["context_length"],
                     "is_free": is_free,
                 }));
@@ -245,20 +296,12 @@ fn parse_per_token_to_per_m(val: &Value) -> Option<f64> {
 
 /// Fetch live public model pricing from OpenRouter `/api/v1/models` (no credentials sent).
 pub fn fetch_openrouter_market_pricing() -> Result<BTreeMap<String, CatalogModelPrice>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(journal::io)?;
+    let client = provider_http_client()?;
+    let runtime = provider_http_runtime()?;
     runtime.block_on(async move {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .map_err(|_| "Could not initialize HTTP client for pricing catalogue.")?;
         let response = client
             .get("https://openrouter.ai/api/v1/models")
+            .timeout(std::time::Duration::from_secs(12))
             .send()
             .await
             .map_err(|_| "Could not reach OpenRouter pricing catalogue.")?;
@@ -358,20 +401,12 @@ pub fn fetch_openrouter_key_quota(key: &str) -> Result<OpenRouterKeyQuota> {
     if key.is_empty() {
         return Err("No OpenRouter API key configured.".into());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(journal::io)?;
+    let client = provider_http_client()?;
+    let runtime = provider_http_runtime()?;
     runtime.block_on(async move {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|_| "Could not initialize HTTP client for OpenRouter quota check.")?;
         let response = client
             .get("https://openrouter.ai/api/v1/key")
+            .timeout(std::time::Duration::from_secs(10))
             .bearer_auth(&key)
             .send()
             .await

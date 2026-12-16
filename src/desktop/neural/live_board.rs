@@ -799,6 +799,16 @@ pub(super) fn age(seconds: i64) -> String {
     }
 }
 
+fn format_stream_rate(bps: f32) -> String {
+    if !bps.is_finite() || bps < 1.0_f32 {
+        "0 B/s".to_owned()
+    } else if bps >= 1024.0_f32 {
+        format!("{:.1} KB/s", bps / 1024.0_f32)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
 pub(super) fn foreground_details(ui: &mut Ui, effect: &Value, now: i64) -> Option<String> {
     let request = &effect["foreground"];
     let decision = request["decision"].as_str()?;
@@ -1708,16 +1718,34 @@ impl App {
             .iter()
             .filter(|c| has_recent_bytes(c, now))
             .max_by_key(|c| c["observed_at"].as_i64());
+        let total_bps: f32 = calls
+            .iter()
+            .map(|c| self.live_call_bps(s(c, "actor"), s(c, "id")))
+            .filter(|v| v.is_finite() && *v > 0.0_f32)
+            .sum();
         let has_live_stream = stream.is_some() || !calls.is_empty() || !working.is_empty();
         let (state, state_tint) = if let Some(call) = stream {
-            (
+            let text = if calls.len() > 1 && total_bps > 0.0_f32 {
+                format!(
+                    "Streaming · {} live · {}",
+                    calls.len(),
+                    format_stream_rate(total_bps.max(1.0_f32))
+                )
+            } else if total_bps > 0.0_f32 {
+                format!(
+                    "Streaming · {} · {} · {}",
+                    self.label(s(call, "actor")),
+                    format_stream_rate(total_bps.max(1.0_f32)),
+                    desktop_fmt::format_bytes(call["stream_bytes"].as_u64().unwrap_or(0))
+                )
+            } else {
                 format!(
                     "Streaming · {} · {}",
                     self.label(s(call, "actor")),
                     desktop_fmt::format_bytes(call["stream_bytes"].as_u64().unwrap_or(0))
-                ),
-                TEAL,
-            )
+                )
+            };
+            (text, TEAL)
         } else if !calls.is_empty() {
             let call = calls[0];
             (
@@ -2027,7 +2055,20 @@ impl App {
                                             if let Some(call) = active_call {
                                                 let bytes =
                                                     call["stream_bytes"].as_u64().unwrap_or(0);
-                                                if bytes > 0 {
+                                                let bps = self.live_call_bps(person, s(call, "id"));
+                                                if bps > 0.0_f32 {
+                                                    let rate_lbl =
+                                                        format_stream_rate(bps.max(1.0_f32));
+                                                    ui.label(
+                                                        design::mono_bold(&rate_lbl, 10.0_f32)
+                                                            .color(p.ink(TEAL)),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{} · {rate_lbl} · {} B streamed",
+                                                        call_stage(call, now, true),
+                                                        desktop_fmt::format_count(bytes),
+                                                    ));
+                                                } else if bytes > 0 {
                                                     ui.label(
                                                         RichText::new(desktop_fmt::format_bytes(
                                                             bytes,
@@ -2752,11 +2793,19 @@ impl App {
         for call in calls {
             occupied = true;
             let color = if worker { p.ink(TEAL) } else { p.muted };
+            let bps = if worker {
+                self.live_call_bps(person, s(call, "id"))
+            } else {
+                0.0_f32
+            };
             ui.horizontal_wrapped(|ui| {
                 live_dot(ui, color, worker);
                 ui.label(
                     design::semibold(call_stage(call, now, worker), 13.0_f32).color(color),
                 );
+                if bps > 0.0_f32 {
+                    theme::badge(ui, &format_stream_rate(bps.max(1.0_f32)), TEAL);
+                }
                 if let Some(at) = call["created"].as_i64() {
                     ui.label(
                         RichText::new(age(now.saturating_sub(at)))
@@ -2776,11 +2825,16 @@ impl App {
                 } else {
                     format!("{} ago", age(elapsed))
                 };
+                let rate_prefix = if bps > 0.0_f32 {
+                    format!("{} · ", format_stream_rate(bps.max(1.0_f32)))
+                } else {
+                    String::new()
+                };
                 small_text(
                     ui,
                     format!(
-                        "{} B received · last observed {when}",
-                        desktop_fmt::format_count(bytes)
+                        "{rate_prefix}{} received · last observed {when}",
+                        desktop_fmt::format_bytes(bytes)
                     ),
                 );
                 if worker {
@@ -2952,6 +3006,32 @@ impl App {
         }
         self.last_tool_result(ui, person, now);
     }
+
+    fn live_call_bps(&self, actor: &str, call_id: &str) -> f32 {
+        if let Some(tr) = self.stage.stream.trace(actor) {
+            if tr.bytes_per_sec > 0.0_f32 && tr.bytes_per_sec.is_finite() {
+                return tr.bytes_per_sec;
+            }
+        }
+        if let Some(samples) = self.live_board.traces.get(call_id) {
+            if samples.len() >= 2 {
+                let last = samples.back().copied();
+                let prev = samples
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .find(|(t, _)| last.is_some_and(|(lt, _)| lt > *t))
+                    .copied();
+                if let (Some((t0, b0)), Some((t1, b1))) = (prev, last) {
+                    let dt = (t1 - t0) as f32;
+                    if dt > 0.0_f32 && b1 > b0 {
+                        return (b1 - b0) as f32 / dt;
+                    }
+                }
+            }
+        }
+        0.0_f32
+    }
 }
 
 fn draw_trace(ui: &mut Ui, samples: &VecDeque<(i64, u64)>, color: Color32) {
@@ -2987,11 +3067,13 @@ fn draw_trace(ui: &mut Ui, samples: &VecDeque<(i64, u64)>, color: Color32) {
         .collect();
     painter.add(egui::Shape::line(points, Stroke::new(1.6_f32, color)));
     painter.circle_filled(area.right_top(), 2.0_f32, color);
+    let avg_bps = (last_bytes - first_bytes) as f32 / (last_time - first_time) as f32;
     response.on_hover_text(format!(
-        "Observed response-stream bytes · {} to {} B in {}",
+        "Observed response-stream bytes · {} to {} B in {} ({})",
         desktop_fmt::format_count(first_bytes),
         desktop_fmt::format_count(last_bytes),
-        age(last_time - first_time)
+        age(last_time - first_time),
+        format_stream_rate(avg_bps.max(1.0_f32)),
     ));
 }
 
@@ -3757,9 +3839,9 @@ impl App {
                                         } else if !to.is_empty() {
                                             let (to_label, to_color, to_hover) = if to == "user" {
                                                 (
-                                                    "→ Workspace inbox".to_owned(),
+                                                    "→ You".to_owned(),
                                                     theme::ACCENT,
-                                                    to.to_owned(),
+                                                    "Sent to you (Workspace inbox)".to_owned(),
                                                 )
                                             } else if kind == "user_message"
                                                 && feedback_reference(event).is_none()
@@ -4130,7 +4212,19 @@ impl App {
         } else {
             220
         };
-        let full_text = text.lines().nth(1).is_some() || text.chars().nth(limit).is_some();
+        let delivery_supported_use = matches!(kind, "delivery" | "request_delivery")
+            .then(|| {
+                body["record"]["supported_use"]
+                    .as_str()
+                    .or_else(|| body["supported_use"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
+        let full_text = text.lines().nth(1).is_some()
+            || text.chars().nth(limit).is_some()
+            || delivery_supported_use
+                .is_some_and(|su| su.lines().nth(1).is_some() || su.chars().nth(limit).is_some());
         if !text.is_empty() {
             if expanded {
                 if let Some(original) = original {
@@ -4154,6 +4248,65 @@ impl App {
                     EventAction::Package(r)
                 } else {
                     EventAction::Open(r)
+                });
+            }
+        }
+        if matches!(kind, "delivery" | "request_delivery") {
+            let rec = &body["record"];
+            if let Some(su) = delivery_supported_use {
+                if expanded {
+                    document::message_markdown(ui, su);
+                } else {
+                    let preview = document::excerpt(su, limit);
+                    if !preview.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(preview).size(13.0_f32).color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            }
+            if let Some(artifacts) = rec["artifacts"]
+                .as_array()
+                .or_else(|| body["artifacts"].as_array())
+                .filter(|a| !a.is_empty())
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    for href in artifacts.iter().filter_map(Value::as_str).take(6) {
+                        let path = self
+                            .snapshot
+                            .assets
+                            .iter()
+                            .find(|a| a["reference"] == href)
+                            .map(|a| s(&a["body"], "path"))
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or(href);
+                        let leaf = desktop_fmt::short_path_leaf(path);
+                        let (tag, tag_color) = widgets::format_pill(path);
+                        theme::badge(ui, tag, tag_color);
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    design::mono_bold(leaf, 12.5_f32).color(p.ink(p.accent)),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("{path}\n{href}\nClick to open file"))
+                            .clicked()
+                        {
+                            *action = Some(EventAction::Open(href.into()));
+                        }
+                    }
+                    if artifacts.len() > 6 {
+                        ui.weak(
+                            RichText::new(format!("+{} more", artifacts.len() - 6)).small(),
+                        );
+                    }
                 });
             }
         }

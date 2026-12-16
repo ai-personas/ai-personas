@@ -19,6 +19,8 @@ pub struct Progress {
     invocation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_draft: Option<ReplyDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_preview: Option<String>,
 }
 
 fn address(root: &Path, call: &str) -> PathBuf {
@@ -46,10 +48,11 @@ pub fn read(root: &Path, call: &str) -> Option<Progress> {
         .ok()
         .and_then(|lock| session::locked_by_owner(&lock).ok())
         .unwrap_or(false);
-    if progress.reply_draft.is_some()
+    if (progress.reply_draft.is_some() || progress.live_preview.is_some())
         && (progress.invocation.as_deref() != Some(call) || !owned)
     {
         progress.reply_draft = None;
+        progress.live_preview = None;
     }
     Some(progress)
 }
@@ -68,13 +71,16 @@ mod session;
 pub(crate) use session::{finish_requested, request_finish, SessionOwner};
 pub use session::{observe_runner, RunScope, RunnerObservation, RunnerSession};
 
+const BYTE_ONLY_PUBLISH_INTERVAL: Duration = Duration::from_millis(150);
+
 pub(super) struct Publisher {
     path: PathBuf,
     invocation: String,
     published: Progress,
     revision: u64,
+    preview_revision: u64,
     last: Option<Instant>,
-    // A reader may display a draft only while this process holds its exact inode.
+    // A reader may display a draft or live preview only while this process holds its exact inode.
     owner: Option<File>,
 }
 
@@ -85,6 +91,7 @@ impl Publisher {
             invocation: call.to_owned(),
             published: Progress::default(),
             revision: 0,
+            preview_revision: 0,
             last: None,
             owner: None,
         }
@@ -92,62 +99,89 @@ impl Publisher {
 
     pub fn observe(&mut self, cancellation: &crate::provider::Cancellation) {
         let bytes = cancellation.stream_bytes();
-        let change = cancellation.public_reply_since(self.revision);
-        if change.is_none()
-            && (bytes <= self.published.stream_bytes
+        let reply_change = cancellation.public_reply_since(self.revision);
+        let preview_change = cancellation.live_preview_since(self.preview_revision);
+        let bytes_changed = bytes > self.published.stream_bytes;
+        let draft_changed = match &reply_change {
+            Some((_, next)) => {
+                next.as_ref().map(|(text, truncated)| (text.as_str(), *truncated))
+                    != self
+                        .published
+                        .reply_draft
+                        .as_ref()
+                        .map(|d| (d.text.as_str(), d.truncated))
+            }
+            None => false,
+        };
+        let preview_changed = match &preview_change {
+            Some((_, next)) => next.as_deref() != self.published.live_preview.as_deref(),
+            None => false,
+        };
+        if !draft_changed && !preview_changed {
+            if let Some((rev, _)) = reply_change {
+                self.revision = rev;
+            }
+            if let Some((prev_rev, _)) = preview_change {
+                self.preview_revision = prev_rev;
+            }
+            if !bytes_changed
                 || self
                     .last
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(400)))
-        {
-            return;
-        }
-        let (revision, draft) = match change {
-            Some((revision, draft)) => {
-                if draft.is_none() {
-                    // Withdraw even if a replacement file cannot be written.
-                    self.owner = None;
-                }
-                (
-                    revision,
-                    draft.map(|(text, truncated)| ReplyDraft { text, truncated }),
-                )
+                    .is_some_and(|at| at.elapsed() < BYTE_ONLY_PUBLISH_INTERVAL)
+            {
+                return;
             }
+        }
+        let (revision, draft) = match reply_change {
+            Some((revision, draft)) => (
+                revision,
+                draft.map(|(text, truncated)| ReplyDraft { text, truncated }),
+            ),
             None => (self.revision, self.published.reply_draft.clone()),
         };
+        let (preview_revision, live_preview) = match preview_change {
+            Some((preview_revision, preview)) => (preview_revision, preview),
+            None => (self.preview_revision, self.published.live_preview.clone()),
+        };
+        let has_live_text = draft.is_some() || live_preview.is_some();
+        if !has_live_text {
+            // Withdraw even if a replacement file cannot be written.
+            self.owner = None;
+        }
         self.last = Some(Instant::now());
         let progress = Progress {
             stream_bytes: bytes,
-            observed_at: if bytes > self.published.stream_bytes {
+            observed_at: if bytes_changed {
                 super::now()
             } else {
                 self.published.observed_at
             },
-            invocation: draft.is_some().then(|| self.invocation.clone()),
+            invocation: has_live_text.then(|| self.invocation.clone()),
             reply_draft: draft,
+            live_preview,
         };
         // An unavailable display must never interrupt an authorized call.
         #[cfg(unix)]
         if let Ok(mut file) = tempfile::NamedTempFile::new_in(self.path.parent().unwrap()) {
             use std::os::fd::AsRawFd;
-            let has_draft = progress.reply_draft.is_some();
-            if has_draft
+            if has_live_text
                 && unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
             {
                 return;
             }
             if serde_json::to_writer(&mut file, &progress).is_ok() {
                 if let Ok(published) = file.persist(&self.path) {
-                    self.owner = has_draft.then_some(published);
+                    self.owner = has_live_text.then_some(published);
                     self.published = progress;
                     self.revision = revision;
+                    self.preview_revision = preview_revision;
                 }
             }
         }
         #[cfg(not(unix))]
         {
-            let has_draft = progress.reply_draft.is_some();
             let mut acquired_lock = None;
-            if has_draft && self.owner.is_none() {
+            if has_live_text && self.owner.is_none() {
                 let Ok(f) = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -166,7 +200,7 @@ impl Publisher {
                 if serde_json::to_writer(&mut file, &progress).is_ok()
                     && file.persist(&self.path).is_ok()
                 {
-                    if has_draft {
+                    if has_live_text {
                         if let Some(f) = acquired_lock {
                             self.owner = Some(f);
                         }
@@ -175,6 +209,7 @@ impl Publisher {
                     }
                     self.published = progress;
                     self.revision = revision;
+                    self.preview_revision = preview_revision;
                 }
             }
         }

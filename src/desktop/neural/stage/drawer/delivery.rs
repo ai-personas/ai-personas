@@ -56,12 +56,12 @@ pub(super) fn delivery(
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
 
-    // Reset transient inline return & quick-peek state when switching deliveries
+    // Reset transient inline return state & auto-peek primary artifact when switching deliveries
     if state.return_delivery != reference {
         state.return_delivery = reference.to_owned();
         state.return_open = false;
         state.return_note.clear();
-        state.peek_ref = None;
+        state.peek_ref = d.artifacts.first().map(|a| a.reference.clone());
     }
 
     let (verdict_label, verdict_tone) = delivery_verdict(d, p);
@@ -89,9 +89,10 @@ pub(super) fn delivery(
     hairline_divider(ui);
 
     drawer_scroll_body(ui, ("stage-drawer-delivery", reference), 4, 24, |ui| {
-    // Owner + Work chips
+    // Owner + Work chips + compact verdict stamp
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+        status_pill(ui, verdict_label, verdict_tone, false);
         if !d.owner.is_empty() {
             ui.label(RichText::new("by").size(11.5_f32).color(p.muted));
             persona_chip(ui, view, &d.owner, focus);
@@ -101,6 +102,90 @@ pub(super) fn delivery(
             work_chip(ui, model, &d.work, focus);
         }
     });
+
+    // Summary / Supported Use (rendered markdown — surfaced first so results are immediately readable)
+    if let Some(su) = non_empty(&d.supported_use) {
+        section(ui, "Summary & supported use");
+        editorial_card(ui, None, |ui| {
+            drawer_message_markdown(ui, su, 12.5_f32);
+        });
+    }
+
+    // Files & Artifacts ({count}) with inline quick-peek preview
+    section_with_meta(ui, &format!("Files & artifacts ({})", d.artifacts.len()), None);
+    if d.artifacts.is_empty() {
+        editorial_card(ui, None, |ui| {
+            ui.label(
+                RichText::new("No artifacts attached.")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            );
+        });
+    } else {
+        editorial_card(ui, None, |ui| {
+            for (idx, artifact) in d.artifacts.iter().enumerate() {
+                if idx > 0 {
+                    hairline_divider(ui);
+                }
+                let badge = non_empty(artifact.badge).unwrap_or("FILE");
+                let badge_col =
+                    Color32::from_rgb(artifact.color[0], artifact.color[1], artifact.color[2]);
+                let name = non_empty(&artifact.name)
+                    .or_else(|| non_empty(&artifact.path))
+                    .unwrap_or(&artifact.reference);
+                let hover_path = non_empty(&artifact.path).unwrap_or(&artifact.reference);
+                let meta = artifact_meta_label(artifact);
+                let expanded = state.peek_ref.as_deref() == Some(artifact.reference.as_str());
+
+                match artifact_row(
+                    ui,
+                    &artifact.reference,
+                    badge,
+                    badge_col,
+                    name,
+                    meta.as_deref(),
+                    hover_path,
+                    expanded,
+                ) {
+                    ArtifactRowAction::OpenFull => {
+                        actions.push(Action::OpenResource(artifact.reference.clone()));
+                    }
+                    ArtifactRowAction::TogglePeek => {
+                        if expanded {
+                            state.peek_ref = None;
+                        } else {
+                            state.peek_ref = Some(artifact.reference.clone());
+                        }
+                    }
+                    ArtifactRowAction::None => {}
+                }
+
+                if state.peek_ref.as_deref() == Some(artifact.reference.as_str()) {
+                    ui.add_space(4.0_f32);
+                    paint_quick_peek_card(
+                        ui,
+                        view,
+                        state,
+                        ledger,
+                        delta_service,
+                        delta_view,
+                        artifact,
+                    );
+                    ui.add_space(2.0_f32);
+                }
+            }
+            hairline_divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0_f32, 4.0_f32);
+                if secondary_link(ui, "Delivery desk & export ↗")
+                    .on_hover_text("Open full Delivery desk to inspect all files and export package")
+                    .clicked()
+                {
+                    actions.push(Action::OpenTool(Tool::Delivery));
+                }
+            });
+        });
+    }
 
     // Checks & Review Card
     section(ui, "Checks & review");
@@ -397,84 +482,10 @@ pub(super) fn delivery(
         }
 
         hairline_divider(ui);
-        if secondary_link(ui, "Delivery desk & previews ↗").clicked() {
+        if secondary_link(ui, "Delivery desk & export ↗").clicked() {
             actions.push(Action::OpenTool(Tool::Delivery));
         }
     });
-
-    // Files & Artifacts ({count}) with inline quick-peek preview
-    section_with_meta(ui, &format!("Files & artifacts ({})", d.artifacts.len()), None);
-    if d.artifacts.is_empty() {
-        editorial_card(ui, None, |ui| {
-            ui.label(
-                RichText::new("No artifacts attached.")
-                    .size(12.0_f32)
-                    .color(p.muted),
-            );
-        });
-    } else {
-        editorial_card(ui, None, |ui| {
-            for (idx, artifact) in d.artifacts.iter().enumerate() {
-                if idx > 0 {
-                    hairline_divider(ui);
-                }
-                let badge = non_empty(artifact.badge).unwrap_or("FILE");
-                let badge_col =
-                    Color32::from_rgb(artifact.color[0], artifact.color[1], artifact.color[2]);
-                let name = non_empty(&artifact.name)
-                    .or_else(|| non_empty(&artifact.path))
-                    .unwrap_or(&artifact.reference);
-                let hover_path = non_empty(&artifact.path).unwrap_or(&artifact.reference);
-                let meta = artifact_meta_label(artifact);
-                let expanded = state.peek_ref.as_deref() == Some(artifact.reference.as_str());
-
-                match artifact_row(
-                    ui,
-                    &artifact.reference,
-                    badge,
-                    badge_col,
-                    name,
-                    meta.as_deref(),
-                    hover_path,
-                    expanded,
-                ) {
-                    ArtifactRowAction::OpenFull => {
-                        actions.push(Action::OpenResource(artifact.reference.clone()));
-                    }
-                    ArtifactRowAction::TogglePeek => {
-                        if expanded {
-                            state.peek_ref = None;
-                        } else {
-                            state.peek_ref = Some(artifact.reference.clone());
-                        }
-                    }
-                    ArtifactRowAction::None => {}
-                }
-
-                if state.peek_ref.as_deref() == Some(artifact.reference.as_str()) {
-                    ui.add_space(4.0_f32);
-                    paint_quick_peek_card(
-                        ui,
-                        view,
-                        state,
-                        ledger,
-                        delta_service,
-                        delta_view,
-                        artifact,
-                    );
-                    ui.add_space(2.0_f32);
-                }
-            }
-        });
-    }
-
-    // Supported Use (rendered markdown)
-    if let Some(su) = non_empty(&d.supported_use) {
-        section(ui, "Supported use");
-        editorial_card(ui, None, |ui| {
-            drawer_message_markdown(ui, su, 12.5_f32);
-        });
-    }
 
     // Remaining Items (rendered markdown bullet list)
     if !d.remaining.is_empty() {

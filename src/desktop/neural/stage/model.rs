@@ -312,6 +312,8 @@ pub(crate) struct PersonaNow {
     pub waiting_on: Option<String>,
     /// Active pause reason (runtime failure summary or operator hold reason) when paused.
     pub pause_reason: Option<String>,
+    /// Unix timestamp when the active pause control was updated (failure or hold time).
+    pub paused_at: Option<i64>,
     /// Number of consecutive `decision_rejected` events since the last accepted turn or operator intervention.
     pub consecutive_rejections: u32,
     /// Sequence number of the latest consecutive `decision_rejected` event.
@@ -628,6 +630,15 @@ impl Entry {
             || self.quiet_tool
             || (self.kind == "tool_result" && self.summary.starts_with("persona."))
     }
+
+    /// True when this entry is a persona reply or direct message addressed to the human operator.
+    pub(crate) fn is_human_reply(&self) -> bool {
+        !self.actor.is_empty()
+            && !self.actor.eq_ignore_ascii_case("user")
+            && self.actor != "runtime"
+            && (matches!(self.kind.as_str(), "reply" | "request_reply")
+                || (self.kind == "message" && self.target.eq_ignore_ascii_case("user")))
+    }
 }
 
 /// Ensemble pulse for the top bar.
@@ -669,6 +680,10 @@ pub(crate) struct StageModel {
     pub recent_dialogue: Arc<Vec<i64>>,
     /// Seqs of newest 6 non-quiet `EntryKind::Dialogue` entries per work (newest first).
     pub recent_dialogue_by_work: Arc<BTreeMap<String, Vec<i64>>>,
+    /// Seqs of newest 8 persona replies/messages addressed directly to the human (newest first).
+    pub recent_human_replies: Arc<Vec<i64>>,
+    /// Seqs of newest 8 persona replies/messages addressed directly to the human per work (newest first).
+    pub recent_human_replies_by_work: Arc<BTreeMap<String, Vec<i64>>>,
     /// Seqs of newest 32 non-quiet entries touching each persona (newest first).
     pub recent_by_persona: Arc<BTreeMap<String, Vec<i64>>>,
     /// Seqs of newest 32 non-quiet entries per work (newest first).
@@ -1004,8 +1019,17 @@ fn tail(text: &str, max: usize) -> String {
 
 fn classify_kind(kind: &str) -> EntryKind {
     match kind {
-        "message" | "reply" | "user_message" | "invitation" | "invitation_response" => EntryKind::Dialogue,
-        "delivery" | "delivery_check" | "package_review" => EntryKind::Delivery,
+        "message"
+        | "reply"
+        | "request_reply"
+        | "user_message"
+        | "requester_message"
+        | "request_message_sent"
+        | "invitation"
+        | "invitation_response" => EntryKind::Dialogue,
+        "delivery" | "request_delivery" | "delivery_check" | "package_review" => {
+            EntryKind::Delivery
+        }
         "tool_result" => EntryKind::Tool,
         "outcome_changed" => EntryKind::Outcome,
         "agreement_proposed" | "agreement_response" => EntryKind::Agreement,
@@ -1267,9 +1291,14 @@ fn summarize(event: &Value) -> String {
     };
     let kind = s(event, "kind");
     let line = match kind {
-        "message" | "reply" | "user_message" => text(&["text", "message", "summary"]).to_owned(),
+        "message"
+        | "reply"
+        | "request_reply"
+        | "user_message"
+        | "requester_message"
+        | "request_message_sent" => text(&["text", "message", "summary"]).to_owned(),
         "tool_result" => summarize_tool_result(body, &event["tool_outcome"]),
-        "delivery" => {
+        "delivery" | "request_delivery" => {
             let rec = &body["record"];
             let title_str = body["title"]
                 .as_str()
@@ -1374,8 +1403,13 @@ fn full_text(event: &Value) -> String {
     };
     let kind = s(event, "kind");
     let raw = match kind {
-        "message" | "reply" | "user_message" => text(&["text", "message", "summary"]).to_owned(),
-        "delivery" => {
+        "message"
+        | "reply"
+        | "request_reply"
+        | "user_message"
+        | "requester_message"
+        | "request_message_sent" => text(&["text", "message", "summary"]).to_owned(),
+        "delivery" | "request_delivery" => {
             let rec = &body["record"];
             let title_str = body["title"]
                 .as_str()
@@ -1579,7 +1613,22 @@ fn full_text(event: &Value) -> String {
         ])
         .to_owned(),
     };
-    let clipped = clip_paragraphs(&raw, 1800);
+    let max_chars = if matches!(
+        kind,
+        "message"
+            | "reply"
+            | "request_reply"
+            | "user_message"
+            | "requester_message"
+            | "request_message_sent"
+            | "delivery"
+            | "request_delivery"
+    ) {
+        4000
+    } else {
+        1800
+    };
+    let clipped = clip_paragraphs(&raw, max_chars);
     if clipped.is_empty() {
         summarize(event)
     } else {
@@ -1639,6 +1688,7 @@ fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
 }
 
 const RECENT_DIALOGUE_CAP: usize = 6;
+const RECENT_HUMAN_REPLY_CAP: usize = 8;
 const RECENT_NODE_CAP: usize = 32;
 
 fn eval_sigil_axes(eval: &Evaluation, radar: &[(String, f32)]) -> Option<[f32; 12]> {
@@ -1787,7 +1837,9 @@ impl AuthoredAcc {
 
 #[derive(Default, Clone, Debug)]
 struct RejectionAcc {
-    /// Highest `seq` of an accepted persona turn event or operator intervention.
+    /// Highest `seq` of an accepted persona turn (including `reply: null` tool/wait
+    /// turns via `participation.cursor`), or direct/broadcast operator intervention,
+    /// strictly scoped to one `(work, actor)` pair.
     last_reset_seq: Option<i64>,
     /// Observed `decision_rejected` events strictly newer than `last_reset_seq`, keyed by `seq`.
     rejections: BTreeMap<i64, Option<String>>,
@@ -1830,6 +1882,8 @@ impl RejectionAcc {
 struct RecentDirty {
     dialogue: bool,
     dialogue_by_work: bool,
+    human_replies: bool,
+    human_replies_by_work: bool,
     by_persona: bool,
     by_work: bool,
     by_delivery: bool,
@@ -1893,6 +1947,7 @@ struct StreamKeyEntry {
     stream_bytes: u64,
     observed_at: i64,
     reply_draft: Option<(String, bool)>,
+    live_preview: Option<String>,
 }
 
 fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -> bool {
@@ -1906,6 +1961,7 @@ fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -
                     (Some((ct, ctr)), Some(ld)) => ct == &ld.text && *ctr == ld.truncated,
                     _ => false,
                 }
+                && c.live_preview == lv.live_preview
         })
 }
 
@@ -1920,6 +1976,7 @@ fn capture_streams(streams: &BTreeMap<String, Progress>) -> Vec<StreamKeyEntry> 
                 .reply_draft
                 .as_ref()
                 .map(|d| (d.text.clone(), d.truncated)),
+            live_preview: p.live_preview.clone(),
         })
         .collect()
 }
@@ -1945,7 +2002,11 @@ pub(crate) struct Builder {
     appraisal_reason_by_work: BTreeMap<(String, String), (i64, String)>,
     appraisal_reason: BTreeMap<String, (i64, String)>,
     rejections_by_work: BTreeMap<(String, String), RejectionAcc>,
-    rejections_by_persona: BTreeMap<String, RejectionAcc>,
+    work_broadcast_reset_seq: BTreeMap<String, i64>,
+    persona_global_reset_seq: BTreeMap<String, i64>,
+    global_reset_seq: Option<i64>,
+    last_part_turn: BTreeMap<(String, String), u64>,
+    last_snapshot_cursor: i64,
     recent_tools: BTreeMap<String, Vec<(i64, String)>>,
     hottest_peer_edge: Option<(String, String, i64, i64)>,
     // Precomputed O(1) recent-event indices (newest seq first).
@@ -1953,6 +2014,10 @@ pub(crate) struct Builder {
     recent_dialogue: Arc<Vec<i64>>,
     recent_dialogue_by_work_acc: BTreeMap<String, Vec<i64>>,
     recent_dialogue_by_work: Arc<BTreeMap<String, Vec<i64>>>,
+    recent_human_replies_acc: Vec<i64>,
+    recent_human_replies: Arc<Vec<i64>>,
+    recent_human_replies_by_work_acc: BTreeMap<String, Vec<i64>>,
+    recent_human_replies_by_work: Arc<BTreeMap<String, Vec<i64>>>,
     recent_by_persona_acc: BTreeMap<String, Vec<i64>>,
     recent_by_persona: Arc<BTreeMap<String, Vec<i64>>>,
     recent_by_work_acc: BTreeMap<String, Vec<i64>>,
@@ -2124,6 +2189,8 @@ impl Builder {
             timeline: Arc::clone(&self.timeline),
             recent_dialogue: Arc::clone(&self.recent_dialogue),
             recent_dialogue_by_work: Arc::clone(&self.recent_dialogue_by_work),
+            recent_human_replies: Arc::clone(&self.recent_human_replies),
+            recent_human_replies_by_work: Arc::clone(&self.recent_human_replies_by_work),
             recent_by_persona: Arc::clone(&self.recent_by_persona),
             recent_by_work: Arc::clone(&self.recent_by_work),
             recent_by_delivery: Arc::clone(&self.recent_by_delivery),
@@ -2245,37 +2312,73 @@ impl Builder {
                 .or_default()
                 .observe(seq, created, &entry.summary);
         }
-        if kind == "decision_rejected" && !target.is_empty() && target != "*" {
-            let reason = event["body"]["reason"]
-                .as_str()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(|r| clip(r, 240));
-            if !work.is_empty() {
+        if kind == "decision_rejected" && !work.is_empty() && !target.is_empty() && target != "*" {
+            let blocked_by_reset = self.global_reset_seq.is_some_and(|r| seq <= r)
+                || self
+                    .work_broadcast_reset_seq
+                    .get(work)
+                    .is_some_and(|&r| seq <= r)
+                || self
+                    .persona_global_reset_seq
+                    .get(target)
+                    .is_some_and(|&r| seq <= r);
+            if !blocked_by_reset {
+                let reason = event["body"]["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| clip(r, 240));
                 self.rejections_by_work
                     .entry((work.to_owned(), target.to_owned()))
                     .or_default()
-                    .observe_rejection(seq, reason.clone());
+                    .observe_rejection(seq, reason);
             }
-            self.rejections_by_persona
-                .entry(target.to_owned())
-                .or_default()
-                .observe_rejection(seq, reason);
-        } else if matches!(kind, "user_message" | "explicit_resume")
-            && !target.is_empty()
-            && target != "*"
+        } else if matches!(
+            kind,
+            "user_message" | "explicit_resume" | "requirements_amended" | "user_acceptance"
+        ) || (kind == "control_changed"
+            && actor != "runtime"
+            && event["body"]["state"] == "running")
         {
-            if !work.is_empty() {
-                self.rejections_by_work
-                    .entry((work.to_owned(), target.to_owned()))
-                    .or_default()
-                    .observe_reset(seq);
+            if target == "*" {
+                if !work.is_empty() {
+                    self.work_broadcast_reset_seq
+                        .entry(work.to_owned())
+                        .and_modify(|cur| *cur = (*cur).max(seq))
+                        .or_insert(seq);
+                    for ((w, _), acc) in &mut self.rejections_by_work {
+                        if w == work {
+                            acc.observe_reset(seq);
+                        }
+                    }
+                } else {
+                    if self.global_reset_seq.is_none_or(|r| seq > r) {
+                        self.global_reset_seq = Some(seq);
+                    }
+                    for acc in self.rejections_by_work.values_mut() {
+                        acc.observe_reset(seq);
+                    }
+                }
+            } else if !target.is_empty() {
+                if !work.is_empty() {
+                    self.rejections_by_work
+                        .entry((work.to_owned(), target.to_owned()))
+                        .or_default()
+                        .observe_reset(seq);
+                } else {
+                    self.persona_global_reset_seq
+                        .entry(target.to_owned())
+                        .and_modify(|cur| *cur = (*cur).max(seq))
+                        .or_insert(seq);
+                    for ((_, p), acc) in &mut self.rejections_by_work {
+                        if p == target {
+                            acc.observe_reset(seq);
+                        }
+                    }
+                }
             }
-            self.rejections_by_persona
-                .entry(target.to_owned())
-                .or_default()
-                .observe_reset(seq);
         } else if !event["invocation"].is_null()
+            && !work.is_empty()
             && !actor.is_empty()
             && actor != "runtime"
             && !matches!(
@@ -2285,16 +2388,15 @@ impl Builder {
                     | "provider_failure"
                     | "runner_failure"
                     | "inference_recovery_scheduled"
+                    | "context_recovery_scheduled"
+                    | "output_recovery_scheduled"
+                    | "recovered_invocation"
+                    | "uncertain_effect"
+                    | "character_input_unverified"
             )
         {
-            if !work.is_empty() {
-                self.rejections_by_work
-                    .entry((work.to_owned(), actor.to_owned()))
-                    .or_default()
-                    .observe_reset(seq);
-            }
-            self.rejections_by_persona
-                .entry(actor.to_owned())
+            self.rejections_by_work
+                .entry((work.to_owned(), actor.to_owned()))
                 .or_default()
                 .observe_reset(seq);
         }
@@ -2412,6 +2514,21 @@ impl Builder {
                         .entry(entry.work.clone())
                         .or_default();
                     dirty.dialogue_by_work |= insert_recent_seq(slot, seq, RECENT_DIALOGUE_CAP);
+                }
+            }
+            if entry.is_human_reply() {
+                dirty.human_replies |= insert_recent_seq(
+                    &mut self.recent_human_replies_acc,
+                    seq,
+                    RECENT_HUMAN_REPLY_CAP,
+                );
+                if !entry.work.is_empty() {
+                    let slot = self
+                        .recent_human_replies_by_work_acc
+                        .entry(entry.work.clone())
+                        .or_default();
+                    dirty.human_replies_by_work |=
+                        insert_recent_seq(slot, seq, RECENT_HUMAN_REPLY_CAP);
                 }
             }
             if !entry.work.is_empty() {
@@ -2676,6 +2793,13 @@ impl Builder {
         if dirty.dialogue_by_work {
             self.recent_dialogue_by_work = Arc::new(self.recent_dialogue_by_work_acc.clone());
         }
+        if dirty.human_replies {
+            self.recent_human_replies = Arc::new(self.recent_human_replies_acc.clone());
+        }
+        if dirty.human_replies_by_work {
+            self.recent_human_replies_by_work =
+                Arc::new(self.recent_human_replies_by_work_acc.clone());
+        }
         if dirty.by_persona {
             self.recent_by_persona = Arc::new(self.recent_by_persona_acc.clone());
         }
@@ -2725,6 +2849,32 @@ impl Builder {
         for r in rows("participation") {
             let b = &r["body"];
             let persona = s(b, "persona");
+            let work = s(b, "work");
+            if !work.is_empty() && !persona.is_empty() {
+                // `participation.cursor` only advances inside `operations::adopt` when an
+                // ordinary turn is accepted (including `reply: null` tool/wait/stop turns
+                // that emit no immediate event), always covering every prior rejection.
+                let key = (work.to_owned(), persona.to_owned());
+                let part_cursor = b["cursor"].as_i64().unwrap_or(0);
+                let part_turn = b["turn"].as_u64().unwrap_or(0);
+                if part_cursor > 0 {
+                    self.rejections_by_work
+                        .entry(key.clone())
+                        .or_default()
+                        .observe_reset(part_cursor);
+                } else if self
+                    .last_part_turn
+                    .get(&key)
+                    .is_some_and(|&prev| part_turn > prev)
+                    && self.last_snapshot_cursor > 0
+                {
+                    self.rejections_by_work
+                        .entry(key.clone())
+                        .or_default()
+                        .observe_reset(self.last_snapshot_cursor);
+                }
+                self.last_part_turn.insert(key, part_turn);
+            }
             if !persona.is_empty()
                 && b["accepted"] == true
                 && b["declined"] != true
@@ -2732,7 +2882,7 @@ impl Builder {
                 && b["closed_by_activity"].is_null()
             {
                 members
-                    .entry(s(b, "work"))
+                    .entry(work)
                     .or_default()
                     .push(persona.to_owned());
             }
@@ -2743,6 +2893,7 @@ impl Builder {
                     .push(b.clone());
             }
         }
+        self.last_snapshot_cursor = self.last_snapshot_cursor.max(snap.cursor);
         self.parts_by_persona = parts_by_persona;
         self.controls = rows("controls")
             .iter()
@@ -2903,9 +3054,9 @@ impl Builder {
                 DeliveryNode {
                     work: s(b, "work").to_owned(),
                     owner: s(b, "owner").to_owned(),
-                    title: clip(b["title"].as_str().unwrap_or("Untitled delivery"), 80),
+                    title: clip(b["title"].as_str().unwrap_or("Untitled delivery"), 160),
                     scope: s(b, "scope").to_owned(),
-                    supported_use: clip(s(b, "supported_use"), 400),
+                    supported_use: clip_paragraphs(s(b, "supported_use"), 2000),
                     mandate,
                     artifacts,
                     remaining: b["remaining"]
@@ -3458,6 +3609,7 @@ impl Builder {
                 };
                 let mut waiting_on = None;
                 let mut pause_reason = None;
+                let mut paused_at = None;
                 let mut draft = None;
                 let mut live_draft = None;
                 let mut draft_truncated = false;
@@ -3466,12 +3618,15 @@ impl Builder {
                 let mut tool_queued = false;
                 let mut active_phase_detail = None;
                 let (state, doing) = if let Some(c) = call {
+                    let mut has_reply_draft = false;
+                    let mut has_live_preview = false;
                     if let Some(reply) = progress.and_then(|p| p.reply_draft.as_ref()) {
                         let clean = reply
                             .text
                             .trim_matches('\u{feff}')
                             .trim_start_matches(['\r', '\n']);
                         if !clean.trim().is_empty() {
+                            has_reply_draft = true;
                             live_draft = Some(clean.to_owned());
                             draft_truncated = reply.truncated;
                             let snippet = tail(clean, 220);
@@ -3480,9 +3635,24 @@ impl Builder {
                             }
                         }
                     }
+                    if live_draft.is_none() {
+                        if let Some(preview) = progress.and_then(|p| p.live_preview.as_deref()) {
+                            let clean = preview
+                                .trim_matches('\u{feff}')
+                                .trim_start_matches(['\r', '\n']);
+                            if !clean.trim().is_empty() {
+                                has_live_preview = true;
+                                live_draft = Some(clean.to_owned());
+                                let snippet = tail(clean, 220);
+                                if !snippet.is_empty() {
+                                    draft = Some(snippet);
+                                }
+                            }
+                        }
+                    }
                     let stage = s(c, "stage");
                     let call_state = s(c, "state");
-                    active_phase_detail = Some(if live_draft.is_some() {
+                    active_phase_detail = Some(if has_reply_draft {
                         "Streaming response".to_owned()
                     } else if call_stage == "appraisal" {
                         "Appraising context".to_owned()
@@ -3492,7 +3662,7 @@ impl Builder {
                         "Initializing character".to_owned()
                     } else if stage == "context_recovery" {
                         "Recovering context".to_owned()
-                    } else if stream_bytes > 0 {
+                    } else if has_live_preview || stream_bytes > 0 {
                         "Streaming decision".to_owned()
                     } else if call_state == "responded" {
                         "Adopting decision".to_owned()
@@ -3625,6 +3795,7 @@ impl Builder {
                                 (!r.is_empty()).then_some(r)
                             });
                         pause_reason = reason_str.map(|r| clip(r, 200));
+                        paused_at = ctrl["updated"].as_i64().filter(|&ts| ts > 0);
                         let line = pause_reason
                             .clone()
                             .unwrap_or_else(|| "Scheduling paused".into());
@@ -3860,36 +4031,28 @@ impl Builder {
                     .get(id)
                     .map(|trail| trail.iter().map(|(_, name)| name.clone()).collect())
                     .unwrap_or_default();
-                let rejection_acc: Option<&RejectionAcc> = work
-                    .as_deref()
-                    .and_then(|w| self.rejections_by_work.get(&(w.to_owned(), id.clone())))
-                    .filter(|acc| acc.count() > 0)
-                    .or_else(|| {
-                        works
-                            .iter()
-                            .map(String::as_str)
-                            .chain(
-                                mine.iter()
-                                    .filter(|p| {
-                                        p["declined"] != true
-                                            && p["departure"].is_null()
-                                            && p["closed_by_activity"].is_null()
-                                    })
-                                    .map(|p| s(p, "work"))
-                                    .filter(|w| !w.is_empty() && self.open_works.contains(*w)),
-                            )
-                            .filter_map(|w| {
-                                self.rejections_by_work.get(&(w.to_owned(), id.clone()))
-                            })
-                            .filter(|acc| acc.count() > 0)
-                            .max_by_key(|acc| (acc.count(), acc.last_seq()))
-                    })
-                    .or_else(|| {
-                        (work.is_none() && mine.is_empty())
-                            .then(|| self.rejections_by_persona.get(id))
-                            .flatten()
-                            .filter(|acc| acc.count() > 0)
-                    });
+                // Scope rejections strictly per `(work, actor)` so a rejection on an
+                // unrelated older work never bleeds into the persona's active work.
+                let rejection_acc: Option<&RejectionAcc> = match work.as_deref() {
+                    Some(active_work) => self
+                        .rejections_by_work
+                        .get(&(active_work.to_owned(), id.clone()))
+                        .filter(|acc| acc.count() > 0),
+                    None => mine
+                        .iter()
+                        .filter(|p| {
+                            p["declined"] != true
+                                && p["departure"].is_null()
+                                && p["closed_by_activity"].is_null()
+                        })
+                        .map(|p| s(p, "work"))
+                        .filter(|w| !w.is_empty() && self.open_works.contains(*w))
+                        .filter_map(|w| {
+                            self.rejections_by_work.get(&(w.to_owned(), id.clone()))
+                        })
+                        .filter(|acc| acc.count() > 0)
+                        .max_by_key(|acc| (acc.count(), acc.last_seq())),
+                };
                 let (consecutive_rejections, last_rejection_seq, last_rejection_reason) =
                     rejection_acc.map_or((0, None, None), RejectionAcc::snapshot);
                 let live = state.is_live();
@@ -3913,6 +4076,7 @@ impl Builder {
                     work,
                     waiting_on,
                     pause_reason,
+                    paused_at,
                     consecutive_rejections,
                     last_rejection_seq,
                     last_rejection_reason,

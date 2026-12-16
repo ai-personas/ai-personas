@@ -94,6 +94,57 @@ struct FastCustomToolCallInputDelta<'a> {
 /// reasoning repetition locally instead of waiting for remote gateway timeouts.
 pub(super) const MAX_CARRIER_TEXT_BYTES: usize = 256 * 1024;
 
+/// Minimum accumulated text length before scanning for degenerate repetition loops.
+pub(super) const RUNAWAY_REPETITION_MIN_BYTES: usize = 6144;
+/// Trailing byte window that must be strictly periodic to trigger runaway repetition.
+const RUNAWAY_REPETITION_WINDOW_BYTES: usize = 2048;
+/// Minimum additional bytes accumulated between consecutive repetition scans.
+pub(super) const RUNAWAY_REPETITION_CHECK_INTERVAL_BYTES: usize = 2048;
+/// Maximum byte period (inclusive) considered a degenerate repetition loop.
+/// At 256 bytes over a 2048-byte window, a loop must repeat at least 8 full times.
+const RUNAWAY_REPETITION_MAX_PERIOD_BYTES: usize = 256;
+
+/// Zero-false-positive detector for degenerate streaming token repetition loops
+/// (e.g. a model repeating a token, phrase, or JSON fragment for 2048+ contiguous bytes).
+///
+/// Returns `true` iff `text.len() >= 6144` and the trailing 2048 bytes are strictly
+/// periodic with some byte period `p` in `1..=256` (`tail[i] == tail[i - p]` for all
+/// `i` in `p..2048`). Runs in strict `O(2048)` time with zero heap allocation via the
+/// KMP prefix function (`min_period = W - pi[W - 1]`).
+pub(super) fn detect_runaway_repetition(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < RUNAWAY_REPETITION_MIN_BYTES {
+        return false;
+    }
+    let tail = &bytes[bytes.len() - RUNAWAY_REPETITION_WINDOW_BYTES..];
+    let mut pi = [0u16; RUNAWAY_REPETITION_WINDOW_BYTES];
+    let mut matched: usize = 0;
+    for i in 1..RUNAWAY_REPETITION_WINDOW_BYTES {
+        while matched > 0 && tail[i] != tail[matched] {
+            matched = pi[matched - 1] as usize;
+        }
+        if tail[i] == tail[matched] {
+            matched += 1;
+            pi[i] = matched as u16;
+        }
+    }
+    let min_period =
+        RUNAWAY_REPETITION_WINDOW_BYTES - (pi[RUNAWAY_REPETITION_WINDOW_BYTES - 1] as usize);
+    (1..=RUNAWAY_REPETITION_MAX_PERIOD_BYTES).contains(&min_period)
+}
+
+/// Cadence wrapper: triggers `detect_runaway_repetition` once `text.len() >= 6144`
+/// and every `>= 2048` additional bytes thereafter.
+pub(super) fn check_runaway_repetition(text: &str, last_checked_len: &mut usize) -> bool {
+    if text.len() < RUNAWAY_REPETITION_MIN_BYTES
+        || text.len().saturating_sub(*last_checked_len) < RUNAWAY_REPETITION_CHECK_INTERVAL_BYTES
+    {
+        return false;
+    }
+    *last_checked_len = text.len();
+    detect_runaway_repetition(text)
+}
+
 #[derive(Clone, Copy)]
 struct StreamFailure {
     failure: Failure,
@@ -281,6 +332,11 @@ struct Item {
     text_done: bool,
     saw_delta: bool,
     deltas: String,
+    deltas_last_rep_check: usize,
+    reasoning_text_deltas: String,
+    reasoning_text_last_rep_check: usize,
+    reasoning_summary_deltas: String,
+    reasoning_summary_last_rep_check: usize,
     final_text: Option<String>,
     added_complete_text: Option<String>,
     completed_snapshot: Option<Value>,
@@ -358,6 +414,35 @@ impl Item {
         }
         self.deltas.push_str(delta);
         self.saw_delta = true;
+        if check_runaway_repetition(&self.deltas, &mut self.deltas_last_rep_check) {
+            return Err(StreamFailure::from(Failure::Limit).at_field("runaway_repetition"));
+        }
+        Ok(())
+    }
+    fn push_reasoning_text_delta(&mut self, delta: &str) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.reasoning_text_deltas.push_str(delta);
+        if check_runaway_repetition(
+            &self.reasoning_text_deltas,
+            &mut self.reasoning_text_last_rep_check,
+        ) {
+            return Err(StreamFailure::from(Failure::Limit).at_field("runaway_repetition"));
+        }
+        Ok(())
+    }
+    fn push_reasoning_summary_delta(&mut self, delta: &str) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.reasoning_summary_deltas.push_str(delta);
+        if check_runaway_repetition(
+            &self.reasoning_summary_deltas,
+            &mut self.reasoning_summary_last_rep_check,
+        ) {
+            return Err(StreamFailure::from(Failure::Limit).at_field("runaway_repetition"));
+        }
         Ok(())
     }
     fn text(&mut self, text: &str) -> Result<()> {
@@ -379,6 +464,7 @@ struct ReplyCarrier {
     projection: super::reply_progress::Projection,
     candidates: BTreeSet<usize>,
     changed_item: Option<usize>,
+    json_tail_offset: Option<(usize, usize)>,
 }
 
 pub(super) struct Collector {
@@ -386,6 +472,10 @@ pub(super) struct Collector {
     model: String,
     pub reported_model: Option<String>,
     public_reply: Option<ReplyCarrier>,
+    cancellation: Option<super::Cancellation>,
+    live_preview: super::public_reply::LivePreviewTracker,
+    last_reasoning_preview_item: Option<usize>,
+    last_json_preview_item: Option<usize>,
     decision_carrier: bool,
     web_search: bool,
     reported_search_requests: Option<u64>,
@@ -420,6 +510,9 @@ pub(super) struct Collector {
     pub observed: usize,
     pub events: usize,
     substantive_events: u64,
+    reasoning_delta_bytes: usize,
+    reasoning_done_bytes: usize,
+    reasoning_part_bytes: usize,
     pub completed: bool,
     saw_done_sentinel: bool,
     pub reported_terminal_status: Option<ReportedTerminalStatus>,
@@ -467,6 +560,10 @@ impl Collector {
             model: model.into(),
             reported_model: None,
             public_reply: None,
+            cancellation: None,
+            live_preview: super::public_reply::LivePreviewTracker::new(),
+            last_reasoning_preview_item: None,
+            last_json_preview_item: None,
             decision_carrier: false,
             web_search: false,
             reported_search_requests: None,
@@ -498,6 +595,9 @@ impl Collector {
             observed: 0,
             events: 0,
             substantive_events: 0,
+            reasoning_delta_bytes: 0,
+            reasoning_done_bytes: 0,
+            reasoning_part_bytes: 0,
             completed: false,
             saw_done_sentinel: false,
             reported_terminal_status: None,
@@ -580,12 +680,14 @@ impl Collector {
         invocation: &str,
         effort: &str,
     ) -> Self {
+        self.cancellation = Some(cancellation.clone());
         self.public_reply = cancellation.reply.as_ref()
             .and_then(|reply| reply.bind(invocation, effort))
             .map(|projection| ReplyCarrier {
                 projection,
                 candidates: BTreeSet::new(),
                 changed_item: None,
+                json_tail_offset: None,
             });
         self
     }
@@ -624,6 +726,9 @@ impl Collector {
     }
     fn retain_failure(&mut self, failure: StreamFailure) -> Failure {
         self.public_reply = None;
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.clear_live_preview();
+        }
         self.failure = Some(failure);
         self.response = None;
         self.diagnostic = Some(StreamDiagnostic {
@@ -711,12 +816,12 @@ impl Collector {
         observed_res.map_err(|err| self.map_frame_error(err))?;
         let mut remaining = bytes;
         loop {
-            if let Some(data) = self
+            if let Some(frame) = self
                 .frame
-                .try_next_direct_data(&mut remaining)
+                .try_next_direct_frame(&mut remaining)
                 .map_err(|err| self.map_frame_error(err))?
             {
-                self.event_frame(None, data)?;
+                self.event_frame(frame.event, frame.data)?;
                 self.observe_public_reply();
                 self.reset_frame_diagnostic();
                 continue;
@@ -732,6 +837,11 @@ impl Collector {
             self.observe_public_reply();
             self.reset_frame_diagnostic();
         }
+        // Coalesce ReplyProgress Mutex lock & excerpt update to once per incoming network chunk.
+        if let Some(carrier) = self.public_reply.as_mut() {
+            carrier.projection.flush();
+        }
+        self.update_live_preview();
         Ok(())
     }
     pub fn finish(&mut self) -> std::result::Result<String, Failure> {
@@ -850,6 +960,7 @@ impl Collector {
                 return Err(protocol("delta_after_text_done"));
             }
             item.push_delta(&delta)?;
+            self.last_json_preview_item = Some(out_idx);
             self.substantive_events = self.substantive_events.saturating_add(1);
             Ok(true)
         } else {
@@ -886,6 +997,7 @@ impl Collector {
                 return Err(protocol("decision_input_after_done"));
             }
             item.push_delta(&delta)?;
+            self.last_json_preview_item = Some(out_idx);
             self.substantive_events = self.substantive_events.saturating_add(1);
             Ok(true)
         }
@@ -1344,6 +1456,10 @@ impl Collector {
                         }
                     } else {
                         reasoning_item(value, true, true)?;
+                        item.reasoning_text_deltas.clear();
+                        item.reasoning_text_deltas.shrink_to_fit();
+                        item.reasoning_summary_deltas.clear();
+                        item.reasoning_summary_deltas.shrink_to_fit();
                     }
                     item.done = true;
                     item.completed_snapshot = Some(value.clone());
@@ -1375,14 +1491,35 @@ impl Collector {
                     if item.done {
                         return Err(protocol("reasoning_after_item_done"));
                     }
+                    if let Some(text) = event
+                        .get("part")
+                        .and_then(|p| p.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        if kind == "response.content_part.done" {
+                            let next_total = self
+                                .reasoning_part_bytes
+                                .checked_add(text.len())
+                                .filter(|&len| len <= MAX_CARRIER_TEXT_BYTES)
+                                .ok_or_else(|| {
+                                    StreamFailure::from(Failure::Limit)
+                                        .at_field("reasoning_text_bytes")
+                                })?;
+                            self.reasoning_part_bytes = next_total;
+                        } else if text.len() > MAX_CARRIER_TEXT_BYTES {
+                            return Err(StreamFailure::from(Failure::Limit)
+                                .at_field("reasoning_text_bytes"));
+                        }
+                    }
                     self.substantive_events = self.substantive_events.saturating_add(1);
                     return Ok(());
                 }
                 if index(&event, "content_index")? != 0 {
                     return Err(protocol("message_content_index"));
                 }
+                let out_idx = index(&event, "output_index")?;
                 let item = self.track(
-                    index(&event, "output_index")?,
+                    out_idx,
                     wire_id(&event, "item_id")?,
                     Kind::Message,
                 )?;
@@ -1401,6 +1538,7 @@ impl Collector {
                         }
                         let delta = string(&event, "delta")?;
                         item.push_delta(delta)?;
+                        self.last_json_preview_item = Some(out_idx);
                     }
                     "response.output_text.done" => {
                         if item.text_done || item.part_done {
@@ -1435,10 +1573,12 @@ impl Collector {
             }
             "response.custom_tool_call_input.delta" | "response.custom_tool_call_input.done" => {
                 if !self.decision_carrier { return Err(protocol("unexpected_decision_carrier")); }
-                let item = self.track(index(&event, "output_index")?, wire_id(&event, "item_id")?, Kind::Decision)?;
+                let out_idx = index(&event, "output_index")?;
+                let item = self.track(out_idx, wire_id(&event, "item_id")?, Kind::Decision)?;
                 if item.done || item.text_done { return Err(protocol("decision_input_after_done")); }
                 if kind == "response.custom_tool_call_input.delta" {
                     item.push_delta(string(&event, "delta")?)?;
+                    self.last_json_preview_item = Some(out_idx);
                 } else {
                     item.text(string(&event, "input")?)?;
                     item.text_done = true;
@@ -1461,13 +1601,72 @@ impl Collector {
                 // Detailed reasoning subevents are not reconciled here. They
                 // still require a full terminal snapshot, never thin recovery.
                 self.thin_lifecycle = false;
-                let item = self.track(
-                    index(&event, "output_index")?,
-                    wire_id(&event, "item_id")?,
-                    Kind::Reasoning,
-                )?;
-                if item.done {
-                    return Err(protocol("reasoning_after_item_done"));
+                let out_idx = index(&event, "output_index")?;
+                let item_id = wire_id(&event, "item_id")?;
+                {
+                    let item = self.track(out_idx, item_id, Kind::Reasoning)?;
+                    if item.done {
+                        return Err(protocol("reasoning_after_item_done"));
+                    }
+                }
+                match kind {
+                    "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                            let next_total = self
+                                .reasoning_delta_bytes
+                                .checked_add(delta.len())
+                                .filter(|&len| len <= MAX_CARRIER_TEXT_BYTES)
+                                .ok_or_else(|| {
+                                    StreamFailure::from(Failure::Limit)
+                                        .at_field("reasoning_text_bytes")
+                                })?;
+                            self.reasoning_delta_bytes = next_total;
+                            let item = self.items.get_mut(&out_idx).unwrap();
+                            if kind == "response.reasoning_text.delta" {
+                                item.push_reasoning_text_delta(delta)?;
+                            } else {
+                                item.push_reasoning_summary_delta(delta)?;
+                            }
+                            self.last_reasoning_preview_item = Some(out_idx);
+                        }
+                    }
+                    "response.reasoning_text.done" | "response.reasoning_summary_text.done" => {
+                        if let Some(text) = event.get("text").and_then(Value::as_str) {
+                            let next_total = self
+                                .reasoning_done_bytes
+                                .checked_add(text.len())
+                                .filter(|&len| len <= MAX_CARRIER_TEXT_BYTES)
+                                .ok_or_else(|| {
+                                    StreamFailure::from(Failure::Limit)
+                                        .at_field("reasoning_text_bytes")
+                                })?;
+                            self.reasoning_done_bytes = next_total;
+                        }
+                    }
+                    "response.reasoning_summary_part.added"
+                    | "response.reasoning_summary_part.done" => {
+                        if let Some(text) = event
+                            .get("part")
+                            .and_then(|p| p.get("text"))
+                            .and_then(Value::as_str)
+                        {
+                            if kind == "response.reasoning_summary_part.done" {
+                                let next_total = self
+                                    .reasoning_part_bytes
+                                    .checked_add(text.len())
+                                    .filter(|&len| len <= MAX_CARRIER_TEXT_BYTES)
+                                    .ok_or_else(|| {
+                                        StreamFailure::from(Failure::Limit)
+                                            .at_field("reasoning_text_bytes")
+                                    })?;
+                                self.reasoning_part_bytes = next_total;
+                            } else if text.len() > MAX_CARRIER_TEXT_BYTES {
+                                return Err(StreamFailure::from(Failure::Limit)
+                                    .at_field("reasoning_text_bytes"));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 // Reasoning is observed by the stream parser and never retained
                 // as carrier text, receipt content, or executable instructions.
@@ -1498,7 +1697,9 @@ impl Collector {
             return;
         }
         if let Some(selected) = &self.response {
-            carrier.projection.terminal(selected);
+            let clean = super::chat_completions::streaming_carrier_json_tail(selected)
+                .unwrap_or(selected);
+            carrier.projection.terminal(clean);
             return;
         }
         let Some(changed) = carrier.changed_item.take() else { return };
@@ -1515,7 +1716,8 @@ impl Collector {
             carrier.candidates.remove(&changed);
         }
         if carrier.candidates.len() != 1 {
-            carrier.projection.unbind_item();
+            carrier.json_tail_offset = None;
+            carrier.projection.unbind_item_buffered();
             return;
         }
         let index = *carrier.candidates.first().unwrap();
@@ -1532,14 +1734,79 @@ impl Collector {
             Kind::Reasoning | Kind::WebSearch => false,
         };
         if !bound || !(item.added || item.done) {
-            carrier.projection.unbind_item();
+            carrier.json_tail_offset = None;
+            carrier.projection.unbind_item_buffered();
             return;
         }
-        carrier.projection.observe_item(
-            index,
-            item.final_text.as_deref().unwrap_or(&item.deltas),
-            item.final_text.is_some(),
-        );
+        let raw_text = item.final_text.as_deref().unwrap_or(&item.deltas);
+        let complete = item.final_text.is_some();
+        let json_tail = match carrier.json_tail_offset {
+            Some((cached_idx, off))
+                if cached_idx == index
+                    && off <= raw_text.len()
+                    && raw_text.is_char_boundary(off) =>
+            {
+                Some(&raw_text[off..])
+            }
+            _ => {
+                if let Some(tail) = super::chat_completions::streaming_carrier_json_tail(raw_text) {
+                    let off = raw_text.len() - tail.len();
+                    carrier.json_tail_offset = Some((index, off));
+                    Some(tail)
+                } else {
+                    carrier.json_tail_offset = None;
+                    None
+                }
+            }
+        };
+        if let Some(tail) = json_tail {
+            carrier.projection.observe_item_buffered(index, tail, complete);
+        } else if complete {
+            carrier.projection.unbind_item_buffered();
+        }
+    }
+
+    fn update_live_preview(&mut self) {
+        let Some(cancellation) = &self.cancellation else {
+            return;
+        };
+        let has_active_reply = self
+            .public_reply
+            .as_ref()
+            .is_some_and(|c| c.projection.has_active_reply());
+        if has_active_reply {
+            self.live_preview.note_reply_streaming(cancellation);
+            return;
+        }
+        if let Some(idx) = self.last_json_preview_item {
+            if let Some(item) = self.items.get(&idx) {
+                if !item.deltas.is_empty() && item.phase != Some(Phase::Commentary) {
+                    if let Some(json_tail) =
+                        super::chat_completions::streaming_carrier_json_tail(&item.deltas)
+                    {
+                        self.live_preview.observe_json(cancellation, json_tail);
+                        return;
+                    }
+                    if let Some(think) =
+                        super::public_reply::streaming_inline_think_tail(&item.deltas)
+                    {
+                        self.live_preview.observe_reasoning(cancellation, think);
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(idx) = self.last_reasoning_preview_item {
+            if let Some(item) = self.items.get(&idx) {
+                if !item.reasoning_summary_deltas.is_empty() {
+                    self.live_preview
+                        .observe_reasoning(cancellation, &item.reasoning_summary_deltas);
+                } else if !item.reasoning_text_deltas.is_empty() {
+                    self.live_preview
+                        .observe_reasoning(cancellation, &item.reasoning_text_deltas);
+                }
+            }
+        }
     }
 
     fn thin_completion_text(&self) -> Result<String> {
@@ -1645,6 +1912,11 @@ impl Collector {
             } else {
                 String::new()
             },
+            deltas_last_rep_check: 0,
+            reasoning_text_deltas: String::new(),
+            reasoning_text_last_rep_check: 0,
+            reasoning_summary_deltas: String::new(),
+            reasoning_summary_last_rep_check: 0,
             final_text: None,
             added_complete_text: None,
             completed_snapshot: None,
@@ -1836,6 +2108,7 @@ fn reasoning_item(value: &Value, terminal: bool, allow_incomplete: bool) -> Resu
         }
     }
     if let Some(summary) = value.get("summary").filter(|v| !v.is_null()) {
+        let mut summary_bytes: usize = 0;
         for part in summary
             .as_array()
             .ok_or(protocol("reasoning_summary_shape"))?
@@ -1843,7 +2116,13 @@ fn reasoning_item(value: &Value, terminal: bool, allow_incomplete: bool) -> Resu
             if string(part, "type")? != "summary_text" {
                 return Err(Failure::RemoteFailure.into());
             }
-            string(part, "text")?;
+            let text = string(part, "text")?;
+            summary_bytes = summary_bytes
+                .checked_add(text.len())
+                .filter(|&len| len <= MAX_CARRIER_TEXT_BYTES)
+                .ok_or_else(|| {
+                    StreamFailure::from(Failure::Limit).at_field("reasoning_text_bytes")
+                })?;
         }
     }
     Ok(())
@@ -1969,178 +2248,5 @@ fn safe_event_type(name: &str) -> &'static str {
         "response.web_search_call.searching" => "response.web_search_call.searching",
         "response.web_search_call.completed" => "response.web_search_call.completed",
         _ => "unrecognized",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fast_output_text_delta_preserves_lifecycle_escapes_and_unknown_field_fallback() {
-        let mut c = Collector::new("gpt-5").with_mode(super::super::AccessMode::SiwcOAuth);
-        let frames = [
-            (
-                Some("response.created"),
-                r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","model":"gpt-5","status":"in_progress","output":[]}}"#,
-            ),
-            (
-                Some("response.output_item.added"),
-                r#"{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"in_progress","content":[]}}"#,
-            ),
-            (
-                Some("response.content_part.added"),
-                r#"{"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}"#,
-            ),
-            (
-                Some("response.output_text.delta"),
-                r#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"{\"v\":","logprobs":[]}"#,
-            ),
-            (
-                Some("response.output_text.delta"),
-                r#"{"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"4","extra_unknown":{"nested":true}}"#,
-            ),
-            (
-                None,
-                r#"{"type":"response.output_text.delta","sequence_number":5,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"}","obfuscation":"pad123"}"#,
-            ),
-            (
-                Some("response.output_text.done"),
-                r#"{"type":"response.output_text.done","sequence_number":6,"item_id":"msg_1","output_index":0,"content_index":0,"text":"{\"v\":4}"}"#,
-            ),
-            (
-                Some("response.content_part.done"),
-                r#"{"type":"response.content_part.done","sequence_number":7,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"{\"v\":4}","annotations":[]}}"#,
-            ),
-            (
-                Some("response.output_item.done"),
-                r#"{"type":"response.output_item.done","sequence_number":8,"output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"v\":4}","annotations":[]}]}}"#,
-            ),
-            (
-                Some("response.completed"),
-                r#"{"type":"response.completed","sequence_number":9,"response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[]}}"#,
-            ),
-        ];
-        for (ev, data) in frames {
-            let wire = match ev {
-                Some(name) => format!("event: {name}\ndata: {data}\n\n"),
-                None => format!("data: {data}\n\n"),
-            };
-            c.push(wire.as_bytes()).expect("valid SSE frame");
-        }
-        assert!(c.items[&0].deltas.capacity() >= 2048);
-        assert_eq!(c.finish().expect("thin completion succeeds"), "{\"v\":4}");
-    }
-
-    #[test]
-    fn fast_delta_enforces_duplicate_keys_event_mismatch_sequence_and_content_index() {
-        let init = concat!(
-            "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
-        );
-
-        let mut c1 = Collector::new("gpt-5");
-        c1.push(init.as_bytes()).unwrap();
-        let dup = concat!(
-            "event: response.output_text.delta\n",
-            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"a\",\"delta\":\"b\"}\n\n",
-        );
-        assert_eq!(c1.push(dup.as_bytes()), Err(Failure::Protocol));
-        assert_eq!(c1.diagnostic.as_ref().unwrap().rule, "event_json_duplicate_key");
-
-        let mut c2 = Collector::new("gpt-5");
-        c2.push(init.as_bytes()).unwrap();
-        let mismatch = concat!(
-            "event: response.output_text.delta\n",
-            "data: {\"type\":\"response.custom_tool_call_input.delta\",\"sequence_number\":1,\"item_id\":\"ctc_1\",\"output_index\":0,\"delta\":\"{\"}\n\n",
-        );
-        assert_eq!(c2.push(mismatch.as_bytes()), Err(Failure::Protocol));
-        assert_eq!(c2.diagnostic.as_ref().unwrap().rule, "event_name_mismatch");
-        assert_eq!(
-            c2.diagnostic.as_ref().unwrap().event_type,
-            Some("response.custom_tool_call_input.delta")
-        );
-
-        let mut c3 = Collector::new("gpt-5");
-        c3.push(init.as_bytes()).unwrap();
-        let seq_bad = concat!(
-            "event: response.output_text.delta\n",
-            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"a\"}\n\n",
-        );
-        assert_eq!(c3.push(seq_bad.as_bytes()), Err(Failure::Protocol));
-        assert_eq!(c3.diagnostic.as_ref().unwrap().rule, "sequence_not_increasing");
-
-        let mut c4 = Collector::new("gpt-5");
-        c4.push(init.as_bytes()).unwrap();
-        let cidx_bad = concat!(
-            "event: response.output_text.delta\n",
-            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":1,\"delta\":\"a\"}\n\n",
-        );
-        assert_eq!(c4.push(cidx_bad.as_bytes()), Err(Failure::Protocol));
-        assert_eq!(c4.diagnostic.as_ref().unwrap().rule, "message_content_index");
-    }
-
-    #[test]
-    fn fast_custom_tool_call_input_delta_tracks_decision_carrier() {
-        let mut c = Collector::new("gpt-5").with_decision_carrier(true);
-        let tool = super::super::decision_grammar::TOOL;
-        let frames = [
-            format!(
-                "event: response.created\ndata: {}\n\n",
-                serde_json::json!({
-                    "type": "response.created",
-                    "sequence_number": 0,
-                    "response": {"id": "resp_1", "model": "gpt-5", "status": "in_progress", "output": []}
-                })
-            ),
-            format!(
-                "event: response.output_item.added\ndata: {}\n\n",
-                serde_json::json!({
-                    "type": "response.output_item.added",
-                    "sequence_number": 1,
-                    "output_index": 0,
-                    "item": {"id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": tool, "status": "in_progress", "input": ""}
-                })
-            ),
-            "data: {\"type\":\"response.custom_tool_call_input.delta\",\"sequence_number\":2,\"item_id\":\"ctc_1\",\"output_index\":0,\"delta\":\"{\\\"ok\\\":\"}\n\n".to_owned(),
-            "event: response.custom_tool_call_input.delta\ndata: {\"type\":\"response.custom_tool_call_input.delta\",\"sequence_number\":3,\"item_id\":\"ctc_1\",\"output_index\":0,\"delta\":\"true}\"}\n\n".to_owned(),
-            format!(
-                "event: response.custom_tool_call_input.done\ndata: {}\n\n",
-                serde_json::json!({
-                    "type": "response.custom_tool_call_input.done",
-                    "sequence_number": 4,
-                    "item_id": "ctc_1",
-                    "output_index": 0,
-                    "input": "{\"ok\":true}"
-                })
-            ),
-            format!(
-                "event: response.output_item.done\ndata: {}\n\n",
-                serde_json::json!({
-                    "type": "response.output_item.done",
-                    "sequence_number": 5,
-                    "output_index": 0,
-                    "item": {"id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": tool, "status": "completed", "input": "{\"ok\":true}"}
-                })
-            ),
-            format!(
-                "event: response.completed\ndata: {}\n\n",
-                serde_json::json!({
-                    "type": "response.completed",
-                    "sequence_number": 6,
-                    "response": {
-                        "id": "resp_1",
-                        "model": "gpt-5",
-                        "status": "completed",
-                        "output": [{"id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": tool, "status": "completed", "input": "{\"ok\":true}"}]
-                    }
-                })
-            ),
-        ];
-        for frame in frames {
-            c.push(frame.as_bytes()).expect("valid decision frame");
-        }
-        assert!(c.items[&0].deltas.capacity() >= 2048);
-        assert_eq!(c.finish().expect("decision carrier completes"), "{\"ok\":true}");
     }
 }

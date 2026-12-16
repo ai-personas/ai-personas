@@ -14,7 +14,8 @@ use super::{
     flow_dock::{
         command_output_preview_line, command_status_pill_spec, meaningful_output_preview,
     },
-    format_duration_ms, format_elapsed_at, format_tool_activity_chip, is_visual_delta,
+    format_bytes, format_duration_ms, format_elapsed_at, format_rate, format_tool_activity_chip,
+    is_visual_delta,
     phosphor_caret_color,
     prose::{
         fit_docked_prose_job, inline_markdown_layout_job, paint_cadence_wave,
@@ -829,6 +830,31 @@ pub(super) fn paint_mind_card_with_delta(
     let live_or_last_cmd =
         flow_persona.and_then(|fp| fp.live_command.as_deref().or(fp.last_command.as_deref()));
 
+    let is_paused = person.state == NowState::Paused;
+    let pause_reason = is_paused
+        .then(|| {
+            person
+                .pause_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+        })
+        .flatten();
+    let pause_ts: Option<i64> = is_paused
+        .then(|| {
+            person.paused_at.filter(|&ts| ts > 0).or_else(|| {
+                view.model.recent_by_persona.get(&person.id).and_then(|seqs| {
+                    seqs.iter().take(12).find_map(|&seq| {
+                        let entry = view.model.entry(seq)?;
+                        matches!(entry.kind.as_str(), "runner_failure" | "control_changed")
+                            .then_some(entry.created)
+                            .filter(|&ts| ts > 0)
+                    })
+                })
+            })
+        })
+        .flatten();
+
     let has_rejection_streak = person.consecutive_rejections >= 2;
     let rejection_reason = has_rejection_streak
         .then(|| {
@@ -846,6 +872,9 @@ pub(super) fn paint_mind_card_with_delta(
     } else if has_rejection_streak {
         p.panel
             .lerp_to_gamma(CORAL, if dark { 0.08_f32 } else { 0.048_f32 })
+    } else if is_paused {
+        p.panel
+            .lerp_to_gamma(CORAL, if dark { 0.055_f32 } else { 0.032_f32 })
     } else if is_live {
         p.panel
             .lerp_to_gamma(hue, if dark { 0.065_f32 } else { 0.035_f32 })
@@ -857,6 +886,9 @@ pub(super) fn paint_mind_card_with_delta(
     } else if has_rejection_streak {
         p.border
             .lerp_to_gamma(p.ink(CORAL), if dark { 0.72_f32 } else { 0.62_f32 })
+    } else if is_paused {
+        p.border
+            .lerp_to_gamma(p.ink(CORAL), if dark { 0.52_f32 } else { 0.45_f32 })
     } else if is_live {
         p.border_for(hue)
     } else {
@@ -872,7 +904,12 @@ pub(super) fn paint_mind_card_with_delta(
         0.9_f32
     };
 
-    let margin = Margin::symmetric(10, 7);
+    let compact_card = card_w < 236.0_f32;
+    let margin = if compact_card {
+        Margin::symmetric(8, 7)
+    } else {
+        Margin::symmetric(10, 7)
+    };
     let frame_pad_x = f32::from(margin.left + margin.right) + stroke_w * 2.0_f32;
     let frame_pad_y = f32::from(margin.top + margin.bottom) + stroke_w * 2.0_f32;
     let inner_w = (card_w - frame_pad_x).max(160.0_f32);
@@ -882,7 +919,12 @@ pub(super) fn paint_mind_card_with_delta(
     } else {
         4.0_f32
     };
-    let has_live_wave = is_live || trace.is_some_and(|t| t.window_peak() > 0.5_f32);
+    let live_bps = trace
+        .map(|t| t.bytes_per_sec)
+        .filter(|b| b.is_finite() && *b > 0.0_f32)
+        .unwrap_or(0.0_f32);
+    let has_live_wave =
+        is_live || live_bps > 0.0_f32 || trace.is_some_and(|t| t.window_peak() > 0.5_f32);
     let activity_chip = format_tool_activity_chip(person, 34);
     let has_trail = activity_chip.is_some() || !person.recent_tools.is_empty();
     let show_row2 = has_live_wave || has_trail;
@@ -935,15 +977,41 @@ pub(super) fn paint_mind_card_with_delta(
 
     let row4_h = (if show_cmd { gap_y + cmd_strip_h } else { 0.0_f32 })
         + (if show_rev { gap_y + rev_strip_h } else { 0.0_f32 });
+    let pause_banner_line: Option<String> = pause_reason.and_then(|reason| {
+        let cleaned = sanitize_single_line_preview(&strip_workspace_prefixes(reason, view.root));
+        (!cleaned.is_empty()).then(|| format!("Paused · {cleaned}"))
+    });
+    let single_line_chars = ((inner_w - 16.0_f32) / 5.8_f32).floor().max(24.0_f32) as usize;
+    let pause_needs_two_lines = pause_banner_line
+        .as_deref()
+        .is_some_and(|s| s.chars().count() > single_line_chars);
+    let pause_banner_h = if pause_banner_line.is_none() {
+        0.0_f32
+    } else if pause_needs_two_lines
+        && inner_h >= base_h + rej_h + row4_h + gap_y + 32.0_f32 + 40.0_f32
+    {
+        32.0_f32
+    } else if inner_h >= base_h + rej_h + gap_y + 20.0_f32 + 16.0_f32 {
+        20.0_f32
+    } else {
+        0.0_f32
+    };
+    let show_pause_banner = pause_banner_h > 0.0_f32;
+    let pause_h = if show_pause_banner {
+        gap_y + pause_banner_h
+    } else {
+        0.0_f32
+    };
     let has_passing = flow_persona
         .and_then(|fp| fp.last_passed_to.as_ref())
         .is_some();
     let has_weather_content =
         person.vad.is_some() || !person.top_drives.is_empty() || has_passing;
     let has_weather = has_weather_content
-        && inner_h >= base_h + rej_h + row4_h + 34.0_f32 + gap_y + row_weather_h;
+        && inner_h >= base_h + rej_h + pause_h + row4_h + 34.0_f32 + gap_y + row_weather_h;
     let fixed_h = base_h
         + rej_h
+        + pause_h
         + row4_h
         + if has_weather { gap_y + row_weather_h } else { 0.0_f32 };
     let pane_h = (inner_h - fixed_h).max(0.0_f32);
@@ -996,10 +1064,12 @@ pub(super) fn paint_mind_card_with_delta(
                                 ui.set_width(inner_w);
                                 ui.set_min_height(row1_h);
                                 ui.set_max_height(row1_h);
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                let hdr_gap = if compact_card { 4.0_f32 } else { 6.0_f32 };
+                                let sigil_sz = if compact_card { 22.0_f32 } else { 24.0_f32 };
+                                ui.spacing_mut().item_spacing.x = hdr_gap;
 
                                 let (sigil_rect, sigil_resp) = ui.allocate_exact_size(
-                                    vec2(24.0_f32, 24.0_f32),
+                                    vec2(sigil_sz, sigil_sz),
                                     Sense::hover(),
                                 );
                                 view.paint_sigil(ui, sigil_rect, &person.id);
@@ -1007,62 +1077,75 @@ pub(super) fn paint_mind_card_with_delta(
                                     ui.label(format!("Focus {} on Stage & Drawer", person.label));
                                 });
 
-                                let time_str: Option<(String, bool)> = if is_live {
+                                #[derive(Clone, Copy)]
+                                enum MindTimeKind {
+                                    Live,
+                                    Paused { last_active: Option<i64> },
+                                    LastActive,
+                                }
+                                let time_str: Option<(String, MindTimeKind)> = if is_live {
                                     format_elapsed_at(person.call_started_at, now_unix)
-                                        .map(|s| (s, true))
+                                        .map(|s| (s, MindTimeKind::Live))
+                                } else if let Some(pts) = pause_ts {
+                                    Some((
+                                        clock(pts),
+                                        MindTimeKind::Paused {
+                                            last_active: person.last_created.filter(|&ts| ts > 0),
+                                        },
+                                    ))
                                 } else {
                                     person
                                         .last_created
                                         .filter(|&ts| ts > 0)
-                                        .map(|ts| (clock(ts), false))
+                                        .map(|ts| (clock(ts), MindTimeKind::LastActive))
                                 };
-                                let tp = if is_live {
-                                    throughput_summary(person, trace)
+                                let tp: Option<String> = if is_live {
+                                    if live_bps > 0.0_f32 {
+                                        if inner_w >= 336.0_f32 {
+                                            throughput_summary(person, trace)
+                                        } else {
+                                            Some(format_rate(live_bps.max(1.0_f32)))
+                                        }
+                                    } else if person.stream_bytes > 0 {
+                                        Some(format_bytes(person.stream_bytes))
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 };
-                                let resting_meta: Option<(String, bool, Option<&str>)> =
-                                    if active_phase.is_none() {
-                                        if person.state == NowState::Paused {
-                                            person
-                                                .pause_reason
-                                                .as_deref()
-                                                .map(str::trim)
-                                                .filter(|r| !r.is_empty())
-                                                .map(|r| {
-                                                    let cleaned = sanitize_single_line_preview(
-                                                        &strip_workspace_prefixes(r, view.root),
-                                                    );
-                                                    (clip(&cleaned, 28), true, Some(r))
-                                                })
-                                                .or_else(|| {
-                                                    format_resting_counts(person, persona_rev_count)
-                                                        .map(|s| (s, false, None))
-                                                })
-                                        } else {
-                                            format_resting_counts(person, persona_rev_count)
-                                                .map(|s| (s, false, None))
-                                        }
-                                    } else {
-                                        None
-                                    };
+                                let resting_meta: Option<String> = if active_phase.is_none() {
+                                    format_resting_counts(person, persona_rev_count)
+                                } else {
+                                    None
+                                };
 
                                 let time_w = time_str.as_ref().map_or(0.0_f32, |(s, _)| {
                                     measure_mono_text_w(ui, s, 9.5_f32) + 6.0_f32
                                 });
                                 let tp_w = tp.as_ref().map_or(0.0_f32, |s| {
-                                    measure_mono_text_w(ui, s, 9.5_f32) + 14.0_f32
+                                    measure_mono_text_w(ui, s, 9.5_f32) + 12.0_f32
                                 });
-                                let right_aux_min_w = if active_phase.is_some() {
-                                    104.0_f32
+                                let right_aux_min_w = if inner_w < 260.0_f32 {
+                                    0.0_f32
+                                } else if active_phase.is_some() {
+                                    if live_bps > 0.0_f32 && inner_w < 280.0_f32 {
+                                        0.0_f32
+                                    } else {
+                                        104.0_f32
+                                    }
                                 } else {
-                                    resting_meta.as_ref().map_or(0.0_f32, |(s, _, _)| {
+                                    resting_meta.as_ref().map_or(0.0_f32, |s| {
                                         (measure_mono_text_w(ui, s, 9.5_f32) + 8.0_f32)
                                             .min(132.0_f32)
                                     })
                                 };
                                 let right_cap_frac = if inner_w < 280.0_f32 {
-                                    0.44_f32
+                                    if live_bps > 0.0_f32 {
+                                        0.48_f32
+                                    } else {
+                                        0.44_f32
+                                    }
                                 } else if active_phase.is_some() {
                                     0.58_f32
                                 } else {
@@ -1076,23 +1159,33 @@ pub(super) fn paint_mind_card_with_delta(
                                     measure_mini_rejection_chip_width(
                                         ui,
                                         person.consecutive_rejections,
-                                    ) + 6.0_f32
+                                    ) + hdr_gap
                                 } else {
                                     0.0_f32
                                 };
-                                let name_floor = if inner_w < 280.0_f32 {
-                                    58.0_f32
-                                } else {
-                                    52.0_f32
-                                };
-                                let max_name_w = (inner_w
-                                    - 24.0_f32
-                                    - 6.0_f32
+                                let left_room = (inner_w
+                                    - sigil_sz
+                                    - hdr_gap
                                     - state_chip_w
                                     - rej_chip_w
-                                    - 6.0_f32
+                                    - hdr_gap
+                                    - 4.0_f32)
+                                    .max(44.0_f32);
+                                let name_floor = if compact_card {
+                                    62.0_f32.min(left_room)
+                                } else if inner_w < 280.0_f32 {
+                                    64.0_f32.min(left_room)
+                                } else {
+                                    56.0_f32.min(left_room)
+                                };
+                                let max_name_w = (inner_w
+                                    - sigil_sz
+                                    - hdr_gap
+                                    - state_chip_w
+                                    - rej_chip_w
+                                    - hdr_gap
                                     - right_min_w
-                                    - 8.0_f32)
+                                    - 6.0_f32)
                                     .max(name_floor);
                                 let name_g = WidgetText::from(
                                     design::semibold(&person.label, 13.0_f32).color(p.text),
@@ -1121,6 +1214,7 @@ pub(super) fn paint_mind_card_with_delta(
                                     ui,
                                     person.state,
                                     person.waiting_on.as_deref(),
+                                    pause_reason,
                                     p,
                                     dark,
                                 );
@@ -1142,12 +1236,14 @@ pub(super) fn paint_mind_card_with_delta(
                                             ui.set_width(rem_w);
                                             ui.spacing_mut().item_spacing.x = 5.0_f32;
 
-                                            if let Some((ref ts_lbl, live_ts)) = time_str {
+                                            if let Some((ref ts_lbl, time_kind)) = time_str {
                                                 if ui.available_width() >= time_w {
-                                                    let ts_col = if live_ts {
-                                                        p.ink_on(hue, fill)
-                                                    } else {
-                                                        p.muted
+                                                    let ts_col = match time_kind {
+                                                        MindTimeKind::Live => p.ink_on(hue, fill),
+                                                        MindTimeKind::Paused { .. } => {
+                                                            p.ink_on(CORAL, fill)
+                                                        }
+                                                        MindTimeKind::LastActive => p.muted,
                                                     };
                                                     ui.add(
                                                         egui::Label::new(
@@ -1159,10 +1255,25 @@ pub(super) fn paint_mind_card_with_delta(
                                                         .extend()
                                                         .selectable(false),
                                                     )
-                                                    .on_hover_ui(|ui| {
-                                                        if live_ts {
+                                                    .on_hover_ui(|ui| match time_kind {
+                                                        MindTimeKind::Live => {
                                                             ui.label("Elapsed time in current turn");
-                                                        } else {
+                                                        }
+                                                        MindTimeKind::Paused { last_active } => {
+                                                            let mut tip = format!(
+                                                                "Paused at {ts_lbl} UTC"
+                                                            );
+                                                            if let Some(last_ts) = last_active {
+                                                                let last_lbl = clock(last_ts);
+                                                                if last_lbl != *ts_lbl {
+                                                                    tip.push_str(&format!(
+                                                                        "\nLast active turn: {last_lbl} UTC"
+                                                                    ));
+                                                                }
+                                                            }
+                                                            ui.label(tip);
+                                                        }
+                                                        MindTimeKind::LastActive => {
                                                             ui.label(format!(
                                                                 "Last active {ts_lbl} UTC"
                                                             ));
@@ -1172,10 +1283,12 @@ pub(super) fn paint_mind_card_with_delta(
                                             }
 
                                             if let Some(ref tp_str) = tp {
-                                                if ui.available_width() >= tp_w + 48.0_f32 {
+                                                if ui.available_width() >= tp_w {
                                                     paint_throughput_chip(
                                                         ui,
                                                         tp_str,
+                                                        live_bps > 0.0_f32,
+                                                        person.stream_bytes,
                                                         person.stream_observed_at,
                                                         p,
                                                         dark,
@@ -1197,15 +1310,9 @@ pub(super) fn paint_mind_card_with_delta(
                                                         dark,
                                                     );
                                                 }
-                                            } else if let Some((ref meta_lbl, is_pause, full_pause)) =
-                                                resting_meta
-                                            {
+                                            } else if let Some(ref meta_lbl) = resting_meta {
                                                 if aux_avail >= 36.0_f32 {
-                                                    let meta_col = if is_pause {
-                                                        p.ink_on(CORAL, fill)
-                                                    } else {
-                                                        p.muted
-                                                    };
+                                                    let meta_col = p.muted;
                                                     let mg = WidgetText::from(
                                                         RichText::new(meta_lbl)
                                                             .monospace()
@@ -1219,7 +1326,7 @@ pub(super) fn paint_mind_card_with_delta(
                                                         TextStyle::Small,
                                                     );
                                                     let msz = mg.size();
-                                                    let (mr, mresp) = ui.allocate_exact_size(
+                                                    let (mr, _mresp) = ui.allocate_exact_size(
                                                         vec2(
                                                             msz.x.min(aux_avail).ceil(),
                                                             row1_h,
@@ -1234,11 +1341,6 @@ pub(super) fn paint_mind_card_with_delta(
                                                         mg,
                                                         meta_col,
                                                     );
-                                                    if let Some(full) = full_pause {
-                                                        mresp.on_hover_ui(|ui| {
-                                                            ui.label(format!("Paused: {full}"));
-                                                        });
-                                                    }
                                                 }
                                             }
                                         },
@@ -1337,11 +1439,21 @@ pub(super) fn paint_mind_card_with_delta(
                                         0.0_f32
                                     };
                                     let desired_trail_w = chip_w + both_gap + recent_w;
-                                    let max_trail_w =
-                                        (inner_w * 0.58_f32).clamp(112.0_f32, 232.0_f32);
-                                    let trail_w = desired_trail_w.min(max_trail_w);
-                                    let wave_w = (inner_w - trail_w - 6.0_f32).max(96.0_f32);
-                                    let actual_trail_w = (inner_w - wave_w - 6.0_f32).max(0.0_f32);
+                                    let min_wave_w = if live_bps > 0.0_f32 {
+                                        108.0_f32.min(inner_w)
+                                    } else {
+                                        96.0_f32.min(inner_w)
+                                    };
+                                    let (wave_w, actual_trail_w) =
+                                        if inner_w - min_wave_w - 6.0_f32 < 40.0_f32 {
+                                            (inner_w, 0.0_f32)
+                                        } else {
+                                            let max_trail_w = (inner_w - min_wave_w - 6.0_f32)
+                                                .min((inner_w * 0.58_f32).clamp(72.0_f32, 232.0_f32));
+                                            let trail_w = desired_trail_w.min(max_trail_w);
+                                            let w = (inner_w - trail_w - 6.0_f32).max(min_wave_w);
+                                            (w, (inner_w - w - 6.0_f32).max(0.0_f32))
+                                        };
 
                                     paint_cadence_wave(
                                         ui, trace, person, hue, time, wave_w, row2_h, p, dark,
@@ -1427,6 +1539,70 @@ pub(super) fn paint_mind_card_with_delta(
                                 } else {
                                     interaction.focus_persona = true;
                                 }
+                            }
+                        }
+                    }
+
+                    // Dedicated full-width coral paused-reason banner (1–2 wrapped lines, full text on hover)
+                    if show_pause_banner {
+                        if let (Some(line), Some(raw_reason)) =
+                            (pause_banner_line.as_deref(), pause_reason)
+                        {
+                            let pause_fill = widgets::dual_wash(p, dark, CORAL);
+                            let pause_ink = p.ink_on(CORAL, pause_fill);
+                            let (strip_r, strip_resp) = ui.allocate_exact_size(
+                                vec2(inner_w, pause_banner_h),
+                                Sense::click(),
+                            );
+                            let painter =
+                                ui.painter().with_clip_rect(ui.clip_rect().intersect(strip_r));
+                            painter.rect_filled(strip_r, CornerRadius::same(5), pause_fill);
+                            painter.rect_stroke(
+                                strip_r,
+                                CornerRadius::same(5),
+                                Stroke::new(0.75_f32, widgets::dual_border(p, dark, CORAL)),
+                                StrokeKind::Inside,
+                            );
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    pos2(strip_r.left() + 1.5_f32, strip_r.top() + 3.0_f32),
+                                    pos2(strip_r.left() + 3.5_f32, strip_r.bottom() - 3.0_f32),
+                                ),
+                                CornerRadius::same(1),
+                                pause_ink,
+                            );
+                            let text_x = strip_r.left() + 8.0_f32;
+                            let text_w = (strip_r.right() - text_x - 6.0_f32).max(40.0_f32);
+                            let max_rows = if pause_banner_h >= 28.0_f32 { 2 } else { 1 };
+                            let mut job = egui::text::LayoutJob::simple(
+                                line.to_owned(),
+                                FontId::proportional(10.5_f32),
+                                pause_ink,
+                                text_w,
+                            );
+                            job.wrap.max_rows = max_rows;
+                            job.wrap.overflow_character = Some('…');
+                            let galley = ui.painter().layout_job(job);
+                            let gy = (strip_r.center().y - galley.size().y * 0.5_f32)
+                                .max(strip_r.top() + 2.0_f32);
+                            painter.galley(pos2(text_x, gy), galley, pause_ink);
+                            if strip_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_ui(|ui| {
+                                    let hdr = match pause_ts {
+                                        Some(pts) => format!(
+                                            "Paused at {} UTC · Click to inspect in Persona drawer",
+                                            clock(pts)
+                                        ),
+                                        None => {
+                                            "Paused · Click to inspect in Persona drawer".to_owned()
+                                        }
+                                    };
+                                    ui.label(format!("{hdr}\n{raw_reason}"));
+                                })
+                                .clicked()
+                            {
+                                interaction.focus_persona = true;
                             }
                         }
                     }
@@ -2170,7 +2346,7 @@ fn paint_response_or_stance_well(
                                 }
 
                                 if let Some(quote) = distinct_stance {
-                                    let clean_quote = document::excerpt(quote, 220);
+                                    let clean_quote = document::excerpt(quote, 2000);
                                     if !clean_quote.is_empty() {
                                         ui.add_space(2.0_f32);
                                         let (sep_r, _) = ui.allocate_exact_size(
@@ -2357,7 +2533,8 @@ fn paint_response_or_stance_well(
                                         p.muted,
                                         if dark { 0.18_f32 } else { 0.12_f32 },
                                     );
-                                    let clean_quote = document::excerpt(quote, 220);
+                                    let clean_quote =
+                                        document::excerpt(quote, if expanded { 2000 } else { 220 });
                                     if !clean_quote.is_empty() {
                                         let full_rt = design::safe_display_italic(
                                             format!("“{clean_quote}”"),
@@ -3022,7 +3199,13 @@ fn paint_persona_latest_change_strip(
     let inner_h = (strip_h - f32::from(pad.top + pad.bottom) - stroke_w * 2.0_f32).max(22.0_f32);
     let thumb_h = inner_h.min(24.0_f32);
     let visual_thumb = is_visual_delta(delta);
-    let plaque_w = if visual_thumb { 44.0_f32 } else { 58.0_f32 };
+    let plaque_w = if visual_thumb {
+        44.0_f32
+    } else if strip_w < 230.0_f32 {
+        48.0_f32
+    } else {
+        58.0_f32
+    };
     let mut cmd_toggle_rect: Option<Rect> = None;
 
     let frame_resp = egui::Frame::new()
@@ -3085,7 +3268,11 @@ fn paint_persona_latest_change_strip(
                         let mut right_bound = arrow_x;
 
                         if show_cmd_toggle {
-                            let tg_w = 29.0_f32;
+                            let tg_w = if text_w < 130.0_f32 {
+                                25.0_f32
+                            } else {
+                                29.0_f32
+                            };
                             let tg_h = 13.0_f32;
                             let tg_top = (top_cy - tg_h * 0.5_f32).max(text_r.top());
                             let tg_r = Rect::from_min_size(
@@ -3149,9 +3336,13 @@ fn paint_persona_latest_change_strip(
                             TextStyle::Small,
                         );
                         let badge_sz = badge_g.size();
-
-                        let name_max_w =
-                            (right_bound - text_r.left() - badge_sz.x - 8.0_f32).max(20.0_f32);
+                        let show_inline_badge =
+                            right_bound - text_r.left() - badge_sz.x - 8.0_f32 >= 84.0_f32;
+                        let name_max_w = if show_inline_badge {
+                            (right_bound - text_r.left() - badge_sz.x - 8.0_f32).max(20.0_f32)
+                        } else {
+                            (right_bound - text_r.left() - 4.0_f32).max(20.0_f32)
+                        };
                         let fitted_name = theme::elide_filename_to_width(
                             ui,
                             rev.short_name(),
@@ -3175,7 +3366,7 @@ fn paint_persona_latest_change_strip(
                             p.text,
                         );
                         let badge_x = text_r.left() + name_sz.x.min(name_max_w) + 4.0_f32;
-                        if badge_x + badge_sz.x <= right_bound - 2.0_f32 {
+                        if show_inline_badge && badge_x + badge_sz.x <= right_bound - 2.0_f32 {
                             painter.galley(
                                 pos2(badge_x, top_cy - badge_sz.y * 0.5_f32),
                                 badge_g,
@@ -3280,21 +3471,43 @@ fn measure_mono_text_w(ui: &Ui, text: &str, size: f32) -> f32 {
 fn paint_throughput_chip(
     ui: &mut Ui,
     tp: &str,
+    is_live_rate: bool,
+    stream_bytes: u64,
     observed_at: Option<i64>,
     p: theme::Palette,
     dark: bool,
 ) {
-    let tp_fill = if dark { p.plinth } else { p.field };
+    let tp_fill = if is_live_rate {
+        widgets::dual_wash(p, dark, TEAL)
+    } else if dark {
+        p.plinth
+    } else {
+        p.field
+    };
     let tp_ink = p.ink_on(TEAL, tp_fill);
-    let g = WidgetText::from(RichText::new(tp).monospace().size(9.5_f32).color(tp_ink))
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let tp_border = if is_live_rate {
+        p.border_for(TEAL)
+    } else {
+        p.hairline
+    };
+    let rt = if is_live_rate {
+        design::mono_bold(tp, 9.5_f32).color(tp_ink)
+    } else {
+        RichText::new(tp).monospace().size(9.5_f32).color(tp_ink)
+    };
+    let g = WidgetText::from(rt).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
     let sz = g.size();
     let (tr, tresp) = ui.allocate_exact_size(vec2(sz.x.ceil() + 8.0_f32, 16.0_f32), Sense::hover());
     ui.painter().rect(
         tr,
         CornerRadius::same(5),
         tp_fill,
-        Stroke::new(0.7_f32, p.hairline),
+        Stroke::new(0.7_f32, tp_border),
         StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -3302,13 +3515,17 @@ fn paint_throughput_chip(
         g,
         tp_ink,
     );
-    tresp.on_hover_ui(move |ui| match observed_at {
-        Some(ts) => {
-            ui.label(format!("Last token observed at {} UTC", clock(ts)));
+    let tp_owned = tp.to_owned();
+    tresp.on_hover_ui(move |ui| {
+        let mut tip = if stream_bytes > 0 {
+            format!("Live stream throughput · {tp_owned} ({} total)", format_bytes(stream_bytes))
+        } else {
+            format!("Live stream throughput · {tp_owned}")
+        };
+        if let Some(ts) = observed_at {
+            tip.push_str(&format!("\nLast token observed at {} UTC", clock(ts)));
         }
-        None => {
-            ui.label("Live stream telemetry");
-        }
+        ui.label(tip);
     });
 }
 
@@ -3741,6 +3958,7 @@ fn paint_mini_state_chip(
     ui: &mut Ui,
     state: NowState,
     waiting_on: Option<&str>,
+    pause_reason: Option<&str>,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -3778,6 +3996,15 @@ fn paint_mini_state_chip(
                 ui.label(
                     "Waiting · still reachable by direct peer messages, room updates, or a quiescent coordination wake.",
                 );
+            }
+        });
+    } else if state == NowState::Paused {
+        let reason = pause_reason.map(str::trim).filter(|s| !s.is_empty());
+        resp.on_hover_ui(|ui| {
+            if let Some(r) = reason {
+                ui.label(format!("Paused: {r}"));
+            } else {
+                ui.label("Scheduling paused");
             }
         });
     }

@@ -3,77 +3,56 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Explicit brief articulation of how your active numerical character_state and
-/// active_character_cue steer discretionary choices in this decision, authored
-/// BEFORE work, operations, reply, and continuation.
+/// Brief articulation of how active numerical character_state steers discretionary
+/// choices in this decision, authored before work, operations, reply, and continuation.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CharacterStance {
-    /// 1-3 distinct output inclination axis IDs from character_state.inclinations
-    /// (e.g. "exploration", "collaboration", optionally with value like "exploration +0.82")
-    /// currently pulling your priorities.
+    /// 1-3 distinct output inclination axis IDs from character_state.inclinations pulling priorities.
     #[schemars(length(min = 1))]
     #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
     pub leading_drives: Vec<String>,
-    /// 0-3 distinct low/restrained output inclination axis IDs from character_state.inclinations
-    /// currently restraining, abbreviating, or deferring behavior (use [] when none apply;
-    /// never write "none" or repeat leading_drives).
+    /// 0-3 distinct low/restrained inclination axis IDs ([] when none; never repeat leading_drives).
     #[serde(default)]
     #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
     pub restrained_axes: Vec<String>,
-    /// One concise, concrete sentence naming how your active leading drives and restrained
-    /// axes genuinely shape this turn's discretionary actions, communication, and
-    /// continuation (`ready` vs `wait` vs `stop`) — not empty or a verbatim copy of
-    /// work.reason.
+    /// One concise sentence naming how leading_drives and restrained_axes shape this turn's choices.
     #[schemars(length(min = 1))]
     pub discretionary_effect: String,
 }
 
-/// Short names belong to a single complete response. Persistent handles and
-/// revisions are resolved by the runtime, never invented by the language model.
+/// Short names belong to one response; persistent handles are resolved by the runtime.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionV4 {
-    /// Must be exactly 4. ModelPackage has its own separate version 1.
+    /// Must be 4 (ModelPackage uses version 1).
     #[schemars(range(min = 4, max = 4))]
     pub version: u32,
-    /// Copy the current snapshot's top-level invocation, never an older event id.
+    /// Copy the current snapshot's top-level invocation.
     pub invocation: String,
-    /// Required for every active-character decision (null during initialization): state your
-    /// leading drives, restrained axes, and concrete discretionary effect BEFORE work,
-    /// operations, reply, and continuation.
+    /// Required on active-character decisions (null during initialization).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_stance: Option<CharacterStance>,
     pub work: WorkJudgment,
-    /// Optional ONLY when decision_continuity.work_choice_on_wait is present (omit or set null
-    /// otherwise): your disposition of independent work. Neither an appraisal nor a wake condition.
+    /// Optional only when decision_continuity.work_choice_on_wait is present; omit or null otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_choice: Option<WorkChoice>,
     pub persona_maintenance: PersonalMaintenance,
-    /// Optional account of what this experience means for later behavior, independent of the required numerical maintenance decision.
+    /// Optional behavioral takeaway for later turns, independent of numerical maintenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<super::development::practice::Choice>,
-    /// For every active-character decision, list the exact observed experiences
-    /// considered for character maintenance in this input. An explicit empty list is valid.
-    /// previous_work_decision.addresses_without_observation names earlier judgment citations
-    /// not resupplied as observations. Reading a file named by an event does not read the event.
+    /// Exact observed experiences considered for character maintenance on active decisions ([] valid).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub considered_experience: Option<Vec<String>>,
-    /// During ordinary work you may try an open question from a supplied cue or
-    /// full record. Name what this decision gives you an opportunity to observe.
+    /// Open development questions being examined in this decision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examining: Vec<super::development::Application>,
     pub asset_maintenance: Maintenance,
     pub next_model: NextModel,
     pub next_context: ContextChoice,
-    /// Message for the requester (returns to the originating persona in a persona-originated
-    /// activity). Setting `null` is completely valid when taking investigative, analytical, or
-    /// collaborative operations without sending a redundant user message. Sending a `reply` does
-    /// not itself pause the turn loop: choose `continuation.kind = "wait"` (e.g.
-    /// `on_events: ["user_message"]` with `wake_at_unix: null`) to pause for a human response,
-    /// or `"ready"` only when you still have immediate autonomous work to run next.
+    /// User/requester message, or null when acting without a redundant user message. Does not pause the turn loop by itself.
     pub reply: Option<String>,
-    /// Optional exact received exchange from the requester or local human. Choose its reply_targets address, inbox event or a previously selected exact read.
+    /// Exact reply_targets/inbox/read handle for `reply`; MUST be null or omitted when `reply` is null/empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub operations: Vec<Operation>,
@@ -100,6 +79,21 @@ pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> sup
         }
         if let Some(restrained) = stance_props.get_mut("restrained_axes").and_then(Value::as_object_mut) {
             restrained.insert("maxItems".into(), json!(6));
+        }
+    }
+    {
+        let required = schema["required"]
+            .as_array_mut()
+            .ok_or_else(|| super::failure("Decision schema is missing its required fields"))?;
+        if !required.iter().any(|item| item.as_str() == Some("reply")) {
+            if let Some(ops_pos) = required
+                .iter()
+                .position(|item| item.as_str() == Some("operations"))
+            {
+                required.insert(ops_pos, json!("reply"));
+            } else {
+                required.push(json!("reply"));
+            }
         }
     }
     if active {
@@ -247,6 +241,25 @@ fn ensure_required(obj: &mut serde_json::Map<String, Value>, field: &str) {
 fn strip_gbnf_annotations(value: &mut Value) {
     match value {
         Value::Object(map) => {
+            // Unwrap schemars-style single-element `allOf: [{"$ref": "..."}]` before removing `allOf`.
+            if !map.contains_key("$ref") {
+                if let Some(ref_val) = map
+                    .get("allOf")
+                    .and_then(Value::as_array)
+                    .filter(|arr| arr.len() == 1)
+                    .and_then(|arr| arr[0].as_object())
+                    .filter(|obj| {
+                        obj.keys().all(|k| {
+                            matches!(k.as_str(), "$ref" | "description" | "title" | "$comment")
+                        })
+                    })
+                    .and_then(|obj| obj.get("$ref"))
+                    .filter(|v| v.is_string())
+                    .cloned()
+                {
+                    map.insert("$ref".into(), ref_val);
+                }
+            }
             for key in [
                 "if",
                 "then",
@@ -258,6 +271,11 @@ fn strip_gbnf_annotations(value: &mut Value) {
                 "default",
                 "title",
                 "format",
+                "examples",
+                "readOnly",
+                "writeOnly",
+                "deprecated",
+                "uniqueItems",
             ] {
                 map.remove(key);
             }
@@ -575,6 +593,77 @@ pub struct LocalLlmSchemaContext<'a> {
 static CACHED_STRIPPED_DECISION_SCHEMAS: std::sync::OnceLock<Option<(Value, Value)>> =
     std::sync::OnceLock::new();
 
+/// Static Unix-second bounds for GBNF/llguidance/xgrammar cacheability.
+/// Produces a compact 2-branch 10-digit regex (`1[7-9][0-9]{8}|[2-3][0-9]{9}`)
+/// that blocks millisecond hallucinations without mutating per wall-clock second;
+/// Rust adoption (`operations.rs`) enforces exact `now()` bounds.
+const STATIC_UNIX_SECONDS_MIN: i64 = 1_700_000_000;
+const STATIC_UNIX_SECONDS_MAX: i64 = 3_999_999_999;
+
+/// Primary hot-path active tools that always receive full typed input schemas
+/// inside `Operation` `oneOf` when present in `ctx.available_tools`.
+const PRIMARY_TYPED_OPERATION_TOOLS: &[&str] = &[
+    "asset.import",
+    "asset.read",
+    "asset.register",
+    "command.local",
+    "peer.message",
+    "result.deliver",
+    "tools.describe",
+    "web.browse",
+    "web.fetch",
+    "web.search",
+    "workspace.edit",
+    "workspace.list",
+    "workspace.open",
+    "workspace.write",
+];
+
+/// Background sticky and open-development tools auto-populated into
+/// `snapshot.tool_names`. When `available_tools` exceeds the hot-path budget,
+/// these collapse into one compact enum-validated `Operation` branch (full typed
+/// input validation still runs at adoption via `tools::validate`), cutting
+/// `Operation` `oneOf` from 30-40+ branches down to ~10-15 while keeping any
+/// explicitly requested specialized tool (outside this set) fully typed.
+const BACKGROUND_STICKY_TOOLS: &[&str] = &[
+    "asset.list",
+    "asset.organize",
+    "asset.save",
+    "asset.search",
+    "development.close",
+    "development.update",
+    "experience.search",
+    "image.read",
+    "peer.invite",
+    "persona.assess",
+    "persona.paths",
+    "persona.read",
+    "persona.replay_input",
+    "persona.revision_uses",
+    "result.review",
+    "tools.search",
+    "work.agreement_position",
+    "work.agreements",
+    "work.handoff",
+    "work.outcome",
+    "work.propose_agreement",
+    "workspace.bundle",
+    "workspace.find",
+];
+
+/// Lean hot-path typed tool subset during `context_recovery`.
+const RECOVERY_TYPED_OPERATION_TOOLS: &[&str] = &[
+    "asset.read",
+    "asset.register",
+    "command.local",
+    "peer.message",
+    "result.deliver",
+    "tools.describe",
+    "workspace.list",
+    "workspace.open",
+    "workspace.write",
+];
+
 #[derive(Clone, PartialEq, Eq)]
 struct LocalLlmSchemaTemplateKey {
     active: bool,
@@ -583,7 +672,6 @@ struct LocalLlmSchemaTemplateKey {
     actor: String,
     work_id: String,
     active_model: Option<String>,
-    now_unix: i64,
     contract_digest: String,
     available_tools: Vec<String>,
     evidence_refs: Vec<String>,
@@ -601,7 +689,6 @@ struct LocalLlmSchemaTemplateKey {
     reply_targets: Vec<String>,
     work_choice_available: bool,
     can_reuse_evaluation: bool,
-    last_eval_ref: Option<String>,
     has_persona_maint_tools: bool,
     legal_leading_axes: Vec<String>,
     legal_restrained_axes: Vec<String>,
@@ -616,11 +703,20 @@ impl LocalLlmSchemaTemplateKey {
             active: ctx.active,
             accepted: ctx.accepted,
             context_recovery: ctx.context_recovery,
-            actor: ctx.actor.to_owned(),
+            // `actor` and `contract_digest` only appear in the bootstrap schema;
+            // normalize them on active turns so sibling personas share template hits.
+            actor: if ctx.active {
+                String::new()
+            } else {
+                ctx.actor.to_owned()
+            },
             work_id: ctx.work_id.to_owned(),
-            active_model: ctx.active_model.map(str::to_owned),
-            now_unix: ctx.now_unix,
-            contract_digest: ctx.contract_digest.to_owned(),
+            active_model: ctx.active.then(|| ctx.active_model.map(str::to_owned)).flatten(),
+            contract_digest: if ctx.active {
+                String::new()
+            } else {
+                ctx.contract_digest.to_owned()
+            },
             available_tools: ctx.available_tools.to_vec(),
             evidence_refs: ctx.evidence_refs.to_vec(),
             readable_refs: ctx.readable_refs.to_vec(),
@@ -637,7 +733,6 @@ impl LocalLlmSchemaTemplateKey {
             reply_targets: ctx.reply_targets.to_vec(),
             work_choice_available: ctx.work_choice_available,
             can_reuse_evaluation: ctx.can_reuse_evaluation,
-            last_eval_ref: ctx.last_eval_ref.map(str::to_owned),
             has_persona_maint_tools: ctx.has_persona_maint_tools,
             legal_leading_axes: ctx.legal_leading_axes.to_vec(),
             legal_restrained_axes: ctx.legal_restrained_axes.to_vec(),
@@ -651,15 +746,17 @@ impl LocalLlmSchemaTemplateKey {
         self.active == ctx.active
             && self.accepted == ctx.accepted
             && self.context_recovery == ctx.context_recovery
-            && self.now_unix == ctx.now_unix
             && self.work_choice_available == ctx.work_choice_available
             && self.can_reuse_evaluation == ctx.can_reuse_evaluation
             && self.has_persona_maint_tools == ctx.has_persona_maint_tools
-            && self.actor == ctx.actor
+            && (ctx.active || self.actor == ctx.actor)
             && self.work_id == ctx.work_id
-            && self.active_model.as_deref() == ctx.active_model
-            && self.last_eval_ref.as_deref() == ctx.last_eval_ref
-            && self.contract_digest == ctx.contract_digest
+            && (if ctx.active {
+                self.active_model.as_deref() == ctx.active_model
+            } else {
+                self.active_model.is_none()
+            })
+            && (ctx.active || self.contract_digest == ctx.contract_digest)
             && self.available_tools == ctx.available_tools
             && self.evidence_refs == ctx.evidence_refs
             && self.readable_refs == ctx.readable_refs
@@ -713,13 +810,19 @@ fn cached_typed_tool_operation_branches(
     let cache = CACHE
         .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(CAP)));
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, branches, defs)) = guard
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
             .iter()
-            .rev()
-            .find(|(tools, dk, _, _)| dk == defs_key && tools.as_slice() == filtered_tools)
+            .rposition(|(tools, dk, _, _)| dk == defs_key && tools.as_slice() == filtered_tools)
         {
-            return (branches.clone(), defs.clone());
+            let branches = guard[pos].2.clone();
+            let defs = guard[pos].3.clone();
+            if pos + 1 < guard.len() {
+                if let Some(entry) = guard.remove(pos) {
+                    guard.push_back(entry);
+                }
+            }
+            return (branches, defs);
         }
     }
     let mut hoisted = serde_json::Map::new();
@@ -748,9 +851,15 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
         std::sync::Mutex::new(std::collections::VecDeque::with_capacity(TEMPLATE_CAP))
     });
     {
-        let guard = tcache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, tpl)) = guard.iter().rev().find(|(k, _)| k.matches_ctx(ctx)) {
-            let mut out = tpl.clone();
+        let mut guard = tcache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().rposition(|(k, _)| k.matches_ctx(ctx)) {
+            let mut out = guard[pos].1.clone();
+            if pos + 1 < guard.len() {
+                if let Some(entry) = guard.remove(pos) {
+                    guard.push_back(entry);
+                }
+            }
+            drop(guard);
             patch_schema_invocation(&mut out, ctx.invocation);
             return out;
         }
@@ -894,19 +1003,14 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
         .and_then(|a| a.get_mut("properties"))
         .and_then(Value::as_object_mut)
     {
-        let mut axis_props = serde_json::Map::new();
-        for axis in &in_axes {
-            axis_props.insert(
-                (*axis).to_owned(),
-                json!({"$ref": format!("#/{defs_key}/FeatureValue")}),
-            );
-        }
+        // Compact map schema instead of an 18-key optional property chain
+        // (avoids 2^18 prefix-optionality GBNF/llguidance blowup); Rust
+        // adoption (`Appraisal::validate`) strictly validates axis IDs.
         appr_props.insert(
             "features".into(),
             json!({
                 "type": "object",
-                "additionalProperties": false,
-                "properties": Value::Object(axis_props)
+                "additionalProperties": {"$ref": format!("#/{defs_key}/FeatureValue")}
             }),
         );
     }
@@ -928,22 +1032,59 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
         t == "persona.evaluate"
             || t == "persona.initialize"
             || (ctx.accepted && t == "peer.respond")
+            || (ctx.context_recovery
+                && (t.starts_with("persona.") || t.starts_with("development.")))
+            || (!ctx.has_persona_maint_tools && t == "persona.patch")
     };
+    let is_known_tool = |t: &str| super::tools::NAMES.iter().any(|(n, _)| *n == t);
 
     let mut hoisted_tool_defs = serde_json::Map::new();
     let typed_active_ops = if ctx.active && ctx.accepted {
         let filtered_tools: Vec<String> = dedup_strings(
             &ctx.available_tools
                 .iter()
-                .filter(|t| !excluded_active_tool(t.as_str()))
+                .filter(|t| is_known_tool(t.as_str()) && !excluded_active_tool(t.as_str()))
                 .cloned()
                 .collect::<Vec<_>>(),
         );
         if !filtered_tools.is_empty() {
-            let (branches, cached_defs) =
-                cached_typed_tool_operation_branches(&filtered_tools, defs_key);
+            let (typed_tools, secondary_tools): (Vec<String>, Vec<String>) =
+                if ctx.context_recovery {
+                    filtered_tools.into_iter().partition(|t| {
+                        RECOVERY_TYPED_OPERATION_TOOLS.contains(&t.as_str())
+                    })
+                } else if filtered_tools.len() <= 14 {
+                    (filtered_tools, Vec::new())
+                } else {
+                    filtered_tools.into_iter().partition(|t| {
+                        PRIMARY_TYPED_OPERATION_TOOLS.contains(&t.as_str())
+                            || !BACKGROUND_STICKY_TOOLS.contains(&t.as_str())
+                    })
+                };
+            let (mut branches, cached_defs) = if typed_tools.is_empty() {
+                (Vec::new(), serde_json::Map::new())
+            } else {
+                cached_typed_tool_operation_branches(&typed_tools, defs_key)
+            };
             hoisted_tool_defs = cached_defs;
-            Some(branches)
+            if !secondary_tools.is_empty() {
+                let tool_constraint = if secondary_tools.len() == 1 {
+                    json!({"const": secondary_tools[0]})
+                } else {
+                    json!({"type": "string", "enum": secondary_tools})
+                };
+                branches.push(json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["tool", "id", "input"],
+                    "properties": {
+                        "tool": tool_constraint,
+                        "id": {"type": "string", "minLength": 1},
+                        "input": {"type": "object"}
+                    }
+                }));
+            }
+            (!branches.is_empty()).then_some(branches)
         } else {
             None
         }
@@ -1189,8 +1330,6 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
             .and_then(|d| d.get_mut("Continuation"))
             .and_then(Value::as_object_mut)
         {
-            let wake_min = ctx.now_unix.saturating_add(1);
-            let wake_max = ctx.now_unix.saturating_add(86400 * 365 * 4);
             for branch_key in ["oneOf", "anyOf"] {
                 if let Some(variants) = cont.get_mut(branch_key).and_then(Value::as_array_mut) {
                     for variant in variants.iter_mut() {
@@ -1221,7 +1360,11 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
                                     json!({
                                         "anyOf": [
                                             {"type": "null"},
-                                            {"type": "integer", "minimum": wake_min, "maximum": wake_max}
+                                            {
+                                                "type": "integer",
+                                                "minimum": STATIC_UNIX_SECONDS_MIN,
+                                                "maximum": STATIC_UNIX_SECONDS_MAX
+                                            }
                                         ]
                                     }),
                                 );
@@ -1671,6 +1814,11 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
                         };
                         let probe_appraisal_schema = if evidence_refs.is_empty() {
                             json!({"type": "null"})
+                        } else if ctx.can_reuse_evaluation {
+                            // Phase-1 appraisal is already supplied; avoid pulling the
+                            // Appraisal/FeatureValue subtree into the Phase-2 grammar just
+                            // for Trial's optional probe_appraisal (validated at adoption).
+                            json!({"anyOf": [{"type": "null"}, {"type": "object"}]})
                         } else {
                             json!({"anyOf": [{"type": "null"}, {"$ref": format!("#/{defs_key}/Appraisal")}]})
                         };
@@ -1878,11 +2026,15 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
             ensure_required(ctx_choice, "appraisal");
         }
 
-        // AppraisalChoice
+        // AppraisalChoice: when Phase-1 already supplied a reusable contextual evaluation
+        // (or on pre-acceptance Turn 1), omit inline `evaluate` so `Appraisal`, `FeatureValue`,
+        // and `AppraisalReconsideration` are pruned cleanly from `$defs`.
         if let Some(appr) = schema
             .get_mut(defs_key)
             .and_then(|d| d.get_mut("AppraisalChoice"))
         {
+            let allow_inline_evaluate =
+                ctx.accepted && !ctx.can_reuse_evaluation && !evidence_refs.is_empty();
             let mut collapsed: Option<Value> = None;
             if let Some(appr_obj) = appr.as_object_mut() {
                 for branch_key in ["oneOf", "anyOf"] {
@@ -1892,7 +2044,7 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
                         variants.retain(|v| {
                             !variant_kind_is(v, "before_action")
                                 && (ctx.can_reuse_evaluation || !variant_kind_is(v, "reuse"))
-                                && (!evidence_refs.is_empty() || !variant_kind_is(v, "evaluate"))
+                                && (allow_inline_evaluate || !variant_kind_is(v, "evaluate"))
                         });
                         for variant in variants.iter_mut() {
                             let is_baseline = variant_kind_is(variant, "baseline");
@@ -1936,8 +2088,6 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
             .and_then(|d| d.get_mut("Continuation"))
             .and_then(Value::as_object_mut)
         {
-            let wake_min = ctx.now_unix.saturating_add(1);
-            let wake_max = ctx.now_unix.saturating_add(86400 * 365 * 4);
             let mut wait_event_tokens: Vec<String> = [
                 "user_message",
                 "peer_message",
@@ -1993,7 +2143,11 @@ fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> 
                                     json!({
                                         "anyOf": [
                                             {"type": "null"},
-                                            {"type": "integer", "minimum": wake_min, "maximum": wake_max}
+                                            {
+                                                "type": "integer",
+                                                "minimum": STATIC_UNIX_SECONDS_MIN,
+                                                "maximum": STATIC_UNIX_SECONDS_MAX
+                                            }
                                         ]
                                     }),
                                 );
@@ -2159,48 +2313,41 @@ pub struct WorkJudgment {
     pub status: Judgment,
     pub reason: String,
     /// Exact retained handles (kind:id@revision or object:digest) supporting this judgment.
-    /// Use reason for prose reasoning and remaining for open work items.
     pub evidence: Vec<String>,
-    /// Actual outstanding work, not a silently accepted reduction of the need.
+    /// Actual outstanding work items.
     pub remaining: Vec<String>,
 }
-/// Your disposition, not a finding that every possible approach was examined.
+/// Disposition of independent work when work_choice_on_wait is present.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkChoice {
-    /// Which part of the original need is still open, or what resolved it? Distinguish establishing a result from investigating it.
+    /// Open or resolved part of original_need.
     pub open_result: String,
-    /// An exact colon-delimited handle supplied as an observation in this input (such as a shown experience, outcome, or work handle — never a JSON field path). A link inside a note isn't a read.
+    /// Exact colon-delimited handle supplied as an observation in this input.
     pub basis: String,
-    /// Your own choice about independent work on that result.
+    /// Choice about independent work on that result.
     pub independent: IndependentWork,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IndependentWork {
-    /// An independent next step you choose to take, after this decision's operations. Stay ready.
+    /// Independent next step to take (stay ready).
     Pursue { action: String },
-    /// A specific avenue you see but choose not to pursue now. This is not a claim that it is blocked or exhausted.
+    /// Specific avenue deferred for now.
     Defer { action: String, reason: String },
-    /// No worthwhile independent step identified right now.
+    /// No worthwhile independent step identified now.
     NoneIdentified { reason: String },
 }
 
-/// Your attributed assessment of progress against the current brief; does not
-/// by itself deliver, accept, or close the activity.
+/// Progress judgment against the current brief.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Judgment {
-    /// Active work is underway and substantial steps remain to satisfy the brief.
     Ongoing,
-    /// Essential progress cannot proceed without an unavailable prerequisite, external input, or resolved blocker.
     Blocked,
-    /// Meaningful partial progress exists, but essential parts of your committed scope or the brief remain incomplete.
     Partial,
-    /// Your current committed slice is complete and ready for peers, while peers' parts or broader aspects of original_need may still remain.
     IndividualSufficient,
-    /// The collective work and converged delivery satisfy the brief as a whole, not merely your own slice.
     SharedSufficient,
 }
 
@@ -2211,20 +2358,16 @@ pub enum Maintenance {
         reason: String,
     },
     Change {
-        /// Local operation IDs from this response, not tool names. In tool search results and
-        /// definitions, maintenance.field names the channel. List every required operation_id;
-        /// an optional one can support change but does not require it. An unmarked tool does
-        /// not establish a maintenance change by itself. For an operation-free next_model
-        /// activation or rollback, persona maintenance is change with an empty list.
+        /// Local operation IDs from this response ([] for operation-free next_model activation/rollback).
         operations: Vec<String>,
         reason: String,
     },
     Defer {
         reason: String,
-        /// For a character deferral, keep the condition under which to reconsider.
+        /// Condition under which to reconsider a character deferral.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revisit: Option<super::development::Revisit>,
-        /// The behavioral question in your own words.
+        /// Behavioral question in your own words.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question: Option<String>,
         /// Exact development:id@revision when revisiting an existing question.
@@ -2232,8 +2375,7 @@ pub enum Maintenance {
         base: Option<String>,
     },
 }
-/// A personal trial is an alternative to ordinary maintenance, not an asset edit
-/// or permission to activate the candidate. Historical choices keep their shape.
+/// Ordinary maintenance or a personal trial hypothesis.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PersonalMaintenance {
@@ -2245,18 +2387,16 @@ pub enum PersonalMaintenance {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NextModel {
     Preserve,
-    /// An exact candidate already observed; never a same-response guessed hash.
+    /// Exact observed candidate handle.
     Activate {
         candidate: String,
-        /// If the linked question has changed since proposal, name the observed
-        /// current revision you reconsidered when judging this candidate.
+        /// Observed development revision reconsidered when judging this candidate.
         #[serde(default)]
         current_development: Option<String>,
         /// What to observe after adopting a developmental revision.
         #[serde(default)]
         follow_up: Option<String>,
-        /// Must be `null` on initial activation (when `identity.active_model` is `null`),
-        /// or your exact current `identity.active_model` digest when replacing an active model.
+        /// Null on initial activation, or exact current identity.active_model digest when replacing.
         expected_model: Option<String>,
         reason: String,
     },
@@ -2270,25 +2410,16 @@ pub enum NextModel {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextChoice {
-    /// With an active character, choose baseline, evaluate, before_action to
-    /// hold a choice for your appraisal, or reuse a supplied evaluation. A
-    /// persona.evaluate operation also selects its fresh result for the next call.
+    /// Active-character appraisal posture: baseline, evaluate, before_action, or reuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appraisal: Option<AppraisalChoice>,
-    /// Complete explicit resource selection for the next decision. Newly read
-    /// observations are supplied once; retain their exact references or a saved
-    /// working note if their information is still needed. Copy a considered_before pair
-    /// to recall an observation with your choice then. Empty clears selection.
+    /// Complete resource selection for the next decision ([] clears).
     pub references: Vec<ContextResource>,
-    /// Complete selection of helpful tool schemas, not a permission list.
+    /// Complete selection of extra tool schemas for the next decision.
     pub tools: Vec<String>,
-    /// Your own handoff to the next decision, replacing the previous note.
-    /// What to retain is your choice; distinguish observed from pending.
-    /// No proposed action is required. Empty clears the note. This is work
-    /// context, not character; bootstrap notes are not carried into active work.
+    /// Handoff note replacing the previous note ("" clears).
     pub working_note: String,
-    /// Optional explanation of this explicit selection. Omission does not keep
-    /// the previous selection or supply an inferred rationale.
+    /// Optional rationale for this context selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -2296,20 +2427,17 @@ pub struct ContextChoice {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppraisalChoice {
-    /// Why using all-unknown situational inputs (baseline character) fits your next choice,
-    /// rather than scoring situational axes for this step.
+    /// Use baseline (all-unknown) situational inputs for the next decision.
     Baseline { #[serde(default)] #[schemars(required)] reason: String },
     Evaluate { appraisal: Appraisal, reason: String },
-    /// Hold the choice to receive your inclinations with the observations you appraised. You need not name an action first. Reselect cited text ranges and whole images. No work operation or reply at the pause.
+    /// Pause with no operations/reply to receive inclinations before deciding.
     BeforeAction {
         appraisal: Appraisal,
-        /// Options you already want to consider, if any. Each name must be distinct and nonblank. An option with its own appraisal asks for your conditional inclinations, not an action score.
         #[serde(default)]
         alternatives: Vec<Alternative>,
         reason: String,
     },
-    /// Reuse the supplied current contextual evaluation when it remains applicable.
-    /// Omit evaluation (or copy last_contextual_evaluation.reference) to reuse the active supplied evaluation.
+    /// Reuse the supplied current contextual evaluation (omit evaluation or set null).
     Reuse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evaluation: Option<String>,
@@ -2407,43 +2535,31 @@ impl PublicationKind {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Continuation {
-    /// Immediately invoke your next autonomous turn without pausing for the human. Use when
-    /// purposeful autonomous work runs right now — never use `ready` when waiting for a user
-    /// reply.
+    /// Immediately run your next autonomous turn; never use when waiting for a human reply.
     Ready {
         purpose: String,
     },
-    /// Pause participation until a chosen arrival or wake time. To pause cleanly for a human
-    /// reply after sending a message or question, set `on_events: ["user_message"]` and
-    /// `wake_at_unix: null` (or add a future Unix timestamp in seconds if you also want a timed
-    /// check).
+    /// Pause until a chosen event, peer trigger, or future Unix-second wake_at_unix.
     Wait {
         reason: String,
         wake_at_unix: Option<i64>,
-        /// Incoming event kinds that should wake this participation. Use peer_message for a message addressed to you from another persona, request_return for answers or deliveries from an activity you originated, or user_message for a human message.
-        /// With no event or peer selections, any new arrival wakes you. A chosen wake time is an independent trigger.
-        /// To wait for one outside action, include your exact open human_request:id@revision
-        /// (or $id of a human.request made here). A later human status change or report on that request wakes you.
-        /// You can also name a supplied active edition of a peer's outside step here. A newer edition makes that wait eligible; you get its register status, not the peer's incoming report.
-        /// Use delivery (also result_delivery) for an edition published here or returned to you here, delivery_check for a receiving run on one of your editions, or package_review (also result_review) for a published package finding in this activity or a peer’s published finding returned to you here on your exact edition. A finding is not a delivery acceptance. All triggers are alternatives.
+        /// Event kinds or open human_request handles that wake this wait (empty = any arrival).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_events: Vec<String>,
-        /// Optional exact participation references from participants in this input. Each must be another accepted peer here who is ready, has resume_requested=true, or is waiting with active execution or a waking operation sent in this decision. Wake if any one subsequently chooses wait or stop, even if they return to their old wait without sending a message. Observe the choice, not task completion. With only this selection, unrelated events do not wake you.
+        /// Exact active peer participation references whose wait/stop wakes you.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_peer_settled: Vec<String>,
-        /// Wake on a new public edition or finding in this activity from a specific accepted peer. Other issuers and private returns do not match. All event, peer and time conditions are alternatives; this does not request work from the peer or filter your inbox.
+        /// Wake on a specific accepted peer's new delivery or package_review publication.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_peer_publication: Vec<PeerPublication>,
     },
-    /// Conclude participation when your character and judgment determine that no further
-    /// contribution is warranted right now.
+    /// Conclude participation when no further contribution is warranted now.
     Stop {
         reason: String,
     },
 }
 
-/// Only selected tool schemas are supplied. Operation inputs remain fully
-/// typed/validated at adoption before any requested external effect executes.
+/// Operation inputs are validated strictly at adoption.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Operation {
@@ -2457,10 +2573,7 @@ pub struct Operation {
 #[serde(deny_unknown_fields)]
 pub struct InitializeModel {
     pub package: ModelPackage,
-    /// Preferred readable named-axis parameters (same Edit form as persona.patch/trial:
-    /// {"bias":...,"value":...}, {"output":...,"input":...,"value":...},
-    /// {"hidden_unit":0,"input":...,"value":...}, {"hidden_bias":0,"value":...},
-    /// {"output":...,"hidden_unit":0,"value":...}). Resolved and merged into package.parameters.
+    /// Named-axis parameters merged into package.parameters (bias, output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_parameters: Vec<crate::persona_model::Edit>,
 }

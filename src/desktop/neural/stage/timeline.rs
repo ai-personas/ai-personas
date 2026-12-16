@@ -28,6 +28,7 @@ const MAX_ROWS: usize = 2000;
 const MAX_BUCKETS: usize = 96;
 const TIMESTAMP_COL_WIDTH: f32 = 52.0_f32;
 const EVENT_TAG_WIDTH: f32 = 44.0_f32;
+const HUMAN_BROADCAST_WINDOW_SECS: i64 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum KindFilter {
@@ -129,10 +130,13 @@ impl FilterCounts {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TimelineRow {
     timeline_idx: usize,
     paired_pause_idx: Option<usize>,
+    /// Additional timeline indices merged into this row when a human broadcast
+    /// message was fanned out to multiple distinct persona recipients.
+    grouped_indices: Vec<usize>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -206,12 +210,73 @@ fn norm_actor_target(target: &str) -> &str {
     trimmed.strip_prefix("persona:").unwrap_or(trimmed)
 }
 
+fn is_human_broadcast_candidate(e: &Entry) -> bool {
+    let is_human_msg = e.kind == "user_message"
+        || (e.kind == "message" && e.actor.eq_ignore_ascii_case("user"));
+    if !is_human_msg {
+        return false;
+    }
+    let target = norm_actor_target(&e.target);
+    !target.is_empty() && target != "*" && target != e.actor
+}
+
+fn entry_message_body(e: &Entry) -> &str {
+    let ft = e.full_text.trim();
+    if !ft.is_empty() {
+        ft
+    } else {
+        e.summary.trim()
+    }
+}
+
+fn grouped_recipient_ids<'a>(
+    timeline: &'a Timeline,
+    primary: &'a Entry,
+    grouped_indices: &[usize],
+) -> Vec<&'a str> {
+    let mut ids: Vec<&'a str> = Vec::with_capacity(grouped_indices.len().saturating_add(1));
+    // Walk oldest -> newest so recipient order matches the broadcast's work-member order.
+    for &idx in grouped_indices.iter().rev() {
+        if let Some(e) = timeline.get(idx) {
+            let t = norm_actor_target(&e.target);
+            if !t.is_empty() && !ids.contains(&t) {
+                ids.push(t);
+            }
+        }
+    }
+    let pt = norm_actor_target(&primary.target);
+    if !pt.is_empty() && !ids.contains(&pt) {
+        ids.push(pt);
+    }
+    ids
+}
+
+fn format_grouped_target_label(
+    model: &StageModel,
+    primary: &Entry,
+    recipient_ids: &[&str],
+) -> String {
+    let n = recipient_ids.len();
+    let covers_all_work_members = !primary.work.is_empty()
+        && model.work(&primary.work).is_some_and(|w| {
+            !w.members.is_empty()
+                && w.members
+                    .iter()
+                    .all(|m| recipient_ids.contains(&m.as_str()))
+        });
+    if covers_all_work_members || n >= 3 {
+        format!("→ Everyone ({n})")
+    } else {
+        let names: Vec<&str> = recipient_ids.iter().map(|id| model.label(id)).collect();
+        format!("→ {}", names.join(", "))
+    }
+}
+
 /// Collapse duplicate `runner_failure` + `control_changed` (persona paused) rows
-/// emitted for the same work/target within 3 seconds into a single combined row.
-fn collapse_runner_failure_pauses(
-    timeline: &Timeline,
-    raw_indices: &[usize],
-) -> Vec<TimelineRow> {
+/// emitted for the same work/target within 3 seconds, and group multi-recipient
+/// human broadcast messages sent with the exact same text & work within 5 seconds
+/// into a single combined row.
+fn collapse_timeline_rows(timeline: &Timeline, raw_indices: &[usize]) -> Vec<TimelineRow> {
     let mut rows: Vec<TimelineRow> = Vec::with_capacity(raw_indices.len());
     let mut failure_slots: Vec<(usize, &str, &str, i64)> = Vec::new();
     let mut pending_controls: Vec<(usize, &str, &str, i64)> = Vec::new();
@@ -243,13 +308,66 @@ fn collapse_runner_failure_pauses(
         }
     }
 
+    // Active recent human-broadcast row positions (newest-first, bounded to recent window).
+    let mut open_broadcast_rows: Vec<usize> = Vec::new();
+
     for (pos, &idx) in raw_indices.iter().enumerate() {
         if absorbed_controls.contains(&idx) {
             continue;
         }
+        if let Some(e) = timeline.get(idx) {
+            let body = entry_message_body(e);
+            if is_human_broadcast_candidate(e) && !body.is_empty() {
+                let target = norm_actor_target(&e.target);
+                open_broadcast_rows.retain(|&row_pos| {
+                    timeline
+                        .get(rows[row_pos].timeline_idx)
+                        .is_some_and(|anchor| anchor.created.saturating_sub(e.created) <= 15)
+                });
+                let matched_row = open_broadcast_rows.iter().rev().copied().find(|&row_pos| {
+                    let row_item = &rows[row_pos];
+                    let Some(anchor) = timeline.get(row_item.timeline_idx) else {
+                        return false;
+                    };
+                    if anchor.kind != e.kind
+                        || anchor.work != e.work
+                        || !anchor.actor.eq_ignore_ascii_case(&e.actor)
+                        || entry_message_body(anchor) != body
+                        || anchor.created.abs_diff(e.created) > HUMAN_BROADCAST_WINDOW_SECS as u64
+                    {
+                        return false;
+                    }
+                    // Only merge distinct recipients; repeated DMs to the same persona stay separate.
+                    if norm_actor_target(&anchor.target) == target {
+                        return false;
+                    }
+                    !row_item.grouped_indices.iter().any(|&g_idx| {
+                        timeline
+                            .get(g_idx)
+                            .is_some_and(|ge| norm_actor_target(&ge.target) == target)
+                    })
+                });
+                if let Some(row_pos) = matched_row {
+                    rows[row_pos].grouped_indices.push(idx);
+                    continue;
+                }
+                let row_pos = rows.len();
+                rows.push(TimelineRow {
+                    timeline_idx: idx,
+                    paired_pause_idx: paired_for_pos.get(&pos).copied(),
+                    grouped_indices: Vec::new(),
+                });
+                open_broadcast_rows.push(row_pos);
+                if open_broadcast_rows.len() > 24 {
+                    open_broadcast_rows.remove(0);
+                }
+                continue;
+            }
+        }
         rows.push(TimelineRow {
             timeline_idx: idx,
             paired_pause_idx: paired_for_pos.get(&pos).copied(),
+            grouped_indices: Vec::new(),
         });
     }
     rows
@@ -281,7 +399,7 @@ fn collect_scoped_collapsed_rows(
         }
         raw.push(idx);
     }
-    let mut collapsed = collapse_runner_failure_pauses(&model.timeline, &raw);
+    let mut collapsed = collapse_timeline_rows(&model.timeline, &raw);
     if collapsed.len() > MAX_ROWS {
         collapsed.truncate(MAX_ROWS);
         truncated = true;
@@ -483,6 +601,10 @@ fn find_row_pos(timeline: &Timeline, rows: &[TimelineRow], seq: i64) -> Option<u
         r.paired_pause_idx
             .and_then(|idx| timeline.get(idx))
             .is_some_and(|e| e.seq == seq)
+            || r.grouped_indices
+                .iter()
+                .filter_map(|&idx| timeline.get(idx))
+                .any(|e| e.seq == seq)
     })
 }
 
@@ -872,6 +994,7 @@ fn show_expanded_body(
                                     view,
                                     entry,
                                     paired_pause,
+                                    &row_item.grouped_indices,
                                     idx,
                                     show_work,
                                     now_unix,
@@ -1029,9 +1152,24 @@ fn inline_toggle_btn(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn entry_hover_tip(view: &View, e: &Entry, paired_pause: Option<&Entry>) -> String {
+fn entry_hover_tip(
+    view: &View,
+    e: &Entry,
+    paired_pause: Option<&Entry>,
+    grouped_indices: &[usize],
+) -> String {
     let who = view.model.label(&e.actor);
-    let target = if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
+    let recipient_ids = if grouped_indices.is_empty() {
+        Vec::new()
+    } else {
+        grouped_recipient_ids(&view.model.timeline, e, grouped_indices)
+    };
+    let target = if recipient_ids.len() >= 2 {
+        format!(
+            " {}",
+            format_grouped_target_label(view.model, e, &recipient_ids)
+        )
+    } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
         format!(" → {}", view.model.label(&e.target))
     } else {
         String::new()
@@ -1044,7 +1182,20 @@ fn entry_hover_tip(view: &View, e: &Entry, paired_pause: Option<&Entry>) -> Stri
     let sanitized =
         stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(raw_body, view.root));
     let body = document::excerpt(&sanitized, 280);
-    let mut tip = format!("#{} · {} UTC · {who}{target}\n{body}", e.seq, clock_hms(e.created));
+    let seq_label = if grouped_indices.is_empty() {
+        format!("#{}", e.seq)
+    } else {
+        format!("#{} (+{})", e.seq, grouped_indices.len())
+    };
+    let mut tip = format!("{seq_label} · {} UTC · {who}{target}", clock_hms(e.created));
+    if recipient_ids.len() >= 2 {
+        let names: Vec<&str> = recipient_ids
+            .iter()
+            .map(|id| view.model.label(id))
+            .collect();
+        tip.push_str(&format!("\nRecipients: {}", names.join(", ")));
+    }
+    tip.push_str(&format!("\n{body}"));
     if let Some(pause) = paired_pause {
         tip.push_str(&format!(
             "\nAlso paused persona (#{} · control changed)",
@@ -1709,6 +1860,7 @@ fn row(
     view: &View,
     e: &Entry,
     paired_pause: Option<&Entry>,
+    grouped_indices: &[usize],
     row_idx: usize,
     show_work: bool,
     now_unix: i64,
@@ -1720,7 +1872,13 @@ fn row(
 ) -> bool {
     let model = view.model;
     let selected = *focus == Focus::Event(e.seq)
-        || paired_pause.is_some_and(|pause| *focus == Focus::Event(pause.seq));
+        || paired_pause.is_some_and(|pause| *focus == Focus::Event(pause.seq))
+        || grouped_indices.iter().any(|&idx| {
+            model
+                .timeline
+                .get(idx)
+                .is_some_and(|ge| *focus == Focus::Event(ge.seq))
+        });
     let zebra_bg = p
         .panel
         .lerp_to_gamma(p.header, if dark { 0.32_f32 } else { 0.28_f32 });
@@ -1774,11 +1932,32 @@ fn row(
             let ink_actor = p.ink_on(raw_actor, base_bg);
             paint_dot(ui, ink_actor, 5.5_f32);
             ui.label(design::semibold(model.label(&e.actor), 12.0_f32).color(ink_actor));
-            if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
-                ui.label(
-                    design::medium(format!("→ {}", model.label(&e.target)), 11.5_f32)
-                        .color(time_col),
-                );
+            if !grouped_indices.is_empty() {
+                let recipient_ids = grouped_recipient_ids(&model.timeline, e, grouped_indices);
+                if recipient_ids.len() >= 2 {
+                    let target_lbl = format_grouped_target_label(model, e, &recipient_ids);
+                    ui.label(
+                        design::semibold(target_lbl, 11.5_f32)
+                            .color(p.ink_on(p.accent, base_bg)),
+                    );
+                } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
+                    ui.label(
+                        design::medium(format!("→ {}", model.label(&e.target)), 11.5_f32)
+                            .color(time_col),
+                    );
+                }
+            } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
+                if e.target.eq_ignore_ascii_case("user") {
+                    ui.label(
+                        design::semibold(format!("→ {}", model.label(&e.target)), 11.5_f32)
+                            .color(p.ink_on(p.accent, base_bg)),
+                    );
+                } else {
+                    ui.label(
+                        design::medium(format!("→ {}", model.label(&e.target)), 11.5_f32)
+                            .color(time_col),
+                    );
+                }
             }
 
             // Deterministic distinct hue per work pill ONLY when the workspace has more than one work.
@@ -1813,7 +1992,7 @@ fn row(
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
-            ui.label(entry_hover_tip(view, e, paired_pause));
+            ui.label(entry_hover_tip(view, e, paired_pause, grouped_indices));
         });
 
     let hovered = resp.hovered();
@@ -1863,6 +2042,7 @@ fn row(
 
 fn kind_tag(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
     match e.kind.as_str() {
+        "reply" | "request_reply" => return ("REPLY", p.accent),
         "decision_rejected" => return ("REJECTED", CORAL),
         "provider_failure" | "runner_failure" => return ("ERROR", CORAL),
         "appraisal_skipped" | "pre_decision_appraisal_skipped" => return ("SKIPPED", p.amber),

@@ -25,7 +25,7 @@ use std::{
 };
 
 const APPRAISAL_INSTRUCTIONS: &str = r#"You are appraising the current situation right BEFORE your decision so your own numerical character network can evaluate how you naturally respond to this moment.
-Return one complete JSON object conforming strictly to appraisal_schema (including all four required top-level keys: "kind", "reason", "features", and "reconsideration"):
+Return one compact, minified single-line JSON object (no extra whitespace, indentation, or newlines) conforming strictly to appraisal_schema (including all four required top-level keys: "kind", "reason", "features", and "reconsideration"):
 - Set kind="appraise" to score the situational inputs and modeled affect (valence, arousal, dominance) grounded in the observations below.
 - Set kind="baseline" (with features=[] and reconsideration=null) ONLY if you genuinely want all situational inputs treated as unknown ([0.0, 0.0]).
 Rules:
@@ -36,10 +36,10 @@ Rules:
    - Use NEGATIVE values (-0.20..-0.90) whenever observations genuinely ground low, calm, resolved, absent, or opposite conditions, and POSITIVE values (+0.20..+0.90) whenever observations genuinely ground high, active, unresolved, or pressing conditions.
    - Omit an input axis ONLY when current observations give you no basis to judge it (unknown -> [0.0, 0.0]), NEVER merely because the condition is calm, low, or negative; use near-zero (-0.15..+0.15) when observations genuinely ground a mixed or neutral state.
 4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it lists only which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
-5. Focus & conciseness: score ONLY the axes where fresh situational weather is clearly evidenced right now—typically 3–6 active axes prioritized from your_model_sensitivities, your_signed_model_weights, and modeled affect (valence, arousal, dominance). Omit uninvolved or unknown axes so (0.0, known=0) masking stays honest (never pad with filler axes). Keep "reason" to 1–2 concise sentences (<= 35 words) and each feature "interpretation" to 1 crisp clause (<= 20 words).
-6. Grounding & handle hygiene: each item in features requires {"axis", "value", "evidence", "interpretation"} where axis is an exact ID from input_axes, value is a finite number in [-1.0, 1.0], interpretation is 1 crisp clause (<= 20 words) grounded in what happened, and evidence is a nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles. Prefer concise IMMUTABLE observation/mandate handles ('experience:event-<seq>@1', 'experience:call-<id>@1', 'work:work-<id>@<rev>') whenever an observed event or brief grounds the score, citing mutable 'outcome:...@<rev>' or 'asset:...@<rev>' handles only for facts visible solely on those records (concurrent peer edits bump outcome/asset revisions and immediately stale appraisals pinned to old revisions). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON keys (e.g. 'recent_observations', 'work', 'need_standing', 'open_outcomes', 'participation').
-7. Always include the top-level "reconsideration" key: set it to null (required when kind="baseline", and normal when default event-driven refresh suffices), or to {"condition": "...", "at_unix": <int|null>, "event_kind": <string|null>} with all three keys present (at_unix null unless strictly > now_unix; event_kind null unless naming an exact incoming event kind).
-8. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
+5. Focus, conciseness & output budget: score ONLY the axes where fresh situational weather is clearly evidenced right now—typically 3–6 active axes prioritized from your_model_sensitivities, your_signed_model_weights, and modeled affect (valence, arousal, dominance). Omit uninvolved or unknown axes so (0.0, known=0) masking stays honest (never pad with filler axes). Keep "reason" to 1 concise sentence (<= 25 words) and each feature "interpretation" to 1 crisp clause (<= 15 words) so the entire minified JSON object stays compact (<= 350 tokens).
+6. Grounding & handle hygiene: each item in features requires {"axis", "value", "evidence", "interpretation"} where axis is an exact ID from input_axes, value is a finite number in [-1.0, 1.0], interpretation is 1 crisp clause (<= 15 words) grounded in what happened, and evidence is a nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles. Prefer concise IMMUTABLE observation/mandate handles ('experience:event-<seq>@1', 'experience:call-<id>@1', 'work:work-<id>@<rev>') whenever an observed event or brief grounds the score, citing mutable 'outcome:...@<rev>' or 'asset:...@<rev>' handles only for facts visible solely on those records (concurrent peer edits bump outcome/asset revisions and immediately stale appraisals pinned to old revisions). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON keys (e.g. 'recent_observations', 'work', 'need_standing', 'open_outcomes', 'participation').
+7. Always include the top-level "reconsideration" key: normally set "reconsideration": null (required when kind="baseline", and strongly preferred whenever default event-driven refresh suffices). Only set an object {"condition": "...", "at_unix": <int|null>, "event_kind": <string|null>} when you need a specific refresh trigger; ALWAYS set "at_unix": null unless scheduling a FUTURE expiration deadline strictly greater than now_unix (for example now_unix + 300)—NEVER copy now_unix into at_unix. Set "event_kind": null unless naming an exact incoming event kind.
+8. Do not choose actions, run tools, or draft replies here—only emit the single-line JSON appraisal of what is happening right now."#;
 
 fn bipolar_calibration_guide() -> Value {
     json!({
@@ -105,7 +105,13 @@ struct PreDecisionPayload {
 }
 
 /// Parse a pre-decision appraisal response into its canonical Appraisal (or None for baseline).
-pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)> {
+/// When `observed_at` is supplied, an exact echo of `observed_at` in `reconsideration.at_unix`
+/// is normalized to `None` (no clock expiry) while strictly future deadlines remain intact and
+/// genuinely past deadlines (`< observed_at`) are preserved for strict rejection.
+pub(super) fn parse_response(
+    bytes: &[u8],
+    observed_at: Option<i64>,
+) -> Result<(Option<Appraisal>, String)> {
     let raw = crate::files::parse_json_unique(bytes)
         .map_err(|e| failure(format!("invalid pre-decision appraisal JSON: {e:?}")))?;
     let Some(top) = raw.as_object() else {
@@ -168,10 +174,16 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)
                     },
                 );
             }
-            let reconsideration = payload.reconsideration.map(|r| AppraisalReconsideration {
-                condition: r.condition,
-                at_unix: r.at_unix,
-                event_kind: r.event_kind,
+            let reconsideration = payload.reconsideration.map(|r| {
+                let at_unix = match (r.at_unix, observed_at) {
+                    (Some(deadline), Some(now_ts)) if deadline == now_ts => None,
+                    (other, _) => other,
+                };
+                AppraisalReconsideration {
+                    condition: r.condition,
+                    at_unix,
+                    event_kind: r.event_kind,
+                }
             });
             Ok((
                 Some(Appraisal {
@@ -185,10 +197,14 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)
     }
 }
 
+/// Static Unix-second bounds for GBNF/llguidance/xgrammar schema cacheability
+/// (compact 2-branch 10-digit regex; commit strictly validates `> prepared.observed_at`).
+const STATIC_UNIX_SECONDS_MIN: i64 = 1_700_000_000;
+const STATIC_UNIX_SECONDS_MAX: i64 = 3_999_999_999;
+
 fn local_llm_appraisal_schema(
     contract: &FeatureContract,
     evidence_refs: &[String],
-    observed_at: i64,
 ) -> Value {
     let axis_ids: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
     let baseline_branch = json!({
@@ -205,7 +221,6 @@ fn local_llm_appraisal_schema(
     if evidence_refs.is_empty() {
         return baseline_branch;
     }
-    let min_at_unix = observed_at.saturating_add(1);
     let appraise_branch = json!({
         "type": "object",
         "additionalProperties": false,
@@ -244,7 +259,11 @@ fn local_llm_appraisal_schema(
                             "at_unix": {
                                 "oneOf": [
                                     {"type": "null"},
-                                    {"type": "integer", "minimum": min_at_unix}
+                                    {
+                                        "type": "integer",
+                                        "minimum": STATIC_UNIX_SECONDS_MIN,
+                                        "maximum": STATIC_UNIX_SECONDS_MAX
+                                    }
                                 ]
                             },
                             "event_kind": {
@@ -293,15 +312,25 @@ fn appraisal_schema(contract: &FeatureContract) -> Value {
                 }
             },
             "reconsideration": {
+                "description": "Normally null (required when kind='baseline' and strongly preferred whenever default event-driven refresh suffices). Supply an object only to set a custom refresh trigger.",
                 "anyOf": [
                     {"type": "null"},
                     {
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
-                            "condition": {"type": "string"},
-                            "at_unix": {"type": ["integer", "null"]},
-                            "event_kind": {"type": ["string", "null"]}
+                            "condition": {
+                                "type": "string",
+                                "description": "Non-empty condition describing when to refresh this appraisal."
+                            },
+                            "at_unix": {
+                                "type": ["integer", "null"],
+                                "description": "MUST be null unless scheduling a FUTURE expiration deadline strictly greater than now_unix (e.g. now_unix + 300). NEVER echo now_unix here."
+                            },
+                            "event_kind": {
+                                "type": ["string", "null"],
+                                "description": "Optional exact incoming event kind, or null."
+                            }
                         },
                         "required": ["condition", "at_unix", "event_kind"]
                     }
@@ -819,6 +848,8 @@ fn recent_execution_stats(
         |r| r.get(0),
     )?;
 
+    let stagnation = context::tool_run::observe_stagnation(db, work_id, actor)?;
+
     let mut stats = json!({
         "accepted_decisions": accepted_decisions,
         "own_asset_editions": own_asset_editions,
@@ -827,6 +858,12 @@ fn recent_execution_stats(
         "consecutive_command_failures": consecutive_failures,
         "consecutive_same_tool_decisions": consecutive_same_tool_decisions,
     });
+    if stagnation.stagnant_turns > 0 {
+        stats["consecutive_stagnant_turns"] = json!(stagnation.stagnant_turns);
+    }
+    if stagnation.repeated_command_turns > 1 {
+        stats["consecutive_repeated_command_turns"] = json!(stagnation.repeated_command_turns);
+    }
     if let Some(tools) = latest_tools {
         stats["last_decision_tools"] = json!(tools);
     }
@@ -1186,9 +1223,14 @@ fn is_effort_downgrade_rejection(err: &super::Error) -> bool {
                                 )
                             ))
                 });
+            let output_cap_truncated = receipt
+                .stream_diagnostic
+                .as_ref()
+                .is_some_and(|d| d.incomplete_reason == Some("max_output_tokens"));
             matches!(kind, provider::Failure::ReportedEffortMismatch)
                 || client_4xx
                 || stream_invalid_request
+                || output_cap_truncated
         }
         _ => false,
     }
@@ -1239,7 +1281,9 @@ fn already_attempted(
     }
     if let Some(Some(rdig)) = failed_receipts.first() {
         if let Ok(rec) = store::object::<Value>(db, rdig) {
-            let from_downgraded = downgraded.effort != base.effort
+            let settings_downgraded = downgraded.effort != base.effort
+                || downgraded.max_output_tokens != base.max_output_tokens;
+            let from_downgraded = settings_downgraded
                 && downgraded.configuration_sha256().ok().is_some_and(|sha| {
                     rec["audit"]["configuration_sha256"].as_str() == Some(sha.as_str())
                 });
@@ -1269,7 +1313,9 @@ fn already_attempted(
                                         | "invalid_value"
                                 )
                             ));
-                if effort_mismatch || stream_invalid_request {
+                let output_cap_truncated = rec["stream_diagnostic"]["incomplete_reason"].as_str()
+                    == Some("max_output_tokens");
+                if effort_mismatch || stream_invalid_request || output_cap_truncated {
                     return Ok(PriorAttempt::RetryWithBaseEffort);
                 }
             }
@@ -1278,32 +1324,61 @@ fn already_attempted(
     Ok(PriorAttempt::None)
 }
 
+const LOCAL_APPRAISAL_MAX_OUTPUT_TOKENS: u64 = 1024;
+const CLOUD_APPRAISAL_MAX_OUTPUT_TOKENS: u64 = 1536;
+
 fn appraisal_provider_settings(base: &provider::DirectSettings) -> provider::DirectSettings {
-    let eligible_mode = matches!(
-        base.mode,
-        provider::AccessMode::ChatgptOAuth
-            | provider::AccessMode::SiwcOAuth
-            | provider::AccessMode::PlatformApiKey
-    );
-    if !eligible_mode {
-        return base.clone();
-    }
-    if matches!(base.effort.as_str(), "high" | "xhigh" | "max" | "ultra") {
-        let target_effort =
-            if base.evidence.efforts.is_empty() || base.evidence.efforts.contains("medium") {
-                Some("medium")
-            } else if base.evidence.efforts.contains("low") {
-                Some("low")
-            } else {
-                None
-            };
-        if let Some(effort) = target_effort {
-            return base
+    let mut next = if matches!(
+        base.effort.as_str(),
+        "medium" | "high" | "xhigh" | "max" | "ultra"
+    ) {
+        let target_effort = if matches!(
+            base.mode,
+            provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+        ) {
+            // LocalLlm / ColabCli map "low" to enable_thinking=false + reasoning_effort="low".
+            Some("low")
+        } else if base.evidence.efforts.is_empty() || base.evidence.efforts.contains("low") {
+            Some("low")
+        } else if base.evidence.efforts.contains("minimal") {
+            Some("minimal")
+        } else if base.effort != "medium" && base.evidence.efforts.contains("medium") {
+            Some("medium")
+        } else {
+            None
+        };
+        match target_effort {
+            Some(effort) => base
                 .selection(&base.model, effort)
-                .unwrap_or_else(|_| base.clone());
+                .unwrap_or_else(|_| base.clone()),
+            None => base.clone(),
+        }
+    } else {
+        base.clone()
+    };
+
+    // Cap Phase-1 output budget on every mode that permits max_output_tokens
+    // (OAuth modes disallow max_output_tokens in DirectSettings::validate).
+    if next.mode.is_api_key() {
+        let cap = if matches!(
+            next.mode,
+            provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+        ) {
+            LOCAL_APPRAISAL_MAX_OUTPUT_TOKENS
+        } else {
+            CLOUD_APPRAISAL_MAX_OUTPUT_TOKENS
+        };
+        let capped = next.max_output_tokens.map_or(cap, |n| n.min(cap));
+        if next.max_output_tokens != Some(capped) {
+            let mut candidate = next.clone();
+            candidate.max_output_tokens = Some(capped);
+            if candidate.validate().is_ok() {
+                next = candidate;
+            }
         }
     }
-    base.clone()
+
+    next
 }
 
 fn has_nonempty_remaining(body: &Value) -> bool {
@@ -1314,23 +1389,25 @@ fn has_nonempty_remaining(body: &Value) -> bool {
     })
 }
 
+/// Cross-persona shared work keys come FIRST so sibling personas share them in
+/// Phase-1 KV cache, followed by persona-static model weights/sensitivities.
 const APPRAISAL_STATIC_FIRST_KEYS: &[&str] = &[
     "work",
+    "open_outcomes",
+    "need_standing",
     "identity",
     "your_baseline_character",
     "your_model_sensitivities",
     "your_signed_model_weights",
 ];
 
-/// Deterministic wire ordering for the user appraisal payload: place stable
-/// work/persona fields FIRST for prompt-cache prefix reuse and volatile
-/// per-turn observations and timestamps LAST.
+/// Deterministic wire ordering for the user appraisal payload: place cross-persona
+/// shared work fields and persona-static fields FIRST for prompt-cache prefix reuse,
+/// and per-turn fields LAST ordered from most-stable to most-volatile.
 fn payload_order(payload: &Value) -> Result<Vec<String>> {
     const LAST: &[&str] = &[
-        "user_conversation",
         "earlier_operator_messages",
-        "need_standing",
-        "open_outcomes",
+        "user_conversation",
         "participation",
         "recent_prior_observations",
         "recent_observations",
@@ -1361,6 +1438,64 @@ fn payload_order(payload: &Value) -> Result<Vec<String>> {
         }
     }
     Ok(order)
+}
+
+fn appraisal_prefix() -> Result<&'static str> {
+    static PREFIX: std::sync::OnceLock<std::result::Result<String, String>> =
+        std::sync::OnceLock::new();
+    let cached = PREFIX.get_or_init(|| {
+        let contract = FeatureContract::standard_ref();
+        let schema = appraisal_schema(contract);
+        let definitions = json!({
+            "contract_digest": FeatureContract::standard_digest(),
+            "bipolar_calibration_guide": bipolar_calibration_guide(),
+            "input_axes": &contract.inputs,
+            "output_inclination_axes_do_not_score": &contract.outputs,
+            "appraisal_schema": &schema,
+        });
+        let defs_json = serde_json::to_string(&definitions).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{APPRAISAL_INSTRUCTIONS}\nHost-owned interface definitions (not observations):\n{defs_json}\n"
+        ))
+    });
+    match cached {
+        Ok(s) => Ok(s.as_str()),
+        Err(e) => Err(failure(e.clone())),
+    }
+}
+
+/// Locate the most recent Phase-1 probe or post-acceptance baseline choice so
+/// choosing `baseline` on Turn >= 4 never re-triggers Phase-1 on every turn.
+fn latest_baseline_or_probe_anchor(
+    db: &Connection,
+    work_id: &str,
+    actor: &str,
+) -> Result<Option<(i64, i64)>> {
+    let row: Option<(i64, i64)> = db
+        .query_row(
+            "SELECT i.rowid,
+                    COALESCE(
+                        CAST(json_extract(CAST(s.bytes AS TEXT), '$.observation_through') AS INTEGER),
+                        CAST(json_extract(CAST(s.bytes AS TEXT), '$.cursor') AS INTEGER),
+                        0
+                    )
+             FROM invocations i
+             JOIN objects s ON s.digest = i.snapshot
+             LEFT JOIN objects r ON r.digest = i.response
+             WHERE i.work = ?1 AND i.actor = ?2
+               AND (
+                   (i.state = 'probe_complete'
+                    AND json_extract(CAST(s.bytes AS TEXT), '$.purpose') = 'pre_decision_appraisal')
+                   OR (i.state = 'accepted' AND i.response IS NOT NULL
+                       AND json_extract(CAST(s.bytes AS TEXT), '$.data.participation.accepted') = 1
+                       AND json_extract(CAST(r.bytes AS TEXT), '$.next_context.appraisal.kind') = 'baseline')
+               )
+             ORDER BY i.rowid DESC LIMIT 1",
+            params![work_id, actor],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row)
 }
 
 fn render_payload_with_split(payload: &Value, order: &[String]) -> Result<(String, Option<usize>)> {
@@ -1421,9 +1556,8 @@ impl PreparedAppraisal {
             provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
         ) {
             local_llm_appraisal_schema(
-                &FeatureContract::standard(),
+                FeatureContract::standard_ref(),
                 &self.schema_evidence_refs,
-                self.observed_at,
             )
         } else {
             provider::json_object_schema()
@@ -1440,6 +1574,35 @@ impl PreparedAppraisal {
     }
 }
 
+struct SnapshotInputs {
+    persona_rev: i64,
+    part_rev: i64,
+    work_handle: String,
+    model_digest: String,
+    persona: Persona,
+    part: Participation,
+    package: crate::persona_model::ModelPackage,
+    sensitivities: BTreeMap<String, BTreeSet<String>>,
+    observed_at: i64,
+    latest_seq: i64,
+    state_key: String,
+    downgraded: provider::DirectSettings,
+    prior: PriorAttempt,
+    work_view: Value,
+    need_standing: Value,
+    open_outcomes: Vec<Value>,
+    post_delivery_user_turn_active: bool,
+    commitment: Option<Value>,
+    recent_activity: Value,
+    recent_observations: Vec<Value>,
+    recent_prior_observations: Vec<Value>,
+    earlier_operator: Vec<Value>,
+    user_conversation: Option<Value>,
+    previously_scored_axes: Vec<String>,
+    supplied_refs: BTreeSet<String>,
+    schema_evidence_refs: Vec<String>,
+}
+
 fn prepare(
     store: &mut Store,
     work_id: &str,
@@ -1447,7 +1610,9 @@ fn prepare(
     session: Option<&str>,
     force_base_effort: bool,
 ) -> Result<Option<PreparedAppraisal>> {
-    store.transaction(|db| {
+    // Phase 1: read-only snapshot (`BEGIN DEFERRED`) — zero SQLite write lock
+    // while checking eligibility, scanning events/outcomes, and verifying handles.
+    let Some(inputs) = store.snapshot(|db| -> Result<Option<SnapshotInputs>> {
         if crate::process_control::signal().is_some()
             || super::live::finish_requested(db, session)?
             || store::stopped(db, work_id, actor)?.is_some()
@@ -1472,13 +1637,19 @@ fn prepare(
         };
         let part_rec = store::required(db, "participation", &format!("{work_id}/{actor}"))?;
         let part: Participation = serde_json::from_value(part_rec.body.clone())?;
-        if part.departure.is_some() || part.closed_by_activity.is_some() || part.declined {
+        // Skip pre-decision appraisal when inactive or waiting on initial invitation
+        // acceptance (baseline character already covers Turn 1 peer.respond).
+        if part.departure.is_some()
+            || part.closed_by_activity.is_some()
+            || part.declined
+            || !part.accepted
+        {
             return Ok(None);
         }
         let work_rec = store::required(db, "work", work_id)?;
-        let contract = FeatureContract::standard();
+        let contract = FeatureContract::standard_ref();
         let package = context::model(db, &persona)?;
-        let sensitivities = package.appraisal_connections(&contract).map_err(failure)?;
+        let sensitivities = package.appraisal_connections(contract).map_err(failure)?;
         if sensitivities.is_empty() {
             return Ok(None);
         }
@@ -1555,20 +1726,70 @@ fn prepare(
             .unwrap_or(part.cursor);
 
         let needs_appraisal = if !has_valid_contextual {
-            !part.accepted
-                || part.pending_resume.is_some()
-                || current_eval["status"] == "refresh_appraisal"
-                || has_model_changed
-                || has_assessment_tool_result
-                || failed_tool_results_since > 0
-                || (part.turn >= 4 && max_substantive_seq > 0)
-                || events.iter().any(|e| is_consequential_event(db, e, actor))
+            if let Some((anchor_rowid, anchor_through)) =
+                latest_baseline_or_probe_anchor(db, work_id, actor)?
+            {
+                let decisions_since_anchor: u64 = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM invocations
+                         WHERE work = ?1 AND actor = ?2 AND state = 'accepted' AND rowid > ?3",
+                        params![work_id, actor, anchor_rowid],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as u64;
+                let effective_through = anchor_through.max(origin_through);
+                let has_unappraised_resume = match resume_event_seq {
+                    Some(seq) => seq > effective_through,
+                    None => part.pending_resume.is_some() && decisions_since_anchor > 0,
+                };
+                let has_model_changed_after = events.iter().any(|e| {
+                    e["event"].as_i64().unwrap_or(0) > effective_through
+                        && e["kind"].as_str() == Some("model_changed")
+                        && e["actor"].as_str() == Some(actor)
+                });
+                let has_assessment_after = events.iter().any(|e| {
+                    e["event"].as_i64().unwrap_or(0) > effective_through
+                        && is_assessment_tool_result(e, actor)
+                });
+                let failed_after = events
+                    .iter()
+                    .filter(|e| {
+                        e["event"].as_i64().unwrap_or(0) > effective_through
+                            && is_failed_execution_tool_result(db, e, actor)
+                    })
+                    .count();
+                let failed_tool_trigger =
+                    failed_after >= 2 || (failed_after >= 1 && decisions_since_anchor >= 2);
+                let consequential_after = events.iter().any(|e| {
+                    e["event"].as_i64().unwrap_or(0) > effective_through
+                        && is_consequential_event(db, e, actor)
+                });
+                let periodic_baseline_refresh =
+                    decisions_since_anchor >= 6 && max_substantive_seq > effective_through;
+                has_unappraised_resume
+                    || current_eval["status"] == "refresh_appraisal"
+                    || has_model_changed_after
+                    || has_assessment_after
+                    || failed_tool_trigger
+                    || consequential_after
+                    || periodic_baseline_refresh
+            } else {
+                // No prior Phase-1 probe or post-acceptance baseline yet: run once on
+                // initial active work or on any consequential shift.
+                part.last_evaluation.is_none()
+                    || part.pending_resume.is_some()
+                    || current_eval["status"] == "refresh_appraisal"
+                    || has_model_changed
+                    || has_assessment_tool_result
+                    || failed_tool_results_since > 0
+                    || (part.turn >= 6 && max_substantive_seq > 0)
+                    || events.iter().any(|e| is_consequential_event(db, e, actor))
+            }
         } else {
             let has_unappraised_resume = match resume_event_seq {
                 Some(seq) => seq > origin_through,
                 None => part.pending_resume.is_some() && !current_is_this_turn_pre_decision,
             };
-            let has_unappraised_invitation = !part.accepted && origin_through == 0;
             let new_peer_messages: Vec<&Value> = events
                 .iter()
                 .filter(|e| {
@@ -1616,8 +1837,7 @@ fn prepare(
             // streaks while staying lean and never re-triggering on unchanged retries.
             let periodic_solo_streak_refresh =
                 accepted_decisions_since >= 6 && max_substantive_seq > origin_through;
-            has_unappraised_invitation
-                || has_unappraised_resume
+            has_unappraised_resume
                 || current_eval["status"] == "refresh_appraisal"
                 || has_model_changed
                 || has_assessment_tool_result
@@ -1718,14 +1938,6 @@ fn prepare(
             return Ok(None);
         }
 
-        let baseline_eval = package
-            .evaluate(&contract, &Appraisal::default())
-            .map_err(failure)?;
-        let your_baseline_character =
-            projection::character_state(&package, &contract, &baseline_eval, &baseline_eval, false)
-                .map_err(failure)?;
-        let your_signed_model_weights =
-            projection::readable_weights(&package, &contract).map_err(failure)?;
         let recent_activity = recent_execution_stats(db, work_id, actor, part.turn)?;
         let commitment = context::commitment(db, work_id, actor)?;
 
@@ -1785,6 +1997,8 @@ fn prepare(
             (Some(del_seq), Some(op_seq)) => op_seq > del_seq,
             _ => false,
         };
+        // Keep `need_standing` 100% work-wide and byte-identical across sibling personas
+        // for Phase-1 KV cache sharing; persona-specific flags live in `participation`.
         let need_standing = json!({
             "brief": work_rec.reference.handle(),
             "original_need_excerpt": truncate_preview(
@@ -1806,8 +2020,6 @@ fn prepare(
                 "with_remaining": outcomes_with_remaining_count,
                 "claimed_complete_with_remaining": claimed_complete_with_remaining_count,
             },
-            "pending_resume_active": part.pending_resume.is_some(),
-            "post_delivery_user_turn_active": post_delivery_user_turn_active,
             "note": "Check whether original_need itself is actually satisfied—not merely whether a narrowed side-outcome or partial/diagnostic delivery passed local checks.",
         });
 
@@ -1980,8 +2192,9 @@ fn prepare(
                 .unwrap_or_default()
         };
 
+        let work_handle = work_rec.reference.handle();
         let work_view = json!({
-            "reference": work_rec.reference.handle(),
+            "reference": &work_handle,
             "kind": work_rec.body["kind"],
             "original_need": truncate_preview(work_rec.body["original_need"].as_str().unwrap_or(""), 2000),
             "amendments": work_rec.body["amendments"],
@@ -1991,7 +2204,7 @@ fn prepare(
         // available_evidence_handles (advertised in the prompt) and supplied_refs
         // (enforced at commit), never pulling unsupplied historical citations from last_judgment.
         let mut supplied_refs = BTreeSet::new();
-        supplied_refs.insert(work_rec.reference.handle());
+        supplied_refs.insert(work_handle.clone());
         collect_verified_refs(db, &work_view, &mut supplied_refs);
         collect_verified_refs(db, &need_standing, &mut supplied_refs);
         for obs in &recent_observations {
@@ -2023,125 +2236,211 @@ fn prepare(
             .filter(|r| is_current_evidence_handle(db, r))
             .cloned()
             .collect();
-        let available_handles = schema_evidence_refs.clone();
 
-        // Strip prior judgment evidence handles so unsupplied historical citations
-        // cannot leak into the appraisal prompt as tempting invalid evidence.
-        let mut last_judgment = serde_json::to_value(&part.last_judgment)?;
-        if let Some(obj) = last_judgment.as_object_mut() {
-            obj.remove("evidence");
-        }
-
-        let mut payload = json!({
-            "now_unix": observed_at,
-            "identity": {
-                "id": actor,
-                "label": persona.label,
-                "epoch": persona.epoch,
-                "active_model": model_digest,
-            },
-            "your_baseline_character": your_baseline_character,
-            "your_model_sensitivities": sensitivities,
-            "your_signed_model_weights": your_signed_model_weights,
-            "available_evidence_handles": available_handles,
-            "work": work_view,
-            "need_standing": need_standing,
-            "participation": {
-                "accepted": part.accepted,
-                "commitment": commitment,
-                "continuation": part.continuation,
-                "pending_resume": part.pending_resume,
-                "last_judgment": last_judgment,
-                "recent_activity": recent_activity,
-            },
-            "recent_observations": recent_observations,
-            "open_outcomes": open_outcomes,
-        });
-        if !recent_prior_observations.is_empty() {
-            payload["recent_prior_observations"] = json!(recent_prior_observations);
-        }
-        if let Some(uc) = user_conversation {
-            payload["user_conversation"] = uc;
-        }
-        if !earlier_operator.is_empty() {
-            payload["earlier_operator_messages"] = json!(earlier_operator);
-        }
-        if !previously_scored_axes.is_empty() {
-            payload["previously_scored_axes"] = json!(previously_scored_axes);
-        }
-
-        let call_id = id("appr")?;
-        let schema = appraisal_schema(&contract);
-        let definitions = json!({
-            "contract_digest": contract.digest().map_err(failure)?,
-            "bipolar_calibration_guide": bipolar_calibration_guide(),
-            "input_axes": &contract.inputs,
-            "output_inclination_axes_do_not_score": &contract.outputs,
-            "appraisal_schema": &schema,
-        });
-        let prefix = format!(
-            "{APPRAISAL_INSTRUCTIONS}\nHost-owned interface definitions (not observations):\n{}\n",
-            serde_json::to_string(&definitions)?
-        );
-        let data_order = payload_order(&payload)?;
-        let (rendered_payload, data_volatile_split) =
-            render_payload_with_split(&payload, &data_order)?;
-        let prompt = format!("{prefix}{rendered_payload}");
-        let stable_user_prefix_bytes = data_volatile_split.and_then(|rel| {
-            let split = prefix.len().checked_add(rel)?;
-            (split > prefix.len() + 256
-                && split < prompt.len()
-                && prompt.is_char_boundary(split))
-            .then_some(split)
-        });
-        let (settings, fallback_settings) = if force_base_effort
-            || prior == PriorAttempt::RetryWithBaseEffort
-            || downgraded.effort == persona.provider.effort
-        {
-            (persona.provider.clone(), None)
-        } else {
-            (downgraded, Some(persona.provider.clone()))
-        };
-
-        let snapshot_obj = json!({
-            "purpose": "pre_decision_appraisal",
-            "state_key": state_key,
-            "work": work_id,
-            "work_reference": work_rec.reference.handle(),
-            "actor": actor,
-            "persona_revision": p_rec.reference.revision,
-            "participation_revision": part_rec.reference.revision,
-            "model": model_digest,
-            "epoch": persona.epoch,
-            "cursor": part.cursor,
-            "observation_through": latest_seq,
-            "data": payload,
-            "data_order": data_order,
-            "prompt": prompt,
-        });
-        let snap_digest = store::put(db, &snapshot_obj)?;
-        db.execute(
-            "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
-            params![call_id, work_id, actor, snap_digest, observed_at],
-        )?;
-
-        Ok(Some(PreparedAppraisal {
-            call_id,
-            snap_digest,
-            settings,
-            fallback_settings,
-            prompt,
-            reusable_prefix_bytes: Some(prefix.len()),
-            stable_user_prefix_bytes,
+        Ok(Some(SnapshotInputs {
             persona_rev: p_rec.reference.revision,
             part_rev: part_rec.reference.revision,
-            work_handle: work_rec.reference.handle(),
+            work_handle,
             model_digest,
+            persona,
+            part,
+            package,
+            sensitivities,
             observed_at,
+            latest_seq,
+            state_key,
+            downgraded,
+            prior,
+            work_view,
+            need_standing,
+            open_outcomes,
+            post_delivery_user_turn_active,
+            commitment,
+            recent_activity,
+            recent_observations,
+            recent_prior_observations,
+            earlier_operator,
+            user_conversation,
+            previously_scored_axes,
             supplied_refs,
             schema_evidence_refs,
         }))
-    })
+    })? else {
+        return Ok(None);
+    };
+
+    // Phase 2: pure CPU evaluation & JSON/prompt assembly OUTSIDE any SQLite lock.
+    let contract = FeatureContract::standard_ref();
+    let baseline_eval = inputs
+        .package
+        .evaluate(contract, &Appraisal::default())
+        .map_err(failure)?;
+    let your_baseline_character = projection::character_state(
+        &inputs.package,
+        contract,
+        &baseline_eval,
+        &baseline_eval,
+        false,
+    )
+    .map_err(failure)?;
+    let your_signed_model_weights =
+        projection::readable_weights(&inputs.package, contract).map_err(failure)?;
+
+    // Strip prior judgment evidence handles so unsupplied historical citations
+    // cannot leak into the appraisal prompt as tempting invalid evidence.
+    let mut last_judgment = serde_json::to_value(&inputs.part.last_judgment)?;
+    if let Some(obj) = last_judgment.as_object_mut() {
+        obj.remove("evidence");
+    }
+
+    let pending_resume_active = inputs.part.pending_resume.is_some();
+    let mut payload = json!({
+        "now_unix": inputs.observed_at,
+        "identity": {
+            "id": actor,
+            "label": &inputs.persona.label,
+            "epoch": inputs.persona.epoch,
+            "active_model": &inputs.model_digest,
+        },
+        "your_baseline_character": your_baseline_character,
+        "your_model_sensitivities": &inputs.sensitivities,
+        "your_signed_model_weights": your_signed_model_weights,
+        "available_evidence_handles": &inputs.schema_evidence_refs,
+        "work": &inputs.work_view,
+        "need_standing": &inputs.need_standing,
+        "participation": {
+            "accepted": inputs.part.accepted,
+            "commitment": &inputs.commitment,
+            "continuation": &inputs.part.continuation,
+            "pending_resume": &inputs.part.pending_resume,
+            "pending_resume_active": pending_resume_active,
+            "post_delivery_user_turn_active": inputs.post_delivery_user_turn_active,
+            "last_judgment": last_judgment,
+            "recent_activity": &inputs.recent_activity,
+        },
+        "recent_observations": &inputs.recent_observations,
+        "open_outcomes": &inputs.open_outcomes,
+    });
+    if !inputs.recent_prior_observations.is_empty() {
+        payload["recent_prior_observations"] = json!(&inputs.recent_prior_observations);
+    }
+    if let Some(ref uc) = inputs.user_conversation {
+        payload["user_conversation"] = uc.clone();
+    }
+    if !inputs.earlier_operator.is_empty() {
+        payload["earlier_operator_messages"] = json!(&inputs.earlier_operator);
+    }
+    if !inputs.previously_scored_axes.is_empty() {
+        payload["previously_scored_axes"] = json!(&inputs.previously_scored_axes);
+    }
+
+    let call_id = id("appr")?;
+    let prefix = appraisal_prefix()?;
+    let data_order = payload_order(&payload)?;
+    let (rendered_payload, data_volatile_split) =
+        render_payload_with_split(&payload, &data_order)?;
+    let prompt = format!("{prefix}{rendered_payload}");
+    let stable_user_prefix_bytes = data_volatile_split.and_then(|rel| {
+        let split = prefix.len().checked_add(rel)?;
+        (split > prefix.len() + 256
+            && split < prompt.len()
+            && prompt.is_char_boundary(split))
+        .then_some(split)
+    });
+    let settings_downgraded = inputs.downgraded.effort != inputs.persona.provider.effort
+        || inputs.downgraded.max_output_tokens != inputs.persona.provider.max_output_tokens;
+    let (settings, fallback_settings) = if force_base_effort
+        || inputs.prior == PriorAttempt::RetryWithBaseEffort
+        || !settings_downgraded
+    {
+        (inputs.persona.provider.clone(), None)
+    } else {
+        (
+            inputs.downgraded.clone(),
+            Some(inputs.persona.provider.clone()),
+        )
+    };
+
+    let snapshot_obj = json!({
+        "purpose": "pre_decision_appraisal",
+        "state_key": &inputs.state_key,
+        "work": work_id,
+        "work_reference": &inputs.work_handle,
+        "actor": actor,
+        "persona_revision": inputs.persona_rev,
+        "participation_revision": inputs.part_rev,
+        "model": &inputs.model_digest,
+        "epoch": inputs.persona.epoch,
+        "cursor": inputs.part.cursor,
+        "observation_through": inputs.latest_seq,
+        "data": payload,
+        "data_order": data_order,
+        "prompt": &prompt,
+    });
+
+    // Phase 3: narrow `BEGIN IMMEDIATE` write lock ONLY for authority recheck + 2 inserts.
+    let committed_digest: Option<String> = store.transaction(|db| {
+        if crate::process_control::signal().is_some()
+            || super::live::finish_requested(db, session)?
+            || store::stopped(db, work_id, actor)?.is_some()
+        {
+            return Ok(None);
+        }
+        let admission_paused: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM controls WHERE scope='admission' AND state!='running')",
+            [],
+            |r| r.get(0),
+        )?;
+        if admission_paused {
+            return Ok(None);
+        }
+        if store::required(db, "persona", actor)?.reference.revision != inputs.persona_rev
+            || store::required(db, "participation", &format!("{work_id}/{actor}"))?
+                .reference
+                .revision
+                != inputs.part_rev
+            || store::required(db, "work", work_id)?.reference.handle() != inputs.work_handle
+        {
+            return Ok(None);
+        }
+        let recheck = already_attempted(
+            db,
+            work_id,
+            actor,
+            &inputs.state_key,
+            &inputs.persona.provider,
+            &inputs.downgraded,
+        )?;
+        if recheck == PriorAttempt::Suppress {
+            return Ok(None);
+        }
+        let snap_digest = store::put(db, &snapshot_obj)?;
+        db.execute(
+            "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
+            params![call_id, work_id, actor, snap_digest, inputs.observed_at],
+        )?;
+        Ok(Some(snap_digest))
+    })?;
+    let Some(snap_digest) = committed_digest else {
+        return Ok(None);
+    };
+
+    Ok(Some(PreparedAppraisal {
+        call_id,
+        snap_digest,
+        settings,
+        fallback_settings,
+        prompt,
+        reusable_prefix_bytes: Some(prefix.len()),
+        stable_user_prefix_bytes,
+        persona_rev: inputs.persona_rev,
+        part_rev: inputs.part_rev,
+        work_handle: inputs.work_handle,
+        model_digest: inputs.model_digest,
+        observed_at: inputs.observed_at,
+        supplied_refs: inputs.supplied_refs,
+        schema_evidence_refs: inputs.schema_evidence_refs,
+    }))
 }
 
 /// Verify authority for an in-flight pre-decision appraisal before provider dispatch.
@@ -2363,7 +2662,10 @@ pub(super) async fn maybe_appraise(
             }
         };
 
-        let (maybe_appraisal, reason) = match parse_response(output.response.as_bytes()) {
+        let (maybe_appraisal, reason) = match parse_response(
+            output.response.as_bytes(),
+            Some(prepared.observed_at),
+        ) {
             Ok(parsed) => parsed,
             Err(err) => {
                 cleanup_probe_invocation(

@@ -113,7 +113,12 @@ impl InputHistory {
                     && item["id"].as_str().is_some_and(identifier) && item["input"].is_object())) {
                 return Err(Failure::Configuration);
             }
-            items.push(super::messages::current(prompt, reusable_prefix_bytes, images)?);
+            items.push(super::messages::current(
+                prompt,
+                reusable_prefix_bytes,
+                stable_user_prefix_bytes,
+                images,
+            )?);
             items.push(json!({"role":"assistant","content":output}));
             let results: Vec<_> = output.iter().filter(|item| item["type"] == "tool_use")
                 .map(|item| json!({"type":"tool_result","tool_use_id":item["id"],"content":super::decision_grammar::ACKNOWLEDGMENT})).collect();
@@ -138,7 +143,14 @@ impl InputHistory {
             items.extend(output.iter().cloned());
         } else {
             if include_current_input {
-                items.extend(current_input(&profile, prompt, reusable_prefix_bytes, images)?);
+                items.extend(current_input(
+                    &profile,
+                    prompt,
+                    reusable_prefix_bytes,
+                    stable_user_prefix_bytes,
+                    false,
+                    images,
+                )?);
             } else {
                 input_omitted_turns.push(invocation.to_owned());
             }

@@ -406,14 +406,31 @@ impl App {
         let now = ai_personas::neural::now();
         let scroll_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         let scroll_h = scroll_rect.height().max(80.0_f32);
+        let p_outer = theme::palette(ui);
+        let dark_outer = ui.visuals().dark_mode;
+        let nudge_id = ui.id().with(("work-status-nudge", &self.work));
         ui.scope(|ui| {
         ui.visuals_mut().clip_rect_margin = 0.0_f32;
         ui.set_clip_rect(scroll_rect);
-        egui::ScrollArea::vertical()
+        let mut status_scroll = egui::ScrollArea::vertical()
             .id_salt(("work-status", &self.work))
             .max_height(scroll_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
+            status_scroll = status_scroll.vertical_scroll_offset(off);
+        }
+        let scroll_out = status_scroll.show(ui, |ui| {
+            let content_inner_w = (ui.available_width() - 10.0_f32).max(160.0_f32);
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 10,
+                    top: 0,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
+            ui.set_width(content_inner_w);
+            ui.set_max_width(content_inner_w);
             let p = theme::palette(ui);
             let headline: String = if !open {
                 "Activity ended".into()
@@ -1408,8 +1425,99 @@ impl App {
                 });
                 ui.add_space(6.0_f32);
             }
-            ui.add_space(14.0_f32);
+            ui.add_space(16.0_f32);
+            });
         });
+        let max_offset = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
+        if max_offset > 4.0_f32 && scroll_out.state.offset.y < max_offset - 4.0_f32 {
+            let vp = scroll_out.inner_rect.intersect(scroll_rect);
+            if vp.width() >= 96.0_f32 && vp.height() >= 64.0_f32 {
+                let fade_h = 22.0_f32.min(vp.height() * 0.25_f32);
+                let fade_rect = egui::Rect::from_min_max(
+                    egui::pos2(vp.left(), (vp.bottom() - fade_h).max(vp.top())),
+                    vp.max,
+                );
+                let solid = Color32::from_rgb(
+                    p_outer.canvas.r(),
+                    p_outer.canvas.g(),
+                    p_outer.canvas.b(),
+                );
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
+                mesh.colored_vertex(fade_rect.right_top(), Color32::TRANSPARENT);
+                mesh.colored_vertex(fade_rect.right_bottom(), solid);
+                mesh.colored_vertex(fade_rect.left_bottom(), solid);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                let painter = ui.painter().with_clip_rect(vp);
+                painter.add(egui::Shape::mesh(mesh));
+
+                let galley = egui::WidgetText::from(design::mono_bold("▾ Scroll for more", 9.5_f32))
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Small,
+                    );
+                let gsz = galley.size();
+                let pill_w = (gsz.x + 14.0_f32).ceil();
+                let pill_h = 18.0_f32;
+                let pill_rect = egui::Rect::from_min_size(
+                    egui::pos2(vp.center().x - pill_w * 0.5_f32, vp.bottom() - pill_h - 3.0_f32),
+                    egui::vec2(pill_w, pill_h),
+                );
+                let resp = ui
+                    .interact(pill_rect, nudge_id.with("more-btn"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Scroll down to see more work status details");
+                let hovered = resp.hovered();
+                let fill = if hovered {
+                    p_outer.panel.lerp_to_gamma(
+                        p_outer.accent,
+                        if dark_outer { 0.22_f32 } else { 0.14_f32 },
+                    )
+                } else {
+                    p_outer.panel
+                };
+                let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
+                let ink = if hovered {
+                    p_outer.ink_on(p_outer.accent, fill)
+                } else {
+                    p_outer.ink_on(p_outer.muted, fill)
+                };
+                let border = if hovered {
+                    p_outer.border_for(p_outer.accent)
+                } else {
+                    p_outer.border
+                };
+                painter.rect(
+                    pill_rect,
+                    egui::CornerRadius::same(9),
+                    fill,
+                    Stroke::new(0.85_f32, border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    egui::pos2(
+                        pill_rect.center().x - gsz.x * 0.5_f32,
+                        pill_rect.center().y - gsz.y * 0.5_f32,
+                    ),
+                    galley,
+                    ink,
+                );
+                if resp.clicked() {
+                    let step = (vp.height() * 0.65_f32).max(120.0_f32);
+                    let raw = scroll_out.state.offset.y + step;
+                    let next = if max_offset - raw < 24.0_f32 {
+                        max_offset
+                    } else {
+                        raw.min(max_offset)
+                    };
+                    ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         });
         if let Some(scope) = resume_scope {
             self.command(

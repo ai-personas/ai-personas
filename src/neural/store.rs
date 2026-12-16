@@ -24,6 +24,10 @@ pub struct Record {
     pub body: Value,
 }
 
+static VERIFIED_STORE_SCHEMAS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
+
 pub struct Store {
     pub root: PathBuf,
     pub db: Connection,
@@ -72,75 +76,113 @@ impl Store {
             CREATE TABLE controls(scope TEXT PRIMARY KEY,state TEXT NOT NULL,revision INTEGER NOT NULL,reason TEXT NOT NULL,updated INTEGER NOT NULL);
             CREATE TABLE asset_index(id TEXT PRIMARY KEY,path TEXT NOT NULL,owner TEXT NOT NULL,cues TEXT NOT NULL);
             CREATE INDEX asset_paths ON asset_index(path);
+            CREATE TABLE provider_outputs(receipt TEXT PRIMARY KEY REFERENCES objects(digest),digest TEXT NOT NULL,bytes BLOB NOT NULL);
             COMMIT;")?;
         let transaction=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         initialize(&transaction)?;
         transaction.commit()?;
         db.close().map_err(|(_,e)|e)?;
         file.as_file().sync_all()?;
-        file.persist_noclobber(root.join("neural.sqlite")).map_err(|e|e.error)?;
+        let db_path = root.join("neural.sqlite");
+        file.persist_noclobber(&db_path).map_err(|e|e.error)?;
         #[cfg(unix)]
         std::fs::File::open(&root)?.sync_all()?;
+        if let Some(cache) = VERIFIED_STORE_SCHEMAS.get() {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&db_path);
+        }
         Self::open(&root)
     }
 
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
+        let db_path = root.join("neural.sqlite");
         let mut db = Connection::open_with_flags(
-            root.join("neural.sqlite"),
+            &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch(
             "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;",
         )?;
-        let format: String =
-            db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
-                r.get(0)
-            })?;
-        if format != "neural-runtime-v2" {
-            return Err(failure("unsupported neural runtime format"));
-        }
-        let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        let journal_mode = if journal_mode.eq_ignore_ascii_case("wal") {
-            journal_mode
-        } else {
-            db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
+        let schema_verified = {
+            let cache = VERIFIED_STORE_SCHEMAS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.contains(&db_path)
         };
-        if !journal_mode.eq_ignore_ascii_case("wal") {
-            return Err(failure(format!(
-                "SQLite WAL journal mode is required, but database reported '{journal_mode}'"
-            )));
-        }
-        let indexed: i64 = db.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
-                'invocation_actor_state',
-                'event_invocation_kind',
-                'invocation_state_updated',
-                'version_kind_invocation',
-                'outbox_invocation',
-                'events_kind_seq',
-                'invocations_updated',
-                'invocations_actor_updated',
-                'versions_kind_created'
-            )",
-            [],
-            |r| r.get(0),
-        )?;
-        if indexed < 9 {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS invocation_actor_state ON invocations(actor,state,updated);
-                 CREATE INDEX IF NOT EXISTS event_invocation_kind ON events(invocation,kind);
-                 CREATE INDEX IF NOT EXISTS invocation_state_updated ON invocations(state,updated);
-                 CREATE INDEX IF NOT EXISTS version_kind_invocation ON versions(kind,invocation);
-                 CREATE INDEX IF NOT EXISTS outbox_invocation ON outbox(invocation,ordinal);
-                 CREATE INDEX IF NOT EXISTS events_kind_seq ON events(kind, seq);
-                 CREATE INDEX IF NOT EXISTS invocations_updated ON invocations(updated);
-                 CREATE INDEX IF NOT EXISTS invocations_actor_updated ON invocations(actor, updated DESC);
-                 CREATE INDEX IF NOT EXISTS versions_kind_created ON versions(kind, created DESC);",
+        if !schema_verified {
+            let format: String =
+                db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
+                    r.get(0)
+                })?;
+            if format != "neural-runtime-v2" {
+                return Err(failure("unsupported neural runtime format"));
+            }
+            let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            let journal_mode = if journal_mode.eq_ignore_ascii_case("wal") {
+                journal_mode
+            } else {
+                db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
+            };
+            if !journal_mode.eq_ignore_ascii_case("wal") {
+                return Err(failure(format!(
+                    "SQLite WAL journal mode is required, but database reported '{journal_mode}'"
+                )));
+            }
+            let indexed: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
+                    'invocation_actor_state',
+                    'event_invocation_kind',
+                    'invocation_state_updated',
+                    'version_kind_invocation',
+                    'outbox_invocation',
+                    'events_kind_seq',
+                    'invocations_updated',
+                    'invocations_actor_updated',
+                    'versions_kind_created'
+                )",
+                [],
+                |r| r.get(0),
             )?;
-            tx.commit()?;
+            let has_provider_outputs: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_outputs')",
+                [],
+                |r| r.get(0),
+            )?;
+            if indexed < 9 || !has_provider_outputs {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if indexed < 9 {
+                    tx.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS invocation_actor_state ON invocations(actor,state,updated);
+                         CREATE INDEX IF NOT EXISTS event_invocation_kind ON events(invocation,kind);
+                         CREATE INDEX IF NOT EXISTS invocation_state_updated ON invocations(state,updated);
+                         CREATE INDEX IF NOT EXISTS version_kind_invocation ON versions(kind,invocation);
+                         CREATE INDEX IF NOT EXISTS outbox_invocation ON outbox(invocation,ordinal);
+                         CREATE INDEX IF NOT EXISTS events_kind_seq ON events(kind, seq);
+                         CREATE INDEX IF NOT EXISTS invocations_updated ON invocations(updated);
+                         CREATE INDEX IF NOT EXISTS invocations_actor_updated ON invocations(actor, updated DESC);
+                         CREATE INDEX IF NOT EXISTS versions_kind_created ON versions(kind, created DESC);",
+                    )?;
+                }
+                if !has_provider_outputs {
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS provider_outputs(
+                            receipt TEXT PRIMARY KEY REFERENCES objects(digest),
+                            digest TEXT NOT NULL,
+                            bytes BLOB NOT NULL
+                        );",
+                    )?;
+                }
+                tx.commit()?;
+            }
+            let cache = VERIFIED_STORE_SCHEMAS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(db_path);
         }
         Ok(Self { root, db })
     }
@@ -507,15 +549,25 @@ fn blob_cache_shard(digest: &str) -> &'static std::sync::Mutex<VerifiedBlobShard
     &shards[nibble & (BLOB_CACHE_SHARDS - 1)]
 }
 
-pub fn put_bytes(db: &Connection, media: &str, bytes: &[u8]) -> Result<String> {
-    let digest = crate::store::sha256_bytes(bytes);
-    insert_bytes(db, &digest, media, bytes)?;
+pub(super) fn put_prehashed_bytes(
+    db: &Connection,
+    digest: &str,
+    media: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    insert_bytes(db, digest, media, bytes)?;
     if bytes.len() <= BLOB_SHARD_MAX_BYTES {
-        let mut shard = blob_cache_shard(&digest)
+        let mut shard = blob_cache_shard(digest)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        shard.insert(digest.clone(), std::sync::Arc::<[u8]>::from(bytes));
+        shard.insert(digest.to_owned(), std::sync::Arc::<[u8]>::from(bytes));
     }
+    Ok(())
+}
+
+pub fn put_bytes(db: &Connection, media: &str, bytes: &[u8]) -> Result<String> {
+    let digest = crate::store::sha256_bytes(bytes);
+    put_prehashed_bytes(db, &digest, media, bytes)?;
     Ok(digest)
 }
 

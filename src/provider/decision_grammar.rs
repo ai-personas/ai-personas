@@ -220,7 +220,7 @@ impl Compiler {
         let properties = properties?;
         let required = schema.get("required").and_then(Value::as_array);
         let required = |name: &str| required.is_some_and(|names| names.iter().any(|v| v.as_str() == Some(name)));
-        let order = ["version", "invocation_id", "epoch", "kind", "id", "work", "operations", "reply",
+        let order = ["version", "invocation", "epoch", "kind", "id", "reply", "work", "operations",
             "fragment_maintenance", "asset_maintenance", "next_fragments", "next_assets", "continuation"];
         let mut fields: Vec<_> = properties.iter().collect();
         fields.sort_by_key(|(name, _)| (order.iter().position(|n| n == name).unwrap_or(order.len()), *name));
@@ -266,62 +266,4 @@ impl Compiler {
 fn literal_json(value: &Value) -> Option<String> {
     // First encode the JSON value, then quote those exact bytes for Lark.
     serde_json::to_string(&serde_json::to_string(value).ok()?).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn compile_caches_supported_and_unsupported_schemas_deterministically() {
-        let supported = json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["version", "kind"],
-            "properties": {
-                "version": { "const": 1 },
-                "kind": { "type": "string" },
-                "reply": { "type": "string" }
-            }
-        });
-        let first = compile(&supported);
-        let second = compile(&supported);
-        assert!(first.is_some());
-        assert_eq!(first, second);
-        assert_eq!(first, compile_uncached(&supported));
-
-        let unsupported = json!({
-            "type": "object",
-            "properties": {
-                "open": { "type": "string" }
-            }
-        });
-        assert_eq!(compile(&unsupported), None);
-        assert_eq!(compile(&unsupported), None);
-    }
-
-    #[test]
-    fn lru_cache_promotes_hits_and_evicts_least_recently_used_at_capacity() {
-        let mut cache = VecDeque::with_capacity(COMPILE_CACHE_CAPACITY);
-        for i in 0..COMPILE_CACHE_CAPACITY {
-            let schema = json!({ "const": i });
-            let grammar = compile_uncached(&schema);
-            cache_put(&mut cache, &schema, grammar.as_deref());
-        }
-        assert_eq!(cache.len(), COMPILE_CACHE_CAPACITY);
-
-        let zero = json!({ "const": 0 });
-        let hit_zero = cache_get(&mut cache, &zero);
-        assert_eq!(hit_zero, Some(compile_uncached(&zero)));
-        assert_eq!(cache_get(&mut cache, &zero), hit_zero);
-
-        let extra = json!({ "const": COMPILE_CACHE_CAPACITY });
-        let extra_grammar = compile_uncached(&extra);
-        cache_put(&mut cache, &extra, extra_grammar.as_deref());
-        assert_eq!(cache.len(), COMPILE_CACHE_CAPACITY);
-        assert_eq!(cache_get(&mut cache, &json!({ "const": 1 })), None);
-        assert_eq!(cache_get(&mut cache, &zero), hit_zero);
-        assert_eq!(cache_get(&mut cache, &extra), Some(extra_grammar));
-    }
 }

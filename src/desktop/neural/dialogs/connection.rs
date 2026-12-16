@@ -57,8 +57,334 @@ pub(super) struct SettingsBodyOutcome {
     pub primary_enabled: bool,
     pub primary_hover: Option<String>,
     pub primary_disabled_hover: Option<String>,
+    pub secondary_label: Option<String>,
+    pub secondary_enabled: bool,
+    pub secondary_hover: Option<String>,
+    pub selection_summary: Option<String>,
+    pub selection_summary_hover: Option<String>,
     pub colab_action_required: Option<String>,
     pub backup_path: Option<std::path::PathBuf>,
+}
+
+const COLAB_AUTH_CACHE_TTL_SECS: u64 = 15 * 60;
+const COLAB_AUTH_CACHE_MAX_BYTES: u64 = 65_536;
+
+static LAST_VALID_COLAB_AUTH: std::sync::OnceLock<
+    std::sync::Mutex<Option<(ai_personas::colab_cli::ColabAuthMode, u64)>>,
+> = std::sync::OnceLock::new();
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(serde::Deserialize)]
+struct DiskCachedColabAuth {
+    auth_mode: ai_personas::colab_cli::ColabAuthMode,
+    cached_at_unix: u64,
+    status: ai_personas::colab_cli::ColabAuthStatus,
+}
+
+fn read_disk_cached_colab_auth_valid(auth_mode: ai_personas::colab_cli::ColabAuthMode) -> bool {
+    let Some(path) = ai_personas::colab_cli::state_dir().map(|d| d.join("auth-cache.json")) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if ai_personas::platform::is_reparse_or_symlink(&meta)
+        || !meta.is_file()
+        || meta.len() > COLAB_AUTH_CACHE_MAX_BYTES
+    {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    if raw.len() as u64 > COLAB_AUTH_CACHE_MAX_BYTES {
+        return false;
+    }
+    let Ok(entry) = serde_json::from_str::<DiskCachedColabAuth>(&raw) else {
+        return false;
+    };
+    if entry.auth_mode != auth_mode {
+        return false;
+    }
+    let now = unix_now_secs();
+    let Some(age) = now.checked_sub(entry.cached_at_unix) else {
+        return false;
+    };
+    let max_ttl = match &entry.status {
+        ai_personas::colab_cli::ColabAuthStatus::SignedIn {
+            expires_in_min: Some(mins),
+            ..
+        } => {
+            let Some(remaining) = mins.saturating_mul(60).checked_sub(60) else {
+                return false;
+            };
+            COLAB_AUTH_CACHE_TTL_SECS.min(remaining)
+        }
+        ai_personas::colab_cli::ColabAuthStatus::SignedIn { .. } => COLAB_AUTH_CACHE_TTL_SECS,
+        _ => return false,
+    };
+    max_ttl > 0 && age < max_ttl
+}
+
+fn has_valid_cached_colab_auth(auth_mode: ai_personas::colab_cli::ColabAuthMode) -> bool {
+    if read_disk_cached_colab_auth_valid(auth_mode) {
+        return true;
+    }
+    if let Some(lock) = LAST_VALID_COLAB_AUTH.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some((cached_mode, cached_at)) = *guard {
+                if cached_mode == auth_mode
+                    && unix_now_secs().saturating_sub(cached_at) < COLAB_AUTH_CACHE_TTL_SECS
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn record_colab_auth_cache(auth_mode: ai_personas::colab_cli::ColabAuthMode, signed_in: bool) {
+    let lock = LAST_VALID_COLAB_AUTH.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if signed_in {
+            *guard = Some((auth_mode, unix_now_secs()));
+        } else if guard.is_some_and(|(m, _)| m == auth_mode) {
+            *guard = None;
+        }
+    }
+}
+
+fn short_colab_engine_label(engine: ai_personas::colab_cli::ColabServingEngine) -> &'static str {
+    use ai_personas::colab_cli::ColabServingEngine;
+    match engine {
+        ColabServingEngine::Auto => "Auto",
+        ColabServingEngine::LlamaServer => "llama-server",
+        ColabServingEngine::Vllm => "vLLM",
+        ColabServingEngine::Sglang => "SGLang",
+        ColabServingEngine::VllmTpu => "vLLM-TPU",
+        ColabServingEngine::SglangJax => "SGLang-JAX",
+        ColabServingEngine::Ollama => "Ollama",
+    }
+}
+
+fn compact_cta_model_name(short_model: &str) -> String {
+    let trimmed = short_model.trim();
+    const MAX_CHARS: usize = 26;
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Reconcile a saved workspace Colab config against a live managed fallback runtime
+/// so reopening Settings reflects the actual running accelerator & model after fallback.
+fn reconcile_colab_cfg_with_live(
+    cfg: &ai_personas::colab_cli::WorkspaceColabConfig,
+    workspace_model: Option<&str>,
+) -> (ai_personas::colab_cli::WorkspaceColabConfig, Option<String>) {
+    let mut effective = cfg.clone();
+    let mut effective_model = workspace_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(live) = ai_personas::colab_cli::load_live_colab_state()
+        .filter(|s| s.status.eq_ignore_ascii_case("running"))
+    {
+        if ai_personas::colab_cli::endpoint_matches_managed(&live, &cfg.endpoint_base) {
+            let fell_back = live.requested_accelerator == Some(cfg.accelerator)
+                || live
+                    .fallback_note
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
+                || live
+                    .requested_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|rm| {
+                        effective_model
+                            .as_deref()
+                            .is_some_and(|wm| wm.eq_ignore_ascii_case(rm))
+                    });
+            let live_model = live.model_id.trim();
+            if fell_back && !live_model.is_empty() {
+                effective.accelerator = live.accelerator;
+                effective.high_mem = live.high_mem && live.accelerator.supports_high_mem();
+                effective.engine = if live.engine
+                    == ai_personas::colab_cli::ColabServingEngine::LlamaServer
+                    && !live.accelerator.is_tpu()
+                {
+                    ai_personas::colab_cli::ColabServingEngine::Auto
+                } else {
+                    live.engine
+                };
+                if !live.hf_repo.trim().is_empty() {
+                    effective.hf_repo = Some(live.hf_repo.trim().to_owned());
+                    effective.hf_file = live
+                        .hf_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|f| !f.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                effective_model = Some(live_model.to_owned());
+            }
+        }
+    }
+    (effective, effective_model)
+}
+
+fn read_workspace_colab_cfg_sync(
+    root: &std::path::Path,
+) -> Option<ai_personas::colab_cli::WorkspaceColabConfig> {
+    let db = data::open(root).ok()?;
+    let raw: String = db
+        .query_row(
+            "SELECT json_extract(CAST(o.bytes AS TEXT),'$.colab_cli')
+                FROM heads h JOIN objects o ON o.digest=h.digest
+                WHERE h.kind='config' AND h.id='runtime'
+                AND json_type(CAST(o.bytes AS TEXT),'$.colab_cli')='object'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    serde_json::from_str::<ai_personas::colab_cli::WorkspaceColabConfig>(&raw).ok()
+}
+
+/// Two-pass segmented tab rail that processes clicks BEFORE painting so active
+/// selection updates on the exact click frame with zero double-highlighting,
+/// and always triggers an immediate repaint on change.
+fn show_segmented_tabs<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    current: &mut T,
+    items: &[(T, &str)],
+    tone: Option<Color32>,
+) -> bool {
+    let p = theme::palette(ui);
+    let rail_fill = if p.dark { p.plinth } else { p.header };
+    let mut changed = false;
+    ui.push_id(id, |ui| {
+        egui::Frame::new()
+            .fill(rail_fill)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 3.0_f32);
+                    let pad_x = 10.0_f32;
+                    let pad_y = 4.5_f32;
+                    let mut slots = Vec::with_capacity(items.len());
+                    for &(value, label) in items {
+                        let measure_galley =
+                            egui::WidgetText::from(design::semibold(label, 13.0_f32)).into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::FontSelection::Default,
+                            );
+                        let total_w = (pad_x * 2.0_f32 + measure_galley.size().x).ceil();
+                        let total_h = (measure_galley.size().y + pad_y * 2.0_f32)
+                            .max(26.0_f32)
+                            .ceil();
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(total_w, total_h),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() && *current != value {
+                            *current = value;
+                            changed = true;
+                            ui.ctx().request_repaint();
+                        }
+                        slots.push((value, label, rect, resp));
+                    }
+                    for (value, label, rect, resp) in slots {
+                        let active = *current == value;
+                        let hovered = resp.hovered();
+                        let focused = resp.has_focus();
+                        let label_rich = if active {
+                            design::semibold(label, 13.0_f32)
+                        } else {
+                            design::medium(label, 13.0_f32)
+                        };
+                        let label_galley = egui::WidgetText::from(label_rich).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let (fill, stroke, text_col) = if active {
+                            if let Some(accent_tone) = tone {
+                                let f = p.wash(accent_tone);
+                                let ink = p.ink_on(accent_tone, f);
+                                (f, Stroke::new(1.0_f32, p.border_for(accent_tone)), ink)
+                            } else {
+                                (p.panel, Stroke::new(1.0_f32, p.border), p.text)
+                            }
+                        } else if hovered {
+                            (p.hover.gamma_multiply(0.78_f32), Stroke::NONE, p.text)
+                        } else {
+                            (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+                        };
+                        let painter = ui.painter();
+                        if fill != Color32::TRANSPARENT {
+                            painter.rect_filled(rect, 5.0_f32, fill);
+                        }
+                        let final_stroke = if focused {
+                            Stroke::new(1.2_f32, tone.map(|t| p.ink(t)).unwrap_or(p.accent))
+                        } else {
+                            stroke
+                        };
+                        if final_stroke != Stroke::NONE {
+                            painter.rect_stroke(
+                                rect,
+                                5.0_f32,
+                                final_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if active && tone.is_none() && rect.width() > 10.0_f32 {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.left() + 4.0_f32, rect.top() + 1.0_f32),
+                                    egui::pos2(rect.right() - 4.0_f32, rect.top() + 1.0_f32),
+                                ],
+                                Stroke::new(1.0_f32, p.specular),
+                            );
+                        }
+                        let label_sz = label_galley.size();
+                        painter.galley(
+                            egui::pos2(
+                                rect.center().x - label_sz.x * 0.5_f32,
+                                rect.center().y - label_sz.y * 0.5_f32,
+                            ),
+                            label_galley,
+                            text_col,
+                        );
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                ui.is_enabled(),
+                                active,
+                                label,
+                            )
+                        });
+                    }
+                });
+            });
+    });
+    changed
 }
 
 fn parse_access_mode(value: &Value) -> Option<AccessMode> {
@@ -169,9 +495,14 @@ pub(in crate::desktop::neural) struct Form {
     colab: ColabPanel,
     colab_active: bool,
     colab_edited: bool,
+    colab_cfg_applied_sync: bool,
+    cached_colab_signed_in: bool,
+    last_colab_auth_mode: ai_personas::colab_cli::ColabAuthMode,
     pending_colab_drain_switch: bool,
+    colab_switch_force_cancel: bool,
     resume_workspace_after_colab: bool,
     workspace_colab_model: Option<String>,
+    footer_height_cache: Option<((bool, bool, bool, bool), f32)>,
     codex_switch_model: String,
     codex_switch_effort: String,
     platform_switch_model: String,
@@ -207,6 +538,7 @@ impl Drop for Form {
             self.local_llm.cancel_pull();
         }
         self.pending_colab_drain_switch = false;
+        self.colab_switch_force_cancel = false;
         self.resume_workspace_after_colab = false;
         if self.colab.is_starting() {
             self.colab.cancel_start();
@@ -252,6 +584,7 @@ impl Form {
 
     pub(in crate::desktop::neural) fn cancel_colab_start(&mut self) {
         self.pending_colab_drain_switch = false;
+        self.colab_switch_force_cancel = false;
         self.resume_workspace_after_colab = false;
         if self.colab.is_starting() {
             self.colab.cancel_start();
@@ -376,9 +709,24 @@ impl Form {
                     .map(ToOwned::to_owned)
             })
             .flatten();
-        if let Some(active_model) = &workspace_colab_model {
+        // Hydrate saved Colab workspace config synchronously BEFORE `colab.poll(ctx)`
+        // starts background hydration so `apply_workspace_config` never invalidates
+        // `auth-cache.json` or triggers a redundant slow `colab whoami` subprocess.
+        let mut colab_cfg_applied_sync = false;
+        if colab_active {
+            if let Some(cfg) = read_workspace_colab_cfg_sync(&app.root) {
+                let (effective_cfg, effective_model) =
+                    reconcile_colab_cfg_with_live(&cfg, workspace_colab_model.as_deref());
+                colab.apply_workspace_config(&effective_cfg, effective_model.as_deref());
+                colab_cfg_applied_sync = true;
+            } else if let Some(active_model) = &workspace_colab_model {
+                colab.set_selected_model_fallback(active_model);
+            }
+        } else if let Some(active_model) = &workspace_colab_model {
             colab.set_selected_model_fallback(active_model);
         }
+        let last_colab_auth_mode = colab.auth_mode();
+        let cached_colab_signed_in = has_valid_cached_colab_auth(last_colab_auth_mode);
         Self {
             active_tab: SettingsTab::Connection,
             choice,
@@ -396,9 +744,14 @@ impl Form {
             colab,
             colab_active,
             colab_edited: false,
+            colab_cfg_applied_sync,
+            cached_colab_signed_in,
+            last_colab_auth_mode,
             pending_colab_drain_switch: false,
+            colab_switch_force_cancel: false,
             resume_workspace_after_colab: false,
             workspace_colab_model,
+            footer_height_cache: None,
             codex_switch_model: if any_local {
                 "gpt-5.4".into()
             } else {
@@ -507,25 +860,156 @@ impl Form {
         if self.pending_colab_drain_switch {
             let run_active = app.running || app.runner_observed();
             if run_active || app.busy {
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
             } else {
                 self.pending_colab_drain_switch = false;
+                self.colab_switch_force_cancel = false;
                 if self.choice == Some(Choice::Colab) {
                     self.local_error = None;
+                    app.pending_colab_launch_info = Some(self.build_colab_launch_notice());
                     self.colab.commit_start_detached(ctx);
                     app.pending_connection_override = None;
                     return Some(self.build_connect_colab_command(false));
                 } else {
                     self.resume_workspace_after_colab = false;
+                    if app.restore_global_after_colab_switch {
+                        app.restore_global_scheduling_async(ctx);
+                    }
                 }
             }
         }
+        self.sync_cached_colab_auth();
         None
     }
 
+    fn sync_cached_colab_auth(&mut self) {
+        let mode = self.colab.auth_mode();
+        if mode != self.last_colab_auth_mode {
+            self.last_colab_auth_mode = mode;
+            self.cached_colab_signed_in = has_valid_cached_colab_auth(mode);
+        }
+        if self.colab.auth_probed() {
+            let signed_in = self.colab.is_signed_in();
+            self.cached_colab_signed_in = signed_in;
+            record_colab_auth_cache(mode, signed_in);
+        }
+    }
+
+    fn colab_effectively_signed_in(&self) -> bool {
+        if self.colab.auth_probed() {
+            self.colab.is_signed_in()
+        } else {
+            self.colab.is_signed_in() || self.cached_colab_signed_in
+        }
+    }
+
     fn colab_probing(&self) -> bool {
-        (!self.colab.is_live_bridge_ready() && self.colab.is_probing())
-            || (self.colab_active && self.key_file_rx.is_some())
+        let has_known_auth_or_live =
+            self.colab.is_live_bridge_ready() || self.colab_effectively_signed_in();
+        (!has_known_auth_or_live && self.colab.is_probing())
+            || (self.colab_active && !self.colab_cfg_applied_sync && self.key_file_rx.is_some())
+    }
+
+    fn colab_resolved_engine(&self) -> ai_personas::colab_cli::ColabServingEngine {
+        let model = self.colab.selected_model_id();
+        let has_gguf = self.colab.hf_file().is_some()
+            || ai_personas::colab_cli::looks_like_gguf_selector(model)
+            || self
+                .colab
+                .hf_repo()
+                .is_some_and(ai_personas::colab_cli::looks_like_gguf_selector);
+        self.colab
+            .engine()
+            .resolve(self.colab.accelerator(), has_gguf, model)
+    }
+
+    fn colab_short_model(&self) -> String {
+        colab_short_model_label(self.colab.selected_model_id(), self.colab.hf_file())
+    }
+
+    fn colab_same_vm_diff_model(&self) -> bool {
+        let running_matches = self.colab.is_selected_running();
+        let running_differs = !running_matches && self.colab.running_differs_from_selection();
+        if !running_differs {
+            return false;
+        }
+        let target_hw = self
+            .colab
+            .accelerator()
+            .short_label(self.colab.high_mem());
+        self.colab
+            .running_instance_label()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|hw| !hw.is_empty() && hw.eq_ignore_ascii_case(target_hw))
+    }
+
+    fn build_colab_launch_notice(&self) -> ColabLaunchNotice {
+        let target_hw = self
+            .colab
+            .accelerator()
+            .short_label(self.colab.high_mem())
+            .to_owned();
+        let short_model = self.colab_short_model();
+        let already_running_match = self.colab.is_selected_running();
+        let is_switch = !already_running_match && self.colab.running_differs_from_selection();
+        let same_vm_switch = self.colab_same_vm_diff_model();
+        ColabLaunchNotice {
+            target_hw,
+            short_model,
+            already_running_match,
+            is_switch,
+            same_vm_switch,
+        }
+    }
+
+    fn colab_selection_summary(&self) -> Option<(String, String)> {
+        let target_hw = self
+            .colab
+            .accelerator()
+            .short_label(self.colab.high_mem());
+        let engine = short_colab_engine_label(self.colab_resolved_engine());
+        let short_model = self.colab_short_model();
+        let summary = if short_model.is_empty() {
+            format!("{target_hw} · {engine} · (no model selected)")
+        } else {
+            format!("{target_hw} · {engine} · {short_model}")
+        };
+        let full_model = self.colab.selected_model_id();
+        let hover = if full_model.is_empty() {
+            summary.clone()
+        } else {
+            format!(
+                "{target_hw} · {engine} · {full_model} ({})",
+                self.colab.endpoint_base()
+            )
+        };
+        Some((summary, hover))
+    }
+
+    fn local_llm_selection_summary(&self) -> Option<(String, String)> {
+        let short_model = colab_short_model_label(
+            &self.local_llm.selected_model_id,
+            self.local_llm.selected_hf_file.as_deref(),
+        );
+        let endpoint = self.local_llm.endpoint_base.trim();
+        let status = if self.local_llm.is_selected_running() {
+            "Local LLM (Running)"
+        } else {
+            "Local LLM"
+        };
+        let summary = if short_model.is_empty() {
+            format!("{status} · {endpoint}")
+        } else {
+            format!("{status} · llama-server · {short_model}")
+        };
+        let full_model = self.local_llm.selected_model_id.trim();
+        let hover = if full_model.is_empty() {
+            summary.clone()
+        } else {
+            format!("{status} · {full_model} ({endpoint})")
+        };
+        Some((summary, hover))
     }
 
     fn build_connect_colab_command(&self, auto_start: bool) -> Command {
@@ -692,11 +1176,18 @@ impl Form {
                             .apply_workspace_config(&cfg, active_model.as_deref());
                     }
                 }
-                if self.colab_active && !self.colab_edited {
+                if self.colab_active && !self.colab_edited && !self.colab_cfg_applied_sync {
                     if let Some(cfg) = recalled.colab_cfg {
-                        let active_model = self.workspace_colab_model.clone();
+                        let (effective_cfg, effective_model) = reconcile_colab_cfg_with_live(
+                            &cfg,
+                            self.workspace_colab_model.as_deref(),
+                        );
                         self.colab
-                            .apply_workspace_config(&cfg, active_model.as_deref());
+                            .apply_workspace_config(&effective_cfg, effective_model.as_deref());
+                        self.colab_cfg_applied_sync = true;
+                        self.last_colab_auth_mode = self.colab.auth_mode();
+                        self.cached_colab_signed_in =
+                            has_valid_cached_colab_auth(self.last_colab_auth_mode);
                     }
                 }
                 if !self.switch_fields_edited {
@@ -797,6 +1288,7 @@ impl Form {
                 {
                     *effort = level.to_owned();
                     *edited = true;
+                    ui.ctx().request_repaint();
                 }
             }
         });
@@ -831,7 +1323,410 @@ impl Form {
         model_ok && effort_ok
     }
 
+    /// Fixed-height, non-jumpy centered `Workspace settings` modal with pinned
+    /// header + tabs, single scrollable middle body, and always-visible pinned footer.
+    /// Returns `(keep_open, command_to_dispatch, start_workspace)`.
+    pub(in crate::desktop::neural) fn show_modal(
+        &mut self,
+        ctx: &egui::Context,
+        app: &mut App,
+    ) -> (bool, Option<Command>, bool) {
+        if !app.submitting_dialog {
+            ctx.data_mut(|d| {
+                d.remove_temp::<&'static str>(egui::Id::new(SETTINGS_SUBMITTING_LABEL_ID));
+            });
+        }
+        let scroll_identity = egui::Id::new("studio-settings-body-scroll").with(self.active_tab);
+        let fresh = app.dialog_scroll_identity != Some(scroll_identity);
+        app.dialog_scroll_identity = Some(scroll_identity);
+
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let screen = ctx.content_rect();
+        let vm = 14.0_f32;
+        let viewport = if screen.width() > vm * 2.0_f32 + 2.0_f32
+            && screen.height() > vm * 2.0_f32 + 2.0_f32
+        {
+            screen.shrink(vm)
+        } else {
+            screen
+        };
+        const MODAL_FRAME_MARGIN: i8 = 16;
+        let frame = design::modal_frame(
+            pal,
+            design::ModalSurface::Panel,
+            10,
+            egui::Margin::same(MODAL_FRAME_MARGIN),
+        );
+        let frame_chrome = frame.total_margin().sum();
+        let max_inner = (viewport.size() - frame_chrome - egui::vec2(2.0_f32, 2.0_f32))
+            .max(egui::vec2(260.0_f32, 260.0_f32));
+        let target_w = (screen.width() * 0.72_f32)
+            .clamp(860.0_f32, 1080.0_f32)
+            .min(max_inner.x);
+        let target_h = (screen.height() * 0.84_f32)
+            .clamp(600.0_f32, 900.0_f32)
+            .min(max_inner.y);
+        let fixed_inner = egui::vec2(target_w, target_h);
+
+        let window_id = egui::Id::new("studio-workspace-settings");
+        let scrim_id = window_id.with("scrim");
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, window_id),
+        );
+
+        let title = if fixed_inner.x < 360.0_f32 {
+            "Settings"
+        } else {
+            "Workspace settings"
+        };
+        let dismissible = !app.busy;
+        let allow_scrim = self.is_clean() && !app.workspace_find.open;
+        let allow_escape = !app.workspace_find.open;
+
+        let mut header_closed = false;
+        let mut close_clicked = false;
+        let mut command: Option<Command> = None;
+        let mut start_workspace = false;
+        let mut active_scroll_identity = scroll_identity;
+
+        let window = egui::Window::new(title)
+            .id(window_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .fixed_size(fixed_inner)
+            .frame(frame)
+            .constrain_to(viewport)
+            .fade_in(false)
+            .vscroll(false);
+
+        let win_resp = window.show(ctx, |ui| {
+            ui.set_min_size(fixed_inner);
+            ui.set_max_size(fixed_inner);
+            let p = theme::palette(ui);
+
+            // ── Pinned Top Header (title + settings tabs) ──
+            let esc_hint = dismissible && allow_escape;
+            if design::sheet_header_bar(ui, title, Some("STUDIO"), esc_hint) && dismissible {
+                header_closed = true;
+            }
+            let tab_changed = self.show_tabs(ui);
+            if tab_changed {
+                active_scroll_identity =
+                    egui::Id::new("studio-settings-body-scroll").with(self.active_tab);
+            }
+            let body_fresh = fresh || tab_changed;
+
+            // Reserve exact footer height so the pinned bottom footer never clips off-screen
+            // and the modal never jumps vertically when sections toggle.
+            let has_summary_pre = self.active_tab == SettingsTab::Connection
+                && matches!(self.choice, Some(Choice::Colab | Choice::LocalLlm));
+            let has_action_pre = self.has_colab_action_required();
+            let footer_key = (
+                has_summary_pre,
+                app.submitting_dialog,
+                app.error.is_some(),
+                has_action_pre,
+            );
+            let est_footer_h = 54.0_f32
+                + if has_summary_pre { 26.0_f32 } else { 0.0_f32 }
+                + if app.submitting_dialog { 28.0_f32 } else { 0.0_f32 }
+                + if app.error.is_some() { 54.0_f32 } else { 0.0_f32 }
+                + if has_action_pre { 48.0_f32 } else { 0.0_f32 };
+            let reserved_footer_h = self
+                .footer_height_cache
+                .filter(|(k, _)| *k == footer_key)
+                .map(|(_, h)| h)
+                .unwrap_or(est_footer_h)
+                .min((ui.available_height() - 120.0_f32).max(54.0_f32));
+            let body_h = (ui.available_height() - reserved_footer_h).max(120.0_f32);
+
+            // ── Single Scrollable Middle Body ──
+            let mut outcome_opt: Option<SettingsBodyOutcome> = None;
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), body_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), body_h));
+                    ui.set_max_size(egui::vec2(ui.available_width(), body_h));
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt(active_scroll_identity)
+                        .max_height(body_h)
+                        .auto_shrink([false, false]);
+                    if body_fresh {
+                        area = area.vertical_scroll_offset(0.0_f32);
+                    }
+                    area.show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        outcome_opt = Some(self.show_body(ui, ctx, app));
+                        ui.add_space(8.0_f32);
+                    });
+                },
+            );
+
+            let outcome = outcome_opt.unwrap_or(SettingsBodyOutcome {
+                immediate_command: None,
+                start_workspace: false,
+                primary_label: None,
+                primary_enabled: false,
+                primary_hover: None,
+                primary_disabled_hover: None,
+                secondary_label: None,
+                secondary_enabled: false,
+                secondary_hover: None,
+                selection_summary: None,
+                selection_summary_hover: None,
+                colab_action_required: None,
+                backup_path: None,
+            });
+            command = outcome.immediate_command;
+            if command.is_some() {
+                start_workspace = outcome.start_workspace;
+            }
+            if let Some(archive) = outcome.backup_path {
+                app.command(ctx, Command::Backup { archive });
+            }
+
+            let shortcut_submit = consume_submit_shortcut(
+                ui,
+                app,
+                !app.busy && outcome.primary_label.is_some() && outcome.primary_enabled,
+            );
+
+            // ── Pinned Bottom Footer (always visible, never clipped) ──
+            let mut primary_clicked = false;
+            let mut secondary_clicked = false;
+            let footer_resp = ui.vertical(|ui| {
+                ui.add_space(4.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+
+                if app.submitting_dialog {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                        let submitting_text = ctx
+                            .data(|d| {
+                                d.get_temp::<&'static str>(egui::Id::new(
+                                    SETTINGS_SUBMITTING_LABEL_ID,
+                                ))
+                            })
+                            .unwrap_or("Applying connection…");
+                        ui.label(
+                            RichText::new(submitting_text)
+                                .size(theme::SMALL_TEXT)
+                                .color(p.muted),
+                        );
+                    });
+                    ui.add_space(5.0_f32);
+                }
+
+                if let Some(error) = &app.error {
+                    modal_notice(ui, theme::CORAL, error.as_str());
+                    ui.add_space(6.0_f32);
+                }
+
+                if let Some(msg) = outcome.colab_action_required.as_deref() {
+                    let fill = p.wash(theme::CORAL);
+                    let ink = p.ink_on(theme::CORAL, fill);
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(0.9_f32, p.border_for(theme::CORAL)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                                modal_pill(ui, "ACTION NEEDED", theme::CORAL);
+                                ui.add(
+                                    egui::Label::new(
+                                        design::semibold(msg, theme::SMALL_TEXT).color(ink),
+                                    )
+                                    .wrap(),
+                                )
+                                .on_hover_text(msg);
+                            });
+                        });
+                    ui.add_space(6.0_f32);
+                }
+
+                if let Some(summary) = outcome.selection_summary.as_deref() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.label(
+                            design::semibold("Selected:", 12.0_f32).color(p.muted_subtle()),
+                        );
+                        let lbl = ui.add(
+                            egui::Label::new(design::mono_bold(summary, 11.5_f32).color(p.text))
+                                .truncate(),
+                        );
+                        if let Some(tip) = outcome.selection_summary_hover.as_deref() {
+                            lbl.on_hover_text(tip);
+                        }
+                    });
+                    ui.add_space(6.0_f32);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        if let Some(label) = outcome.primary_label.as_deref() {
+                            let enabled = !app.busy && outcome.primary_enabled;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                let mut resp = theme::primary_btn(ui, label);
+                                if let Some(tip) = outcome.primary_hover.as_deref() {
+                                    resp = resp.on_hover_text(tip);
+                                }
+                                let disabled_tip = if app.busy {
+                                    Some("Please wait for the current operation to finish.")
+                                } else {
+                                    outcome.primary_disabled_hover.as_deref()
+                                };
+                                if let Some(disabled_tip) = disabled_tip {
+                                    resp = resp.on_disabled_hover_text(disabled_tip);
+                                }
+                                if resp.clicked() {
+                                    primary_clicked = true;
+                                    ui.ctx().request_repaint();
+                                }
+                            });
+                        }
+                        if let Some(sec) = outcome.secondary_label.as_deref() {
+                            let enabled = !app.busy && outcome.secondary_enabled;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                let mut resp = theme::tinted_btn(ui, sec, p.amber);
+                                if let Some(tip) = outcome.secondary_hover.as_deref() {
+                                    resp = resp.on_hover_text(tip);
+                                }
+                                if resp.clicked() {
+                                    secondary_clicked = true;
+                                    ui.ctx().request_repaint();
+                                }
+                            });
+                        }
+                        ui.add_enabled_ui(!app.busy, |ui| {
+                            if theme::ghost_btn(ui, "Close")
+                                .on_disabled_hover_text(
+                                    "Please wait for the current operation to finish.",
+                                )
+                                .clicked()
+                            {
+                                close_clicked = true;
+                                ui.ctx().request_repaint();
+                            }
+                        });
+                        if outcome.primary_label.is_some() && ui.available_width() >= 90.0_f32 {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} to apply",
+                                                ui.ctx().format_shortcut(&SUBMIT_SHORTCUT)
+                                            ))
+                                            .size(11.5_f32)
+                                            .color(p.muted_subtle()),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                });
+            });
+
+            let actual_footer_h = footer_resp.response.rect.height();
+            let actual_key = (
+                outcome.selection_summary.is_some(),
+                app.submitting_dialog,
+                app.error.is_some(),
+                outcome.colab_action_required.is_some(),
+            );
+            let prev_cached = self
+                .footer_height_cache
+                .filter(|(k, _)| *k == actual_key)
+                .map(|(_, h)| h);
+            if prev_cached.is_none_or(|h| (h - actual_footer_h).abs() > 1.0_f32) {
+                self.footer_height_cache = Some((actual_key, actual_footer_h));
+                ctx.request_repaint();
+            }
+
+            if !app.busy && command.is_none() {
+                if secondary_clicked {
+                    command = self.submit_colab_switch_now(ctx, app);
+                    if command.is_some() {
+                        start_workspace = self.take_resume_workspace_after_colab();
+                    }
+                    ctx.request_repaint();
+                } else if primary_clicked || shortcut_submit {
+                    command = self.submit_primary(ctx, app);
+                    if command.is_some() {
+                        start_workspace = self.take_resume_workspace_after_colab();
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        });
+
+        if let Some(resp) = &win_resp {
+            let win_rect = resp.response.rect;
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                win_rect.intersect(viewport),
+                10.0_f32,
+                Some(theme::ACCENT),
+                pal,
+                dark,
+            );
+        }
+
+        let mut dismissed = header_closed || (!app.busy && close_clicked);
+        if !dismissed
+            && dismissible
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+        {
+            let scrim_clicked = allow_scrim && scrim_resp.clicked();
+            let escape_pressed = !scrim_clicked
+                && allow_escape
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            if scrim_clicked || escape_pressed {
+                dismissed = true;
+            }
+        }
+        let keep_open = !dismissed;
+        if keep_open {
+            if let Some(cmd) = &command {
+                let label = match cmd {
+                    Command::ConnectLocalLlm { .. } => "Starting Local LLM…",
+                    Command::ConnectColab { .. } => "Connecting Google Colab…",
+                    Command::Configure { .. } => "Updating persona model…",
+                    _ => "Applying connection…",
+                };
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new(SETTINGS_SUBMITTING_LABEL_ID), label);
+                });
+            }
+            app.dialog_scroll_identity = Some(active_scroll_identity);
+        }
+        (keep_open, command, start_workspace)
+    }
+
     /// Clean underline tab strip anchored to a full-width 1px `p.hairline` rule.
+    /// Two-pass allocate-then-paint so the active underline moves immediately on
+    /// the click frame and never lags behind the body.
     /// Returns `true` when the active tab changed.
     pub(super) fn show_tabs(&mut self, ui: &mut Ui) -> bool {
         let p = theme::palette(ui);
@@ -848,8 +1743,33 @@ impl Form {
         let row_resp = ui
             .horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(20.0_f32, 4.0_f32);
+                let mut slots = Vec::with_capacity(items.len());
                 for (tab, label) in items {
+                    let measure_galley =
+                        egui::WidgetText::from(design::semibold(label, 13.5_f32)).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                    let sz = egui::vec2(
+                        (measure_galley.size().x + 4.0_f32).ceil(),
+                        (measure_galley.size().y + 12.0_f32).max(28.0_f32).ceil(),
+                    );
+                    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() && self.active_tab != tab {
+                        self.active_tab = tab;
+                        self.local_error = None;
+                        changed = true;
+                        ui.ctx().request_repaint();
+                    }
+                    slots.push((tab, label, rect, resp));
+                }
+                for (tab, label, rect, resp) in slots {
                     let active = self.active_tab == tab;
+                    let hovered = resp.hovered();
+                    let focused = resp.has_focus();
                     let rich = if active {
                         design::semibold(label, 13.5_f32)
                     } else {
@@ -861,14 +1781,6 @@ impl Form {
                         f32::INFINITY,
                         egui::FontSelection::Default,
                     );
-                    let sz = egui::vec2(
-                        (galley.size().x + 4.0_f32).ceil(),
-                        (galley.size().y + 12.0_f32).max(28.0_f32).ceil(),
-                    );
-                    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let hovered = resp.hovered();
-                    let focused = resp.has_focus();
                     let fg = if active || hovered || focused {
                         p.text
                     } else {
@@ -900,11 +1812,6 @@ impl Form {
                             label,
                         )
                     });
-                    if resp.clicked() && !active {
-                        self.active_tab = tab;
-                        self.local_error = None;
-                        changed = true;
-                    }
                 }
             })
             .response;
@@ -977,6 +1884,56 @@ impl Form {
         })
     }
 
+    fn can_submit_colab_now(&self, allow_already_draining: bool) -> bool {
+        if self.colab.is_stopping()
+            || self.colab.is_cancelling()
+            || (!allow_already_draining && self.pending_colab_drain_switch)
+            || self.colab_probing()
+            || self.colab.action_required_summary().is_some()
+            || self.colab.has_error()
+            || self.colab.selected_model_id().is_empty()
+            || (!self.colab.is_selected_running() && !self.colab_effectively_signed_in())
+        {
+            return false;
+        }
+        ai_personas::colab_cli::normalize_colab_endpoint_base(self.colab.endpoint_base()).is_ok()
+    }
+
+    fn submit_colab_switch_now(
+        &mut self,
+        ctx: &egui::Context,
+        app: &mut App,
+    ) -> Option<Command> {
+        if self.active_tab != SettingsTab::Connection || self.choice != Some(Choice::Colab) {
+            return None;
+        }
+        if !self.can_submit_colab_now(true) || self.colab_switch_force_cancel {
+            return None;
+        }
+        let run_active = app.running || app.runner_observed();
+        if run_active {
+            self.local_error = None;
+            self.pending_colab_drain_switch = true;
+            self.colab_switch_force_cancel = true;
+            self.resume_workspace_after_colab = true;
+            self.colab.trigger_prefetch_selected();
+            app.request_cancel_active_run_for_switch(ctx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return None;
+        }
+        self.local_error = None;
+        self.pending_colab_drain_switch = false;
+        self.colab_switch_force_cancel = false;
+        self.resume_workspace_after_colab = app
+            .records("work")
+            .iter()
+            .any(|w| w["body"]["phase"] == "open");
+        app.pending_colab_launch_info = Some(self.build_colab_launch_notice());
+        self.colab.commit_start_detached(ctx);
+        app.pending_connection_override = None;
+        Some(self.build_connect_colab_command(false))
+    }
+
     fn submit_connection(&mut self, ctx: &egui::Context, app: &mut App) -> Option<Command> {
         let personas_snapshot = app.records("personas");
         let any_local_llm = personas_snapshot.iter().any(|p| {
@@ -1023,26 +1980,14 @@ impl Form {
                 })
             }
             Some(Choice::Colab) => {
-                if self.colab.is_stopping()
-                    || self.colab.is_cancelling()
-                    || self.pending_colab_drain_switch
-                    || self.colab_probing()
-                    || self.colab.action_required_summary().is_some()
-                    || self.colab.has_error()
-                    || self.colab.selected_model_id().is_empty()
-                    || (!self.colab.is_selected_running() && !self.colab.is_signed_in())
-                {
-                    return None;
-                }
-                let endpoint_trimmed = self.colab.endpoint_base();
-                if ai_personas::colab_cli::normalize_colab_endpoint_base(endpoint_trimmed).is_err()
-                {
+                if !self.can_submit_colab_now(false) {
                     return None;
                 }
                 let run_active = app.running || app.runner_observed();
                 if run_active {
                     self.local_error = None;
                     self.pending_colab_drain_switch = true;
+                    self.colab_switch_force_cancel = false;
                     self.resume_workspace_after_colab = true;
                     // Stage model weights on the live remote supervisor while the active turn drains.
                     self.colab.trigger_prefetch_selected();
@@ -1050,7 +1995,26 @@ impl Form {
                     ctx.request_repaint_after(std::time::Duration::from_millis(150));
                     return None;
                 }
+                let has_open_work = app
+                    .records("work")
+                    .iter()
+                    .any(|w| w["body"]["phase"] == "open");
+                let any_runtime_paused = app.records("controls").iter().any(|c| {
+                    c["state"] == "paused"
+                        && s(c, "scope").starts_with("persona:")
+                        && c["origin"]["kind"] == "runtime"
+                });
+                let running_matches = self.colab.is_selected_running();
+                let save_only_unchanged = running_matches
+                    && self.colab_active
+                    && !self.colab_edited
+                    && !any_runtime_paused
+                    && self.workspace_colab_model.as_deref().is_some_and(|m| {
+                        m.eq_ignore_ascii_case(self.colab.selected_model_id())
+                    });
+                self.resume_workspace_after_colab = has_open_work && !save_only_unchanged;
                 self.local_error = None;
+                app.pending_colab_launch_info = Some(self.build_colab_launch_notice());
                 self.colab.commit_start_detached(ctx);
                 app.pending_connection_override = None;
                 Some(self.build_connect_colab_command(false))
@@ -1173,12 +2137,37 @@ impl Form {
     ) -> SettingsBodyOutcome {
         let palette = theme::palette(ui);
         let run_active = app.running || app.runner_observed();
+        let runner_has_workers = matches!(
+            &app.runner_observation,
+            ai_personas::neural::live::RunnerObservation::Observed { workers, .. }
+                if !workers.is_empty()
+        );
+        let has_active_turns = {
+            let pulse = &app.stage.model.pulse;
+            pulse.live > 0 || pulse.calls > 0 || pulse.tools > 0 || runner_has_workers
+        };
+        let all_personas_paused = {
+            let pulse = &app.stage.model.pulse;
+            !app.stage.model.personas.is_empty()
+                && pulse.live == 0
+                && pulse.ready == 0
+                && pulse.paused > 0
+        };
+        let any_runtime_paused = app.records("controls").iter().any(|c| {
+            c["state"] == "paused"
+                && s(c, "scope").starts_with("persona:")
+                && c["origin"]["kind"] == "runtime"
+        });
+        let colab_running = self.colab.is_live_bridge_ready();
+        let colab_booting = self.colab.is_starting()
+            || ai_personas::colab_cli::in_flight_colab_boot_status().is_some();
+        let colab_stopping = self.colab.is_stopping();
         if run_active {
+            let target_hw = self
+                .colab
+                .accelerator()
+                .short_label(self.colab.high_mem());
             if self.pending_colab_drain_switch {
-                let target_hw = self
-                    .colab
-                    .accelerator()
-                    .short_label(self.colab.high_mem());
                 let fill = palette.wash(palette.teal);
                 let ink = palette.ink_on(palette.teal, fill);
                 egui::Frame::new()
@@ -1191,27 +2180,84 @@ impl Form {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
                             design::inline_calm_spinner(ui, 13.0_f32, ink);
-                            ui.label(
-                                RichText::new(format!(
+                            let drain_msg = if self.colab_switch_force_cancel {
+                                format!(
+                                    "Cancelling active turns before switching Google Colab to {target_hw}… Your workspace run will automatically resume once connected."
+                                )
+                            } else if has_active_turns {
+                                format!(
                                     "Finishing active turn before switching Google Colab to {target_hw}… Your workspace run will automatically resume once connected."
-                                ))
-                                .size(theme::SMALL_TEXT)
-                                .color(ink),
+                                )
+                            } else if colab_running {
+                                format!(
+                                    "Closing workspace runner before switching Google Colab to {target_hw}… Your workspace run will automatically resume once connected."
+                                )
+                            } else {
+                                format!(
+                                    "Closing paused runner before starting Google Colab {target_hw}… Your workspace run will automatically resume once connected."
+                                )
+                            };
+                            ui.label(
+                                RichText::new(drain_msg)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(ink),
                             );
+                            if !self.colab_switch_force_cancel
+                                && !app.busy
+                                && theme::tinted_btn(ui, "Switch Now", palette.amber)
+                                    .on_hover_text("Cancel in-flight turns and switch immediately")
+                                    .clicked()
+                            {
+                                let _ = self.submit_colab_switch_now(ctx, app);
+                                ui.ctx().request_repaint();
+                            }
                             if theme::ghost_btn(ui, "Cancel switch").clicked() {
                                 self.pending_colab_drain_switch = false;
+                                self.colab_switch_force_cancel = false;
                                 self.resume_workspace_after_colab = false;
+                                if app.restore_global_after_colab_switch {
+                                    app.restore_global_scheduling_async(ctx);
+                                }
+                                ui.ctx().request_repaint();
                             }
                         });
                     });
                 ui.add_space(8.0_f32);
             } else {
                 let msg = if self.choice == Some(Choice::Colab) {
-                    "Workspace run is active. Inspect your running Colab instance below, or pick another GPU/TPU & model and click “Finish Turn & Switch” to drain the in-flight turn, switch, and auto-resume."
+                    if colab_booting {
+                        "Workspace run is open while Google Colab is provisioning below. You can finish the run or adjust your GPU/TPU & model once startup settles."
+                            .to_owned()
+                    } else if colab_stopping {
+                        "Workspace run is open while Google Colab is stopping below.".to_owned()
+                    } else if !colab_running && all_personas_paused {
+                        format!(
+                            "Workspace run is open, but Colab is stopped and personas are paused. Configure your GPU/TPU & model below and click “Start {target_hw} & Resume” to start Colab and resume."
+                        )
+                    } else if !colab_running {
+                        let cta = if has_active_turns {
+                            format!("Finish Turn & Start {target_hw}")
+                        } else {
+                            format!("Start {target_hw} & Resume")
+                        };
+                        format!(
+                            "Workspace run is open, but Colab is currently stopped. Configure your GPU/TPU & model below and click “{cta}” to start Colab and reconnect."
+                        )
+                    } else if all_personas_paused {
+                        "Workspace run is open, and all personas are paused. Inspect your running Colab instance below, or pick another GPU/TPU & model to switch and resume."
+                            .to_owned()
+                    } else {
+                        "Workspace run is active. Pick another GPU/TPU or model below and click “Finish Turn & Switch” (or “Switch Now” to cancel in-flight turns immediately)."
+                            .to_owned()
+                    }
+                } else if all_personas_paused {
+                    "A workspace run is open, but all personas are paused. Finish the run before switching to another provider (or select Google Colab to start or switch instances)."
+                        .to_owned()
                 } else {
                     "A workspace run is currently active. Finish the run before switching to another provider (or select Google Colab to drain & switch instances)."
+                        .to_owned()
                 };
-                modal_notice(ui, palette.amber, msg);
+                modal_notice(ui, palette.amber, &msg);
                 ui.add_space(6.0_f32);
                 app.finish_run_button(ui);
                 ui.add_space(8.0_f32);
@@ -1245,6 +2291,11 @@ impl Form {
         let mut primary_enabled = false;
         let mut primary_hover: Option<String> = None;
         let mut primary_disabled_hover: Option<String> = None;
+        let mut secondary_label: Option<String> = None;
+        let mut secondary_enabled = false;
+        let mut secondary_hover: Option<String> = None;
+        let mut selection_summary: Option<String> = None;
+        let mut selection_summary_hover: Option<String> = None;
         let mut colab_action_required: Option<String> = None;
 
         if self.key_save_rx.is_some() {
@@ -1268,16 +2319,16 @@ impl Form {
         let prev_choice = self.choice;
         let tab_changed = ui
             .add_enabled_ui(editable, |ui| {
-                design::segmented_tabs(
+                show_segmented_tabs(
                     ui,
                     "connection-auth-choice",
                     &mut self.choice,
                     &[
-                        (Some(Choice::Codex), "Codex login", None),
-                        (Some(Choice::Platform), "OpenAI API key", None),
-                        (Some(Choice::OpenRouter), "OpenRouter", None),
-                        (Some(Choice::LocalLlm), "Local LLM", None),
-                        (Some(Choice::Colab), "Google Colab", None),
+                        (Some(Choice::Codex), "Codex login"),
+                        (Some(Choice::Platform), "OpenAI API key"),
+                        (Some(Choice::OpenRouter), "OpenRouter"),
+                        (Some(Choice::LocalLlm), "Local LLM"),
+                        (Some(Choice::Colab), "Google Colab"),
                     ],
                     None,
                 )
@@ -1287,6 +2338,7 @@ impl Form {
             self.local_error = None;
             self.pending_apply_after_local_llm = false;
             self.pending_colab_drain_switch = false;
+            self.colab_switch_force_cancel = false;
             self.resume_workspace_after_colab = false;
             if prev_choice == Some(Choice::LocalLlm) && self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
@@ -1294,6 +2346,7 @@ impl Form {
             if prev_choice == Some(Choice::Colab) && self.colab.is_starting() {
                 self.colab.cancel_start();
             }
+            ui.ctx().request_repaint();
         }
         ui.add_space(10.0_f32);
         design::divider_h(ui);
@@ -1371,16 +2424,25 @@ impl Form {
                     }
                     .to_owned(),
                 );
+                if let Some((sum, tip)) = self.local_llm_selection_summary() {
+                    selection_summary = Some(sum);
+                    selection_summary_hover = Some(tip);
+                }
             }
             Some(Choice::Colab) => {
                 let was_stopping = self.colab.is_stopping();
                 self.colab.set_defer_lifecycle_actions(run_active);
                 let _ = self.colab.show(ui, ctx, editable, None, false);
+                self.sync_cached_colab_auth();
                 if run_active && self.colab.is_stopping() && !was_stopping {
                     app.request_finish_active_run(ctx);
                 }
                 if self.colab.is_user_edited() {
                     self.colab_edited = true;
+                }
+                if let Some((sum, tip)) = self.colab_selection_summary() {
+                    selection_summary = Some(sum);
+                    selection_summary_hover = Some(tip);
                 }
                 let endpoint_ok = ai_personas::colab_cli::normalize_colab_endpoint_base(
                     self.colab.endpoint_base(),
@@ -1414,11 +2476,27 @@ impl Form {
                     .colab
                     .accelerator()
                     .short_label(self.colab.high_mem());
-                let auth_ok = running_matches || self.colab.is_signed_in();
+                let same_vm_switch = self.colab_same_vm_diff_model();
+                let short_model = self.colab_short_model();
+                let cta_model = compact_cta_model_name(&short_model);
+                let auth_ok = running_matches || self.colab_effectively_signed_in();
                 colab_action_required = self.colab.action_required_summary();
                 let action_needed = colab_action_required.is_some() || self.colab.has_error();
+                let save_only_unchanged = running_matches
+                    && self.colab_active
+                    && !self.colab_edited
+                    && !any_runtime_paused
+                    && self.workspace_colab_model.as_deref().is_some_and(|m| {
+                        m.eq_ignore_ascii_case(self.colab.selected_model_id())
+                    });
                 primary_label = Some(if self.pending_colab_drain_switch {
-                    "Finishing active turn…".to_owned()
+                    if self.colab_switch_force_cancel {
+                        "Cancelling turn & switching…".to_owned()
+                    } else if has_active_turns {
+                        "Finishing active turn…".to_owned()
+                    } else {
+                        "Preparing Colab…".to_owned()
+                    }
                 } else if self.colab.is_cancelling() {
                     "Cancelling Colab…".to_owned()
                 } else if self.colab.is_stopping() {
@@ -1427,28 +2505,54 @@ impl Form {
                     "Checking Colab…".to_owned()
                 } else if run_active {
                     if running_matches {
-                        "Finish Turn & Save".to_owned()
+                        if has_active_turns {
+                            "Finish Turn & Save".to_owned()
+                        } else {
+                            "Save Settings".to_owned()
+                        }
+                    } else if same_vm_switch {
+                        if has_active_turns {
+                            "Finish Turn & Switch Model".to_owned()
+                        } else if !cta_model.is_empty() {
+                            format!("Switch Model to {cta_model}")
+                        } else {
+                            "Switch Model".to_owned()
+                        }
                     } else if running_differs {
-                        format!("Finish Turn & Switch to {target_hw}")
-                    } else {
+                        if has_active_turns {
+                            format!("Finish Turn & Switch to {target_hw}")
+                        } else {
+                            format!("Switch VM to {target_hw} & Resume")
+                        }
+                    } else if has_active_turns {
                         format!("Finish Turn & Start {target_hw}")
+                    } else {
+                        format!("Start {target_hw} & Resume")
                     }
                 } else if self.colab.is_starting() {
                     if self.colab.is_starting_selected_target() {
-                        format!("Save & Use {target_hw}")
+                        format!("Use {target_hw}")
                     } else {
-                        format!("Save & Switch to {target_hw}")
+                        format!("Switch VM to {target_hw} & Start")
                     }
                 } else if running_matches {
-                    if let Some(hw) = running_hw.as_deref() {
-                        format!("Save & Use Running {hw}")
+                    if save_only_unchanged {
+                        "Save Settings".to_owned()
+                    } else if let Some(hw) = running_hw.as_deref() {
+                        format!("Use Running {hw}")
                     } else {
-                        "Save & Use Google Colab".to_owned()
+                        "Save Settings".to_owned()
+                    }
+                } else if same_vm_switch {
+                    if !cta_model.is_empty() {
+                        format!("Switch Model to {cta_model}")
+                    } else {
+                        "Switch Model".to_owned()
                     }
                 } else if running_differs {
-                    format!("Switch to {target_hw} & Start")
+                    format!("Switch VM to {target_hw} & Start")
                 } else {
-                    "Start & Use Google Colab".to_owned()
+                    format!("Start {target_hw} & Run")
                 });
                 let colab_ready = if run_active {
                     !app.busy
@@ -1458,8 +2562,7 @@ impl Form {
                 } else {
                     ready
                 };
-                primary_enabled = colab_ready
-                    && !self.pending_colab_drain_switch
+                let colab_config_valid = colab_ready
                     && !probing
                     && has_model
                     && endpoint_ok
@@ -1467,6 +2570,19 @@ impl Form {
                     && !action_needed
                     && !self.colab.is_stopping()
                     && !self.colab.is_cancelling();
+                primary_enabled = colab_config_valid && !self.pending_colab_drain_switch;
+                if run_active
+                    && (running_differs || !colab_running)
+                    && !self.colab_switch_force_cancel
+                    && !self.colab.is_stopping()
+                    && !self.colab.is_cancelling()
+                    && (has_active_turns || self.pending_colab_drain_switch)
+                {
+                    secondary_label = Some("Switch Now".to_owned());
+                    secondary_enabled = colab_config_valid;
+                    secondary_hover =
+                        Some("Cancel in-flight turns and switch immediately".to_owned());
+                }
                 let (cu_rate, cu_live) = if running_matches {
                     self.colab
                         .active_cu_rate()
@@ -1483,22 +2599,33 @@ impl Form {
                 } else {
                     None
                 };
-                let same_vm_switch = running_hw
-                    .as_deref()
-                    .is_some_and(|hw| hw.eq_ignore_ascii_case(target_hw))
-                    && running_differs;
                 let mut hover = if run_active {
                     let fast_note = if same_vm_switch {
                         " Reuses the already-running VM & installed runtime for a fast model/engine swap (~35–55s)."
                     } else {
                         ""
                     };
+                    let lead = if has_active_turns {
+                        if running_differs {
+                            "Gracefully finish the in-flight turn, switch Google Colab to"
+                        } else if running_matches {
+                            "Gracefully finish the in-flight turn, keep Google Colab on"
+                        } else {
+                            "Gracefully finish the in-flight turn, start Google Colab on"
+                        }
+                    } else if running_differs {
+                        "Switch Google Colab to"
+                    } else if running_matches {
+                        "Save this workspace onto the running Google Colab"
+                    } else {
+                        "Start a Google Colab"
+                    };
                     match cu_rate_desc.as_deref() {
                         Some(rate) => format!(
-                            "Gracefully finish the in-flight turn, switch Google Colab to {target_hw} ({rate}) with the selected model, update the workspace, and automatically resume the run.{fast_note}"
+                            "{lead} {target_hw} ({rate}) with the selected model, update the workspace, and automatically resume the run.{fast_note}"
                         ),
                         None => format!(
-                            "Gracefully finish the in-flight turn, switch Google Colab to {target_hw} with the selected model, update the workspace, and automatically resume the run.{fast_note}"
+                            "{lead} {target_hw} with the selected model, update the workspace, and automatically resume the run.{fast_note}"
                         ),
                     }
                 } else if running_matches {
@@ -1643,6 +2770,7 @@ impl Form {
                                 SettingsFilePick::OpenRouterKey,
                                 spawn_file_dialog(ctx, "Choose OpenRouter key file", None),
                             ));
+                            ui.ctx().request_repaint();
                         }
                         ui.with_layout(
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -1733,6 +2861,7 @@ impl Form {
                                 SettingsFilePick::PlatformKey,
                                 spawn_file_dialog(ctx, "Choose OpenAI key file", None),
                             ));
+                            ui.ctx().request_repaint();
                         }
                         ui.with_layout(
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -1862,6 +2991,11 @@ impl Form {
             primary_enabled,
             primary_hover,
             primary_disabled_hover,
+            secondary_label,
+            secondary_enabled,
+            secondary_hover,
+            selection_summary,
+            selection_summary_hover,
             colab_action_required,
             backup_path,
         }
@@ -1941,15 +3075,59 @@ impl Form {
                 primary_enabled: false,
                 primary_hover: None,
                 primary_disabled_hover: None,
+                secondary_label: None,
+                secondary_enabled: false,
+                secondary_hover: None,
+                selection_summary: None,
+                selection_summary_hover: None,
                 colab_action_required: None,
                 backup_path,
             };
         }
 
+        let live_colab = ai_personas::colab_cli::load_live_colab_state()
+            .filter(|s| s.status.eq_ignore_ascii_case("running") && !s.model_id.trim().is_empty());
+        let effective_persona_model = |settings: &Value| -> (String, Option<String>) {
+            let stored = s(settings, "model").trim();
+            if parse_access_mode(&settings["mode"]) == Some(AccessMode::ColabCli) {
+                if let Some(live) = live_colab.as_ref() {
+                    let ep = s(settings, "endpoint_url");
+                    let ep_ok = ep.is_empty()
+                        || ai_personas::colab_cli::endpoint_matches_managed(live, ep);
+                    let live_model = live.model_id.trim();
+                    let fell_back = live.requested_accelerator.is_some_and(|ra| {
+                        ra != live.accelerator
+                            || (ra.supports_high_mem()
+                                && live.requested_high_mem.unwrap_or(live.high_mem)
+                                    != live.high_mem)
+                    }) || live
+                        .fallback_note
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty())
+                        || live
+                            .requested_model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|rm| rm.eq_ignore_ascii_case(stored));
+                    if ep_ok && fell_back && !stored.eq_ignore_ascii_case(live_model) {
+                        return (
+                            live_model.to_owned(),
+                            Some(format!(
+                                "Active Colab runtime model on {} (fell back from {stored})",
+                                live.accelerator.short_label(live.high_mem)
+                            )),
+                        );
+                    }
+                }
+            }
+            (stored.to_owned(), None)
+        };
+
         if self.edit_persona_id.is_empty() {
             if let Some(first) = personas.first() {
+                let (eff_model, _) = effective_persona_model(&first["body"]["provider"]);
                 self.edit_persona_id = s(&first["body"], "id").to_owned();
-                self.edit_model = s(&first["body"]["provider"], "model").to_owned();
+                self.edit_model = eff_model;
                 self.edit_effort = s(&first["body"]["provider"], "effort").to_owned();
             }
         }
@@ -1963,7 +3141,7 @@ impl Form {
             let id = s(p, "id");
             let label = s(p, "label");
             let settings = &p["provider"];
-            let model = s(settings, "model");
+            let (model, fallback_tip) = effective_persona_model(settings);
             let effort = s(settings, "effort");
             let route = provider_route_label(settings).unwrap_or("Configured provider");
             let hue = persona_color(id);
@@ -1996,7 +3174,7 @@ impl Form {
                         app.paint_persona_sigil(ui, mark, id, wf);
                         ui.label(design::semibold(label, 13.5_f32).color(ink));
                         if !model.is_empty() {
-                            modal_pill(ui, model, TEAL);
+                            modal_pill(ui, &model, TEAL);
                         }
                         if !effort.is_empty()
                             && !(matches!(
@@ -2014,6 +3192,9 @@ impl Form {
                     });
                 }
                 let row_resp = frame.allocate_space(ui);
+                let hover_msg = fallback_tip
+                    .as_deref()
+                    .unwrap_or("Click to edit this persona's model and reasoning effort");
                 let click = ui
                     .interact(
                         row_resp.rect,
@@ -2021,15 +3202,16 @@ impl Form {
                         egui::Sense::click(),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Click to edit this persona's model and reasoning effort");
+                    .on_hover_text(hover_msg);
                 if click.hovered() && !selected {
                     frame.frame.fill = palette.hover;
                 }
                 frame.paint(ui);
                 if click.clicked() {
                     self.edit_persona_id = id.to_owned();
-                    self.edit_model = model.to_owned();
+                    self.edit_model = model.clone();
                     self.edit_effort = effort.to_owned();
+                    ui.ctx().request_repaint();
                 }
             });
         }
@@ -2123,14 +3305,16 @@ impl Form {
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked();
                                         if sr_clicked || resp.clicked() {
+                                            let (eff_model, _) =
+                                                effective_persona_model(&person["body"]["provider"]);
                                             self.edit_persona_id = pid.to_owned();
-                                            self.edit_model =
-                                                s(&person["body"]["provider"], "model").to_owned();
+                                            self.edit_model = eff_model;
                                             self.edit_effort =
                                                 s(&person["body"]["provider"], "effort").to_owned();
                                             if sr_clicked {
                                                 ui.close();
                                             }
+                                            ui.ctx().request_repaint();
                                         }
                                     });
                                 }
@@ -2169,9 +3353,11 @@ impl Form {
                                                     slug.as_str(),
                                                 )
                                                 .changed()
-                                                && self.edit_effort.trim().is_empty()
                                             {
-                                                self.edit_effort = "default".to_owned();
+                                                if self.edit_effort.trim().is_empty() {
+                                                    self.edit_effort = "default".to_owned();
+                                                }
+                                                ui.ctx().request_repaint();
                                             }
                                         }
                                     });
@@ -2222,6 +3408,11 @@ impl Form {
                     .to_owned(),
             ),
             primary_disabled_hover,
+            secondary_label: None,
+            secondary_enabled: false,
+            secondary_hover: None,
+            selection_summary: None,
+            selection_summary_hover: None,
             colab_action_required: None,
             backup_path,
         }
@@ -2239,11 +3430,11 @@ impl Form {
 
         design::quiet_section_label(ui, "Studio theme");
         ui.add_space(6.0_f32);
-        let dark = design::segmented_tabs(
+        let dark = show_segmented_tabs(
             ui,
             "settings-appearance-theme",
             &mut app.layout.dark,
-            &[(true, "Graphite", None), (false, "Paper", None)],
+            &[(true, "Graphite"), (false, "Paper")],
             None,
         );
         ui.add_space(4.0_f32);
@@ -2291,6 +3482,7 @@ impl Form {
             .inner;
         if dark || zoom_changed || scale_reset {
             theme::apply(ctx, app.layout.dark, app.layout.scale);
+            ctx.request_repaint();
         }
         if dark
             || scale_reset
@@ -2319,6 +3511,7 @@ impl Form {
             app.layout = Layout::default();
             theme::apply(ctx, app.layout.dark, app.layout.scale);
             app.save_layout();
+            ctx.request_repaint();
         }
 
         SettingsBodyOutcome {
@@ -2328,6 +3521,11 @@ impl Form {
             primary_enabled: false,
             primary_hover: None,
             primary_disabled_hover: None,
+            secondary_label: None,
+            secondary_enabled: false,
+            secondary_hover: None,
+            selection_summary: None,
+            selection_summary_hover: None,
             colab_action_required: None,
             backup_path,
         }
@@ -2351,6 +3549,7 @@ impl Form {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::ghost_btn(ui, "Open another desk…").clicked() {
                     app.operator_desk.open();
+                    ctx.request_repaint();
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
@@ -2408,9 +3607,11 @@ impl Form {
                 .clicked()
             {
                 self.pick_backup_archive(ctx);
+                ctx.request_repaint();
             }
             if theme::ghost_btn(ui, "Copy location").clicked() {
                 ctx.copy_text(app.root.display().to_string());
+                ctx.request_repaint();
             }
         });
 
@@ -2421,6 +3622,11 @@ impl Form {
             primary_enabled: false,
             primary_hover: None,
             primary_disabled_hover: None,
+            secondary_label: None,
+            secondary_enabled: false,
+            secondary_hover: None,
+            selection_summary: None,
+            selection_summary_hover: None,
             colab_action_required: None,
             backup_path,
         }

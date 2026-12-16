@@ -1157,7 +1157,8 @@ async fn resolve_colab_model_choice(
     require_launchable: bool,
 ) -> Result<(String, Option<String>, Option<String>)> {
     use crate::colab_cli::accelerators::{
-        merge_colab_presets, preset_from_hf_safetensors, rank_models_for_colab, ColabServingEngine,
+        default_t4_gguf_spec, merge_colab_presets, preset_from_hf_safetensors,
+        rank_models_for_colab, ColabAccelerator, ColabServingEngine,
     };
     let req_repo = hf_repo.map(str::trim).filter(|s| !s.is_empty());
     let req_file = hf_file.map(str::trim).filter(|s| !s.is_empty());
@@ -1317,8 +1318,7 @@ async fn resolve_colab_model_choice(
             validate_ollama_model_tag(sel).map_err(failure)?;
             return Ok((sel.to_owned(), None, None));
         }
-        let prefer_preset = (accelerator.is_tpu() && engine == ColabServingEngine::Auto)
-            || engine.is_vllm_or_sglang();
+        let prefer_preset = engine.auto_prefers_safetensors_preset(accelerator);
         let (sel_repo_part, sel_requested_quant) =
             crate::local_llm::catalog::parse_hf_selector_quant(sel);
         let mut preset_match = merge_colab_presets(&[]).into_iter().find(|p| {
@@ -1367,6 +1367,7 @@ async fn resolve_colab_model_choice(
             let mut safetensors_err: Option<String> = None;
             if prefer_preset
                 && requested_quant.is_none()
+                && !crate::colab_cli::looks_like_gguf_selector(sel)
                 && (require_launchable || crate::local_llm::validate_hf_repo(repo_part).is_ok())
             {
                 crate::local_llm::validate_hf_repo(repo_part).map_err(failure)?;
@@ -1382,7 +1383,7 @@ async fn resolve_colab_model_choice(
                             return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
                         }
                         Err(err) => {
-                            if accelerator.is_tpu() && engine == ColabServingEngine::Auto {
+                            if engine == ColabServingEngine::Auto {
                                 safetensors_err = Some(err);
                             } else {
                                 return Err(failure(err));
@@ -1455,7 +1456,7 @@ async fn resolve_colab_model_choice(
     if engine == ColabServingEngine::Ollama {
         return Ok(("qwen2.5:7b".to_owned(), None, None));
     }
-    if (accelerator.is_tpu() && engine == ColabServingEngine::Auto) || engine.is_vllm_or_sglang() {
+    if engine.auto_prefers_safetensors_preset(accelerator) {
         let chosen =
             crate::colab_cli::default_preset_for_accelerator(accelerator, high_mem, engine)
                 .ok_or_else(|| {
@@ -1465,6 +1466,11 @@ async fn resolve_colab_model_choice(
                     ))
                 })?;
         return Ok((chosen.model_id, Some(chosen.hf_repo), chosen.hf_file));
+    }
+    if accelerator == ColabAccelerator::T4 {
+        if let Some(chosen) = default_t4_gguf_spec() {
+            return Ok((chosen.model_id, Some(chosen.hf_repo), Some(chosen.hf_file)));
+        }
     }
     let ranked = rank_models_for_colab(accelerator, high_mem, &[]);
     let chosen = ranked

@@ -71,52 +71,246 @@ pub(super) fn paint_personas_column<'a>(
     }
 
     let card_w = (col_rect.width() - COL_INSET_X * 2.0_f32).max(80.0_f32);
-    egui::ScrollArea::vertical()
+    let per_card_budget = if !in_delta_rail && personas.len() >= 3 {
+        (col_rect.height() - 12.0_f32).max(1.0_f32) / personas.len() as f32
+    } else {
+        f32::INFINITY
+    };
+    let tight_vertical = !in_delta_rail && per_card_budget < 156.0_f32;
+    let card_gap = if tight_vertical { 7.0_f32 } else { 10.0_f32 };
+    let nudge_id = ui.id().with(if in_delta_rail {
+        "stage-personas-delta-rail-nudge"
+    } else {
+        "stage-personas-nudge"
+    });
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt(if in_delta_rail {
             "stage-personas-delta-rail"
         } else {
             "stage-personas"
         })
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
-                .show(ui, |ui| {
-                    ui.set_min_width(card_w);
-                    ui.spacing_mut().item_spacing.y = 10.0_f32;
-                    for &person in personas {
-                        let card_rect = paint_persona_card(
-                            ui,
-                            view,
-                            stream,
-                            ledger,
-                            delta_service,
-                            delta_view,
-                            person,
-                            card_w,
-                            active_lit,
-                            has_focus,
-                            hovered_node,
-                            time,
-                            animating,
-                            in_delta_rail,
-                            focus,
-                            actions,
-                            next_hovered,
-                            p,
-                            dark,
-                        );
-                        if card_rect.center().y >= col_rect.top() - 2.0_f32
-                            && card_rect.center().y <= col_rect.bottom() + 2.0_f32
-                        {
+        .max_height(col_rect.height())
+        .auto_shrink([false, false]);
+    if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
+        scroll = scroll.vertical_scroll_offset(off);
+    }
+    let scroll_out = scroll.show(ui, |ui| {
+        let mut hidden_above = 0usize;
+        let mut hidden_below = 0usize;
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+            .show(ui, |ui| {
+                ui.set_min_width(card_w);
+                ui.add_space(2.0_f32);
+                ui.spacing_mut().item_spacing.y = card_gap;
+                for &person in personas {
+                    let card_rect = paint_persona_card(
+                        ui,
+                        view,
+                        stream,
+                        ledger,
+                        delta_service,
+                        delta_view,
+                        person,
+                        card_w,
+                        tight_vertical,
+                        active_lit,
+                        has_focus,
+                        hovered_node,
+                        time,
+                        animating,
+                        in_delta_rail,
+                        focus,
+                        actions,
+                        next_hovered,
+                        p,
+                        dark,
+                    );
+                    if card_rect.top() < col_rect.top() - 6.0_f32 {
+                        hidden_above += 1;
+                    }
+                    if card_rect.bottom() > col_rect.bottom() + 6.0_f32 {
+                        hidden_below += 1;
+                    }
+                    if card_rect.intersects(col_rect) {
+                        let vis_top = card_rect.top().max(col_rect.top());
+                        let vis_bottom = card_rect.bottom().min(col_rect.bottom());
+                        if vis_bottom - vis_top >= 16.0_f32 {
+                            let inset = 10.0_f32.min((vis_bottom - vis_top) * 0.5_f32);
+                            let anchor_y = card_rect
+                                .center()
+                                .y
+                                .clamp(vis_top + inset, vis_bottom - inset);
+                            let anchor_rect = Rect::from_min_max(
+                                pos2(card_rect.left(), anchor_y),
+                                pos2(card_rect.right(), anchor_y),
+                            );
                             let pid = person.id.as_str();
-                            persona_order.push((pid, card_rect));
-                            persona_rects.insert(pid, card_rect);
+                            persona_order.push((pid, anchor_rect));
+                            persona_rects.insert(pid, anchor_rect);
                         }
                     }
-                    ui.add_space(8.0_f32);
-                });
+                }
+                ui.add_space(16.0_f32);
+            });
+        (hidden_above, hidden_below)
+    });
+
+    let (hidden_above, hidden_below) = scroll_out.inner;
+    let max_offset = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
+    if !in_delta_rail && max_offset > 2.0_f32 {
+        let bay_bg = p
+            .canvas
+            .lerp_to_gamma(p.plinth, if dark { 0.56_f32 } else { 0.50_f32 });
+        let step_y = (scroll_out.content_size.y / personas.len().max(1) as f32).max(96.0_f32);
+        if scroll_out.state.offset.y > 4.0_f32
+            && paint_col_vscroll_cue(
+                ui,
+                col_rect,
+                true,
+                hidden_above.max(1),
+                bay_bg,
+                nudge_id.with("up"),
+                p,
+                dark,
+            )
+        {
+            let raw = (scroll_out.state.offset.y - step_y).max(0.0_f32);
+            let next = if raw < 16.0_f32 { 0.0_f32 } else { raw };
+            ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
+            ui.ctx().request_repaint();
+        }
+        if scroll_out.state.offset.y < max_offset - 4.0_f32
+            && paint_col_vscroll_cue(
+                ui,
+                col_rect,
+                false,
+                hidden_below.max(1),
+                bay_bg,
+                nudge_id.with("down"),
+                p,
+                dark,
+            )
+        {
+            let raw = scroll_out.state.offset.y + step_y;
+            let next = if max_offset - raw < 20.0_f32 {
+                max_offset
+            } else {
+                raw.min(max_offset)
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_col_vscroll_cue(
+    ui: &mut Ui,
+    col_rect: Rect,
+    is_top: bool,
+    hidden_count: usize,
+    bay_bg: Color32,
+    id: egui::Id,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    if col_rect.width() < 80.0_f32 || col_rect.height() < 64.0_f32 {
+        return false;
+    }
+    let fade_h = if is_top { 16.0_f32 } else { 22.0_f32 };
+    let fade_rect = if is_top {
+        Rect::from_min_max(
+            pos2(col_rect.left() + 2.0_f32, col_rect.top()),
+            pos2(col_rect.right() - 2.0_f32, (col_rect.top() + fade_h).min(col_rect.bottom())),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(col_rect.left() + 2.0_f32, (col_rect.bottom() - fade_h).max(col_rect.top())),
+            pos2(col_rect.right() - 2.0_f32, col_rect.bottom()),
+        )
+    };
+    let solid = Color32::from_rgb(bay_bg.r(), bay_bg.g(), bay_bg.b());
+    let (top_col, bot_col) = if is_top {
+        (solid, Color32::TRANSPARENT)
+    } else {
+        (Color32::TRANSPARENT, solid)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(fade_rect.left_top(), top_col);
+    mesh.colored_vertex(fade_rect.right_top(), top_col);
+    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    let painter = ui.painter().with_clip_rect(col_rect);
+    painter.add(egui::Shape::mesh(mesh));
+
+    let label = if is_top {
+        format!("▴ {hidden_count} above")
+    } else {
+        format!("▾ {hidden_count} more")
+    };
+    let galley = WidgetText::from(design::mono_bold(&label, 9.5_f32)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let gsz = galley.size();
+    let pill_w = (gsz.x + 14.0_f32).ceil();
+    let pill_h = 18.0_f32;
+    let pill_y = if is_top {
+        col_rect.top() + 3.0_f32
+    } else {
+        col_rect.bottom() - pill_h - 3.0_f32
+    };
+    let pill_rect = Rect::from_min_size(
+        pos2(col_rect.center().x - pill_w * 0.5_f32, pill_y),
+        vec2(pill_w, pill_h),
+    );
+    let resp = ui
+        .interact(pill_rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if is_top {
+            "Scroll up to earlier personas"
+        } else {
+            "Scroll down to more personas"
         });
+    let hovered = resp.hovered();
+    let fill = if hovered {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 })
+    } else {
+        p.panel
+    };
+    let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
+    let ink = if hovered {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.ink_on(p.text, fill)
+    };
+    let border = if hovered {
+        p.border_for(p.accent)
+    } else {
+        p.border
+    };
+    painter.rect(
+        pill_rect,
+        CornerRadius::same(9),
+        fill,
+        Stroke::new(0.85_f32, border),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            pill_rect.center().x - gsz.x * 0.5_f32,
+            pill_rect.center().y - gsz.y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    resp.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,6 +323,7 @@ fn paint_persona_card(
     delta_view: &mut StageDeltaView,
     person: &PersonaNow,
     card_w: f32,
+    tight_vertical: bool,
     active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
@@ -243,14 +438,22 @@ fn paint_persona_card(
         let compact_card = card_w < 248.0_f32 || in_delta_rail;
         let sigil_sz = if in_delta_rail {
             SIGIL_RAIL_SIZE
-        } else if compact_card {
+        } else if compact_card || tight_vertical {
             SIGIL_COMPACT_SIZE
         } else {
             SIGIL_SIZE
         };
-        let col_gap_x = if compact_card { 8.0_f32 } else { 11.0_f32 };
+        let col_gap_x = if compact_card {
+            8.0_f32
+        } else if tight_vertical {
+            9.0_f32
+        } else {
+            11.0_f32
+        };
         let inner_margin = if in_delta_rail {
             Margin { left: 10, right: 9, top: 7, bottom: 7 }
+        } else if tight_vertical {
+            Margin { left: 10, right: 10, top: 6, bottom: 6 }
         } else if compact_card {
             Margin { left: 11, right: 9, top: 8, bottom: 8 }
         } else {
@@ -269,7 +472,7 @@ fn paint_persona_card(
         let mut cmd_badge_hit: Option<(Rect, u64)> = None;
         let mut handoff_callout_hit: Option<(Rect, u64)> = None;
 
-        let min_card_h = if in_delta_rail {
+        let min_card_h = if in_delta_rail || tight_vertical {
             0.0_f32
         } else {
             (PERSONA_MIN_H - f32::from(inner_margin.top + inner_margin.bottom)).max(48.0_f32)
@@ -287,7 +490,7 @@ fn paint_persona_card(
                 if min_card_h > 0.0_f32 {
                     ui.set_min_height(min_card_h);
                 }
-                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                ui.spacing_mut().item_spacing.y = if tight_vertical { 3.0_f32 } else { 5.0_f32 };
 
                 if in_delta_rail {
                     // Compact Delta Rail filter card: sigil + name + status + clean `N diffs` count
@@ -313,10 +516,19 @@ fn paint_persona_card(
                                     dark,
                                 );
                                 let diff_noun = if rev_count == 1 { "diff" } else { "diffs" };
+                                let rail_rate = person
+                                    .state
+                                    .is_live()
+                                    .then(|| stream.trace(&person.id))
+                                    .flatten()
+                                    .map(|t| t.bytes_per_sec)
+                                    .filter(|&b| b > 0.0_f32 && b.is_finite())
+                                    .map(|b| format!(" · {}", stream::format_rate(b.max(1.0_f32))))
+                                    .unwrap_or_default();
                                 let count_txt = if delta_filtered_self {
-                                    format!("{rev_count} {diff_noun} · filtering")
+                                    format!("{rev_count} {diff_noun} · filtering{rail_rate}")
                                 } else {
-                                    format!("{rev_count} {diff_noun}")
+                                    format!("{rev_count} {diff_noun}{rail_rate}")
                                 };
                                 let count_col = if delta_filtered_self {
                                     p.ink_on(persona_col, fill)
@@ -361,7 +573,7 @@ fn paint_persona_card(
                         egui::Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(content_w);
-                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                            ui.spacing_mut().item_spacing.y = if tight_vertical { 2.5_f32 } else { 4.0_f32 };
 
                             // Row 1: Name · optional Epoch (>1) · optional `↻ N` · Unified Status Pill · optional rejection pill · turn counter
                             let (iter_hit, rej_hit, epoch_folded, dot_hit) = paint_persona_header(
@@ -450,29 +662,63 @@ fn paint_persona_card(
                                     }
                                     NowState::Stopped | NowState::Idle => p.muted,
                                 };
+                                let doing_size = if tight_vertical { 12.0_f32 } else { 12.5_f32 };
+                                let doing_wrap = if tight_vertical {
+                                    TextWrapMode::Truncate
+                                } else {
+                                    TextWrapMode::Wrap
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(doing_text).size(12.5_f32).color(doing_col),
+                                        RichText::new(doing_text).size(doing_size).color(doing_col),
                                     )
-                                    .wrap_mode(TextWrapMode::Wrap)
+                                    .wrap_mode(doing_wrap)
                                     .selectable(false),
                                 );
                             }
 
-                            // Inline live telemetry micro-bar: active tool/phase (suppressed when live cmd badge is shown) + 7-bar cadence sparkline + bytes/elapsed chip
+                            // Inline live telemetry micro-bar: active tool/phase (suppressed when live cmd badge is shown) + 7-bar cadence sparkline + live KB/s & bytes/elapsed chip
                             if person.state.is_live() {
-                                let pill_max_w = (content_w - 92.0_f32).max(76.0_f32);
+                                let trace = stream.trace(&person.id);
+                                let live_bps = trace
+                                    .map(|t| t.bytes_per_sec)
+                                    .filter(|b| b.is_finite() && *b > 0.0_f32)
+                                    .unwrap_or(0.0_f32);
+                                let rate_str = (live_bps > 0.0_f32)
+                                    .then(|| stream::format_rate(live_bps.max(1.0_f32)));
+                                let reserve_w = if rate_str.is_some() {
+                                    114.0_f32
+                                } else {
+                                    92.0_f32
+                                };
+                                let pill_max_w = (content_w - reserve_w).max(60.0_f32);
                                 let elapsed = stream::format_elapsed(person.call_started_at);
-                                let telemetry = match (person.stream_bytes > 0, elapsed) {
-                                    (true, Some(el)) => Some(format!(
+                                let secondary_telemetry = match (
+                                    rate_str.is_some(),
+                                    person.stream_bytes > 0,
+                                    elapsed,
+                                ) {
+                                    (true, true, Some(el)) if content_w >= 268.0_f32 => {
+                                        Some(format!(
+                                            "· {} · {el}",
+                                            stream::format_bytes(person.stream_bytes)
+                                        ))
+                                    }
+                                    (true, _, Some(el)) => Some(format!("· {el}")),
+                                    (true, true, None) if content_w >= 240.0_f32 => Some(format!(
+                                        "· {}",
+                                        stream::format_bytes(person.stream_bytes)
+                                    )),
+                                    (true, _, None) => None,
+                                    (false, true, Some(el)) => Some(format!(
                                         "{} · {el}",
                                         stream::format_bytes(person.stream_bytes)
                                     )),
-                                    (true, None) => {
+                                    (false, true, None) => {
                                         Some(stream::format_bytes(person.stream_bytes))
                                     }
-                                    (false, Some(el)) => Some(el),
-                                    (false, None) => None,
+                                    (false, false, Some(el)) => Some(el),
+                                    (false, false, None) => None,
                                 };
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -519,24 +765,36 @@ fn paint_persona_card(
                                     }
                                     stream::paint_micro_cadence_spark(
                                         ui,
-                                        stream.trace(&person.id),
+                                        trace,
                                         person,
                                         persona_col,
                                         time,
                                         p,
                                         dark,
                                     );
-                                    if let Some(chip_text) = telemetry {
+                                    if let Some(ref rate_txt) = rate_str {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(chip_text)
-                                                    .monospace()
-                                                    .size(10.0_f32)
-                                                    .color(p.ink_on(persona_col, fill)),
+                                                design::mono_bold(rate_txt, 10.0_f32)
+                                                    .color(p.ink_on(TEAL, fill)),
                                             )
-                                            .truncate()
+                                            .extend()
                                             .selectable(false),
                                         );
+                                    }
+                                    if let Some(chip_text) = secondary_telemetry {
+                                        if rate_str.is_none() || ui.available_width() >= 32.0_f32 {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(chip_text)
+                                                        .monospace()
+                                                        .size(10.0_f32)
+                                                        .color(p.ink_on(persona_col, fill)),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        }
                                     }
                                 });
                             } else if let Some((pill_txt, tip)) = active_tool_label {

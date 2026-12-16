@@ -361,9 +361,24 @@ pub fn sample_live_vitals(
 /// discovered model does not expose `kv_bytes_per_token_f16`.
 ///
 /// For Mixture-of-Experts models (`active_params_b < 0.75 * total_params_b`), attention
-/// dimensions scale primarily with active parameters rather than total expert count,
-/// preventing 2–4× KV over-estimation on 30B–671B MoE checkpoints.
+/// dimensions scale primarily with active parameters and GQA head count rather than total
+/// expert count, preventing 2–4× KV over-estimation on 30B–671B MoE checkpoints.
 pub(crate) fn estimate_fallback_kv_bytes_per_token_f16(
+    total_params_b: f64,
+    active_params_b: f64,
+) -> f64 {
+    estimate_fallback_kv_bytes_per_token_f16_for_model(None, total_params_b, active_params_b)
+}
+
+/// Architecture-aware f16 KV-cache bytes/token fallback for models missing explicit
+/// `kv_bytes_per_token_f16` metadata. Accounts for:
+/// - Hybrid recurrent/linear attention (Qwen3.5 Gated DeltaNet, Mamba/Jamba/Bamba/LFM2/Granite-4/Nemotron-H)
+/// - Sparse/hybrid GQA (MiniCPM4/MiniCPM5)
+/// - Multi-Head Latent Attention (DeepSeek-V2/V3/R1, Kimi-K2, GLM-4.5/4.7/5)
+/// - Sliding-Window Attention hybrids (Gemma-3/4, gpt-oss)
+/// - Sparse MoE GQA scaling (Qwen3-30B-A3B, Qwen3-235B-A22B, Mixtral, etc.)
+pub(crate) fn estimate_fallback_kv_bytes_per_token_f16_for_model(
+    model_hint: Option<&str>,
     total_params_b: f64,
     active_params_b: f64,
 ) -> f64 {
@@ -372,18 +387,148 @@ pub(crate) fn estimate_fallback_kv_bytes_per_token_f16(
     } else {
         7.0
     };
-    let active = if active_params_b.is_finite() && active_params_b > 0.0 {
+    let mut active = if active_params_b.is_finite() && active_params_b > 0.0 {
         active_params_b.min(total).max(0.3)
     } else {
         total
     };
-    let is_moe = (active / total) < 0.75;
+
+    let hint_lower = model_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let hint = hint_lower.as_deref().unwrap_or("");
+
+    let hint_is_moe = !hint.is_empty()
+        && (contains_word(hint, "moe")
+            || hint.contains("olmoe")
+            || hint.contains("mixtral")
+            || contains_word(hint, "8x7b")
+            || contains_word(hint, "8x22b")
+            || hint.contains("gpt-oss")
+            || contains_word(hint, "a3b")
+            || contains_word(hint, "a10b")
+            || contains_word(hint, "a14b")
+            || contains_word(hint, "a17b")
+            || contains_word(hint, "a22b")
+            || hint.contains("kimi-k2"));
+
+    let is_moe = (active / total) < 0.75 || hint_is_moe;
+    if is_moe && (active / total) >= 0.75 {
+        active = if contains_word(hint, "a3b") {
+            3.3_f64.min(total)
+        } else if contains_word(hint, "a10b") {
+            10.0_f64.min(total)
+        } else if contains_word(hint, "a14b") {
+            14.0_f64.min(total)
+        } else if contains_word(hint, "a17b") {
+            17.0_f64.min(total)
+        } else if contains_word(hint, "a22b") {
+            22.0_f64.min(total)
+        } else {
+            (total * 0.15).max(0.3).min(total)
+        };
+    }
+
     let eff_attention_params_b = if is_moe {
-        (active.powf(0.72) * total.powf(0.28)).max(active)
+        (active.powf(0.78) * total.powf(0.22)).max(active)
     } else {
         total
     };
-    (16_384.0 + eff_attention_params_b.sqrt() * 38_000.0).clamp(24_576.0, 524_288.0)
+
+    // Baseline GQA-aware estimate (tighter for sparse MoE models whose KV heads follow active width).
+    let generic_kv = if is_moe {
+        (16_384.0 + eff_attention_params_b.sqrt() * 34_000.0).clamp(20_480.0, 262_144.0)
+    } else {
+        (16_384.0 + total.sqrt() * 36_000.0).clamp(24_576.0, 393_216.0)
+    };
+
+    if hint.is_empty() {
+        return generic_kv;
+    }
+
+    // Qwen3.5 hybrid Gated DeltaNet (~75% fixed-state recurrent layers, ~25% full GQA layers).
+    if hint.contains("qwen3.5") || hint.contains("qwen3_5") || hint.contains("qwen-3.5") {
+        return if is_moe {
+            (12_288.0 + active.sqrt() * 6_144.0).clamp(16_384.0, 49_152.0)
+        } else {
+            (16_384.0 + total.sqrt() * 8_192.0).clamp(16_384.0, 81_920.0)
+        };
+    }
+
+    // MiniCPM4 / MiniCPM5 sparse InfLLM / compact-GQA hybrid architectures.
+    if hint.contains("minicpm") {
+        return if is_moe {
+            (generic_kv * 0.40).clamp(16_384.0, 65_536.0)
+        } else {
+            (generic_kv * 0.45).clamp(20_480.0, 81_920.0)
+        };
+    }
+
+    // Hybrid Mamba / SSM / Lightning-Attention models (~10–25% full attention layers).
+    if hint.contains("nemotron-h")
+        || hint.contains("nemotron-3")
+        || hint.contains("mamba")
+        || hint.contains("jamba")
+        || hint.contains("bamba")
+        || hint.contains("zamba")
+        || hint.contains("lfm2")
+        || hint.contains("granite-4")
+        || hint.contains("falcon-h1")
+        || hint.contains("kimi-linear")
+        || hint.contains("minimax-01")
+        || hint.contains("minimax-m1")
+    {
+        return (generic_kv * 0.30).clamp(16_384.0, 81_920.0);
+    }
+
+    // Multi-Head Latent Attention (MLA) MoE checkpoints (excluding dense distillates).
+    let is_mla_family = !hint.contains("distill")
+        && (hint.contains("deepseek-v2")
+            || hint.contains("deepseek-v3")
+            || hint.contains("deepseek-r1")
+            || hint.contains("kimi-k2")
+            || hint.contains("glm-4.5")
+            || hint.contains("glm-4.7")
+            || hint.contains("glm-5"));
+    if is_mla_family && (is_moe || total >= 60.0) {
+        return (24_576.0 + eff_attention_params_b.sqrt() * 9_000.0).clamp(24_576.0, 98_304.0);
+    }
+
+    // gpt-oss alternating full + SWA-128 attention with 64 head_dim.
+    if hint.contains("gpt-oss") {
+        return (16_384.0 + active.sqrt() * 6_000.0).clamp(20_480.0, 65_536.0);
+    }
+
+    // Gemma 3 / Gemma 4 5:1 local SWA to global attention ratio.
+    if hint.contains("gemma-3")
+        || hint.contains("gemma3")
+        || hint.contains("gemma-4")
+        || hint.contains("gemma4")
+    {
+        return (generic_kv * 0.45).clamp(20_480.0, 114_688.0);
+    }
+
+    // Qwen2.5 compact GQA (2–4 KV heads on <=8.5B dense checkpoints).
+    if (hint.contains("qwen2.5") || hint.contains("qwen2_5")) && !is_moe && total <= 8.5 {
+        return (generic_kv * 0.55).clamp(24_576.0, 65_536.0);
+    }
+
+    generic_kv
+}
+
+/// Resolve exact or architecture-aware fallback f16 KV-cache bytes/token for a `LocalModelSpec`.
+pub(crate) fn estimate_spec_kv_bytes_per_token_f16(spec: &LocalModelSpec) -> f64 {
+    if spec.kv_bytes_per_token_f16 > 0 {
+        f64::from(spec.kv_bytes_per_token_f16)
+    } else {
+        let hint = format!("{} {} {}", spec.model_id, spec.hf_repo, spec.display_name);
+        estimate_fallback_kv_bytes_per_token_f16_for_model(
+            Some(&hint),
+            spec.total_params_b,
+            spec.active_params_b,
+        )
+    }
 }
 
 fn is_safetensors_serving_quant(quant: &str) -> bool {
@@ -707,6 +852,45 @@ impl LocalHardwareProfile {
         self.physical_cores.clamp(1, 32)
     }
 
+    /// Optimal CPU thread count for llama.cpp GEMM prompt prefill (all available logical threads).
+    pub fn recommended_cpu_batch_threads(&self) -> usize {
+        self.logical_cores.max(self.physical_cores).clamp(1, 64)
+    }
+
+    /// KV-headroom-driven `(max_parallel_slots, unified_pool_cap_tokens)` ceiling for this GPU
+    /// or unified-memory tier. Launch planning dynamically scales down from `max_parallel_slots`
+    /// based on post-weight KV memory headroom.
+    ///
+    /// Tier envelope (discrete VRAM / Apple Silicon allocatable unified GPU pool):
+    /// - >= 60 GB (64–192 GB GPU, 96–192 GB Apple Silicon): up to 10 slots, 327_680 pool cap
+    /// - >= 44 GB (48 GB GPU, 64 GB Apple Silicon): up to 8 slots, 327_680 pool cap
+    /// - >= 30 GB (32 GB RTX 5090, 40 GB A100, 48 GB Apple Silicon): up to 8 slots, 262_144 pool cap
+    /// - >= 21.5 GB (24 GB GPU, 32–36 GB Apple Silicon): up to 6 slots, 196_608 pool cap
+    /// - >= 14.5 GB (16 GB GPU, 24 GB Apple Silicon): up to 4 slots, 163_840 pool cap
+    /// - >= 10.5 GB (12 GB GPU, 16–18 GB Apple Silicon): up to 4 slots, 131_072 pool cap
+    /// - >= 7.5 GB (8–10 GB GPU): up to 3 slots (2–3 when KV headroom allows), 131_072 pool cap
+    /// - < 7.5 GB (4–6 GB GPU): 1 slot, 65_536 pool cap
+    pub(crate) fn gpu_slot_tier_limits(&self) -> (u32, u32) {
+        let v = self.total_vram_gb;
+        if v >= 60.0 {
+            (10, 327_680)
+        } else if v >= 44.0 {
+            (8, 327_680)
+        } else if v >= 30.0 {
+            (8, 262_144)
+        } else if v >= 21.5 {
+            (6, 196_608)
+        } else if v >= 14.5 {
+            (4, 163_840)
+        } else if v >= 10.5 {
+            (4, 131_072)
+        } else if v >= 7.5 {
+            (3, 131_072)
+        } else {
+            (1, 65_536)
+        }
+    }
+
     /// Ergonomic wrapper that estimates throughput, memory fit, and recommendation score
     /// directly from a `LocalModelSpec`.
     pub fn estimate_spec(&self, spec: &LocalModelSpec) -> ModelHardwareEstimate {
@@ -720,13 +904,18 @@ impl LocalHardwareProfile {
         profiles: &[HardwareBenchmarkProfile],
         spec: &LocalModelSpec,
     ) -> ModelHardwareEstimate {
+        let kv_f16 = if spec.kv_bytes_per_token_f16 > 0 {
+            Some(spec.kv_bytes_per_token_f16)
+        } else {
+            Some(estimate_spec_kv_bytes_per_token_f16(spec).round() as u32)
+        };
         self.estimate_model_with_profiles(
             profiles,
             spec.size_bytes,
             spec.total_params_b,
             spec.active_params_b,
             spec.context_length,
-            (spec.kv_bytes_per_token_f16 > 0).then_some(spec.kv_bytes_per_token_f16),
+            kv_f16,
             &spec.quant,
             spec.quality_tier,
             spec.supports_thinking,
@@ -808,8 +997,8 @@ impl LocalHardwareProfile {
                 estimate_fallback_kv_bytes_per_token_f16(eff_total_params_b, eff_active_params_b)
             });
 
-        // Full GPU runs with q8_0 KV cache (34 bytes per 32-element block vs 64 bytes for f16).
-        // CPU and partial GPU offload run with f16 KV cache for tiled Flash Attention stability.
+        // Full GPU and hybrid GPU+CPU partial offload run with q8_0 KV cache (34 bytes per
+        // 32-element block vs 64 bytes for f16). Pure CPU prefers f16 KV for tiled Flash Attention.
         let kv_bytes_gpu_q8 = kv_f16_bytes_per_tok * (34.0 / 64.0);
         let kv_bytes_cpu_f16 = kv_f16_bytes_per_tok;
 
@@ -863,17 +1052,26 @@ impl LocalHardwareProfile {
             matched_profile,
             confidence,
         ) = if self.has_gpu() && self.total_vram_gb >= 4.0 {
-            // Budget for 2 parallel slots (with --kv-unified) on >=20 GB GPUs at >=32K
-            // (or native ceiling when <32K), then try 1-slot >=32K before falling back
-            // to 16K (1 slot) or downgrading to GpuPartial / TooLarge.
-            let gpu_fit = if self.total_vram_gb >= 20.0 {
+            // Budget dynamically for multi-slot unified KV across all >=8 GB GPU / unified-memory
+            // tiers at >=32K (or native ceiling when <32K) within the tier's unified KV pool cap,
+            // then try 1-slot >=32K before falling back to 16K (1 slot) or downgrading to
+            // GpuPartial / TooLarge.
+            let (tier_max_slots, tier_pool_cap) = self.gpu_slot_tier_limits();
+            let gpu_fit = if tier_max_slots > 1 {
                 candidates
                     .iter()
                     .copied()
                     .filter(|&c| c >= 32_768 || c == ctx_ceiling)
                     .find_map(|c| {
-                        let r = mem_for(c, kv_bytes_gpu_q8, 2);
-                        (r <= usable_vram).then_some((c, r, 2u32))
+                        (2..=tier_max_slots).rev().find_map(|slots| {
+                            if u64::from(c).saturating_mul(u64::from(slots))
+                                > u64::from(tier_pool_cap)
+                            {
+                                return None;
+                            }
+                            let r = mem_for(c, kv_bytes_gpu_q8, slots);
+                            (r <= usable_vram).then_some((c, r, slots))
+                        })
                     })
                     .or_else(|| {
                         candidates
@@ -933,10 +1131,10 @@ impl LocalHardwareProfile {
                     inf.confidence,
                 )
             } else if !is_unified {
-                // Discrete GPU + separate system RAM: check hybrid partial GPU offload (f16 KV for CPU Flash Attn).
+                // Discrete GPU + separate system RAM: check hybrid partial GPU offload (q8_0 KV).
                 let max_hybrid_mem = usable_vram + cpu_tight_limit;
                 if let Some((ctx, req)) = candidates.iter().find_map(|&c| {
-                    let r = mem_for(c, kv_bytes_cpu_f16, 1);
+                    let r = mem_for(c, kv_bytes_gpu_q8, 1);
                     (r <= max_hybrid_mem).then_some((c, r))
                 }) {
                     let offload = ((usable_vram / req).clamp(0.15, 0.90) * 100.0).round() as u8;
@@ -960,7 +1158,7 @@ impl LocalHardwareProfile {
                         req,
                         ctx,
                         format!(
-                            "Hybrid {offload}% GPU + {}% CPU RAM ({req:.1} GB needed at {}K f16 KV)",
+                            "Hybrid {offload}% GPU + {}% CPU RAM ({req:.1} GB needed at {}K q8 KV)",
                             100 - offload,
                             ctx / 1024
                         ),
@@ -969,7 +1167,7 @@ impl LocalHardwareProfile {
                         inf.confidence,
                     )
                 } else {
-                    let min_req = mem_for(smallest_ctx, kv_bytes_cpu_f16, 1);
+                    let min_req = mem_for(smallest_ctx, kv_bytes_gpu_q8, 1);
                     (
                         ExecutionFit::TooLarge,
                         0,
@@ -1142,11 +1340,7 @@ impl LocalHardwareProfile {
         spec: &LocalModelSpec,
         measured_decode_tok_s: f64,
     ) -> f64 {
-        let kv_f16_bytes_per_tok = if spec.kv_bytes_per_token_f16 > 0 {
-            f64::from(spec.kv_bytes_per_token_f16)
-        } else {
-            estimate_fallback_kv_bytes_per_token_f16(spec.total_params_b, spec.active_params_b)
-        };
+        let kv_f16_bytes_per_tok = estimate_spec_kv_bytes_per_token_f16(spec);
         let score = self.compute_recommendation_score(
             est.fit,
             measured_decode_tok_s,

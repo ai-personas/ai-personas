@@ -185,6 +185,8 @@ impl AccessMode {
     }
 }
 
+const DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS: u64 = 8192;
+
 pub(crate) fn is_chat_completions_mode(mode: AccessMode) -> bool {
     matches!(mode, AccessMode::LocalLlm | AccessMode::ColabCli)
 }
@@ -493,7 +495,7 @@ impl DirectSettings {
             } else {
                 effort.trim().into()
             },
-            max_output_tokens: None,
+            max_output_tokens: Some(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS),
             endpoint_url: Some(base),
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
@@ -534,7 +536,7 @@ impl DirectSettings {
             } else {
                 trimmed_effort.into()
             },
-            max_output_tokens: Some(8192),
+            max_output_tokens: Some(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS),
             endpoint_url: Some(normalized),
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
@@ -963,8 +965,8 @@ pub struct RequestAudit {
     /// stable persona/workspace context from per-turn volatile tail fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_user_prefix_bytes: Option<usize>,
-    /// Deterministic, content-free cache affinity key derived from the stable prefix
-    /// for OpenAI/OpenRouter/ChatGPT/SIWC prompt-cache routing.
+    /// Deterministic, content-free cache affinity key derived from the cross-persona
+    /// immutable prefix for OpenAI/OpenRouter/ChatGPT/SIWC/OpenCode prompt-cache routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
     /// Metadata for exact explicitly supplied prior input/output items.
@@ -1707,16 +1709,60 @@ pub trait PreparedCall: Send {
     }
 }
 
+const LIVE_PREVIEW_MAX_CHARS: usize = 280;
+
+fn normalize_live_preview(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut rev_chars: Vec<char> = Vec::with_capacity(trimmed.len().min(LIVE_PREVIEW_MAX_CHARS));
+    let mut pending_space = false;
+    for ch in trimmed.chars().rev() {
+        if ch.is_whitespace() {
+            if !rev_chars.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            if rev_chars.len() + 1 >= LIVE_PREVIEW_MAX_CHARS {
+                break;
+            }
+            rev_chars.push(' ');
+            pending_space = false;
+        }
+        if rev_chars.len() >= LIVE_PREVIEW_MAX_CHARS {
+            break;
+        }
+        rev_chars.push(ch);
+    }
+    if rev_chars.is_empty() {
+        return None;
+    }
+    rev_chars.reverse();
+    Some(rev_chars.into_iter().collect())
+}
+
 #[derive(Clone, Debug)]
 pub struct Cancellation {
     sender: watch::Sender<bool>,
     stream_bytes: Arc<std::sync::atomic::AtomicU64>,
     reply: Option<Arc<reply_progress::ReplyProgress>>,
+    live_preview: Arc<std::sync::Mutex<(u64, Option<String>)>>,
 }
 impl Default for Cancellation {
     fn default() -> Self {
         let (sender, _) = watch::channel(false);
-        Self { sender, stream_bytes: Default::default(), reply: None }
+        Self {
+            sender,
+            stream_bytes: Default::default(),
+            reply: None,
+            live_preview: Arc::new(std::sync::Mutex::new((0, None))),
+        }
     }
 }
 impl Cancellation {
@@ -1731,6 +1777,47 @@ impl Cancellation {
         self.reply.as_ref()?.since(revision)
     }
 
+    /// Record a whitespace-normalized, bounded (`<= 280` chars UTF-8 safe tail)
+    /// ephemeral live preview snippet for in-flight reasoning/pre-reply streaming.
+    pub(crate) fn record_live_preview(&self, text: &str) {
+        if self.is_cancelled() {
+            return;
+        }
+        let Some(normalized) = normalize_live_preview(text) else {
+            return;
+        };
+        let mut state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.1.as_deref() == Some(normalized.as_str()) {
+            return;
+        }
+        state.0 = state.0.wrapping_add(1);
+        state.1 = Some(normalized);
+    }
+
+    /// Clear the current ephemeral live preview and bump its revision when changed.
+    pub(crate) fn clear_live_preview(&self) {
+        let mut state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.1.take().is_some() {
+            state.0 = state.0.wrapping_add(1);
+        }
+    }
+
+    /// Poll the ephemeral live preview with revision 0 initially. Returns
+    /// `Some((rev, text))` whenever `state.0 != revision`.
+    pub fn live_preview_since(&self, revision: u64) -> Option<(u64, Option<String>)> {
+        let state = self
+            .live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (state.0 != revision).then(|| (state.0, state.1.clone()))
+    }
+
     /// Response-stream bytes received so far.
     pub fn stream_bytes(&self) -> u64 {
         self.stream_bytes.load(std::sync::atomic::Ordering::Relaxed)
@@ -1738,6 +1825,7 @@ impl Cancellation {
 
     pub fn cancel(&self) {
         if let Some(reply) = &self.reply { reply.close(); }
+        self.clear_live_preview();
         self.sender.send_replace(true);
     }
     pub fn is_cancelled(&self) -> bool {
@@ -1838,8 +1926,10 @@ impl ReqwestTransport {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .http1_only()
-            .pool_max_idle_per_host(16)
+            .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+            .http2_keep_alive_timeout(std::time::Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(32)
             .pool_idle_timeout(Some(std::time::Duration::from_secs(90)))
             .tcp_nodelay(true)
             .connection_verbose(false)
@@ -1857,7 +1947,7 @@ impl ReqwestTransport {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .http1_only()
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(32)
             .pool_idle_timeout(Some(std::time::Duration::from_secs(60)))
             .tcp_nodelay(true)
             .connection_verbose(false)
@@ -2096,6 +2186,21 @@ impl DirectProvider {
     }
 }
 impl Inner {
+    fn live_colab_state(&self) -> Option<crate::colab_cli::ManagedColabState> {
+        if self.settings.mode != AccessMode::ColabCli {
+            return None;
+        }
+        crate::colab_cli::load_live_colab_state()
+    }
+
+    fn effective_model(&self) -> String {
+        if self.settings.mode != AccessMode::ColabCli {
+            return self.settings.model.clone();
+        }
+        let state = self.live_colab_state();
+        resolve_effective_colab_model_from_state(&self.settings, state.as_ref())
+    }
+
     fn credentials(&self, prepared_account: Option<&Secret>) -> Result<(Secret, Secret), Failure> {
         let settings = &self.settings;
         let bundle = match &settings.credentials {
@@ -2153,21 +2258,55 @@ fn current_input(
     profile: &WireProfile,
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
+    include_openrouter_cache_control: bool,
     images: &[ImageInput],
 ) -> Result<Vec<Value>, Failure> {
+    let is_openrouter = profile.id == AccessMode::OpenRouterApiKey.profile();
+    let openrouter_block_cache = is_openrouter && include_openrouter_cache_control;
     let mut input = Vec::new();
-    let changing_text = if let Some(boundary) = reusable_prefix_bytes {
+    let (prefix_offset, changing_text) = if let Some(boundary) = reusable_prefix_bytes {
         if boundary == 0 || boundary >= prompt.len() || !prompt.is_char_boundary(boundary) {
             return Err(Failure::Configuration);
         }
         let (prefix, changing) = prompt.split_at(boundary);
-        let part = json!({"type":"input_text","text":prefix});
+        let part = if openrouter_block_cache {
+            json!({"type":"input_text","text":prefix,"cache_control":{"type":"ephemeral"}})
+        } else {
+            json!({"type":"input_text","text":prefix})
+        };
         input.push(json!({"role":profile.reusable_prefix_role,"content":[part]}));
-        changing
+        (boundary, changing)
     } else {
-        prompt
+        (0, prompt)
     };
-    let mut content = vec![json!({"type":"input_text","text":changing_text})];
+    let mut content = Vec::with_capacity(2 + images.len());
+    let mut split_applied = false;
+    if is_openrouter {
+        if let Some(split) = stable_user_prefix_bytes {
+            if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
+                let rel = split - prefix_offset;
+                let (stable_part, volatile_part) = changing_text.split_at(rel);
+                if !stable_part.is_empty() && !volatile_part.is_empty() {
+                    let stable_block = if openrouter_block_cache {
+                        json!({
+                            "type":"input_text",
+                            "text":stable_part,
+                            "cache_control":{"type":"ephemeral"},
+                        })
+                    } else {
+                        json!({"type":"input_text","text":stable_part})
+                    };
+                    content.push(stable_block);
+                    content.push(json!({"type":"input_text","text":volatile_part}));
+                    split_applied = true;
+                }
+            }
+        }
+    }
+    if !split_applied {
+        content.push(json!({"type":"input_text","text":changing_text}));
+    }
     content.extend(images.iter().map(|image| json!({
         "type":"input_image","image_url":image.image_url,"detail":image.detail,
     })));
@@ -2180,6 +2319,7 @@ fn supports_prompt_cache_key(profile: &WireProfile) -> bool {
         || profile.id == AccessMode::OpenRouterApiKey.profile()
         || profile.id == AccessMode::ChatgptOAuth.profile()
         || profile.id == AccessMode::SiwcOAuth.profile()
+        || profile.id == AccessMode::OpenCodeApiKey.profile()
 }
 
 fn derive_prompt_cache_key(
@@ -2192,10 +2332,14 @@ fn derive_prompt_cache_key(
     if !supports_prompt_cache_key(profile) {
         return None;
     }
-    let boundary = stable_user_prefix_bytes
+    // Hash ONLY the cross-persona immutable developer prefix (`reusable_prefix_bytes`)
+    // so concurrent personas share one cache shard and Tier-2 mutations never
+    // invalidate routing affinity. Fall back to `stable_user_prefix_bytes` only
+    // when no reusable developer prefix boundary is present.
+    let boundary = reusable_prefix_bytes
         .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n))
         .or_else(|| {
-            reusable_prefix_bytes
+            stable_user_prefix_bytes
                 .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n))
         })?;
     let mut hasher = Sha256::new();
@@ -2209,8 +2353,6 @@ fn derive_prompt_cache_key(
     Some(format!("ai-personas-v1-{}", &hex_digest[..32]))
 }
 
-const MAX_ISOLATED_APPRAISAL_SLOT_ID: i32 = 15;
-
 fn colab_target_endpoint(endpoint_url: Option<&str>) -> String {
     endpoint_url
         .map(str::trim)
@@ -2221,41 +2363,43 @@ fn colab_target_endpoint(endpoint_url: Option<&str>) -> String {
         })
 }
 
-fn local_target_endpoint(endpoint_url: Option<&str>) -> Option<String> {
-    match endpoint_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => crate::local_llm::normalize_loopback_endpoint_base(raw).ok(),
-        None => Some(crate::local_llm::default_endpoint_base(
-            crate::local_llm::DEFAULT_LOCAL_LLM_PORT,
-        )),
+/// Resolve the effective model ID to send to a Google Colab CLI endpoint.
+///
+/// When automatic Colab accelerator fallback (for example TPU v6e-1 -> T4 16GB
+/// or L4 24GB) adapts the served model (`session.model_id`), or whenever a live
+/// managed Colab session on the matching loopback endpoint reports a valid
+/// non-empty `model_id`, outgoing `/v1/chat/completions` requests and expected
+/// model-binding checks must use `session.model_id` so the remote server never
+/// rejects the stale pre-fallback model with HTTP 404 (`model_not_found`) and
+/// `ProviderOutput::bound_to` verifies against the exact served model ID.
+fn resolve_effective_colab_model_from_state(
+    settings: &DirectSettings,
+    live_state: Option<&crate::colab_cli::ManagedColabState>,
+) -> String {
+    if settings.mode != AccessMode::ColabCli {
+        return settings.model.clone();
     }
-}
-
-fn live_llama_parallel_slots(mode: AccessMode, endpoint_url: Option<&str>) -> Option<u32> {
-    match mode {
-        AccessMode::LocalLlm => {
-            let state = crate::local_llm::load_live_server_state()?;
-            let target = local_target_endpoint(endpoint_url)?;
-            crate::local_llm::endpoint_matches_managed(&state, &target)
-                .then_some(state.parallel_slots)
-        }
-        AccessMode::ColabCli => {
-            let state = crate::colab_cli::load_live_colab_state()?;
-            let target = colab_target_endpoint(endpoint_url);
-            (state.engine == crate::colab_cli::ColabServingEngine::LlamaServer
-                && crate::colab_cli::endpoint_matches_managed(&state, &target))
-            .then_some(state.parallel_slots)
-        }
-        _ => None,
+    let Some(state) = live_state else {
+        return settings.model.clone();
+    };
+    let target = colab_target_endpoint(settings.endpoint_url.as_deref());
+    if !crate::colab_cli::endpoint_matches_managed(state, &target) {
+        return settings.model.clone();
     }
-}
-
-fn preferred_appraisal_slot_id(_invocation_id: &str, _parallel_slots: Option<u32>) -> Option<i32> {
-    // Managed llama-server instances run with `--cont-batching --kv-unified`; leaving
-    // `id_slot` unpinned (`None` -> server auto-LCP slot selection) allows co-waking
-    // personas' Phase-1 pre-decision appraisals to batch concurrently across all idle
-    // slots instead of serializing onto a single `(slots - 1)` bottleneck slot.
-    // Historical receipts with pinned `id_slot` remain accepted in `response_only_request_matches`.
-    None
+    let status = state.status.trim();
+    if !status.is_empty()
+        && !status.eq_ignore_ascii_case("running")
+        && !status.eq_ignore_ascii_case("degraded")
+        && !status.eq_ignore_ascii_case("starting")
+    {
+        return settings.model.clone();
+    }
+    let live_model = state.model_id.trim();
+    if !live_model.is_empty() && identifier(live_model) {
+        live_model.to_owned()
+    } else {
+        settings.model.clone()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2394,7 +2538,14 @@ fn response_only_body_for_contract(
         json!({"type":"json_schema","name":"persona_decision","strict":!ordinary,"schema":schema})
     };
     let mut input = input_history.map(|history| history.items(model, profile)).transpose()?.unwrap_or_default();
-    input.extend(current_input(profile, prompt, reusable_prefix_bytes, images)?);
+    input.extend(current_input(
+        profile,
+        prompt,
+        reusable_prefix_bytes,
+        stable_user_prefix_bytes,
+        include_openrouter_cache_control,
+        images,
+    )?);
     let mut body = json!({"model":model,"store":false,"stream":true,
         "instructions":profile.instructions,
         "input":input,
@@ -2541,69 +2692,9 @@ pub(crate) fn response_only_request_matches(
             if audited_cache_key.is_some() {
                 return false;
             }
-            let invocation_is_appr = audit["invocation_id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("appr-"));
-            let matches_chat = |include_llama_cpp_extensions: bool,
-                                include_chat_template_kwargs: bool,
-                                preferred_slot_id: Option<i32>| {
-                body_matches(
-                    &profile,
-                    response_only_body_for_contract(
-                        &profile,
-                        model,
-                        effort,
-                        prompt,
-                        reusable_prefix_bytes,
-                        stable_user_prefix_bytes,
-                        None,
-                        false,
-                        include_llama_cpp_extensions,
-                        include_chat_template_kwargs,
-                        preferred_slot_id,
-                        images,
-                        input_history,
-                        schema,
-                        max_output_tokens,
-                        false,
-                    ),
-                )
-            };
-            if [(true, true), (false, true), (false, false)]
+            return [(true, true), (false, true), (false, false)]
                 .into_iter()
-                .any(|(llama_ext, chat_kwargs)| matches_chat(llama_ext, chat_kwargs, None))
-            {
-                return true;
-            }
-            return invocation_is_appr
-                && (1..=MAX_ISOLATED_APPRAISAL_SLOT_ID)
-                    .any(|slot_id| matches_chat(true, true, Some(slot_id)));
-        }
-        let derived_key = derive_prompt_cache_key(
-            &profile,
-            model,
-            prompt,
-            reusable_prefix_bytes,
-            stable_user_prefix_bytes,
-        );
-        if let Some(key) = audited_cache_key {
-            if derived_key.as_deref() != Some(key) {
-                return false;
-            }
-        }
-        let openrouter_cache_variants: &[bool] = if mode == AccessMode::OpenRouterApiKey {
-            &[true, false]
-        } else {
-            &[false]
-        };
-        // Reconstruct from the exact audited schema, not equality with today's
-        // generated schema. Both supported response contracts are checked by
-        // the complete original request hash; no old payload is dispatched.
-        [false, true].into_iter().any(|ordinary| {
-            openrouter_cache_variants
-                .iter()
-                .copied()
-                .any(|include_openrouter_cache_control| {
+                .any(|(include_llama_cpp_extensions, include_chat_template_kwargs)| {
                     body_matches(
                         &profile,
                         response_only_body_for_contract(
@@ -2613,19 +2704,53 @@ pub(crate) fn response_only_request_matches(
                             prompt,
                             reusable_prefix_bytes,
                             stable_user_prefix_bytes,
-                            audited_cache_key,
-                            include_openrouter_cache_control,
+                            None,
                             false,
-                            false,
+                            include_llama_cpp_extensions,
+                            include_chat_template_kwargs,
                             None,
                             images,
                             input_history,
                             schema,
                             max_output_tokens,
-                            ordinary,
+                            false,
                         ),
                     )
-                })
+                });
+        }
+        let derived_key = derive_prompt_cache_key(
+            &profile,
+            model,
+            prompt,
+            reusable_prefix_bytes,
+            stable_user_prefix_bytes,
+        );
+        if audited_cache_key != derived_key.as_deref() {
+            return false;
+        }
+        let include_openrouter_cache_control = mode == AccessMode::OpenRouterApiKey;
+        [false, true].into_iter().any(|ordinary| {
+            body_matches(
+                &profile,
+                response_only_body_for_contract(
+                    &profile,
+                    model,
+                    effort,
+                    prompt,
+                    reusable_prefix_bytes,
+                    stable_user_prefix_bytes,
+                    audited_cache_key,
+                    include_openrouter_cache_control,
+                    false,
+                    false,
+                    None,
+                    images,
+                    input_history,
+                    schema,
+                    max_output_tokens,
+                    ordinary,
+                ),
+            )
         })
     })
 }
@@ -2637,7 +2762,7 @@ impl ModelProvider for DirectProvider {
     fn intent(&self) -> ProviderIntent {
         let s = &self.inner.settings;
         ProviderIntent {
-            model: s.model.clone(),
+            model: self.inner.effective_model(),
             effort: s.effort.clone(),
         }
     }
@@ -2651,9 +2776,15 @@ impl ModelProvider for DirectProvider {
             let (schema_len, schema_sha256) = schema_len_and_digest(&request.output_schema)?;
             let (_, account) = self.inner.credentials(None)?;
             let profile = settings.mode.wire_profile();
+            let live_colab = self.inner.live_colab_state().filter(|s| {
+                let target = colab_target_endpoint(settings.endpoint_url.as_deref());
+                crate::colab_cli::endpoint_matches_managed(s, &target)
+            });
+            let effective_model =
+                resolve_effective_colab_model_from_state(settings, live_colab.as_ref());
             let prompt_cache_key = derive_prompt_cache_key(
                 &profile,
-                &settings.model,
+                &effective_model,
                 &request.prompt,
                 request.reusable_prefix_bytes,
                 request.stable_user_prefix_bytes,
@@ -2662,9 +2793,9 @@ impl ModelProvider for DirectProvider {
                 AccessMode::LocalLlm => crate::local_llm::runtime::is_llama_cpp_endpoint(
                     settings.endpoint_url.as_deref(),
                 ),
-                AccessMode::ColabCli => {
-                    crate::colab_cli::is_llama_cpp_endpoint(settings.endpoint_url.as_deref())
-                }
+                AccessMode::ColabCli => live_colab.as_ref().is_some_and(|s| {
+                    s.engine == crate::colab_cli::ColabServingEngine::LlamaServer
+                }),
                 _ => false,
             };
             let include_chat_template_kwargs = include_llama_cpp_extensions
@@ -2672,26 +2803,29 @@ impl ModelProvider for DirectProvider {
                     AccessMode::LocalLlm => crate::local_llm::runtime::is_vllm_or_sglang_endpoint(
                         settings.endpoint_url.as_deref(),
                     ),
-                    AccessMode::ColabCli => {
-                        let target = colab_target_endpoint(settings.endpoint_url.as_deref());
-                        crate::colab_cli::load_live_colab_state().is_some_and(|s| {
-                            s.engine.is_vllm_or_sglang()
-                                && crate::colab_cli::endpoint_matches_managed(&s, &target)
-                        })
-                    }
+                    AccessMode::ColabCli => live_colab
+                        .as_ref()
+                        .is_some_and(|s| s.engine.is_vllm_or_sglang()),
                     _ => false,
                 };
-            let preferred_slot_id = if include_llama_cpp_extensions {
-                preferred_appraisal_slot_id(
-                    &request.invocation_id,
-                    live_llama_parallel_slots(settings.mode, settings.endpoint_url.as_deref()),
-                )
-            } else {
-                None
+            let effective_max_output_tokens = match settings.max_output_tokens {
+                Some(explicit) => Some(explicit),
+                None if is_chat_completions_mode(settings.mode) => {
+                    let cap = live_colab
+                        .as_ref()
+                        .filter(|s| s.ctx_size > 0)
+                        .map(|s| {
+                            u64::from(s.ctx_size / 2)
+                                .clamp(2048, DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS)
+                        })
+                        .unwrap_or(DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS);
+                    Some(cap)
+                }
+                None => None,
             };
             let body_value = response_only_body_with_chat_extensions(
                 &profile,
-                &settings.model,
+                &effective_model,
                 &settings.effort,
                 &request.prompt,
                 request.reusable_prefix_bytes,
@@ -2700,11 +2834,11 @@ impl ModelProvider for DirectProvider {
                 true,
                 include_llama_cpp_extensions,
                 include_chat_template_kwargs,
-                preferred_slot_id,
+                None,
                 &request.images,
                 request.input_history.as_ref(),
                 &request.output_schema,
-                settings.max_output_tokens,
+                effective_max_output_tokens,
             )?;
             let body = if is_chat_completions_profile(profile.id) {
                 chat_completions::encode_body(&body_value)?
@@ -2726,11 +2860,12 @@ impl ModelProvider for DirectProvider {
                 request_bytes: body.len() as u64,
                 configuration_sha256: self.inner.configuration_sha256.clone(),
                 transport_profile: profile.id.into(),
-                max_output_tokens: settings.max_output_tokens,
+                max_output_tokens: effective_max_output_tokens,
                 image_inputs: request.images.iter().map(ImageInput::audit).collect(),
             };
             Ok(DirectCall {
                 inner: self.inner.clone(),
+                effective_model,
                 body,
                 audit,
                 account,
@@ -2745,6 +2880,7 @@ impl ModelProvider for DirectProvider {
 }
 struct DirectCall {
     inner: Arc<Inner>,
+    effective_model: String,
     body: Vec<u8>,
     audit: RequestAudit,
     account: Secret,
@@ -2782,6 +2918,7 @@ impl DirectCall {
         Box::pin(async move {
             let DirectCall {
                 inner,
+                effective_model,
                 body,
                 audit,
                 account,
@@ -2789,7 +2926,7 @@ impl DirectCall {
                 web_search,
             } = *self;
             let mut receipt = AttemptReceipt::new(audit.clone());
-            receipt.requested_model = Some(inner.settings.model.clone());
+            receipt.requested_model = Some(effective_model.clone());
             receipt.intake_expires_at_unix = intake_expires_at_unix;
             let intake_guard = intake_expires_at_unix
                 .map(|deadline| Arc::new(IntakeLaunchGuard::new(deadline, inner.clock.clone())));
@@ -2839,8 +2976,16 @@ impl DirectCall {
             } else {
                 [bearer.clone(), account.clone()]
             };
+            let stream_settings = if effective_model != settings.model {
+                let mut adapted = settings.clone();
+                adapted.model = effective_model.clone();
+                adapted.evidence.model = effective_model.clone();
+                std::borrow::Cow::Owned(adapted)
+            } else {
+                std::borrow::Cow::Borrowed(settings)
+            };
             let mut collector = messages::Stream::new(
-                settings, decision_carrier, web_search, &cancellation, &audit.invocation_id,
+                &stream_settings, decision_carrier, web_search, &cancellation, &audit.invocation_id,
             );
             if let messages::Stream::ChatCompletions(chat) = &mut collector {
                 chat.set_profile_id(settings.mode.profile());
@@ -2851,7 +2996,7 @@ impl DirectCall {
             let is_chat_completions = is_chat_completions_mode(settings.mode);
             let idle_timeout =
                 std::time::Duration::from_secs(if is_chat_completions { 300 } else { 180 });
-            let pre_first_token_timeout = if is_colab {
+            let pre_first_token_timeout = if is_chat_completions {
                 std::time::Duration::from_secs(900)
             } else {
                 idle_timeout
@@ -3029,7 +3174,7 @@ impl DirectCall {
                 disposition,
                 response,
                 usage: receipt.usage.clone(),
-                requested_model: settings.model.clone(),
+                requested_model: effective_model,
                 reported_model: receipt.reported_model.clone(),
                 requested_effort: settings.effort.clone(),
                 audit,
@@ -3246,43 +3391,70 @@ fn schema_bytes(value: &Value) -> Result<Vec<u8>, Failure> {
     }
     encoded(value)
 }
-fn schema_len_and_digest(value: &Value) -> Result<(u64, String), Failure> {
-    if !value.is_object() {
-        return Err(Failure::Configuration);
-    }
-    const SCHEMA_CACHE_CAP: usize = 16;
-    static SCHEMA_DIGEST_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<(Value, u64, String)>>,
-    > = std::sync::OnceLock::new();
-    let cache = SCHEMA_DIGEST_CACHE.get_or_init(|| {
-        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SCHEMA_CACHE_CAP))
-    });
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().rposition(|(v, _, _)| v == value) {
-            let len = guard[pos].1;
-            let sha = guard[pos].2.clone();
-            if pos + 1 < guard.len() {
-                if let Some(entry) = guard.remove(pos) {
-                    guard.push_back(entry);
-                }
-            }
-            return Ok((len, sha));
+struct CountingSha256Writer {
+    hasher: Sha256,
+    len: u64,
+    buf: [u8; 4096],
+    pos: usize,
+}
+impl CountingSha256Writer {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            len: 0,
+            buf: [0u8; 4096],
+            pos: 0,
         }
     }
-    let mut buf = Vec::with_capacity(49_152);
-    serde_json::to_writer(&mut buf, value).map_err(|_| Failure::Configuration)?;
-    let len = buf.len() as u64;
-    let sha = hex::encode(Sha256::digest(&buf));
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.iter().any(|(v, _, _)| v == value) {
-            if guard.len() >= SCHEMA_CACHE_CAP {
-                guard.pop_front();
-            }
-            guard.push_back((value.clone(), len, sha.clone()));
+    fn finish(mut self) -> (u64, String) {
+        if self.pos > 0 {
+            self.hasher.update(&self.buf[..self.pos]);
+            self.pos = 0;
         }
+        (self.len, hex::encode(self.hasher.finalize()))
     }
-    Ok((len, sha))
+}
+impl std::io::Write for CountingSha256Writer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(data.len() as u64);
+        if data.len() >= self.buf.len() {
+            if self.pos > 0 {
+                self.hasher.update(&self.buf[..self.pos]);
+                self.pos = 0;
+            }
+            self.hasher.update(data);
+        } else {
+            if self.pos + data.len() > self.buf.len() {
+                self.hasher.update(&self.buf[..self.pos]);
+                self.pos = 0;
+            }
+            self.buf[self.pos..self.pos + data.len()].copy_from_slice(data);
+            self.pos += data.len();
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.pos > 0 {
+            self.hasher.update(&self.buf[..self.pos]);
+            self.pos = 0;
+        }
+        Ok(())
+    }
 }
 
+fn schema_len_and_digest(value: &Value) -> Result<(u64, String), Failure> {
+    let Some(obj) = value.as_object() else {
+        return Err(Failure::Configuration);
+    };
+    if obj.len() == 1 && obj.get("type").and_then(Value::as_str) == Some("object") {
+        static JSON_OBJECT_DIGEST: std::sync::OnceLock<(u64, String)> = std::sync::OnceLock::new();
+        let (len, sha) = JSON_OBJECT_DIGEST.get_or_init(|| {
+            let bytes = br#"{"type":"object"}"#;
+            (bytes.len() as u64, hex::encode(Sha256::digest(bytes)))
+        });
+        return Ok((*len, sha.clone()));
+    }
+    let mut writer = CountingSha256Writer::new();
+    serde_json::to_writer(&mut writer, value).map_err(|_| Failure::Configuration)?;
+    Ok(writer.finish())
+}

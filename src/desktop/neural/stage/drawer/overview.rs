@@ -14,7 +14,7 @@ use super::super::{
     model::{clip, outcome_is_withdrawn, Entry, NeedKind, NowState, PersonaNow, WorkNode},
     state_color,
     stream::{self, StreamMonitorState},
-    Action, Actions, Focus, View,
+    Action, Actions, Focus, Tool, View,
 };
 use super::super::super::widgets::palette_is_dark;
 use crate::desktop::{
@@ -168,7 +168,9 @@ fn cached_overview_scope(
         if person.live {
             scoped_live += 1;
         }
-        if person.consecutive_rejections > 0 {
+        if person.consecutive_rejections >= 2
+            && !matches!(person.state, NowState::Thinking | NowState::Acting)
+        {
             scoped_rejections += 1;
         }
         match person.state {
@@ -666,8 +668,104 @@ fn paint_overview_body(
         });
     }
 
+    // Latest Deliveries (promoted near top when real deliverables exist so results are immediately visible)
+    if !scope.scoped_delivery_indices.is_empty() {
+        let deliveries_meta = format!("{} total", scope.scoped_delivery_indices.len());
+        overview_section_with_meta(ui, "Latest deliveries", Some(&deliveries_meta));
+        for &d_idx in scope.scoped_delivery_indices.iter().take(5) {
+            if let Some(d) = model.deliveries.get(d_idx) {
+                delivery_card(ui, view, &d.reference, focus, true);
+            }
+        }
+        if secondary_link(ui, "Delivery desk & export ↗").clicked() {
+            actions.push(Action::OpenTool(Tool::Delivery));
+        }
+    }
+
+    // Replies to You (dedicated section so peer chatter never hides persona replies to the human)
+    let human_reply_seqs: &[i64] = match view.scope_work {
+        Some(wid) => model
+            .recent_human_replies_by_work
+            .get(wid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        None => model.recent_human_replies.as_slice(),
+    };
+    let human_replies: Vec<&Entry> = human_reply_seqs
+        .iter()
+        .filter_map(|&seq| model.entry(seq))
+        .filter(|e| !e.is_quiet())
+        .take(3)
+        .collect();
+    if !human_replies.is_empty() {
+        let reply_meta = if human_reply_seqs.len() > human_replies.len() {
+            format!("newest {} of {}", human_replies.len(), human_reply_seqs.len())
+        } else {
+            count_label(human_replies.len(), "reply", "replies")
+        };
+        overview_section_with_meta(ui, "Replies to you", Some(&reply_meta));
+        editorial_card(ui, Some(p.accent), |ui| {
+            for (idx, e) in human_replies.iter().enumerate() {
+                if idx > 0 {
+                    hairline_divider(ui);
+                }
+                let inner = ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+                        if e.created > 0 {
+                            ui.label(
+                                RichText::new(clock(e.created))
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                        ui.label(
+                            design::semibold(model.label(&e.actor), 12.0_f32)
+                                .color(p.ink(view.color(&e.actor))),
+                        );
+                        micro_source_tag(ui, "→ YOU", p.accent);
+                    });
+                    let src = non_empty(&e.full_text).unwrap_or(&e.summary);
+                    let (clean_rep, had_noise) = sanitize_diagnostic_text(src);
+                    let rep_src = if had_noise && !clean_rep.is_empty() {
+                        clean_rep.as_str()
+                    } else {
+                        src
+                    };
+                    let rep_excerpt = document::excerpt(rep_src, 220);
+                    ui.add(
+                        egui::Label::new(RichText::new(rep_excerpt).size(12.2_f32).color(p.text))
+                            .wrap(),
+                    );
+                });
+                let rect = inner.response.rect.expand2(vec2(3.0_f32, 2.0_f32));
+                let resp = ui
+                    .interact(
+                        rect,
+                        ui.make_persistent_id(("overview-human-reply", e.seq)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to read full reply");
+                if resp.hovered() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        5,
+                        Stroke::new(0.85_f32, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    *focus = Focus::Event(e.seq);
+                }
+            }
+        });
+    }
+
     // Latest Visual Changes (newest 2–3 collapsed visual deltas across workspace)
-    paint_overview_latest_deltas(ui, view, state, ledger, delta_service, delta_view, p, dark);
+    paint_overview_latest_deltas(ui, view, state, ledger, delta_service, delta_view, actions, p, dark);
 
     // Latest Team Dialogue (3 newest EntryKind::Dialogue in scope — O(1) indexed lookup)
     let dialogue_seqs: &[i64] = match view.scope_work {
@@ -722,16 +820,26 @@ fn paint_overview_body(
                         );
                         if !e.target.is_empty() && e.target != e.actor {
                             ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
-                            let target_col = if model.persona(&e.target).is_some() {
-                                p.ink(view.color(&e.target))
+                            if e.target.eq_ignore_ascii_case("user") {
+                                ui.label(
+                                    design::semibold(model.label(&e.target), 12.0_f32)
+                                        .color(p.ink(p.accent)),
+                                );
                             } else {
-                                p.muted
-                            };
-                            ui.label(
-                                RichText::new(model.label(&e.target))
-                                    .size(12.0_f32)
-                                    .color(target_col),
-                            );
+                                let target_col = if model.persona(&e.target).is_some() {
+                                    p.ink(view.color(&e.target))
+                                } else {
+                                    p.muted
+                                };
+                                ui.label(
+                                    RichText::new(model.label(&e.target))
+                                        .size(12.0_f32)
+                                        .color(target_col),
+                                );
+                            }
+                        }
+                        if matches!(e.kind.as_str(), "reply" | "request_reply") {
+                            micro_source_tag(ui, "REPLY", p.accent);
                         }
                     });
                     let (clean_dlg, had_noise) = sanitize_diagnostic_text(&e.summary);
@@ -740,7 +848,7 @@ fn paint_overview_body(
                     } else {
                         e.summary.as_str()
                     };
-                    let dlg_excerpt = document::excerpt(dlg_src, 120);
+                    let dlg_excerpt = document::excerpt(dlg_src, 160);
                     ui.add(
                         egui::Label::new(RichText::new(dlg_excerpt).size(12.0_f32).color(p.text))
                             .wrap(),
@@ -844,24 +952,39 @@ fn paint_overview_body(
         }
     }
 
-    // Latest Deliveries
-    let deliveries_meta = (!scope.scoped_delivery_indices.is_empty())
-        .then(|| format!("{} total", scope.scoped_delivery_indices.len()));
-    overview_section_with_meta(ui, "Latest deliveries", deliveries_meta.as_deref());
+    // Latest Deliveries (empty state stays calm at bottom when no formal deliveries exist yet)
     if scope.scoped_delivery_indices.is_empty() {
+        overview_section_with_meta(ui, "Latest deliveries", None);
+        let scoped_rev_count = match view.scope_work {
+            Some(wid) => ledger.work_revision_count(wid),
+            None => ledger.revisions.len(),
+        };
         editorial_card(ui, None, |ui| {
             ui.label(
                 RichText::new("No deliveries yet.")
                     .size(12.0_f32)
                     .color(p.muted),
             );
-        });
-    } else {
-        for &d_idx in scope.scoped_delivery_indices.iter().take(5) {
-            if let Some(d) = model.deliveries.get(d_idx) {
-                delivery_card(ui, view, &d.reference, focus, true);
+            if scoped_rev_count > 0 {
+                ui.add_space(4.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} in-progress workspace {} — see Latest visual changes or Files.",
+                            scoped_rev_count,
+                            if scoped_rev_count == 1 { "edit" } else { "edits" }
+                        ))
+                        .size(11.2_f32)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0_f32);
+                if secondary_link(ui, "Open Files ↗").clicked() {
+                    actions.push(Action::OpenTool(Tool::Artifacts));
+                }
             }
-        }
+        });
     }
 }
 
@@ -1198,6 +1321,7 @@ fn paint_overview_latest_deltas(
     ledger: &FileRevisionLedger,
     delta_service: &mut DeltaService,
     delta_view: &mut StageDeltaView,
+    actions: &mut Actions,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -1250,11 +1374,32 @@ fn paint_overview_latest_deltas(
     if latest_groups.is_empty() {
         return;
     }
-    overview_section_with_meta(
+    ui.add_space(9.0_f32);
+    egui::Sides::new().shrink_left().spacing(6.0_f32).show(
         ui,
-        "Latest visual changes",
-        Some(&format!("{total_deltas} total")),
+        |ui| {
+            design::quiet_section_label(ui, "Latest visual changes");
+        },
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            if secondary_link(ui, "Files ↗")
+                .on_hover_text("Browse all workspace files & artifacts")
+                .clicked()
+            {
+                actions.push(Action::OpenTool(Tool::Artifacts));
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{total_deltas} total"))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted_subtle()),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+        },
     );
+    ui.add_space(3.0_f32);
 
     for (idx, (rev, paired_rev_id, edit_count, rev_range)) in latest_groups.into_iter().enumerate() {
         if idx > 0 {

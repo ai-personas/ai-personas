@@ -244,8 +244,11 @@ mod cli {
                 if bytes.len() > 32_768 {
                     return Err(backend::Code::InvalidRequest);
                 }
-                let saved = ai_personas::files::parse_json_unique(&bytes)
+                let saved_value = ai_personas::files::parse_json_unique(&bytes)
                     .map_err(|_| backend::Code::InvalidRequest)?;
+                let saved: ai_personas::provider::DirectSettings =
+                    serde_json::from_value(saved_value)
+                        .map_err(|_| backend::Code::InvalidRequest)?;
                 value(host.renewal_status(&saved)?)
             }
         }

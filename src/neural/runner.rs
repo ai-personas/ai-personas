@@ -520,6 +520,9 @@ pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
 }
 
 const CONSTRAINED_GPU_HEAVY_PROMPT_BYTES: usize = 64_000;
+const ENDPOINT_HEALTH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const CONTROL_STOP_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+const DISPATCH_WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct LocalLlmDispatchGate {
     heavy_dispatch: tokio::sync::Mutex<()>,
@@ -538,6 +541,53 @@ impl LocalLlmDispatchGuard {
     fn release_heavy(&mut self) {
         self.heavy = None;
     }
+}
+
+enum CarriedDispatchGuard {
+    LocalLlm {
+        endpoint: Option<String>,
+        model: String,
+        guard: LocalLlmDispatchGuard,
+    },
+    ColabCli {
+        endpoint: Option<String>,
+        model: String,
+        guard: ColabCliDispatchGuard,
+    },
+}
+
+#[derive(Default)]
+struct PhaseGuardHandoff {
+    slot: std::sync::Mutex<Option<CarriedDispatchGuard>>,
+}
+
+tokio::task_local! {
+    static PHASE_GUARD_HANDOFF: PhaseGuardHandoff;
+}
+
+fn in_phase_guard_handoff_scope() -> bool {
+    PHASE_GUARD_HANDOFF.try_with(|_| ()).is_ok()
+}
+
+fn stash_carried_dispatch_guard(guard: CarriedDispatchGuard) {
+    let _ = PHASE_GUARD_HANDOFF.try_with(|handoff| {
+        let mut slot = handoff.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(guard);
+    });
+}
+
+fn take_carried_dispatch_guard() -> Option<CarriedDispatchGuard> {
+    PHASE_GUARD_HANDOFF
+        .try_with(|handoff| {
+            let mut slot = handoff.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        })
+        .ok()
+        .flatten()
+}
+
+fn clear_carried_dispatch_guard() {
+    drop(take_carried_dispatch_guard());
 }
 
 static LOCAL_LLM_DISPATCH_GATE: std::sync::OnceLock<LocalLlmDispatchGate> =
@@ -615,14 +665,24 @@ fn local_llm_is_constrained_gpu(endpoint_base: Option<&str>) -> bool {
 
 fn desired_local_llm_permits(endpoint_base: Option<&str>) -> usize {
     if crate::local_llm::runtime::is_vllm_or_sglang_endpoint(endpoint_base) {
-        return 8;
+        // Give external continuous-batching servers (vLLM / SGLang) queueing headroom
+        // so the next persona's request is prefetched/queued with zero inter-turn gap.
+        return 10;
     }
     if let Some(state) = crate::local_llm::load_live_server_state() {
         let matches_managed = endpoint_base
             .is_none_or(|target| crate::local_llm::endpoint_matches_managed(&state, target));
         if matches_managed {
             if state.parallel_slots >= 1 {
-                return (state.parallel_slots as usize).clamp(1, 16);
+                let slots = state.parallel_slots as usize;
+                // Managed local_llm runs llama-server (`--cont-batching`): grant +1
+                // queueing headroom when multi-slot (>= 2), keeping 1-slot setups
+                // conservative so queued HTTP requests never time out waiting.
+                return if slots >= 2 {
+                    (slots + 1).clamp(2, 16)
+                } else {
+                    1
+                };
             }
         } else {
             return 4;
@@ -633,7 +693,7 @@ fn desired_local_llm_permits(endpoint_base: Option<&str>) -> usize {
         return 4;
     }
     let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
-    if hw.has_gpu() && hw.total_vram_gb >= 45.0 {
+    let base = if hw.has_gpu() && hw.total_vram_gb >= 45.0 {
         8
     } else if hw.has_gpu() && hw.total_vram_gb >= 20.0 {
         4
@@ -641,6 +701,11 @@ fn desired_local_llm_permits(endpoint_base: Option<&str>) -> usize {
         2
     } else if hw.physical_cores >= 8 && hw.ram_available_gb >= 12.0 {
         2
+    } else {
+        1
+    };
+    if base >= 2 {
+        (base + 1).clamp(2, 16)
     } else {
         1
     }
@@ -707,7 +772,7 @@ async fn local_llm_needs_start(
     let base = crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
         .map_err(failure)?;
     let probe_cache_key = format!("local:{base}:{}", settings.model);
-    if endpoint_recently_probed_healthy(&probe_cache_key, std::time::Duration::from_secs(5)) {
+    if endpoint_recently_probed_healthy(&probe_cache_key, ENDPOINT_HEALTH_PROBE_TTL) {
         return Ok(false);
     }
     let status = crate::local_llm::probe_server(&base).await;
@@ -733,33 +798,165 @@ fn is_transient_sqlite_busy(err: &super::Error) -> bool {
     })
 }
 
+#[derive(Clone)]
+struct CachedWorkspaceStopState {
+    refreshed_at: std::time::Instant,
+    global_stopped: bool,
+    dissolved_works: std::collections::HashSet<String>,
+    stopped_scopes: std::collections::HashSet<String>,
+}
+
+impl CachedWorkspaceStopState {
+    fn is_stopped(&self, work: &str, actor: &str) -> bool {
+        self.global_stopped
+            || self.dissolved_works.contains(work)
+            || self.stopped_scopes.contains(&format!("work:{work}"))
+            || self.stopped_scopes.contains(&format!("persona:{actor}"))
+    }
+}
+
+struct WorkspaceControlCache {
+    state: std::sync::Mutex<Option<CachedWorkspaceStopState>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl WorkspaceControlCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+static WORKSPACE_CONTROL_CACHES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<WorkspaceControlCache>>>,
+> = std::sync::OnceLock::new();
+
+fn workspace_control_cache(root: &Path) -> Arc<WorkspaceControlCache> {
+    let key = root.to_path_buf();
+    let map = WORKSPACE_CONTROL_CACHES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    let entry = Arc::new(WorkspaceControlCache::new());
+    guard.insert(key, Arc::clone(&entry));
+    entry
+}
+
+fn snapshot_workspace_controls(db: &rusqlite::Connection) -> Result<CachedWorkspaceStopState> {
+    let mut global_stopped = false;
+    let mut stopped_scopes = std::collections::HashSet::new();
+    {
+        let mut stmt = db.prepare_cached("SELECT scope FROM controls WHERE state != 'running'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let scope: String = row.get(0)?;
+            if scope == "global" {
+                global_stopped = true;
+            } else {
+                stopped_scopes.insert(scope);
+            }
+        }
+    }
+    let mut dissolved_works = std::collections::HashSet::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT h.id FROM heads h JOIN objects o ON o.digest = h.digest
+             WHERE h.kind = 'work'
+               AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'dissolved'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            dissolved_works.insert(row.get::<_, String>(0)?);
+        }
+    }
+    Ok(CachedWorkspaceStopState {
+        refreshed_at: std::time::Instant::now(),
+        global_stopped,
+        dissolved_works,
+        stopped_scopes,
+    })
+}
+
+fn refresh_workspace_control_cache_from_db(root: &Path, db: &rusqlite::Connection) {
+    if let Ok(snapshot) = snapshot_workspace_controls(db) {
+        let cache = workspace_control_cache(root);
+        let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(snapshot);
+    }
+}
+
+fn invalidate_workspace_control_cache(root: &Path) {
+    let cache = workspace_control_cache(root);
+    let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 async fn control_stopped_async(root: &Path, work: &str, actor: &str) -> bool {
     if crate::process_control::signal().is_some() {
         return true;
     }
-    let root = root.to_path_buf();
-    let work = work.to_owned();
-    let actor = actor.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let cache = workspace_control_cache(root);
+    {
+        let guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard {
+            if cached.refreshed_at.elapsed() < CONTROL_STOP_CACHE_TTL {
+                return cached.is_stopped(work, actor);
+            }
+        }
+    }
+    // Singleflight refresh per workspace so concurrent waiting personas share one read per TTL.
+    let _refresh_guard = cache.refresh_lock.lock().await;
+    {
+        let guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard {
+            if cached.refreshed_at.elapsed() < CONTROL_STOP_CACHE_TTL {
+                return cached.is_stopped(work, actor);
+            }
+        }
+    }
+    let root_owned = root.to_path_buf();
+    let refreshed = tokio::task::spawn_blocking(move || {
         for attempt in 0..3 {
-            match store::open_inspection(&root).and_then(|db| store::stopped(&db, &work, &actor)) {
-                Ok(v) => return v.is_some(),
-                Err(ref err) if is_transient_sqlite_busy(err) =>
-                {
+            match store::open_inspection(&root_owned)
+                .and_then(|db| snapshot_workspace_controls(&db))
+            {
+                Ok(snapshot) => return Ok(Some(snapshot)),
+                Err(ref err) if is_transient_sqlite_busy(err) => {
                     if attempt < 2 {
                         std::thread::sleep(std::time::Duration::from_millis(15));
                         continue;
                     }
                     // Transient SQLite lock contention is NOT an operator stop command.
-                    return false;
+                    return Ok(None);
                 }
-                Err(_) => return true,
+                Err(_) => return Err(()),
             }
         }
-        false
+        Ok(None)
     })
-    .await
-    .unwrap_or(false)
+    .await;
+    match refreshed {
+        Ok(Ok(Some(snapshot))) => {
+            let stopped = snapshot.is_stopped(work, actor);
+            let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(snapshot);
+            stopped
+        }
+        Ok(Ok(None)) => {
+            // Busy: fall back to last known cached stop status (or false if none).
+            let guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|c| c.is_stopped(work, actor))
+        }
+        Ok(Err(())) => true,
+        Err(_) => false,
+    }
 }
 
 async fn acquire_local_llm_guard(
@@ -773,11 +970,13 @@ async fn acquire_local_llm_guard(
     is_background_assessment: bool,
 ) -> Result<LocalLlmDispatchGuard> {
     if control_stopped_async(root, work, actor).await {
+        clear_carried_dispatch_guard();
         return Err(failure("control stopped before provider dispatch"));
     }
     let endpoint_for_gate = resolve_local_endpoint_for_gate(cfg, settings);
+    let endpoint_for_init = endpoint_for_gate.clone();
     let (gate, needs_heavy_pacing) = tokio::task::spawn_blocking(move || {
-        let ep = endpoint_for_gate.as_deref();
+        let ep = endpoint_for_init.as_deref();
         let gate = LocalLlmDispatchGate::global(ep);
         gate.sync_permits(desired_local_llm_permits(ep));
         let heavy = prompt_bytes >= CONSTRAINED_GPU_HEAVY_PROMPT_BYTES
@@ -786,6 +985,50 @@ async fn acquire_local_llm_guard(
     })
     .await
     .map_err(|e| failure(format!("local LLM semaphore init failed: {e}")))?;
+
+    // Fast-path Phase-1 appraisal -> Phase-2 decision handoff: reuse the already-held
+    // dispatch guard when endpoint & model match so Phase-2 never re-queues at the back.
+    if let Some(CarriedDispatchGuard::LocalLlm {
+        endpoint,
+        model,
+        mut guard,
+    }) = take_carried_dispatch_guard()
+    {
+        if endpoint == endpoint_for_gate && model == settings.model {
+            let heavy_ok = if needs_heavy_pacing {
+                if let Ok(hg) = gate.heavy_dispatch.try_lock() {
+                    guard.heavy = Some(hg);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if heavy_ok {
+                let needs_start = {
+                    let probe_fut = local_llm_needs_start(cfg, settings);
+                    tokio::pin!(probe_fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut probe_fut => break res?,
+                            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                                if control_stopped_async(root, work, actor).await {
+                                    return Err(failure("control stopped before provider dispatch"));
+                                }
+                            }
+                        }
+                    }
+                };
+                if !needs_start {
+                    return Ok(guard);
+                }
+            }
+        }
+        // Endpoint/model changed, heavy mutex contended, or server needs restart:
+        // drop the carried guard (releasing lifecycle read lock) and acquire normally.
+        drop(guard);
+    }
 
     if is_background_assessment && gate.semaphore.available_permits() == 0 {
         // Yield briefly before acquiring locks so live persona decisions enter the queue ahead of shadow assessments.
@@ -798,7 +1041,7 @@ async fn acquire_local_llm_guard(
         let guard = loop {
             tokio::select! {
                 g = &mut heavy_fut => break g,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                     if control_stopped_async(root, work, actor).await {
                         return Err(failure("control stopped before provider dispatch"));
                     }
@@ -816,7 +1059,7 @@ async fn acquire_local_llm_guard(
             p = &mut acquire => {
                 break p.map_err(|_| failure("local LLM dispatch semaphore closed"))?;
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                 if control_stopped_async(root, work, actor).await {
                     return Err(failure("control stopped before provider dispatch"));
                 }
@@ -829,7 +1072,7 @@ async fn acquire_local_llm_guard(
     let read_guard = loop {
         tokio::select! {
             g = &mut read_fut => break g,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                 if control_stopped_async(root, work, actor).await {
                     return Err(failure("control stopped before provider dispatch"));
                 }
@@ -843,7 +1086,7 @@ async fn acquire_local_llm_guard(
         loop {
             tokio::select! {
                 res = &mut probe_fut => break res?,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                     if control_stopped_async(root, work, actor).await {
                         return Err(failure("control stopped before provider dispatch"));
                     }
@@ -867,7 +1110,7 @@ async fn acquire_local_llm_guard(
     let write_guard = loop {
         tokio::select! {
             g = &mut write_fut => break g,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                 if control_stopped_async(root, work, actor).await {
                     return Err(failure("control stopped before provider dispatch"));
                 }
@@ -1092,6 +1335,25 @@ fn default_colab_accelerator_permits(
     }
 }
 
+fn effective_colab_permits(
+    engine: crate::colab_cli::ColabServingEngine,
+    parallel_slots: usize,
+) -> usize {
+    let slots = parallel_slots.max(1);
+    if engine.is_vllm_or_sglang() {
+        // Continuous-batching backends (vLLM, vLLM-TPU, SGLang, SGLang-JAX) schedule queued
+        // requests as soon as a sequence slot finishes; keeping extra queued requests in flight
+        // eliminates dead-air handoff gaps between turns.
+        (slots + 2).min(slots * 2).clamp(2, 16)
+    } else if engine == crate::colab_cli::ColabServingEngine::LlamaServer && slots >= 2 {
+        // Multi-slot llama-server (`--cont-batching`) benefits from +1 queued request;
+        // keep 1-slot engines conservative so queued HTTP requests do not time out.
+        (slots + 1).clamp(2, 16)
+    } else {
+        slots.clamp(1, 16)
+    }
+}
+
 fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConfig>) -> usize {
     if let Some(state) = crate::colab_cli::runtime::load_live_colab_state() {
         let matches_endpoint = colab.is_none_or(|c| {
@@ -1104,14 +1366,24 @@ fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConf
                 })
         });
         if matches_endpoint {
-            if state.parallel_slots >= 1 {
-                return (state.parallel_slots as usize).clamp(1, 16);
-            }
-            return default_colab_accelerator_permits(state.accelerator, state.high_mem);
+            let base_slots = if state.parallel_slots >= 1 {
+                state.parallel_slots as usize
+            } else {
+                default_colab_accelerator_permits(state.accelerator, state.high_mem)
+            };
+            return effective_colab_permits(state.engine, base_slots);
         }
     }
     if let Some(cfg) = colab {
-        return default_colab_accelerator_permits(cfg.accelerator, cfg.high_mem);
+        let base_slots = default_colab_accelerator_permits(cfg.accelerator, cfg.high_mem);
+        let engine = if cfg.engine == crate::colab_cli::ColabServingEngine::Auto
+            && cfg.accelerator.is_tpu()
+        {
+            crate::colab_cli::ColabServingEngine::VllmTpu
+        } else {
+            cfg.engine
+        };
+        return effective_colab_permits(engine, base_slots);
     }
     1
 }
@@ -1352,7 +1624,7 @@ async fn colab_cli_needs_start(
         return Ok(false);
     };
     let probe_cache_key = format!("colab:{base}:{}", req.model_id);
-    if endpoint_recently_probed_healthy(&probe_cache_key, std::time::Duration::from_secs(5)) {
+    if endpoint_recently_probed_healthy(&probe_cache_key, ENDPOINT_HEALTH_PROBE_TTL) {
         return Ok(false);
     }
     let status = crate::colab_cli::runtime::probe_colab_server(&base).await;
@@ -1939,13 +2211,24 @@ async fn acquire_colab_cli_guard(
     is_background_assessment: bool,
 ) -> std::result::Result<ColabCliDispatchGuard, ColabSetupFailure> {
     if control_stopped_async(root, work, actor).await {
+        clear_carried_dispatch_guard();
         return Err(ColabSetupFailure::plain(
             "control stopped before provider dispatch",
         ));
     }
     let colab_target = resolve_colab_target(cfg, settings)?;
+    let colab_endpoint_key = colab_target
+        .as_ref()
+        .map(|(base, _)| base.clone())
+        .or_else(|| {
+            settings
+                .endpoint_url
+                .as_deref()
+                .and_then(|u| crate::colab_cli::normalize_colab_endpoint_base(u).ok())
+        });
     if let Some((base, req)) = colab_target.as_ref() {
         if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
+            clear_carried_dispatch_guard();
             emit_colab_cooldown_event(actor, invocation, remaining);
             return Err(ColabSetupFailure {
                 raw_error: cached_error,
@@ -1966,6 +2249,52 @@ async fn acquire_colab_cli_guard(
         ColabSetupFailure::plain(format!("Google Colab CLI semaphore init failed: {e}"))
     })?;
 
+    // Fast-path Phase-1 appraisal -> Phase-2 decision handoff: keep the dispatch guard
+    // across consecutive phases for the same persona without re-queueing at the back.
+    if let Some(CarriedDispatchGuard::ColabCli {
+        endpoint,
+        model,
+        mut guard,
+    }) = take_carried_dispatch_guard()
+    {
+        if endpoint == colab_endpoint_key && model == settings.model {
+            let heavy_ok = if needs_heavy_pacing {
+                if let Ok(hg) = gate.heavy_dispatch.try_lock() {
+                    guard.heavy = Some(hg);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if heavy_ok {
+                let needs_start = {
+                    let probe_fut = colab_cli_needs_start(cfg, settings);
+                    tokio::pin!(probe_fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut probe_fut => {
+                                break res.map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
+                            }
+                            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                                if control_stopped_async(root, work, actor).await {
+                                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                                }
+                            }
+                        }
+                    }
+                };
+                if !needs_start {
+                    clear_colab_setup_failure();
+                    return Ok(guard);
+                }
+            }
+        }
+        // Release carried guard (including lifecycle read lock) before falling back to normal acquire.
+        drop(guard);
+    }
+
     if is_background_assessment && gate.semaphore.available_permits() == 0 {
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     }
@@ -1980,7 +2309,7 @@ async fn acquire_colab_cli_guard(
         let guard = loop {
             tokio::select! {
                 g = &mut heavy_fut => break g,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                     if control_stopped_async(root, work, actor).await {
                         return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                     }
@@ -2007,7 +2336,7 @@ async fn acquire_colab_cli_guard(
             p = &mut acquire => {
                 break p.map_err(|_| ColabSetupFailure::plain("Google Colab CLI dispatch semaphore closed"))?;
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                 if control_stopped_async(root, work, actor).await {
                     return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
@@ -2029,7 +2358,7 @@ async fn acquire_colab_cli_guard(
     let read_guard = loop {
         tokio::select! {
             g = &mut read_fut => break g,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                 if control_stopped_async(root, work, actor).await {
                     return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
@@ -2054,7 +2383,7 @@ async fn acquire_colab_cli_guard(
                 res = &mut probe_fut => {
                     break res.map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                     if control_stopped_async(root, work, actor).await {
                         return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                     }
@@ -2080,7 +2409,7 @@ async fn acquire_colab_cli_guard(
     let write_guard = loop {
         tokio::select! {
             g = &mut write_fut => break g,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                 if control_stopped_async(root, work, actor).await {
                     return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
@@ -2144,7 +2473,7 @@ async fn ensure_colab_cli_ready(
         loop {
             tokio::select! {
                 s = &mut probe_fut => break s,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
                     if control_stopped_async(root, work, actor).await {
                         return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                     }
@@ -2259,6 +2588,92 @@ async fn ensure_colab_cli_ready(
     }
 }
 
+type SharedCodexSource = crate::auth::codex_adapter::CodexCredentialSource<
+    crate::auth::codex_jsonrpc::AuthOnlyJsonRpc<
+        crate::auth::codex_jsonrpc::ProcessJsonRpcPeerFactory,
+    >,
+>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodexSourceCacheKey {
+    codex_executable: PathBuf,
+    host_home: PathBuf,
+    codex_home: PathBuf,
+    expected_account_sha256: String,
+}
+
+/// Serializes cold/expired Codex app-server fetches per route so concurrent
+/// personas share a single subprocess refresh and reuse the 45s credential cache.
+struct SingleflightCodexSource {
+    inner: SharedCodexSource,
+    acquire_gate: std::sync::Mutex<()>,
+}
+
+impl provider::CredentialSource for SingleflightCodexSource {
+    fn load(
+        &self,
+        reference: &provider::CredentialReference,
+        evidence_account: &provider::SecretReference,
+    ) -> std::result::Result<provider::CredentialBundle, provider::Failure> {
+        let _gate = self.acquire_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.load(reference, evidence_account)
+    }
+
+    fn load_ephemeral(
+        &self,
+        reference: &provider::CredentialReference,
+        expected_account_sha256: &str,
+    ) -> std::result::Result<provider::CredentialBundle, provider::Failure> {
+        let _gate = self.acquire_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.load_ephemeral(reference, expected_account_sha256)
+    }
+}
+
+static SHARED_CODEX_SOURCES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<CodexSourceCacheKey, Arc<SingleflightCodexSource>>>,
+> = std::sync::OnceLock::new();
+
+fn shared_codex_credential_source(
+    route: &AuthRoute,
+    expected_account_sha256: &str,
+) -> Result<Arc<SingleflightCodexSource>> {
+    let key = CodexSourceCacheKey {
+        codex_executable: route.codex_executable.clone(),
+        host_home: route.host_home.clone(),
+        codex_home: route.codex_home.clone(),
+        expected_account_sha256: expected_account_sha256.to_owned(),
+    };
+    let cache = SHARED_CODEX_SOURCES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    let factory = crate::auth::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
+        route.codex_executable.clone(),
+        vec!["app-server".into()],
+        route.host_home.clone(),
+        route.codex_home.clone(),
+    );
+    let auth = crate::auth::codex_jsonrpc::AuthOnlyJsonRpc::new(factory);
+    let source = crate::auth::codex_adapter::CodexCredentialSource::new(
+        auth,
+        expected_account_sha256.to_owned(),
+    )
+    .map_err(provider::ProviderError::Rejected)?;
+    let wrapped = Arc::new(SingleflightCodexSource {
+        inner: source,
+        acquire_gate: std::sync::Mutex::new(()),
+    });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 32 {
+        guard.clear();
+    }
+    Ok(Arc::clone(guard.entry(key).or_insert(wrapped)))
+}
+
 pub fn connect(
     settings: provider::DirectSettings,
     config: &Config,
@@ -2356,21 +2771,10 @@ pub fn connect(
                 "The saved Codex auth route does not match this provider configuration",
             ));
         }
-        let factory = crate::auth::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
-            route.codex_executable.clone(),
-            vec!["app-server".into()],
-            route.host_home.clone(),
-            route.codex_home.clone(),
-        );
-        let auth = crate::auth::codex_jsonrpc::AuthOnlyJsonRpc::new(factory);
-        let source = crate::auth::codex_adapter::CodexCredentialSource::new(
-            auth,
-            settings.evidence.account_sha256.clone(),
-        )
-        .map_err(provider::ProviderError::Rejected)?;
+        let source = shared_codex_credential_source(route, &settings.evidence.account_sha256)?;
         Ok(provider::DirectProvider::new(
             settings,
-            Arc::new(source),
+            source,
             provider::ReqwestTransport::shared()?,
             Arc::new(provider::SystemClock),
         )?)
@@ -2517,6 +2921,85 @@ fn control_observation(store: &Store, work: &str, actor: &str) -> Option<Value> 
     None
 }
 
+enum ControlPoll {
+    Running,
+    Stopped,
+    Busy,
+}
+
+fn poll_control_stopped(db: &rusqlite::Connection, work: &str, actor: &str) -> ControlPoll {
+    if crate::process_control::signal().is_some() {
+        return ControlPoll::Stopped;
+    }
+    match store::stopped(db, work, actor) {
+        Ok(Some(_)) => ControlPoll::Stopped,
+        Ok(None) => ControlPoll::Running,
+        Err(ref err) if is_transient_sqlite_busy(err) => ControlPoll::Busy,
+        Err(_) => ControlPoll::Stopped,
+    }
+}
+
+fn retry_busy_transaction<T>(
+    store: &mut Store,
+    mut f: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match store.transaction(|db| f(db)) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("MAX_ATTEMPTS >= 1")
+}
+
+async fn retry_busy_transaction_async<T>(
+    store: &mut Store,
+    mut f: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match store.transaction(|db| f(db)) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("MAX_ATTEMPTS >= 1")
+}
+
+async fn retry_busy_transaction_once_async<T>(
+    store: &mut Store,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut f = Some(f);
+    for attempt in 1..=MAX_ATTEMPTS {
+        let boxed: super::Error = match store
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        {
+            Ok(tx) => {
+                let value = (f.take().expect("transaction closure called once"))(&tx)?;
+                tx.commit()?;
+                return Ok(value);
+            }
+            Err(err) => err.into(),
+        };
+        if is_transient_sqlite_busy(&boxed) && attempt < MAX_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+        return Err(boxed);
+    }
+    unreachable!("MAX_ATTEMPTS >= 1")
+}
+
 fn retry_invocation_cleanup(
     store: &mut Store,
     call_id: &str,
@@ -2550,13 +3033,135 @@ fn retry_invocation_cleanup(
     Err(err)
 }
 
-fn abandon_prepared_invocation(store: &mut Store, call_id: &str) -> Result<()> {
-    retry_invocation_cleanup(
+async fn retry_invocation_cleanup_async(
+    store: &mut Store,
+    call_id: &str,
+    target_state: &'static str,
+    sql: &str,
+) -> Result<()> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match store.transaction(|db| {
+            db.execute(sql, params![call_id, now()])?;
+            Ok(())
+        }) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+    let err = last_err.expect("MAX_ATTEMPTS >= 1");
+    emit_runner_jsonl(json!({
+        "event": "invocation_cleanup_failed",
+        "invocation": call_id,
+        "target_state": target_state,
+        "attempts": MAX_ATTEMPTS,
+        "error": err.to_string(),
+    }));
+    Err(err)
+}
+
+async fn abandon_prepared_invocation_async(store: &mut Store, call_id: &str) -> Result<()> {
+    retry_invocation_cleanup_async(
         store,
         call_id,
         "abandoned_preparation",
         "UPDATE invocations SET state='abandoned_preparation', updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
     )
+    .await
+}
+
+async fn interrupt_dispatched_invocation_async(store: &mut Store, call_id: &str) -> Result<()> {
+    retry_invocation_cleanup_async(
+        store,
+        call_id,
+        "interrupted",
+        "UPDATE invocations SET state='interrupted', updated=?2 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
+    )
+    .await
+}
+
+const STOPPED_INVOCATION_CLEANUP_SQL: &str = "UPDATE invocations
+         SET state = CASE state
+             WHEN 'prepared' THEN 'abandoned_preparation'
+             WHEN 'probe_prepared' THEN 'abandoned_preparation'
+             WHEN 'responded' THEN 'canceled_response'
+             WHEN 'dispatched' THEN 'interrupted'
+             WHEN 'probe_dispatched' THEN 'interrupted'
+             ELSE state
+         END,
+         updated = ?2
+         WHERE id = ?1
+           AND state IN ('prepared','probe_prepared','dispatched','probe_dispatched','responded')";
+
+async fn cleanup_stopped_invocation_async(
+    store: &mut Store,
+    root: &Path,
+    call_id: &str,
+) -> Result<()> {
+    let res = retry_invocation_cleanup_async(
+        store,
+        call_id,
+        "stopped_cleanup",
+        STOPPED_INVOCATION_CLEANUP_SQL,
+    )
+    .await;
+    super::live::remove(root, call_id);
+    res
+}
+
+fn cleanup_stale_appraisal_probes_tx(
+    db: &rusqlite::Transaction<'_>,
+    work: &str,
+    actor: &str,
+    after_rowid: i64,
+) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT id FROM invocations
+         WHERE work=?1 AND actor=?2 AND id LIKE 'appr-%' AND rowid>?3
+           AND state IN ('probe_prepared','probe_dispatched')",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map(params![work, actor, after_rowid], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !ids.is_empty() {
+        db.execute(
+            "UPDATE invocations
+             SET state = CASE state
+                 WHEN 'probe_prepared' THEN 'abandoned_preparation'
+                 ELSE 'interrupted'
+             END,
+             updated = ?4
+             WHERE work=?1 AND actor=?2 AND id LIKE 'appr-%' AND rowid>?3
+               AND state IN ('probe_prepared','probe_dispatched')",
+            params![work, actor, after_rowid, now()],
+        )?;
+    }
+    Ok(ids)
+}
+
+async fn cleanup_stale_appraisal_probes_async(
+    store: &mut Store,
+    root: &Path,
+    work: &str,
+    actor: &str,
+    after_rowid: i64,
+) {
+    let cleaned: Result<Vec<String>> = retry_busy_transaction_async(store, |db| {
+        cleanup_stale_appraisal_probes_tx(db, work, actor, after_rowid)
+    })
+    .await;
+    if let Ok(ids) = cleaned {
+        for id in ids {
+            super::live::remove(root, &id);
+        }
+    }
 }
 
 fn cancel_responded_invocation(store: &mut Store, call_id: &str) -> Result<()> {
@@ -2568,6 +3173,217 @@ fn cancel_responded_invocation(store: &mut Store, call_id: &str) -> Result<()> {
     )
 }
 
+async fn cancel_responded_invocation_async(store: &mut Store, call_id: &str) -> Result<()> {
+    retry_invocation_cleanup_async(
+        store,
+        call_id,
+        "canceled_response",
+        "UPDATE invocations SET state='canceled_response', updated=?2 WHERE id=?1 AND state='responded'",
+    )
+    .await
+}
+
+fn cleanup_worker_leftovers_tx(
+    db: &rusqlite::Transaction<'_>,
+    work: &str,
+    actor: &str,
+) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT id FROM invocations
+         WHERE actor=?1 AND work=?2
+           AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
+    )?;
+    let calls: Vec<String> = stmt
+        .query_map(params![actor, work], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !calls.is_empty() {
+        db.execute(
+            "UPDATE invocations
+             SET state=CASE WHEN state IN ('prepared','probe_prepared') THEN 'abandoned_preparation' ELSE 'interrupted' END,
+                 updated=?2
+             WHERE actor=?1 AND work=?3
+               AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
+            params![actor, now(), work],
+        )?;
+    }
+    reconcile_dispatched_outbox(db, Some(work), Some(actor), false)?;
+    Ok(calls)
+}
+
+fn has_worker_leftovers(store: &Store, work: &str, actor: &str) -> Result<bool> {
+    Ok(store.db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM invocations
+            WHERE actor=?1 AND work=?2
+              AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')
+         ) OR EXISTS(
+            SELECT 1 FROM outbox
+            WHERE actor=?1 AND work=?2 AND state='dispatched'
+         )",
+        params![actor, work],
+        |r| r.get(0),
+    )?)
+}
+
+async fn cleanup_worker_leftovers_async(
+    store: &mut Store,
+    root: &Path,
+    work: &str,
+    actor: &str,
+) -> Result<Vec<String>> {
+    if !has_worker_leftovers(store, work, actor)? {
+        return Ok(Vec::new());
+    }
+    let cleaned_calls = retry_busy_transaction_async(store, |db| {
+        cleanup_worker_leftovers_tx(db, work, actor)
+    })
+    .await?;
+    for call in &cleaned_calls {
+        super::live::remove(root, call);
+    }
+    Ok(cleaned_calls)
+}
+
+const PROVIDER_OUTPUT_ZSTD_MAGIC: &[u8; 8] = b"\0AIPZST1";
+
+struct PreparedAttemptEvidence {
+    public_bytes: Vec<u8>,
+    public_digest: String,
+    provider_output: Option<(String, Vec<u8>)>,
+}
+
+/// Pre-serialize, hash, and zstd-compress provider output items outside SQLite's
+/// `BEGIN IMMEDIATE` write lock so concurrent personas never stall behind compression.
+fn prepare_attempt_evidence(attempt: &provider::AttemptReceipt) -> Result<PreparedAttemptEvidence> {
+    if attempt.private_output_items.is_none() {
+        let public_bytes = serde_json::to_vec(attempt)?;
+        let public_digest = crate::store::sha256_bytes(&public_bytes);
+        return Ok(PreparedAttemptEvidence {
+            public_bytes,
+            public_digest,
+            provider_output: None,
+        });
+    }
+    let mut public = serde_json::to_value(attempt)?;
+    let items = public
+        .as_object_mut()
+        .and_then(|r| r.remove("private_output_items"))
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| failure("Missing returned provider items"))?;
+    let summary = provider::retained_output_metadata(&items)
+        .ok_or_else(|| failure("Invalid retained provider output metadata"))?;
+    let raw_bytes = serde_json::to_vec(&items)?;
+    let items_digest = crate::store::sha256_bytes(&raw_bytes);
+    public["output_items"] = summary;
+    public["output_items_sha256"] = json!(items_digest);
+    let public_bytes = serde_json::to_vec(&public)?;
+    let public_digest = crate::store::sha256_bytes(&public_bytes);
+    let stored_bytes = if raw_bytes.len() >= 128 {
+        if let Ok(comp) = zstd::bulk::compress(&raw_bytes, 3) {
+            if comp.len() + 16 < raw_bytes.len() {
+                let mut framed = Vec::with_capacity(16 + comp.len());
+                framed.extend_from_slice(PROVIDER_OUTPUT_ZSTD_MAGIC);
+                framed.extend_from_slice(&(raw_bytes.len() as u64).to_le_bytes());
+                framed.extend_from_slice(&comp);
+                framed
+            } else {
+                raw_bytes
+            }
+        } else {
+            raw_bytes
+        }
+    } else {
+        raw_bytes
+    };
+    Ok(PreparedAttemptEvidence {
+        public_bytes,
+        public_digest,
+        provider_output: Some((items_digest, stored_bytes)),
+    })
+}
+
+fn store_prepared_attempt_evidence(
+    db: &rusqlite::Connection,
+    attempt: &provider::AttemptReceipt,
+    prepared: &PreparedAttemptEvidence,
+) -> Result<String> {
+    store::put_prehashed_bytes(
+        db,
+        &prepared.public_digest,
+        "application/json",
+        &prepared.public_bytes,
+    )?;
+    if let Some((items_digest, stored_bytes)) = &prepared.provider_output {
+        match db.execute(
+            "INSERT OR IGNORE INTO provider_outputs(receipt,digest,bytes) VALUES(?1,?2,?3)",
+            params![&prepared.public_digest, items_digest, stored_bytes.as_slice()],
+        ) {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                return super::provider_evidence::save(db, attempt);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(prepared.public_digest.clone())
+}
+
+enum MeasuredSpeedSample {
+    LocalLlm {
+        model_id: String,
+        tok_s: f64,
+    },
+    ColabCli {
+        model_id: String,
+        endpoint_hint: Option<String>,
+        tok_s: f64,
+    },
+}
+
+fn record_measured_speed_fire_and_forget(sample: MeasuredSpeedSample) {
+    drop(tokio::task::spawn_blocking(move || match sample {
+        MeasuredSpeedSample::LocalLlm { model_id, tok_s } => {
+            crate::local_llm::catalog::BenchmarkStore::record_measured_speed(&model_id, tok_s);
+        }
+        MeasuredSpeedSample::ColabCli {
+            model_id,
+            endpoint_hint,
+            tok_s,
+        } => {
+            if let Some(state) = crate::colab_cli::runtime::load_live_colab_state() {
+                let raw_endpoint = endpoint_hint.unwrap_or_else(|| {
+                    crate::colab_cli::runtime::default_endpoint_base(
+                        crate::colab_cli::DEFAULT_COLAB_CLI_PORT,
+                    )
+                });
+                let matches = crate::colab_cli::normalize_colab_endpoint_base(&raw_endpoint)
+                    .ok()
+                    .is_some_and(|base| {
+                        crate::colab_cli::runtime::endpoint_matches_managed(&state, &base)
+                    });
+                if matches {
+                    crate::colab_cli::runtime::ColabBenchmarkStore::record_measured_speed(
+                        state.accelerator,
+                        state.engine,
+                        &model_id,
+                        tok_s,
+                    );
+                }
+            }
+        }
+    }));
+}
+
+fn is_output_recovery_cause(cause: Option<&str>) -> bool {
+    matches!(
+        cause,
+        Some("max_output_tokens" | "local_output_limit" | "runaway_repetition")
+    )
+}
+
 pub async fn invoke(
     root: &Path,
     work: &str,
@@ -2576,6 +3392,19 @@ pub async fn invoke(
     request: provider::ProviderRequest,
     probe: bool,
 ) -> Result<provider::ProviderOutput> {
+    let (output, _) = invoke_inner(root, work, actor, settings, request, probe, false).await?;
+    Ok(output)
+}
+
+async fn invoke_inner(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    settings: provider::DirectSettings,
+    request: provider::ProviderRequest,
+    probe: bool,
+    defer_benchmark: bool,
+) -> Result<(provider::ProviderOutput, Option<MeasuredSpeedSample>)> {
     let mut store = Store::open(root)?;
     let cfg = config(&store)?;
     let call_id = request.invocation_id.clone();
@@ -2583,6 +3412,39 @@ pub async fn invoke(
     let is_colab_cli = settings.mode == provider::AccessMode::ColabCli;
     let local_model_id = is_local_llm.then(|| settings.model.clone());
     let colab_model_id = is_colab_cli.then(|| settings.model.clone());
+    let local_endpoint_for_handoff = is_local_llm
+        .then(|| resolve_local_endpoint_for_gate(&cfg, &settings))
+        .flatten();
+    let colab_endpoint_for_handoff = is_colab_cli
+        .then(|| {
+            resolve_colab_target(&cfg, &settings)
+                .ok()
+                .flatten()
+                .map(|(base, _)| base)
+                .or_else(|| {
+                    settings
+                        .endpoint_url
+                        .as_deref()
+                        .and_then(|u| crate::colab_cli::normalize_colab_endpoint_base(u).ok())
+                })
+        })
+        .flatten();
+    let endpoint_probe_cache_key: Option<String> = if is_local_llm {
+        cfg.local_llm.as_ref().and_then(|local| {
+            let mut norm = local.clone();
+            norm.normalize();
+            let base =
+                crate::local_llm::normalize_loopback_endpoint_base(&norm.endpoint_base).ok()?;
+            Some(format!("local:{base}:{}", settings.model))
+        })
+    } else if is_colab_cli {
+        resolve_colab_target(&cfg, &settings)
+            .ok()
+            .flatten()
+            .map(|(base, req)| format!("colab:{base}:{}", req.model_id))
+    } else {
+        None
+    };
     let colab_endpoint_base = is_colab_cli
         .then(|| {
             settings
@@ -2600,7 +3462,7 @@ pub async fn invoke(
         match acquire_local_llm_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes, is_background_assessment).await {
             Ok(guard) => Some(guard),
             Err(err) => {
-                let _ = abandon_prepared_invocation(&mut store, &call_id);
+                let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
                 return Err(err);
             }
         }
@@ -2616,7 +3478,7 @@ pub async fn invoke(
                     || store::stopped(&store.db, work, actor)?.is_some()
                     || is_colab_setup_cancelled(&setup_err.raw_error)
                 {
-                    let _ = abandon_prepared_invocation(&mut store, &call_id);
+                    let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
                     return Err(failure(clean_error));
                 }
                 match schedule_colab_pre_dispatch_recovery(
@@ -2633,13 +3495,13 @@ pub async fn invoke(
                         return Err(failure(clean_error));
                     }
                     ColabRecoveryOutcome::Exhausted => {
-                        let _ = abandon_prepared_invocation(&mut store, &call_id);
+                        let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
                         return Err(failure(format!(
                             "Google Colab bridge setup failed after {MAX_COLAB_PRE_DISPATCH_RETRIES} automatic recovery attempts: {clean_error}"
                         )));
                     }
                     ColabRecoveryOutcome::NotEligible => {
-                        let _ = abandon_prepared_invocation(&mut store, &call_id);
+                        let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
                         return Err(failure(clean_error));
                     }
                 }
@@ -2660,20 +3522,20 @@ pub async fn invoke(
     {
         Ok(Ok(Ok(pair))) => pair,
         Ok(Ok(Err(err))) => {
-            let _ = abandon_prepared_invocation(&mut store, &call_id);
+            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
             return Err(err);
         }
         Ok(Err(err)) => {
-            let _ = abandon_prepared_invocation(&mut store, &call_id);
+            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
             return Err(err.into());
         }
         Err(_) => {
-            let _ = abandon_prepared_invocation(&mut store, &call_id);
+            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
             return Err(failure("provider credential/request preparation timed out"));
         }
     };
     let audit = prepared.audit().clone();
-    let is_appraisal = store.transaction(|db|{
+    let is_appraisal = retry_busy_transaction_async(&mut store, |db|{
         if store::stopped(db,work,actor)?.is_some()||crate::process_control::signal().is_some(){
             db.execute(
                 "UPDATE invocations SET state='abandoned_preparation',updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
@@ -2706,7 +3568,7 @@ pub async fn invoke(
         let digest=store::put(db,&audit)?;
         let changed=db.execute("UPDATE invocations SET state=?2,receipt=?3,updated=?4 WHERE id=?1 AND state IN ('prepared','probe_prepared')",params![call_id,if probe{"probe_dispatched"}else{"dispatched"},digest,now()])?;
         if changed!=1{return Err(failure("provider dispatch no longer owned"));}Ok(Some(appraisal_probe))
-    })?;
+    }).await?;
     let Some(is_appraisal) = is_appraisal else {
         return Err(failure("control stopped before provider dispatch"));
     };
@@ -2754,10 +3616,10 @@ pub async fn invoke(
                         .query_row("PRAGMA data_version", [], |r| r.get(0))
                         .ok();
                     if cur_dv.is_none() || cur_dv != last_control_data_version {
-                        if control_observation(&store, work, actor).is_some() {
-                            cancellation.cancel();
-                        } else {
-                            last_control_data_version = cur_dv;
+                        match poll_control_stopped(&store.db, work, actor) {
+                            ControlPoll::Stopped => cancellation.cancel(),
+                            ControlPoll::Running => last_control_data_version = cur_dv,
+                            ControlPoll::Busy => {}
                         }
                     }
                 }
@@ -2781,23 +3643,81 @@ pub async fn invoke(
             }
         }
     };
-    if response.is_err() {
-        if is_colab_cli {
-            invalidate_endpoint_probed_healthy("colab:");
-        } else if is_local_llm {
-            invalidate_endpoint_probed_healthy("local:");
+    match &response {
+        Ok(_) => {
+            if let Some(key) = endpoint_probe_cache_key {
+                mark_endpoint_probed_healthy(key);
+            }
+        }
+        Err(_) => {
+            if is_colab_cli {
+                invalidate_endpoint_probed_healthy("colab:");
+            } else if is_local_llm {
+                invalidate_endpoint_probed_healthy("local:");
+            }
         }
     }
     drop(progress);
-    drop(local_llm_guard);
-    drop(colab_guard);
+    let keep_guard_for_phase_handoff =
+        is_appraisal && response.is_ok() && in_phase_guard_handoff_scope();
+    if keep_guard_for_phase_handoff {
+        // Never hold the prefill heavy-pacing mutex across Phase-1 -> Phase-2 handoff.
+        if let Some(g) = local_llm_guard.as_mut() {
+            g.release_heavy();
+        }
+        if let Some(g) = colab_guard.as_mut() {
+            g.release_heavy();
+        }
+    } else {
+        local_llm_guard = None;
+        colab_guard = None;
+    }
     match response {
         Ok(mut output) => {
             output.attempt.reported_model.clone_from(&output.reported_model);
-            let terminal = store.transaction(|db| {
-                let response =
-                    store::put_bytes(db, "application/json", output.response.as_bytes())?;
-                let receipt = super::provider_evidence::save(db, &output.attempt)?;
+            let response_digest = crate::store::sha256_bytes(output.response.as_bytes());
+            let prepared_evidence = if output.attempt.private_output_items.is_some() {
+                let attempt = output.attempt;
+                match tokio::task::spawn_blocking(move || -> Result<_> {
+                    let prepared = prepare_attempt_evidence(&attempt)?;
+                    Ok((attempt, prepared))
+                })
+                .await
+                {
+                    Ok(Ok((attempt, prepared))) => {
+                        output.attempt = attempt;
+                        prepared
+                    }
+                    Ok(Err(prep_err)) => {
+                        let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                        return Err(prep_err);
+                    }
+                    Err(join_err) => {
+                        let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                        return Err(failure(format!(
+                            "provider evidence preparation failed: {join_err}"
+                        )));
+                    }
+                }
+            } else {
+                match prepare_attempt_evidence(&output.attempt) {
+                    Ok(prepared) => prepared,
+                    Err(prep_err) => {
+                        let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                        return Err(prep_err);
+                    }
+                }
+            };
+            let terminal = match retry_busy_transaction_async(&mut store, |db| {
+                store::put_prehashed_bytes(
+                    db,
+                    &response_digest,
+                    "application/json",
+                    output.response.as_bytes(),
+                )?;
+                let response = &response_digest;
+                let receipt =
+                    store_prepared_attempt_evidence(db, &output.attempt, &prepared_evidence)?;
                 let stopped = output.disposition != provider::CompletionDisposition::Ready
                     || store::stopped(db, work, actor)?.is_some() || crate::process_control::signal().is_some();
                 let mut state = match (probe, stopped) {
@@ -2807,7 +3727,7 @@ pub async fn invoke(
                     (false, false) => "responded",
                 };
                 if !probe {
-                    match super::character::verified_supply(db, &call_id, &receipt, &response) {
+                    match super::character::verified_supply(db, &call_id, &receipt, response) {
                         Ok(Some(body)) => { store::write(db,"character_use",&call_id,0,&body,Some(&call_id))?; }
                         Ok(None) => {}
                         Err(error) => {
@@ -2833,75 +3753,118 @@ pub async fn invoke(
                     ],
                 )?;
                 Ok(state)
-            })?;
+            })
+            .await
+            {
+                Ok(state) => state,
+                Err(db_err) => {
+                    let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                    return Err(db_err);
+                }
+            };
             if !matches!(terminal, "responded" | "probe_complete") {
                 return Err(failure(format!("Completed provider response retained with disposition {terminal}")));
             }
-            if let Some(model_id) = local_model_id {
-                if let Some(tok_s) = output
-                    .attempt
-                    .stream_progress
-                    .as_ref()
-                    .and_then(|p| p.get("measured_decode_tok_s"))
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0)
+            if keep_guard_for_phase_handoff && terminal == "probe_complete" {
+                if let (Some(guard), Some(model)) =
+                    (local_llm_guard.take(), local_model_id.clone())
                 {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::local_llm::catalog::BenchmarkStore::record_measured_speed(
-                            &model_id, tok_s,
-                        );
-                    })
-                    .await;
+                    stash_carried_dispatch_guard(CarriedDispatchGuard::LocalLlm {
+                        endpoint: local_endpoint_for_handoff,
+                        model,
+                        guard,
+                    });
+                } else if let (Some(guard), Some(model)) =
+                    (colab_guard.take(), colab_model_id.clone())
+                {
+                    stash_carried_dispatch_guard(CarriedDispatchGuard::ColabCli {
+                        endpoint: colab_endpoint_for_handoff,
+                        model,
+                        guard,
+                    });
                 }
             }
-            if let Some(model_id) = colab_model_id {
-                if let Some(tok_s) = output
-                    .attempt
-                    .stream_progress
-                    .as_ref()
-                    .and_then(|p| p.get("measured_decode_tok_s"))
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                {
-                    let endpoint_hint = colab_endpoint_base;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Some(state) = crate::colab_cli::runtime::load_live_colab_state() {
-                            let raw_endpoint = endpoint_hint.unwrap_or_else(|| {
-                                crate::colab_cli::runtime::default_endpoint_base(
-                                    crate::colab_cli::DEFAULT_COLAB_CLI_PORT,
-                                )
-                            });
-                            let matches =
-                                crate::colab_cli::normalize_colab_endpoint_base(&raw_endpoint)
-                                    .ok()
-                                    .is_some_and(|base| {
-                                        crate::colab_cli::runtime::endpoint_matches_managed(
-                                            &state, &base,
-                                        )
-                                    });
-                            if matches {
-                                crate::colab_cli::runtime::ColabBenchmarkStore::record_measured_speed(
-                                    state.accelerator,
-                                    state.engine,
-                                    &model_id,
-                                    tok_s,
-                                );
-                            }
-                        }
+            let measured_tok_s = output
+                .attempt
+                .stream_progress
+                .as_ref()
+                .and_then(|p| p.get("measured_decode_tok_s"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let speed_sample = measured_tok_s.and_then(|tok_s| {
+                if let Some(model_id) = local_model_id {
+                    Some(MeasuredSpeedSample::LocalLlm { model_id, tok_s })
+                } else {
+                    colab_model_id.map(|model_id| MeasuredSpeedSample::ColabCli {
+                        model_id,
+                        endpoint_hint: colab_endpoint_base,
+                        tok_s,
                     })
-                    .await;
                 }
+            });
+            if !defer_benchmark {
+                if let Some(sample) = speed_sample {
+                    record_measured_speed_fire_and_forget(sample);
+                }
+                Ok((output, None))
+            } else {
+                Ok((output, speed_sample))
             }
-            Ok(output)
         }
         Err(error) => {
             let clean_error = sanitize_user_facing_error(&error.to_string());
-            store.transaction(|db|{
-                let receipt=match &error{provider::ProviderError::Attempt{receipt,..}=>super::provider_evidence::save(db,receipt)?,_=>store::put(db,&json!({"error":clean_error,"dispatch_observation":"consult prepared receipt; no automatic retry"}))?};
-                db.execute("UPDATE invocations SET state='provider_failed',receipt=?2,updated=?3 WHERE id=?1",params![call_id,receipt,now()])?;
-                let fresh_inference_scheduled=recovery::schedule(db,work,actor,&call_id,&format!("object:{receipt}"),&error,probe)?;
-                store::event(db,work,"runtime",actor,"provider_failure",&json!({"invocation":call_id,"error":clean_error,"receipt":format!("object:{receipt}"),"automatic_retry":fresh_inference_scheduled,"fresh_inference_scheduled":fresh_inference_scheduled}),Some(&call_id))?;Ok(())
-            })?;
+            let prepared_err_evidence = match &error {
+                provider::ProviderError::Attempt { receipt, .. } => {
+                    match prepare_attempt_evidence(receipt) {
+                        Ok(prepared) => Some(prepared),
+                        Err(prep_err) => {
+                            let _ =
+                                interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                            return Err(prep_err);
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Err(db_err) = retry_busy_transaction_async(&mut store, |db| {
+                let receipt = match (&error, prepared_err_evidence.as_ref()) {
+                    (provider::ProviderError::Attempt { receipt, .. }, Some(prepared)) => {
+                        store_prepared_attempt_evidence(db, receipt, prepared)?
+                    }
+                    _ => store::put(
+                        db,
+                        &json!({"error":clean_error,"dispatch_observation":"consult prepared receipt; no automatic retry"}),
+                    )?,
+                };
+                db.execute(
+                    "UPDATE invocations SET state='provider_failed',receipt=?2,updated=?3 WHERE id=?1",
+                    params![call_id, receipt, now()],
+                )?;
+                let fresh_inference_scheduled = recovery::schedule(
+                    db,
+                    work,
+                    actor,
+                    &call_id,
+                    &format!("object:{receipt}"),
+                    &error,
+                    probe,
+                )?;
+                store::event(
+                    db,
+                    work,
+                    "runtime",
+                    actor,
+                    "provider_failure",
+                    &json!({"invocation":call_id,"error":clean_error,"receipt":format!("object:{receipt}"),"automatic_retry":fresh_inference_scheduled,"fresh_inference_scheduled":fresh_inference_scheduled}),
+                    Some(&call_id),
+                )?;
+                Ok(())
+            })
+            .await
+            {
+                let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                return Err(db_err);
+            }
             Err(error.into())
         }
     }
@@ -3002,143 +3965,161 @@ fn clip_reason(reason: &str, max_chars: usize) -> String {
     }
 }
 
-fn reject(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<()> {
-    let paused_reason = store.transaction(|db| {
-        let rejected_at = now();
-        let response: Option<String> = db.query_row(
-            "SELECT response FROM invocations WHERE id=?1",
-            [&snapshot.invocation],
-            |r| r.get(0),
-        )?;
-        let changed = db.execute(
-            "UPDATE invocations SET state='rejected',updated=?2 WHERE id=?1 AND state='responded'",
-            params![snapshot.invocation, rejected_at],
-        )?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        let latest_accepted: Option<(String, i64)> = db
-            .query_row(
-                "SELECT id, rowid FROM invocations
-                 WHERE work=?1 AND actor=?2 AND state='accepted'
-                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
-                   AND state NOT GLOB 'probe_*'
-                 ORDER BY rowid DESC LIMIT 1",
-                params![snapshot.work, snapshot.actor],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (latest_accepted_rowid, accepted_event_seq) =
-            if let Some((acc_id, acc_rowid)) = latest_accepted {
-                let event_seq: i64 = db.query_row(
-                    "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1 AND invocation=?2",
-                    params![snapshot.work, acc_id],
+fn reject_tx(
+    db: &rusqlite::Transaction<'_>,
+    snapshot: &Snapshot,
+    error: &str,
+) -> Result<Option<Option<String>>> {
+    let rejected_at = now();
+    let response: Option<String> = db.query_row(
+        "SELECT response FROM invocations WHERE id=?1",
+        [&snapshot.invocation],
+        |r| r.get(0),
+    )?;
+    let changed = db.execute(
+        "UPDATE invocations SET state='rejected',updated=?2 WHERE id=?1 AND state='responded'",
+        params![snapshot.invocation, rejected_at],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let latest_accepted: Option<(String, i64)> = db
+        .query_row(
+            "SELECT id, rowid FROM invocations
+             WHERE work=?1 AND actor=?2 AND state='accepted'
+               AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+               AND state NOT GLOB 'probe_*'
+             ORDER BY rowid DESC LIMIT 1",
+            params![snapshot.work, snapshot.actor],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (latest_accepted_rowid, accepted_event_seq) =
+        if let Some((acc_id, acc_rowid)) = latest_accepted {
+            let event_seq: i64 = db.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1 AND invocation=?2",
+                params![snapshot.work, acc_id],
+                |r| r.get(0),
+            )?;
+            let effects_last_event: i64 = db
+                .query_row(
+                    "SELECT COALESCE(CAST(json_extract(CAST(o.bytes AS TEXT), '$.last_event') AS INTEGER), 0)
+                     FROM heads h JOIN objects o ON o.digest = h.digest
+                     WHERE h.kind = 'decision_effects' AND h.id = ?1
+                       AND json_valid(CAST(o.bytes AS TEXT))",
+                    [&acc_id],
                     |r| r.get(0),
-                )?;
-                let effects_last_event: i64 = db
-                    .query_row(
-                        "SELECT COALESCE(CAST(json_extract(CAST(o.bytes AS TEXT), '$.last_event') AS INTEGER), 0)
-                         FROM heads h JOIN objects o ON o.digest = h.digest
-                         WHERE h.kind = 'decision_effects' AND h.id = ?1
-                           AND json_valid(CAST(o.bytes AS TEXT))",
-                        [&acc_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or(0);
-                (Some(acc_rowid), event_seq.max(effects_last_event))
-            } else {
-                (None, 0)
-            };
-        let operator_seq = recovery::operator_reset_seq(db, &snapshot.work, &snapshot.actor)?;
-        let last_reset_seq = accepted_event_seq.max(operator_seq);
-        let mut stmt = db.prepare(
-            "SELECT json_extract(CAST(o.bytes AS TEXT), '$.reason')
-             FROM events e
-             JOIN objects o ON o.digest = e.digest
-             LEFT JOIN invocations inv ON inv.id = e.invocation
-             WHERE e.work = ?1
-               AND e.actor = 'runtime'
-               AND e.target = ?2
-               AND e.kind = 'decision_rejected'
-               AND e.seq > ?3
-               AND (?4 IS NULL OR inv.rowid IS NULL OR inv.rowid > ?4)
-             ORDER BY e.seq ASC",
-        )?;
-        let prior_reasons: Vec<String> = stmt
-            .query_map(
-                params![
-                    snapshot.work,
-                    snapshot.actor,
-                    last_reset_seq,
-                    latest_accepted_rowid
-                ],
-                |r| Ok(r.get::<_, Option<String>>(0)?.unwrap_or_default()),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
-
-        let normalized_current = normalize_rejection_reason(error);
-        let prior_same_streak = prior_reasons
-            .iter()
-            .rev()
-            .take_while(|prior| normalize_rejection_reason(prior) == normalized_current)
-            .count();
-        let consecutive_rejections = prior_reasons.len() + 1;
-        let same_reason_streak = prior_same_streak + 1;
-        let paused_by_circuit_breaker = same_reason_streak >= REJECTION_SAME_REASON_PAUSE_THRESHOLD
-            || consecutive_rejections >= REJECTION_CONSECUTIVE_PAUSE_THRESHOLD;
-        let delay_seconds = if paused_by_circuit_breaker {
-            0
+                )
+                .optional()?
+                .unwrap_or(0);
+            (Some(acc_rowid), event_seq.max(effects_last_event))
         } else {
-            REJECTION_BACKOFF_SECONDS
-                [(consecutive_rejections - 1).min(REJECTION_BACKOFF_SECONDS.len() - 1)]
+            (None, 0)
         };
-        let not_before_unix = (!paused_by_circuit_breaker && delay_seconds > 0)
-            .then(|| rejected_at.saturating_add(delay_seconds));
+    let operator_seq = recovery::operator_reset_seq(db, &snapshot.work, &snapshot.actor)?;
+    let last_reset_seq = accepted_event_seq.max(operator_seq);
+    let mut stmt = db.prepare(
+        "SELECT json_extract(CAST(o.bytes AS TEXT), '$.reason')
+         FROM events e
+         JOIN objects o ON o.digest = e.digest
+         LEFT JOIN invocations inv ON inv.id = e.invocation
+         WHERE e.work = ?1
+           AND e.actor = 'runtime'
+           AND e.target = ?2
+           AND e.kind = 'decision_rejected'
+           AND e.seq > ?3
+           AND (?4 IS NULL OR inv.rowid IS NULL OR inv.rowid > ?4)
+         ORDER BY e.seq ASC",
+    )?;
+    let prior_reasons: Vec<String> = stmt
+        .query_map(
+            params![
+                snapshot.work,
+                snapshot.actor,
+                last_reset_seq,
+                latest_accepted_rowid
+            ],
+            |r| Ok(r.get::<_, Option<String>>(0)?.unwrap_or_default()),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
 
-        store::event(
-            db,
-            &snapshot.work,
-            "runtime",
-            &snapshot.actor,
-            "decision_rejected",
-            &json!({
-                "invocation": snapshot.invocation,
-                "reason": error,
-                "rejected_response": response.map(|r| format!("object:{r}")),
-                "effects_adopted": false,
-                "consecutive_rejections": consecutive_rejections,
-                "same_reason_streak": same_reason_streak,
-                "delay_seconds": delay_seconds,
-                "not_before_unix": not_before_unix,
-                "paused_by_circuit_breaker": paused_by_circuit_breaker,
-            }),
-            Some(&snapshot.invocation),
-        )?;
+    let normalized_current = normalize_rejection_reason(error);
+    let prior_same_streak = prior_reasons
+        .iter()
+        .rev()
+        .take_while(|prior| normalize_rejection_reason(prior) == normalized_current)
+        .count();
+    let consecutive_rejections = prior_reasons.len() + 1;
+    let same_reason_streak = prior_same_streak + 1;
+    let paused_by_circuit_breaker = same_reason_streak >= REJECTION_SAME_REASON_PAUSE_THRESHOLD
+        || consecutive_rejections >= REJECTION_CONSECUTIVE_PAUSE_THRESHOLD;
+    let delay_seconds = if paused_by_circuit_breaker {
+        0
+    } else {
+        REJECTION_BACKOFF_SECONDS
+            [(consecutive_rejections - 1).min(REJECTION_BACKOFF_SECONDS.len() - 1)]
+    };
+    let not_before_unix = (!paused_by_circuit_breaker && delay_seconds > 0)
+        .then(|| rejected_at.saturating_add(delay_seconds));
 
-        if paused_by_circuit_breaker {
-            let clipped_error = clip_reason(error, 240);
-            let pause_reason = format!(
-                "Paused after {consecutive_rejections} consecutive rejected decisions ({same_reason_streak}x same reason): {clipped_error}. Inspect recent decision_rejected events and resume when ready."
-            );
-            // Pass `invocation: None` so `control` version / `control_changed` event do not
-            // attach to the rejected invocation and break `provider_evidence::unadopted_reply`.
-            pause(db, &snapshot.actor, &pause_reason, None)?;
-            return Ok(Some(pause_reason));
-        }
-        Ok(None)
-    })?;
+    store::event(
+        db,
+        &snapshot.work,
+        "runtime",
+        &snapshot.actor,
+        "decision_rejected",
+        &json!({
+            "invocation": snapshot.invocation,
+            "reason": error,
+            "rejected_response": response.map(|r| format!("object:{r}")),
+            "effects_adopted": false,
+            "consecutive_rejections": consecutive_rejections,
+            "same_reason_streak": same_reason_streak,
+            "delay_seconds": delay_seconds,
+            "not_before_unix": not_before_unix,
+            "paused_by_circuit_breaker": paused_by_circuit_breaker,
+        }),
+        Some(&snapshot.invocation),
+    )?;
+
+    if paused_by_circuit_breaker {
+        let clipped_error = clip_reason(error, 240);
+        let pause_reason = format!(
+            "Paused after {consecutive_rejections} consecutive rejected decisions ({same_reason_streak}x same reason): {clipped_error}. Inspect recent decision_rejected events and resume when ready."
+        );
+        // Pass `invocation: None` so `control` version / `control_changed` event do not
+        // attach to the rejected invocation and break `provider_evidence::unadopted_reply`.
+        pause(db, &snapshot.actor, &pause_reason, None)?;
+        return Ok(Some(Some(pause_reason)));
+    }
+    Ok(Some(None))
+}
+
+fn finish_reject_outcome(snapshot: &Snapshot, outcome: Option<Option<String>>) -> bool {
+    let Some(paused_reason) = outcome else {
+        return false;
+    };
     if let Some(pause_reason) = paused_reason {
         emit_runner_jsonl(json!({
-                "event": "persona_paused",
-                "work": snapshot.work,
-                "actor": snapshot.actor,
-                "invocation": snapshot.invocation,
-                "reason": pause_reason,
-            }));
+            "event": "persona_paused",
+            "work": snapshot.work,
+            "actor": snapshot.actor,
+            "invocation": snapshot.invocation,
+            "reason": pause_reason,
+        }));
     }
-    Ok(())
+    true
+}
+
+fn reject(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<bool> {
+    let outcome = retry_busy_transaction(store, |db| reject_tx(db, snapshot, error))?;
+    Ok(finish_reject_outcome(snapshot, outcome))
+}
+
+async fn reject_async(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<bool> {
+    let outcome = retry_busy_transaction_async(store, |db| reject_tx(db, snapshot, error)).await?;
+    Ok(finish_reject_outcome(snapshot, outcome))
 }
 
 fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
@@ -3146,6 +4127,15 @@ fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
 }
 
 async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
+    PHASE_GUARD_HANDOFF
+        .scope(
+            PhaseGuardHandoff::default(),
+            decision_inner(root, work, actor, session),
+        )
+        .await
+}
+
+async fn decision_inner(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
     let mut store = Store::open(root)?;
     let appraisal_floor: i64 = store.db.query_row(
         "SELECT COALESCE(MAX(rowid), 0) FROM invocations",
@@ -3153,6 +4143,8 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
         |r| r.get(0),
     )?;
     if let Err(error) = super::appraisal_phase::maybe_appraise(root, work, actor, session).await {
+        clear_carried_dispatch_guard();
+        cleanup_stale_appraisal_probes_async(&mut store, root, work, actor, appraisal_floor).await;
         if crate::process_control::signal().is_some()
             || store::stopped(&store.db, work, actor).ok().flatten().is_some()
         {
@@ -3190,57 +4182,87 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
     let Some(snapshot) = context::prepare_when(&mut store, work, actor, |db| {
         Ok(crate::process_control::signal().is_none() && !admission_paused(db)?
             && !super::live::finish_requested(db,session)? && store::stopped(db,work,actor)?.is_none())
-    })? else { return Ok(()); };
+    })? else {
+        clear_carried_dispatch_guard();
+        return Ok(());
+    };
     let persona = source_persona(&store.db, &snapshot)?;
     let request = context::request_for_mode(&store.db, &snapshot, Some(persona.provider.mode))?;
     emit_runner_jsonl(json!({"event":"decision_prepared","actor":actor,"work":work,"invocation":snapshot.invocation,"model":persona.provider.model,"effort":persona.provider.effort,"character_model":persona.model,"prompt_bytes":request.prompt.len()}));
-    let output = match invoke(root, work, actor, persona.provider, request, false).await {
-        Ok(output) => output,
-        Err(error) => {
-            if crate::process_control::signal().is_some()
-                || store::stopped(&store.db, work, actor)?.is_some()
-            {
-                abandon_prepared_invocation(&mut store, &snapshot.invocation)?;
-                return Ok(());
-            }
-            if let Some(recovery) = recovery::scheduled(&store.db, &snapshot.invocation)? {
-                emit_runner_jsonl(json!({"event":"inference_recovery_scheduled","work":work,"actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
-                return Ok(());
-            }
-            if let Some(recovery) = context::pending_context_recovery(&store.db, work, actor)? {
-                if recovery["failed_invocation"] == snapshot.invocation {
-                    let event=if matches!(recovery["cause"].as_str(),Some("max_output_tokens"|"local_output_limit")) {"output_recovery_scheduled"} else {"context_recovery_scheduled"};
-                    store.transaction(|db| {
-                        store::event(
-                            db,
-                            work,
-                            "runtime",
-                            actor,
-                            event,
-                            &recovery,
-                            Some(&snapshot.invocation),
-                        )?;
-                        Ok(())
-                    })?;
-                    emit_runner_jsonl(json!({"event":event,"actor":actor,"invocation":snapshot.invocation,"completed_operations_replayed":false}));
+    let (output, speed_sample) =
+        match invoke_inner(root, work, actor, persona.provider, request, false, true).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                clear_carried_dispatch_guard();
+                if crate::process_control::signal().is_some()
+                    || store::stopped(&store.db, work, actor)?.is_some()
+                {
+                    cleanup_stopped_invocation_async(&mut store, root, &snapshot.invocation)
+                        .await?;
                     return Ok(());
                 }
+                if let Some(recovery) = recovery::scheduled(&store.db, &snapshot.invocation)? {
+                    emit_runner_jsonl(json!({"event":"inference_recovery_scheduled","work":work,"actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
+                    return Ok(());
+                }
+                if let Some(recovery) = context::pending_context_recovery(&store.db, work, actor)? {
+                    if recovery["failed_invocation"] == snapshot.invocation {
+                        let event = if is_output_recovery_cause(recovery["cause"].as_str()) {
+                            "output_recovery_scheduled"
+                        } else {
+                            "context_recovery_scheduled"
+                        };
+                        retry_busy_transaction_async(&mut store, |db| {
+                            store::event(
+                                db,
+                                work,
+                                "runtime",
+                                actor,
+                                event,
+                                &recovery,
+                                Some(&snapshot.invocation),
+                            )?;
+                            Ok(())
+                        })
+                        .await?;
+                        let mut payload = json!({
+                            "event": event,
+                            "work": work,
+                            "actor": actor,
+                            "invocation": snapshot.invocation,
+                            "cause": recovery["cause"],
+                            "completed_operations_replayed": false,
+                        });
+                        if !recovery["limit_field"].is_null() {
+                            payload["limit_field"] = recovery["limit_field"].clone();
+                        }
+                        emit_runner_jsonl(payload);
+                        return Ok(());
+                    }
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
+    clear_carried_dispatch_guard();
     let accepted = operations::adopt(&mut store, &snapshot.invocation);
+    if let Some(sample) = speed_sample {
+        record_measured_speed_fire_and_forget(sample);
+    }
     match accepted {
-        Ok(value) => emit_runner_jsonl(json!({"event":"decision_accepted","actor":actor,"invocation":snapshot.invocation,"work_status":value.work.status,"continuation":value.continuation,"operations":value.operations.iter().map(|o|&o.tool).collect::<Vec<_>>(),"usage":output.usage})),
+        Ok(value) => {
+            notify_workspace_wakeup(root);
+            emit_runner_jsonl(json!({"event":"decision_accepted","actor":actor,"invocation":snapshot.invocation,"work_status":value.work.status,"continuation":value.continuation,"operations":value.operations.iter().map(|o|&o.tool).collect::<Vec<_>>(),"usage":output.usage}));
+        }
         Err(error) => {
             if crate::process_control::signal().is_some()
                 || store::stopped(&store.db, work, actor)?.is_some()
             {
-                cancel_responded_invocation(&mut store, &snapshot.invocation)?;
+                cancel_responded_invocation_async(&mut store, &snapshot.invocation).await?;
                 return Ok(());
             }
-            reject(&mut store, &snapshot, &error.to_string())?;
-            emit_runner_jsonl(json!({"event":"decision_rejected","work":work,"actor":actor,"invocation":snapshot.invocation,"reason":sanitize_user_facing_error(&error.to_string())}));
+            if reject_async(&mut store, &snapshot, &error.to_string()).await? {
+                emit_runner_jsonl(json!({"event":"decision_rejected","work":work,"actor":actor,"invocation":snapshot.invocation,"reason":sanitize_user_facing_error(&error.to_string())}));
+            }
         }
     }
     Ok(())
@@ -3275,6 +4297,49 @@ fn assessment_authority(
     Ok(())
 }
 
+const ASSESSMENT_SHARED_KEYS: &[&str] = &["output_meanings", "situation", "resources"];
+
+/// Render an assessment arm's ordered JSON data byte-for-byte identically to
+/// `super::assessment::render_arm_data`, returning the byte offset right before
+/// `"character"` (or the first arm-specific key) for cross-arm KV cache reuse.
+fn render_arm_data_with_split(data: &Value, order: &[String]) -> Result<(String, Option<usize>)> {
+    if order.is_empty() {
+        return Ok((serde_json::to_string(data)?, None));
+    }
+    let fields = data
+        .as_object()
+        .ok_or_else(|| failure("assessment arm data is not an object"))?;
+    let mut remaining: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    out.push(b'{');
+    let mut split_offset: Option<usize> = None;
+    for (idx, name) in order.iter().enumerate() {
+        if !remaining.remove(name.as_str()) {
+            return Err(failure(
+                "ordered JSON field list has an unknown or duplicate field",
+            ));
+        }
+        if idx > 0 {
+            out.push(b',');
+        }
+        if split_offset.is_none()
+            && (name == "character" || !ASSESSMENT_SHARED_KEYS.contains(&name.as_str()))
+        {
+            split_offset = Some(out.len());
+        }
+        serde_json::to_writer(&mut out, name)?;
+        out.push(b':');
+        serde_json::to_writer(&mut out, &fields[name])?;
+    }
+    if !remaining.is_empty() {
+        return Err(failure("ordered JSON field list omits fields"));
+    }
+    out.push(b'}');
+    let rendered =
+        String::from_utf8(out).map_err(|_| failure("rendered assessment JSON invalid UTF-8"))?;
+    Ok((rendered, split_offset))
+}
+
 async fn assess(
     root: &Path,
     work: &str,
@@ -3305,6 +4370,12 @@ async fn assess(
     let schema_digest = store::put(&store.db, &schema)?;
     let mut observations = Vec::new();
     let mut interrupted = None;
+    struct PreparedArmMeta {
+        call: String,
+        expected_prompt: String,
+        snapshot_body: Value,
+        arm: Value,
+    }
     for (probe, case) in input.probes.iter().zip(cases) {
         let images = context::retained_images(&store.db, &case.images)?;
         let image_audit: Vec<_> = images.iter().map(provider::ImageInput::audit).collect();
@@ -3319,53 +4390,126 @@ async fn assess(
             }),
         )?;
         let mut arms = Vec::new();
-        for &condition in subject.arms(probe.include_no_character)? {
+        if let Err(error) = assessment_authority(&store.db, &source, ignore_work_revision) {
+            interrupted = Some(error.to_string());
+            observations.push(
+                json!({"probe":probe,"origin":case.origin,"matched_input":format!("object:{matched}"),
+                "image_count":case.images.len(),"arms":arms}),
+            );
+            break;
+        }
+        let conditions = subject.arms(probe.include_no_character)?;
+        let mut prepared_metas = Vec::with_capacity(conditions.len());
+        let mut arm_requests = Vec::with_capacity(conditions.len());
+        for &condition in conditions {
             let name = condition.name();
             let package = condition.package(&old, new.as_ref())?;
-            if let Err(error) = assessment_authority(&store.db, &source, ignore_work_revision) {
-                interrupted = Some(error.to_string());
-                break;
-            }
             let numbers = case.numerics(condition, &contract, package)?;
             let model = package.map(|p| p.digest().map_err(failure)).transpose()?;
             let data = numbers.data(&fixed);
             let data_order = super::assessment::arm_data_order(&data);
             let call = super::id("probe")?;
             let prefix = super::assessment::INSTRUCTIONS;
-            let prompt = format!(
-                "{prefix}{}",
-                super::assessment::render_arm_data(&data, &data_order)?
-            );
+            let (rendered_data, arm_split) = render_arm_data_with_split(&data, &data_order)?;
+            let prompt = format!("{prefix}{rendered_data}");
+            let stable_user_prefix_bytes = arm_split.and_then(|rel| {
+                let split = prefix.len().checked_add(rel)?;
+                (split > prefix.len() && split < prompt.len() && prompt.is_char_boundary(split))
+                    .then_some(split)
+            });
             let expected_prompt = crate::store::sha256_bytes(prompt.as_bytes());
+            let snapshot_body = json!({"purpose":"isolated_character_assessment","source_invocation":invocation,
+                "source_operation":operation,"comparison_kind":kind,"active_model":persona.model,
+                "candidate":input.candidate,"arm":name,"model":model,"prompt":prompt,"data":data,
+                "data_order":data_order,
+                "matched_input":format!("object:{matched}"),"image_blobs":case.images,"origin":case.origin});
             let request = provider::ProviderRequest {
                 prompt,
                 reusable_prefix_bytes: Some(prefix.len()),
-                stable_user_prefix_bytes: None,
+                stable_user_prefix_bytes,
                 input_history: None,
                 images: images.clone(),
                 output_schema: schema.clone(),
                 invocation_id: call.clone(),
             };
-            store.transaction(|db| {
-                let snapshot=store::put(db,&json!({"purpose":"isolated_character_assessment","source_invocation":invocation,
-                    "source_operation":operation,"comparison_kind":kind,"active_model":persona.model,
-                    "candidate":input.candidate,"arm":name,"model":model,"prompt":request.prompt,"data":data,
-                    "data_order":data_order,
-                    "matched_input":format!("object:{matched}"),"image_blobs":case.images,"origin":case.origin}))?;
-                db.execute("INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
-                    params![call,work,actor,snapshot,now()])?;
-                Ok(())
-            })?;
             let mut arm =
                 json!({"arm":name,"model":model,"evaluation":numbers.evaluation,"invocation":call});
-            if let Some(values) = numbers.option_inclinations { arm["option_inclinations"] = values; }
-            let outcome = invoke(root, work, actor, persona.provider.clone(), request, true).await;
+            if let Some(values) = numbers.option_inclinations {
+                arm["option_inclinations"] = values;
+            }
+            prepared_metas.push(PreparedArmMeta {
+                call,
+                expected_prompt,
+                snapshot_body,
+                arm,
+            });
+            arm_requests.push(request);
+        }
+        retry_busy_transaction_async(&mut store, |db| {
+            let ts = now();
+            for meta in &prepared_metas {
+                let snapshot = store::put(db, &meta.snapshot_body)?;
+                db.execute(
+                    "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
+                    params![meta.call, work, actor, snapshot, ts],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+        // Run independent comparison arms concurrently so multi-arm assessments
+        // pipeline and reuse the shared KV/prompt-cache prefix across arms.
+        let mut arm_tasks = tokio::task::JoinSet::new();
+        let mut task_indices: std::collections::HashMap<tokio::task::Id, usize> =
+            std::collections::HashMap::with_capacity(arm_requests.len());
+        for (idx, request) in arm_requests.into_iter().enumerate() {
+            let root_owned = root.to_owned();
+            let work_owned = work.to_owned();
+            let actor_owned = actor.to_owned();
+            let provider_settings = persona.provider.clone();
+            let handle = arm_tasks.spawn(async move {
+                invoke(
+                    &root_owned,
+                    &work_owned,
+                    &actor_owned,
+                    provider_settings,
+                    request,
+                    true,
+                )
+                .await
+            });
+            task_indices.insert(handle.id(), idx);
+        }
+        let mut outcomes: Vec<Option<Result<provider::ProviderOutput>>> =
+            (0..prepared_metas.len()).map(|_| None).collect();
+        while let Some(joined) = arm_tasks.join_next_with_id().await {
+            match joined {
+                Ok((id, outcome)) => {
+                    if let Some(idx) = task_indices.remove(&id) {
+                        outcomes[idx] = Some(outcome);
+                    }
+                }
+                Err(join_err) => {
+                    if let Some(idx) = task_indices.remove(&join_err.id()) {
+                        outcomes[idx] = Some(Err(failure(format!(
+                            "comparison arm task panicked or aborted: {join_err}"
+                        ))));
+                    }
+                }
+            }
+        }
+        let mut arm_results: Vec<(String, Value, Option<String>)> =
+            Vec::with_capacity(prepared_metas.len());
+        for (mut meta, outcome_opt) in prepared_metas.into_iter().zip(outcomes.into_iter()) {
+            let outcome = outcome_opt.unwrap_or_else(|| {
+                Err(failure("comparison arm produced no outcome"))
+            });
             let valid = match outcome {
                 Ok(output) => {
-                    arm["reported_model"] = json!(output.reported_model);
-                    arm["wire_sha256"] = json!(output.attempt.audit.request_sha256);
+                    meta.arm["reported_model"] = json!(output.reported_model);
+                    meta.arm["wire_sha256"] = json!(output.attempt.audit.request_sha256);
                     if !output.attempt.response_completed
-                        || output.attempt.audit.prompt_sha256 != expected_prompt
+                        || output.attempt.audit.prompt_sha256 != meta.expected_prompt
                         || output.attempt.audit.image_inputs != image_audit
                     {
                         Err(failure("The completed comparison receipt differs from the prepared prompt or images"))
@@ -3377,30 +4521,44 @@ async fn assess(
             };
             let error = match valid {
                 Ok(response) => {
-                    arm["response"] = response;
+                    meta.arm["response"] = response;
                     None
                 }
                 Err(error) => Some(error.to_string()),
             };
-            store.transaction(|db|{
-                if let Some(reason)=&error {
+            arm_results.push((meta.call, meta.arm, error));
+        }
+        retry_busy_transaction_async(&mut store, |db| {
+            let ts = now();
+            for (call, arm, error) in &mut arm_results {
+                if let Some(reason) = error.as_deref() {
                     db.execute("UPDATE invocations SET state=CASE state WHEN 'probe_complete' THEN 'probe_invalid'
-                        WHEN 'probe_prepared' THEN 'abandoned_preparation' ELSE state END, updated=?2 WHERE id=?1",
-                        params![call,now()])?;
-                    arm["error"]=json!(reason);
+                        WHEN 'probe_prepared' THEN 'abandoned_preparation'
+                        WHEN 'probe_dispatched' THEN 'interrupted' ELSE state END, updated=?2 WHERE id=?1",
+                        params![call.as_str(), ts])?;
+                    arm["error"] = json!(reason);
                 }
-                let (state,receipt,response):(String,Option<String>,Option<String>)=db.query_row(
-                    "SELECT state,receipt,response FROM invocations WHERE id=?1",[&call],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-                arm["state"]=json!(state);
-                arm["receipt"]=json!(receipt.map(|v|format!("object:{v}")));
-                arm["returned_bytes"]=json!(response.map(|v|format!("object:{v}")));
-                Ok(())
-            })?;
-            arms.push(arm);
-            if error.is_some() {
-                interrupted = error;
-                break;
+                let (state, receipt, response): (String, Option<String>, Option<String>) =
+                    db.query_row(
+                        "SELECT state,receipt,response FROM invocations WHERE id=?1",
+                        [call.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                arm["state"] = json!(state);
+                arm["receipt"] = json!(receipt.map(|v| format!("object:{v}")));
+                arm["returned_bytes"] = json!(response.map(|v| format!("object:{v}")));
             }
+            Ok(())
+        })
+        .await?;
+        for (call, arm, error) in arm_results {
+            if error.is_some() {
+                super::live::remove(root, &call);
+                if interrupted.is_none() {
+                    interrupted = error;
+                }
+            }
+            arms.push(arm);
         }
         observations.push(
             json!({"probe":probe,"origin":case.origin,"matched_input":format!("object:{matched}"),
@@ -3410,18 +4568,21 @@ async fn assess(
             break;
         }
     }
-    store.transaction(|db| {
-        if interrupted.is_none() {
-            interrupted=assessment_authority(db,&source,ignore_work_revision).err().map(|e|e.to_string());
-        }
-        let completed=interrupted.is_none() && observations.len()==input.probes.len();
+    retry_busy_transaction_async(&mut store, |db| {
+        let final_interrupted = interrupted.clone().or_else(|| {
+            assessment_authority(db, &source, ignore_work_revision)
+                .err()
+                .map(|e| e.to_string())
+        });
+        let completed=final_interrupted.is_none() && observations.len()==input.probes.len();
         let body=json!({"owner":actor,"candidate":input.candidate,"predecessor":persona.model,"completed":completed,
             "format":"matched-behavior-v3","source_operation":operation,"comparison_kind":kind,"active_model":persona.model,
-            "interruption":interrupted,"observations":observations,
+            "interruption":final_interrupted,"observations":observations,
             "meaning":"Isolated hypothetical choices under matched inputs. A live outcome and its interpretation require their own evidence."});
         let r=store::write(db,"assessment",&super::id("assessment")?,0,&body,Some(invocation))?;
         Ok(json!({"assessment":r.handle(),"success":completed,"result":body}))
     })
+    .await
 }
 
 async fn external(
@@ -3715,16 +4876,15 @@ async fn fetch_source(root: &Path, work: &str, actor: &str, input: Value) -> Res
 }
 
 async fn search_web(root: &Path, work: &str, actor: &str, input: Value) -> Result<(Value, Option<ReturnedFile>)> {
-    let controls = Store::open(root)?;
-    let ws = config(&controls).ok().map(|c| c.working_directory);
+    let ws = Store::open(root)
+        .ok()
+        .and_then(|store| config(&store).ok())
+        .map(|c| c.working_directory);
     let parsed: super::web_search::Search = serde_json::from_value(input)?;
-    let (work, actor) = (work.to_owned(), actor.to_owned());
-    let (receipt, output) = tokio::task::spawn_blocking(move || {
-        super::web_search::search(parsed, ws.as_deref(), || {
-            control_observation(&controls, &work, &actor).is_some()
-        })
+    let (receipt, output) = super::web_search::search(parsed, ws.as_deref(), || {
+        control_stopped_async(root, work, actor)
     })
-    .await??;
+    .await?;
     Ok((receipt, output.map(ReturnedFile::WebSearch)))
 }
 
@@ -3742,124 +4902,337 @@ async fn browse_web(root: &Path, work: &str, actor: &str, input: Value) -> Resul
     Ok((receipt, output.map(ReturnedFile::WebBrowse)))
 }
 
-async fn effects(root: &Path, actor: &str, selected_work:&str) -> Result<()> {
+const MAX_CONCURRENT_READ_WEB_EFFECTS: usize = 4;
+
+fn is_parallel_safe_outbox_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "web.search"
+            | "web.fetch"
+            | "web.browse"
+            | "workspace.list"
+            | "workspace.find"
+            | "image.read"
+            | "image.render_svg"
+            | "document.print_html"
+            | "document.render_pdf"
+            | "compute.inspect"
+            | "geometry.inspect_stl"
+            | "geometry.render"
+            | "workspace.bundle"
+    )
+}
+
+fn is_mutating_workspace_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "workspace.write"
+            | "workspace.edit"
+            | "command.local"
+            | "command.run"
+            | "command.install"
+            | "geometry.install"
+    )
+}
+
+static WORKSPACE_MUTATION_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn workspace_mutation_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let key = root.to_path_buf();
+    let map = WORKSPACE_MUTATION_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::clone(&lock));
+    lock
+}
+
+async fn execute_outbox_effect(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    invocation: &str,
+    op: Operation,
+) -> Result<(Value, Option<ReturnedFile>)> {
+    match op.tool.as_str() {
+        "document.print_html" | "document.render_pdf" => pdf::execute(root, work, actor, op).await,
+        "web.fetch" => fetch_source(root, work, actor, op.input).await,
+        "web.search" => search_web(root, work, actor, op.input).await,
+        "web.browse" => browse_web(root, work, actor, op.input).await,
+        "workspace.bundle" => bundle_project(root, work, actor, invocation, op.input).await,
+        _ => external(root, work, actor, invocation, &op)
+            .await
+            .map(|value| (value, None)),
+    }
+}
+
+async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
     let mut store = Store::open(root)?;
     loop {
-        let row:Option<(String,String,String,String)>=store.db.query_row("SELECT id,work,invocation,operation FROM outbox WHERE actor=?1 AND work=?2 AND state='pending' ORDER BY rowid LIMIT 1",[actor,selected_work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let Some((effect, work, invocation, operation)) = row else {
-            return Ok(());
+        let pending_rows: Vec<(String, String, String, String)> = {
+            let mut stmt = store.db.prepare_cached(
+                "SELECT id,work,invocation,operation FROM outbox
+                 WHERE actor=?1 AND work=?2 AND state='pending'
+                 ORDER BY rowid
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![actor, selected_work, MAX_CONCURRENT_READ_WEB_EFFECTS as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
         };
-        if control_observation(&store, &work, actor).is_some() {
+        if pending_rows.is_empty() {
             return Ok(());
         }
-        let op: Operation = store::object(&store.db, &operation)?;
-        let dispatched = store.transaction(|db| {
-            if store::stopped(db, &work, actor)?.is_some()
-                || crate::process_control::signal().is_some()
-            {
-                return Ok(false);
-            }
-            let source = source_snapshot(db, &invocation)?;
-            let current = store::required(db, "persona", actor)?;
-            let mandate = store::required(db, "work", &work)?;
-            let is_trial_auto_assess = op.id == "trial_auto_assess" && op.tool == "persona.assess";
-            let persona_changed = current.reference.revision != source.persona_revision
-                && !(op.tool != "persona.assess"
-                    && source.persona_revision.checked_add(1) == Some(current.reference.revision)
-                    && store::written_by(db, &current, &invocation)?);
-            let work_changed = if is_trial_auto_assess {
-                mandate.body["last_dissolution"].is_string()
-                    && source.data["work"]["reference"]
-                        .as_str()
-                        .and_then(|prior| store::exact(db, prior).ok())
-                        .is_none_or(|prior| {
-                            prior.body["last_dissolution"] != mandate.body["last_dissolution"]
-                        })
+        // Batch up to 4 contiguous parallel-safe read/web outbox effects while keeping
+        // mutating tools (`workspace.write`, `command.local`, etc.) strictly ordered.
+        let mut candidate_batch: Vec<(String, String, String, Operation)> =
+            Vec::with_capacity(pending_rows.len());
+        for (effect, work, invocation, operation_digest) in pending_rows {
+            let op: Operation = store::object(&store.db, &operation_digest)?;
+            if candidate_batch.is_empty() {
+                let parallel_safe = is_parallel_safe_outbox_tool(&op.tool);
+                candidate_batch.push((effect, work, invocation, op));
+                if !parallel_safe {
+                    break;
+                }
+            } else if is_parallel_safe_outbox_tool(&op.tool) {
+                candidate_batch.push((effect, work, invocation, op));
             } else {
-                source.data["work"]["reference"] != mandate.reference.handle()
+                break;
+            }
+        }
+        let first_work = candidate_batch[0].1.clone();
+        if control_observation(&store, &first_work, actor).is_some() {
+            return Ok(());
+        }
+        // Serialize mutating host workspace operations per workspace BEFORE transitioning
+        // outbox state to `'dispatched'` so stop signals leave rows cleanly `'pending'`.
+        let _ws_mutation_guard = if candidate_batch.len() == 1
+            && is_mutating_workspace_tool(&candidate_batch[0].3.tool)
+        {
+            let lock = workspace_mutation_lock(root);
+            let acquire = lock.lock_owned();
+            tokio::pin!(acquire);
+            let guard = loop {
+                tokio::select! {
+                    g = &mut acquire => break g,
+                    _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                        if control_stopped_async(root, &first_work, actor).await {
+                            return Ok(());
+                        }
+                    }
+                }
             };
-            if persona_changed || work_changed {
-                let result = store::put(db, &json!({"dispatched":false,"success":false,
-                    "reason":"The mandate or the persona configuration changed before dispatch. Reconsider the effect in a fresh decision.",
-                    "current_persona":current.reference.handle(),"current_work":mandate.reference.handle()}))?;
-                db.execute("UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'", params![effect,result])?;
-                store::event(db,&work,actor,actor,"tool_result",&json!({"operation":op.id,"tool":op.tool,"effect":effect,
-                    "result":format!("object:{result}"),"context":"complete"}),Some(&invocation))?;
-                return Ok(false);
+            Some(guard)
+        } else {
+            None
+        };
+        let (dispatched_batch, any_superseded) = retry_busy_transaction_async(&mut store, |db| {
+            let mut dispatched = Vec::with_capacity(candidate_batch.len());
+            let mut superseded = false;
+            for (effect, work, invocation, op) in &candidate_batch {
+                if store::stopped(db, work, actor)?.is_some()
+                    || crate::process_control::signal().is_some()
+                {
+                    break;
+                }
+                let source = source_snapshot(db, invocation)?;
+                let current = store::required(db, "persona", actor)?;
+                let mandate = store::required(db, "work", work)?;
+                let is_trial_auto_assess =
+                    op.id == "trial_auto_assess" && op.tool == "persona.assess";
+                let persona_changed = current.reference.revision != source.persona_revision
+                    && !(op.tool != "persona.assess"
+                        && source.persona_revision.checked_add(1)
+                            == Some(current.reference.revision)
+                        && store::written_by(db, &current, invocation)?);
+                let work_changed = if is_trial_auto_assess {
+                    mandate.body["last_dissolution"].is_string()
+                        && source.data["work"]["reference"]
+                            .as_str()
+                            .and_then(|prior| store::exact(db, prior).ok())
+                            .is_none_or(|prior| {
+                                prior.body["last_dissolution"] != mandate.body["last_dissolution"]
+                            })
+                } else {
+                    source.data["work"]["reference"] != mandate.reference.handle()
+                };
+                if persona_changed || work_changed {
+                    let result = store::put(db, &json!({"dispatched":false,"success":false,
+                        "reason":"The mandate or the persona configuration changed before dispatch. Reconsider the effect in a fresh decision.",
+                        "current_persona":current.reference.handle(),"current_work":mandate.reference.handle()}))?;
+                    db.execute(
+                        "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
+                        params![effect, result],
+                    )?;
+                    store::event(
+                        db,
+                        work,
+                        actor,
+                        actor,
+                        "tool_result",
+                        &json!({"operation":op.id,"tool":op.tool,"effect":effect,
+                            "result":format!("object:{result}"),"context":"complete"}),
+                        Some(invocation),
+                    )?;
+                    superseded = true;
+                    continue;
+                }
+                let changed = db.execute(
+                    "UPDATE outbox SET state='dispatched' WHERE id=?1 AND state='pending'",
+                    [effect.as_str()],
+                )?;
+                if changed != 1 {
+                    return Err(failure("effect dispatch lost ownership"));
+                }
+                dispatched.push((effect.clone(), work.clone(), invocation.clone(), op.clone()));
             }
-            let changed = db.execute(
-                "UPDATE outbox SET state='dispatched' WHERE id=?1 AND state='pending'",
-                [&effect],
-            )?;
-            if changed != 1 {
-                return Err(failure("effect dispatch lost ownership"));
-            }
-            Ok(true)
-        })?;
-        if !dispatched {
-            if control_observation(&store, &work, actor).is_some() {
+            Ok((dispatched, superseded))
+        })
+        .await?;
+        if any_superseded {
+            notify_workspace_wakeup(root);
+        }
+        if dispatched_batch.is_empty() {
+            if control_observation(&store, &first_work, actor).is_some() {
                 return Ok(());
             }
             continue;
         }
-        let result = match op.tool.as_str() {
-            "document.print_html" | "document.render_pdf" => pdf::execute(root, &work, actor, op.clone()).await,
-            "web.fetch" => fetch_source(root, &work, actor, op.input.clone()).await,
-            "web.search" => search_web(root, &work, actor, op.input.clone()).await,
-            "web.browse" => browse_web(root, &work, actor, op.input.clone()).await,
-            "workspace.bundle" => bundle_project(root, &work, actor, &invocation, op.input.clone()).await,
-            _ => external(root, &work, actor, &invocation, &op).await.map(|value| (value, None)),
-        };
-        let (mut value, file) = match result {
-            Ok(value) => value,
-            Err(error) => {
-                (json!({"error":error.to_string(),"success":false,"automatic_retry":false}), None)
-            }
-        };
-        store.transaction(|db| {
-            if let Some(file) = file {
-                if let Err(retain_err) = file.retain(db, &mut value) {
-                    let prior = std::mem::take(&mut value);
-                    value = json!({
-                        "error": format!("Host output retention failed after execution: {retain_err}"),
-                        "success": false,
-                        "automatic_retry": false,
-                        "execution_observed": prior,
+        let completed_batch: Vec<(String, String, String, Operation, Value, Option<ReturnedFile>)> =
+            if dispatched_batch.len() == 1 {
+                let (effect, work, invocation, op) = dispatched_batch.into_iter().next().unwrap();
+                let result = execute_outbox_effect(root, &work, actor, &invocation, op.clone()).await;
+                let (value, file) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => (
+                        json!({"error":error.to_string(),"success":false,"automatic_retry":false}),
+                        None,
+                    ),
+                };
+                vec![(effect, work, invocation, op, value, file)]
+            } else {
+                let mut effect_tasks = tokio::task::JoinSet::new();
+                let mut task_indices: std::collections::HashMap<tokio::task::Id, usize> =
+                    std::collections::HashMap::with_capacity(dispatched_batch.len());
+                for (idx, (_, work, invocation, op)) in dispatched_batch.iter().enumerate() {
+                    let root_owned = root.to_owned();
+                    let work_owned = work.clone();
+                    let actor_owned = actor.to_owned();
+                    let invocation_owned = invocation.clone();
+                    let op_owned = op.clone();
+                    let handle = effect_tasks.spawn(async move {
+                        execute_outbox_effect(
+                            &root_owned,
+                            &work_owned,
+                            &actor_owned,
+                            &invocation_owned,
+                            op_owned,
+                        )
+                        .await
                     });
+                    task_indices.insert(handle.id(), idx);
                 }
-            }
-            let digest = store::put(db, &value)?;
-            if db.execute(
-                "UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",
-                params![effect, digest],
-            )? != 1
-            {
-                return Err(failure("Effect completion lost its dispatched outbox entry"));
-            }
-            store::event(
-                db,
-                &work,
-                actor,
-                actor,
-                "tool_result",
-                &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
-                Some(&invocation),
-            )?;
-            if op.tool == "command.local" {
-                if let Err(check_err) = super::commands::local::publish_receiving_check(
+                let mut outcomes: Vec<Option<Result<(Value, Option<ReturnedFile>)>>> =
+                    (0..dispatched_batch.len()).map(|_| None).collect();
+                while let Some(joined) = effect_tasks.join_next_with_id().await {
+                    match joined {
+                        Ok((id, res)) => {
+                            if let Some(idx) = task_indices.remove(&id) {
+                                outcomes[idx] = Some(res);
+                            }
+                        }
+                        Err(join_err) => {
+                            if let Some(idx) = task_indices.remove(&join_err.id()) {
+                                outcomes[idx] = Some(Err(failure(format!(
+                                    "outbox effect task panicked or aborted: {join_err}"
+                                ))));
+                            }
+                        }
+                    }
+                }
+                dispatched_batch
+                    .into_iter()
+                    .zip(outcomes.into_iter())
+                    .map(|((effect, work, invocation, op), res_opt)| {
+                        let (value, file) = match res_opt.unwrap_or_else(|| {
+                            Err(failure("outbox effect produced no outcome"))
+                        }) {
+                            Ok(pair) => pair,
+                            Err(error) => (
+                                json!({"error":error.to_string(),"success":false,"automatic_retry":false}),
+                                None,
+                            ),
+                        };
+                        (effect, work, invocation, op, value, file)
+                    })
+                    .collect()
+            };
+        let completed_logs = retry_busy_transaction_once_async(&mut store, move |db| {
+            let mut logs = Vec::with_capacity(completed_batch.len());
+            for (effect, work, invocation, op, mut value, file) in completed_batch {
+                if let Some(file) = file {
+                    if let Err(retain_err) = file.retain(db, &mut value) {
+                        let prior = std::mem::take(&mut value);
+                        value = json!({
+                            "error": format!("Host output retention failed after execution: {retain_err}"),
+                            "success": false,
+                            "automatic_retry": false,
+                            "execution_observed": prior,
+                        });
+                    }
+                }
+                let digest = store::put(db, &value)?;
+                if db.execute(
+                    "UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",
+                    params![effect, digest],
+                )? != 1
+                {
+                    return Err(failure("Effect completion lost its dispatched outbox entry"));
+                }
+                store::event(
                     db,
+                    &work,
                     actor,
-                    &invocation,
-                    &effect,
-                    &value,
-                    &digest,
-                ) {
-                    emit_runner_jsonl(json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()}));
+                    actor,
+                    "tool_result",
+                    &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
+                    Some(&invocation),
+                )?;
+                if op.tool == "command.local" {
+                    if let Err(check_err) = super::commands::local::publish_receiving_check(
+                        db,
+                        actor,
+                        &invocation,
+                        &effect,
+                        &value,
+                        &digest,
+                    ) {
+                        emit_runner_jsonl(json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()}));
+                    }
                 }
+                let result_digest = crate::store::sha256_bytes(&serde_json::to_vec(&value)?);
+                logs.push((op.tool, effect, result_digest));
             }
-            Ok(())
-        })?;
-        emit_runner_jsonl(json!({"event":"effect_completed","actor":actor,"tool":op.tool,"effect":effect,"result_digest":crate::store::sha256_bytes(&serde_json::to_vec(&value)?)}));
+            Ok(logs)
+        })
+        .await?;
+        notify_workspace_wakeup(root);
+        for (tool, effect, result_digest) in completed_logs {
+            emit_runner_jsonl(json!({"event":"effect_completed","actor":actor,"tool":tool,"effect":effect,"result_digest":result_digest}));
+        }
     }
 }
 
@@ -4000,9 +5373,24 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(statement);
     for (call, source) in rows {
+        super::live::remove(&store.root, &call);
         if let Err(error) = operations::adopt(store, &call) {
             let snapshot: Snapshot = store::object(&store.db, &source)?;
-            reject(store, &snapshot, &error.to_string())?;
+            if crate::process_control::signal().is_some()
+                || store::stopped(&store.db, &snapshot.work, &snapshot.actor)?.is_some()
+            {
+                cancel_responded_invocation(store, &call)?;
+                continue;
+            }
+            if reject(store, &snapshot, &error.to_string())? {
+                emit_runner_jsonl(json!({
+                    "event": "decision_rejected",
+                    "work": snapshot.work,
+                    "actor": snapshot.actor,
+                    "invocation": snapshot.invocation,
+                    "reason": sanitize_user_facing_error(&error.to_string()),
+                }));
+            }
         }
     }
     Ok(())
@@ -4753,6 +6141,68 @@ fn detect_and_break_mutual_wait(
     }
 }
 
+static WORKSPACE_WAKEUPS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Notify>>>,
+> = std::sync::OnceLock::new();
+
+struct WorkspaceWakeupGuard {
+    key: PathBuf,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WorkspaceWakeupGuard {
+    fn drop(&mut self) {
+        if let Some(map) = WORKSPACE_WAKEUPS.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&self.key) {
+                if existing
+                    .upgrade()
+                    .is_none_or(|arc| Arc::ptr_eq(&arc, &self.notify))
+                {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+fn register_workspace_wakeup(root: &Path) -> (Arc<tokio::sync::Notify>, WorkspaceWakeupGuard) {
+    let key = root.to_path_buf();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let map = WORKSPACE_WAKEUPS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.insert(key.clone(), Arc::downgrade(&notify));
+    }
+    let guard = WorkspaceWakeupGuard {
+        key,
+        notify: Arc::clone(&notify),
+    };
+    (notify, guard)
+}
+
+pub(crate) fn notify_workspace_wakeup(root: &Path) {
+    let Some(map) = WORKSPACE_WAKEUPS.get() else {
+        return;
+    };
+    let target = {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(root)
+            .and_then(std::sync::Weak::upgrade)
+            .or_else(|| {
+                root.canonicalize()
+                    .ok()
+                    .and_then(|canon| guard.get(&canon).and_then(std::sync::Weak::upgrade))
+            })
+    };
+    if let Some(notify) = target {
+        notify.notify_one();
+    }
+}
+
 async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_activity:Option<&str>,finish:Option<&std::sync::atomic::AtomicBool>)->Result<Value> {
     let mut store = Store::open(root)?;
     let _lock = RunnerLock::acquire(&store.root)?;
@@ -4771,6 +6221,7 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
     recover(&mut store,work.or(from_activity),actor)?;
     let mut tree = from_activity.map(super::activity_tree::Tree::new);
     let root = store.root.clone();
+    let (wakeup, _wakeup_guard) = register_workspace_wakeup(&root);
     let mut busy = std::collections::BTreeMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     let mut task_owners: std::collections::HashMap<tokio::task::Id, (String, String, Value)> =
@@ -4786,6 +6237,7 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
         if let Some(signal) = crate::process_control::signal() {
             if observed_signal != Some(signal) {
                 store.control("global", "paused", signal, super::controls::Origin::Runtime)?;
+                invalidate_workspace_control_cache(&root);
                 observed_signal = Some(signal);
                 last_data_version = None;
             }
@@ -4795,6 +6247,7 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
             && last_data_version == Some(version)
             && next_wake.is_none_or(|t| now() < t);
         if !skip_scan {
+            refresh_workspace_control_cache_from_db(&root, &store.db);
             if let Some(tree) = &mut tree {
                 loop {
                     let added = tree.refresh(&store.db)?;
@@ -4961,7 +6414,10 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         let _ = store.checkpoint_passive();
                         last_checkpoint = std::time::Instant::now();
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    tokio::select! {
+                        _ = wakeup.notified() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                    }
                 }
                 last_data_version = None;
                 continue;
@@ -4970,28 +6426,55 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
         tokio::select! {
             Some(joined)=tasks.join_next_with_id(),if !tasks.is_empty()=>{
                 last_data_version = None;
-                let failed: Option<(String, String, Value, String)> = match joined {
+                let (succeeded_worker, failed): (
+                    Option<(String, String)>,
+                    Option<(String, String, Value, String)>,
+                ) = match joined {
                     Ok((id, (actor, work, prior_closure, result))) => {
                         task_owners.remove(&id);
                         busy.remove(&actor);
-                        result.err().map(|e| (actor, work, prior_closure, e.to_string()))
+                        match result {
+                            Ok(()) => (Some((actor, work)), None),
+                            Err(e) => (None, Some((actor, work, prior_closure, e.to_string()))),
+                        }
                     }
                     Err(join_err) => {
                         let id = join_err.id();
-                        task_owners.remove(&id).map(|(actor, work, prior_closure)| {
+                        let failed = task_owners.remove(&id).map(|(actor, work, prior_closure)| {
                             busy.remove(&actor);
                             (actor, work, prior_closure, format!("worker task panicked or aborted: {join_err}"))
-                        })
+                        });
+                        (None, failed)
                     }
                 };
+                if let Some((actor, work)) = succeeded_worker {
+                    let cleaned_calls = cleanup_worker_leftovers_async(&mut store, &root, &work, &actor).await?;
+                    if !cleaned_calls.is_empty() {
+                        emit_runner_jsonl(json!({
+                            "event": "stale_invocation_cleaned",
+                            "work": work,
+                            "actor": actor,
+                            "invocations": cleaned_calls,
+                        }));
+                    }
+                }
                 if let Some((actor, work, prior_closure, raw_error_msg)) = failed {
                     let error_msg = sanitize_user_facing_error(&raw_error_msg);
-                    let event: Option<&'static str> = store.transaction(|db| {
+                    let (event, cleaned_calls): (Option<&'static str>, Vec<String>) = retry_busy_transaction_async(&mut store, |db| {
                         let activity = store::required(db, "work", &work)?;
                         let ended = activity.body["phase"] == "dissolved"
                             || activity.body["last_dissolution"] != prior_closure;
                         let externally_stopped = crate::process_control::signal().is_some()
                             || store::stopped(db, &work, &actor)?.is_some();
+                        let mut stmt = db.prepare(
+                            "SELECT id FROM invocations
+                             WHERE actor=?1 AND work=?2
+                               AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
+                        )?;
+                        let cleaned_calls: Vec<String> = stmt
+                            .query_map(params![actor, work], |r| r.get(0))?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        drop(stmt);
                         db.execute(
                             "UPDATE invocations SET state=CASE WHEN state IN ('prepared','probe_prepared') THEN 'abandoned_preparation' ELSE 'interrupted' END, updated=?2 WHERE actor=?1 AND work=?3 AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
                             params![actor, now(), work],
@@ -5007,10 +6490,10 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                                 &json!({"error":error_msg,"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),
                                 None,
                             )?;
-                            return Ok(Some("activity_execution_ended"));
+                            return Ok((Some("activity_execution_ended"), cleaned_calls));
                         }
                         if externally_stopped {
-                            return Ok(None);
+                            return Ok((None, cleaned_calls));
                         }
                         pause(db, &actor, &error_msg, None)?;
                         store::event(
@@ -5022,12 +6505,18 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                             &json!({"error":error_msg,"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),
                             None,
                         )?;
-                        Ok(Some("runner_failure"))
-                    })?;
+                        Ok((Some("runner_failure"), cleaned_calls))
+                    }).await?;
+                    for call in cleaned_calls {
+                        super::live::remove(&root, &call);
+                    }
                     if let Some(event) = event {
                         emit_runner_jsonl(json!({"event":if event=="runner_failure" {"persona_paused"} else {event},"work":work,"actor":actor,"reason":error_msg}));
                     }
                 }
+            },
+            _ = wakeup.notified() => {
+                last_data_version = None;
             },
             _=tokio::time::sleep(std::time::Duration::from_millis(200))=>{},
         }

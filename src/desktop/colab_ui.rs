@@ -30,7 +30,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 
@@ -64,11 +64,73 @@ enum SortMode {
     Smallest,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AutoModelFilter {
-    All,
-    Safetensors,
-    Gguf,
+static LAST_KNOWN_SIGNED_IN_AUTH: OnceLock<Mutex<Option<(ColabAuthMode, ColabAuthStatus)>>> =
+    OnceLock::new();
+
+#[derive(serde::Deserialize)]
+struct CachedAuthDiskEntry {
+    auth_mode: ColabAuthMode,
+    #[serde(default)]
+    cached_at_unix: u64,
+    status: ColabAuthStatus,
+}
+
+fn remember_signed_in_auth(auth_mode: ColabAuthMode, status: &ColabAuthStatus) {
+    if !status.is_signed_in() {
+        return;
+    }
+    let cache = LAST_KNOWN_SIGNED_IN_AUTH.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((auth_mode, status.clone()));
+    }
+}
+
+fn clear_remembered_signed_in_auth() {
+    if let Some(cache) = LAST_KNOWN_SIGNED_IN_AUTH.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn load_cached_auth_status_fast(auth_mode: ColabAuthMode) -> Option<ColabAuthStatus> {
+    if let Some(path) = colab_cli::state_dir().map(|d| d.join("auth-cache.json")) {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= 64 * 1024 {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(mut entry) = serde_json::from_str::<CachedAuthDiskEntry>(&raw) {
+                        if entry.auth_mode == auth_mode && entry.status.is_signed_in() {
+                            if let ColabAuthStatus::SignedIn {
+                                expires_in_min: Some(mins),
+                                ..
+                            } = &mut entry.status
+                            {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(entry.cached_at_unix);
+                                if let Some(age) = now.checked_sub(entry.cached_at_unix) {
+                                    let elapsed_mins = age.saturating_add(59) / 60;
+                                    *mins = mins.saturating_sub(elapsed_mins);
+                                }
+                            }
+                            remember_signed_in_auth(auth_mode, &entry.status);
+                            return Some(entry.status);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    LAST_KNOWN_SIGNED_IN_AUTH
+        .get()
+        .and_then(|cache| cache.lock().ok())
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(m, st)| *m == auth_mode && st.is_signed_in())
+                .map(|(_, st)| st.clone())
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,8 +286,9 @@ pub struct ColabPanel {
     last_search_ids: BTreeSet<String>,
     last_search_preset_ids: BTreeSet<String>,
     sort_mode: SortMode,
-    auto_model_filter: AutoModelFilter,
     runnable_only: bool,
+    show_all_presets: bool,
+    show_all_gguf: bool,
 
     login_prompt: Option<ColabLoginPrompt>,
     login_code_input: String,
@@ -342,15 +405,17 @@ impl ColabPanel {
             )
         };
         let merged_presets = accelerators::merge_colab_presets(&[]);
-        let ranked = accelerators::rank_models_for_colab_with_running(
+        let mut ranked = accelerators::rank_models_for_colab_with_running(
             accelerator,
             high_mem,
             &[],
             live_state.as_ref().map(|s| s.model_id.as_str()),
         );
+        sanitize_colab_suggested_best(&mut ranked);
+        let initial_auth = load_cached_auth_status_fast(auth_mode);
         let (tx, rx) = mpsc::channel();
         let mut panel = Self {
-            auth_status: None,
+            auth_status: initial_auth,
             usage_info: None,
             sessions: Vec::new(),
             detected_binary: None,
@@ -385,8 +450,9 @@ impl ColabPanel {
             last_search_ids: BTreeSet::new(),
             last_search_preset_ids: BTreeSet::new(),
             sort_mode: SortMode::Recommended,
-            auto_model_filter: AutoModelFilter::All,
             runnable_only: false,
+            show_all_presets: false,
+            show_all_gguf: false,
             login_prompt: None,
             login_code_input: String::new(),
             login_cmd_tx: None,
@@ -488,6 +554,8 @@ impl ColabPanel {
         } else {
             ColabServingEngine::Auto
         };
+        let prev_auth_mode = self.auth_mode;
+        let prev_colab_binary = self.colab_binary.clone();
         self.auth_mode = cfg.auth_mode;
         self.session_name = cfg.effective_session_name().to_owned();
         self.colab_binary = cfg
@@ -498,6 +566,13 @@ impl ColabPanel {
             .to_owned();
         self.auto_stop_on_exit = cfg.auto_stop_on_exit;
         self.allow_low_tier_fallback = cfg.allow_low_tier_fallback;
+        if self.auth_mode != prev_auth_mode {
+            self.auth_status = load_cached_auth_status_fast(self.auth_mode);
+        } else if self.auth_status.as_ref().is_none_or(|st| !st.is_signed_in()) {
+            if let Some(cached) = load_cached_auth_status_fast(self.auth_mode) {
+                self.auth_status = Some(cached);
+            }
+        }
 
         let active_trimmed = active_model.map(str::trim).filter(|s| !s.is_empty());
         if let Some(live) = self.cached_live_state.clone() {
@@ -615,7 +690,11 @@ impl ColabPanel {
         self.server_status = None;
         self.probed_once = false;
         self.probe_seq = self.probe_seq.wrapping_add(1);
-        if self.hydrate_started {
+        if self.hydrate_started
+            && (self.auth_mode != prev_auth_mode
+                || self.colab_binary != prev_colab_binary
+                || !self.is_signed_in())
+        {
             self.auth_needs_refresh = true;
             self.auth_seq = self.auth_seq.wrapping_add(1);
         }
@@ -760,22 +839,17 @@ impl ColabPanel {
                 if !self.is_selected_running() && !self.is_starting_selected_target() =>
             {
                 if self.selected_model_is_unsupported_fp8() {
-                    let accel_name = if self.accelerator.is_cpu() {
-                        "CPU"
-                    } else if self.accelerator == ColabAccelerator::TpuV5e1 {
-                        "TPU v5e-1"
-                    } else if self.accelerator == ColabAccelerator::A100 {
-                        "A100"
-                    } else {
-                        "T4"
-                    };
+                    let accel_name = self.accelerator.short_label(self.high_mem);
                     Some(format!(
-                        "FP8 model is unsupported on {accel_name} — pick BF16/GGUF or L4/TPU v6e-1"
+                        "FP8 model unsupported on {accel_name} — pick a fitting model above"
                     ))
                 } else if self.selected_model_needs_hf_token() {
                     Some("HF_TOKEN & license acceptance required for selected model".to_owned())
                 } else if self.selected_model_exceeds_memory() {
-                    Some("Selected model exceeds accelerator memory — pick smaller model".to_owned())
+                    Some(format!(
+                        "Selected model exceeds {} memory — pick a fitting model above",
+                        self.accelerator.short_label(self.high_mem)
+                    ))
                 } else {
                     None
                 }
@@ -841,15 +915,24 @@ impl ColabPanel {
                         .iter()
                         .any(|m| model_id_matches_served(m, selected, is_ollama))
             });
-        let hf_ok = self
-            .hf_repo()
-            .is_none_or(|r| ms.hf_repo.eq_ignore_ascii_case(r))
-            && self.hf_file().is_none_or(|f| {
-                ms.hf_file
-                    .as_deref()
-                    .is_some_and(|sf| sf.eq_ignore_ascii_case(f))
-            });
+        let hf_ok = self.hf_repo().is_none_or(|r| {
+            ms.hf_repo.trim().is_empty() || ms.hf_repo.eq_ignore_ascii_case(r)
+        }) && self.hf_file().is_none_or(|f| {
+            ms.hf_file
+                .as_deref()
+                .is_some_and(|sf| sf.eq_ignore_ascii_case(f))
+        });
         model_id_ok && hf_ok
+    }
+
+    fn running_hw_or_engine_differs(&self) -> bool {
+        if let Some(ms) = self.active_managed_state() {
+            let desired_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+            let hw_same = ms.accelerator == self.accelerator && ms.high_mem == desired_high_mem;
+            let engine_same = ms.engine == self.resolved_engine();
+            return !hw_same || !engine_same;
+        }
+        self.running_selector_differs_strict()
     }
 
     fn running_selector_differs_strict(&self) -> bool {
@@ -1237,6 +1320,7 @@ impl ColabPanel {
 
     fn selected_memory_budget(&self) -> (&'static str, f64) {
         let resolved = self.resolved_engine();
+        let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
         if self.accelerator.is_cpu() {
             let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
             ("Usable Host RAM", usable_ram)
@@ -1246,25 +1330,21 @@ impl ColabPanel {
         } else if self.accelerator.is_tpu() {
             (
                 "TPU HBM",
-                self.accelerator.usable_accelerator_memory_gb(self.high_mem),
+                colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram),
             )
         } else {
             let sel = self.selected_model_id.trim();
+            let accel_mem =
+                colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram);
             if !sel.is_empty()
                 && self.ranked.iter().any(|m| {
                     m.spec.model_id == sel && m.estimate.fit == ExecutionFit::GpuPartial
                 })
             {
                 let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
-                (
-                    "GPU VRAM + RAM",
-                    self.accelerator.usable_accelerator_memory_gb(self.high_mem) + usable_ram,
-                )
+                ("GPU VRAM + RAM", accel_mem + usable_ram)
             } else {
-                (
-                    "GPU VRAM",
-                    self.accelerator.usable_accelerator_memory_gb(self.high_mem),
-                )
+                ("GPU VRAM", accel_mem)
             }
         }
     }
@@ -1273,7 +1353,17 @@ impl ColabPanel {
         let sel = self.selected_model_id.trim();
         if !sel.is_empty() {
             if let Some(m) = self.ranked.iter().find(|m| m.spec.model_id == sel) {
-                return !m.estimate.fit.runnable();
+                return !colab_gguf_fits_memory(m, self.accelerator, self.high_mem);
+            }
+            if let Some(p) = self.merged_presets.iter().find(|p| p.model_id == sel) {
+                if self.accelerator.is_cpu() {
+                    let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
+                    return colab_preset_required_memory_gb(p) > usable_ram + 0.05;
+                }
+                let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                let mem_cap =
+                    colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram);
+                return !colab_preset_fits_memory(p, mem_cap);
             }
         }
         let req_gb = self.selected_required_memory_gb();
@@ -1282,10 +1372,10 @@ impl ColabPanel {
         }
         if self.accelerator.is_cpu() {
             let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
-            return req_gb > usable_ram;
+            return req_gb > usable_ram + 0.05;
         }
         let (_, mem_cap) = self.selected_memory_budget();
-        mem_cap > 0.5 && req_gb > mem_cap
+        mem_cap > 0.5 && req_gb > mem_cap + 0.05
     }
 
     fn is_known_catalog_model(&self, model_id: &str) -> bool {
@@ -1341,11 +1431,67 @@ impl ColabPanel {
             &self.extra_models,
             running_model_id,
         );
+        sanitize_colab_suggested_best(&mut self.ranked);
+    }
+
+    fn best_fit_model_display_name(&self) -> Option<String> {
+        let resolved = self.resolved_engine();
+        let use_preset = self.engine.auto_prefers_safetensors_preset(self.accelerator)
+            || resolved.is_vllm_or_sglang();
+        if use_preset {
+            let preset_engine = if self.engine == ColabServingEngine::Auto {
+                ColabServingEngine::Auto
+            } else {
+                resolved
+            };
+            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                preset_engine,
+            )
+            .filter(|pr| !is_filtered_preset(pr))
+            {
+                return Some(preset.display_name);
+            }
+            if !self.accelerator.is_cpu() {
+                let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                let mem = colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram);
+                if let Some(preset) = self
+                    .merged_presets
+                    .iter()
+                    .filter(|pr| {
+                        colab_preset_usable(pr, self.accelerator, mem) && !is_filtered_preset(pr)
+                    })
+                    .min_by(|a, b| a.min_memory_gb.total_cmp(&b.min_memory_gb))
+                {
+                    return Some(preset.display_name.clone());
+                }
+            }
+        }
+        if self.accelerator == ColabAccelerator::T4 && self.engine != ColabServingEngine::Ollama {
+            if let Some(spec) = accelerators::default_t4_gguf_spec() {
+                return Some(spec.display_name);
+            }
+        }
+        self.ranked
+            .iter()
+            .find(|m| {
+                m.is_suggested_best
+                    && m.estimate.fit.runnable()
+                    && !is_filtered_gguf_spec(&m.spec)
+            })
+            .or_else(|| {
+                self.ranked
+                    .iter()
+                    .find(|m| m.estimate.fit.runnable() && !is_filtered_gguf_spec(&m.spec))
+            })
+            .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
+            .map(|m| m.spec.display_name.clone())
     }
 
     fn pick_default_model_for_accelerator(&mut self) {
-        if self.accelerator.is_tpu() && self.engine != ColabServingEngine::LlamaServer {
-            let eng = if self.engine.is_tpu_native() {
+        if self.engine.auto_prefers_safetensors_preset(self.accelerator) {
+            let eng = if self.engine.is_vllm_or_sglang() {
                 self.engine
             } else {
                 ColabServingEngine::Auto
@@ -1354,19 +1500,9 @@ impl ColabPanel {
                 self.accelerator,
                 self.high_mem,
                 eng,
-            ) {
-                self.selected_model_id = preset.model_id;
-                self.selected_hf_repo = Some(preset.hf_repo);
-                self.selected_hf_file = preset.hf_file;
-                self.custom_model_input.clear();
-                return;
-            }
-        } else if self.accelerator.is_gpu() && self.engine.is_vllm_or_sglang() {
-            if let Some(preset) = accelerators::default_preset_for_accelerator(
-                self.accelerator,
-                self.high_mem,
-                self.engine,
-            ) {
+            )
+            .filter(|pr| !is_filtered_preset(pr))
+            {
                 self.selected_model_id = preset.model_id;
                 self.selected_hf_repo = Some(preset.hf_repo);
                 self.selected_hf_file = preset.hf_file;
@@ -1374,10 +1510,28 @@ impl ColabPanel {
                 return;
             }
         }
+        if self.accelerator == ColabAccelerator::T4 && self.engine != ColabServingEngine::Ollama {
+            if let Some(spec) = accelerators::default_t4_gguf_spec() {
+                self.selected_model_id = spec.model_id;
+                self.selected_hf_repo = Some(spec.hf_repo);
+                self.selected_hf_file = Some(spec.hf_file);
+                self.custom_model_input.clear();
+                return;
+            }
+        }
         let pick = self
             .ranked
             .iter()
-            .find(|m| m.is_suggested_best)
+            .find(|m| {
+                m.is_suggested_best
+                    && m.estimate.fit.runnable()
+                    && !is_filtered_gguf_spec(&m.spec)
+            })
+            .or_else(|| {
+                self.ranked
+                    .iter()
+                    .find(|m| m.estimate.fit.runnable() && !is_filtered_gguf_spec(&m.spec))
+            })
             .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
             .or_else(|| self.ranked.first())
             .map(|m| m.spec.clone());
@@ -1391,8 +1545,8 @@ impl ColabPanel {
 
     fn pick_open_model_for_accelerator(&mut self) {
         let resolved = self.resolved_engine();
-        let prefer_preset = resolved.is_vllm_or_sglang()
-            || (self.accelerator.is_tpu() && self.engine != ColabServingEngine::LlamaServer);
+        let prefer_preset = self.engine.auto_prefers_safetensors_preset(self.accelerator)
+            || resolved.is_vllm_or_sglang();
         if prefer_preset {
             let preset_engine = if self.engine == ColabServingEngine::Auto {
                 ColabServingEngine::Auto
@@ -1403,8 +1557,16 @@ impl ColabPanel {
                 self.accelerator,
                 self.high_mem,
                 preset_engine,
-            ) {
+            )
+            .filter(|pr| !is_filtered_preset(pr))
+            {
                 self.select_preset(&preset, true);
+                return;
+            }
+        }
+        if self.accelerator == ColabAccelerator::T4 {
+            if let Some(spec) = accelerators::default_t4_gguf_spec() {
+                self.select_gguf_spec(&spec, true);
                 return;
             }
         }
@@ -1413,6 +1575,7 @@ impl ColabPanel {
             .iter()
             .filter(|m| {
                 m.estimate.fit.runnable()
+                    && !is_filtered_gguf_spec(&m.spec)
                     && !accelerators::model_looks_likely_gated(
                         &m.spec.model_id,
                         Some(&m.spec.notes),
@@ -1426,6 +1589,7 @@ impl ColabPanel {
             .or_else(|| {
                 self.ranked.iter().find(|m| {
                     m.estimate.fit.runnable()
+                        && !is_filtered_gguf_spec(&m.spec)
                         && !accelerators::model_looks_likely_gated(
                             &m.spec.model_id,
                             Some(&m.spec.notes),
@@ -1447,8 +1611,8 @@ impl ColabPanel {
 
     fn pick_fitting_model_for_accelerator(&mut self) {
         let resolved = self.resolved_engine();
-        let use_preset = resolved.is_vllm_or_sglang()
-            || (self.accelerator.is_tpu() && self.engine != ColabServingEngine::LlamaServer);
+        let use_preset = self.engine.auto_prefers_safetensors_preset(self.accelerator)
+            || resolved.is_vllm_or_sglang();
         if use_preset {
             let preset_engine = if self.engine == ColabServingEngine::Auto {
                 ColabServingEngine::Auto
@@ -1459,18 +1623,20 @@ impl ColabPanel {
                 self.accelerator,
                 self.high_mem,
                 preset_engine,
-            ) {
+            )
+            .filter(|pr| !is_filtered_preset(pr))
+            {
                 self.select_preset(&preset, true);
                 return;
             }
             if !self.accelerator.is_cpu() {
-                let mem = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
+                let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                let mem = colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram);
                 if let Some(preset) = self
                     .merged_presets
                     .iter()
                     .filter(|pr| {
-                        accelerators::preset_compatible_with_accelerator(pr, self.accelerator)
-                            && pr.min_memory_gb <= mem
+                        colab_preset_usable(pr, self.accelerator, mem) && !is_filtered_preset(pr)
                     })
                     .min_by(|a, b| a.min_memory_gb.total_cmp(&b.min_memory_gb))
                     .cloned()
@@ -1480,10 +1646,25 @@ impl ColabPanel {
                 }
             }
         }
+        if self.accelerator == ColabAccelerator::T4 {
+            if let Some(spec) = accelerators::default_t4_gguf_spec() {
+                self.select_gguf_spec(&spec, true);
+                return;
+            }
+        }
         if let Some(spec) = self
             .ranked
             .iter()
-            .find(|m| m.is_suggested_best && m.estimate.fit.runnable())
+            .find(|m| {
+                m.is_suggested_best
+                    && m.estimate.fit.runnable()
+                    && !is_filtered_gguf_spec(&m.spec)
+            })
+            .or_else(|| {
+                self.ranked
+                    .iter()
+                    .find(|m| m.estimate.fit.runnable() && !is_filtered_gguf_spec(&m.spec))
+            })
             .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
             .map(|m| m.spec.clone())
         {
@@ -1503,15 +1684,16 @@ impl ColabPanel {
             || (self.accelerator.is_tpu() && self.engine != ColabServingEngine::LlamaServer);
 
         if on_safetensors_mode {
-            let mem = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
+            let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+            let mem = colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram);
             let smaller_preset = self
                 .merged_presets
                 .iter()
                 .filter(|pr| {
-                    accelerators::preset_compatible_with_accelerator(pr, self.accelerator)
-                        && pr.min_memory_gb <= mem
+                    colab_preset_usable(pr, self.accelerator, mem)
+                        && !is_filtered_preset(pr)
                         && pr.model_id != current_sel
-                        && (current_req <= 0.1 || pr.min_memory_gb < current_req)
+                        && (current_req <= 0.1 || pr.min_memory_gb.max(pr.size_gb) < current_req)
                 })
                 .min_by(|a, b| {
                     let a_gated = a.gated
@@ -1553,6 +1735,7 @@ impl ColabPanel {
             .iter()
             .filter(|m| {
                 m.estimate.fit.runnable()
+                    && !is_filtered_gguf_spec(&m.spec)
                     && m.spec.model_id != current_sel
                     && (current_req <= 0.1 || m.estimate.required_memory_gb < current_req)
             })
@@ -1743,6 +1926,8 @@ impl ColabPanel {
         let prev_accel = self.accelerator;
         self.accelerator = accel;
         self.high_mem = high_mem && accel.supports_high_mem();
+        self.show_all_presets = false;
+        self.show_all_gguf = false;
         if self.accelerator.is_tpu() {
             if (!prev_accel.is_tpu() && self.engine == ColabServingEngine::LlamaServer)
                 || !self.engine.supports_accelerator(self.accelerator)
@@ -1769,21 +1954,22 @@ impl ColabPanel {
         self.rebuild_ranked();
         let has_custom_input = !self.custom_model_input.trim().is_empty();
         if self.accelerator.is_tpu() {
-            let mem = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
+            let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+            let mem = colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram);
             let is_gguf_selected = self.selected_hf_file.is_some()
                 || accelerators::looks_like_gguf_selector(&self.selected_model_id);
             let is_ollama_ok = self.engine == ColabServingEngine::Ollama
                 && accelerators::looks_like_ollama_tag(&self.selected_model_id);
             let current_ok = if self.engine == ColabServingEngine::LlamaServer {
-                self.selected_hf_file.is_some() || has_custom_input
+                (self.selected_hf_file.is_some() && !self.selected_model_exceeds_memory())
+                    || has_custom_input
             } else if is_gguf_selected {
                 false
             } else if is_ollama_ok {
                 true
             } else {
                 self.merged_presets.iter().any(|p| {
-                    accelerators::preset_compatible_with_accelerator(p, self.accelerator)
-                        && p.min_memory_gb <= mem
+                    colab_preset_usable(p, self.accelerator, mem)
                         && p.model_id == self.selected_model_id
                 }) || has_custom_input
             };
@@ -1792,7 +1978,16 @@ impl ColabPanel {
                     if let Some(spec) = self
                         .ranked
                         .iter()
-                        .find(|m| m.is_suggested_best)
+                        .find(|m| {
+                            m.is_suggested_best
+                                && m.estimate.fit.runnable()
+                                && !is_filtered_gguf_spec(&m.spec)
+                        })
+                        .or_else(|| {
+                            self.ranked.iter().find(|m| {
+                                m.estimate.fit.runnable() && !is_filtered_gguf_spec(&m.spec)
+                            })
+                        })
                         .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
                         .or_else(|| self.ranked.first())
                         .map(|m| m.spec.clone())
@@ -1806,7 +2001,9 @@ impl ColabPanel {
                     self.accelerator,
                     self.high_mem,
                     self.engine,
-                ) {
+                )
+                .filter(|pr| !is_filtered_preset(pr))
+                {
                     self.selected_model_id = preset.model_id;
                     self.selected_hf_repo = Some(preset.hf_repo);
                     self.selected_hf_file = preset.hf_file;
@@ -1820,12 +2017,18 @@ impl ColabPanel {
                 .merged_presets
                 .iter()
                 .any(|p| p.model_id == self.selected_model_id);
-            if self.selected_hf_file.is_none() && is_known_preset && !has_custom_input {
+            if !has_custom_input
+                && ((self.selected_hf_file.is_none() && is_known_preset)
+                    || self.selected_model_exceeds_memory()
+                    || self.selected_model_is_unsupported_fp8())
+            {
                 self.pick_default_model_for_accelerator();
             }
         } else if self.accelerator.is_gpu() {
+            let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+            let mem = colab_usable_accel_memory_gb(self.accelerator, self.high_mem, obs_vram);
             let is_unsupported_preset = self.merged_presets.iter().any(|p| {
-                !accelerators::preset_compatible_with_accelerator(p, self.accelerator)
+                !colab_preset_usable(p, self.accelerator, mem)
                     && p.model_id == self.selected_model_id
             });
             let llama_with_safetensors = self.engine == ColabServingEngine::LlamaServer
@@ -1837,7 +2040,28 @@ impl ColabPanel {
             let vllm_sglang_with_gguf = self.engine.is_vllm_or_sglang()
                 && (self.selected_hf_file.is_some()
                     || accelerators::looks_like_gguf_selector(&self.selected_model_id));
-            if (is_unsupported_preset || llama_with_safetensors || vllm_sglang_with_gguf)
+            let auto_tier_switch = self.engine == ColabServingEngine::Auto
+                && prev_accel != self.accelerator
+                && ((self.accelerator == ColabAccelerator::T4
+                    && self.selected_hf_file.is_none()
+                    && self
+                        .merged_presets
+                        .iter()
+                        .any(|p| p.model_id == self.selected_model_id))
+                    || (self.accelerator != ColabAccelerator::T4
+                        && (self
+                            .selected_model_id
+                            .eq_ignore_ascii_case(accelerators::DEFAULT_T4_AUTO_GGUF_MODEL_ID)
+                            || ((prev_accel == ColabAccelerator::T4 || prev_accel.is_cpu())
+                                && self.selected_hf_file.is_some()))));
+            let exceeds_mem = self.selected_model_exceeds_memory();
+            let unsupported_fp8 = self.selected_model_is_unsupported_fp8();
+            if (is_unsupported_preset
+                || llama_with_safetensors
+                || vllm_sglang_with_gguf
+                || auto_tier_switch
+                || exceeds_mem
+                || unsupported_fp8)
                 && !has_custom_input
             {
                 self.pick_default_model_for_accelerator();
@@ -2120,6 +2344,7 @@ impl ColabPanel {
         self.login_code_input.clear();
         self.busy_login_start = true;
         if needs_logout {
+            clear_remembered_signed_in_auth();
             self.auth_seq = self.auth_seq.wrapping_add(1);
             self.busy_auth = false;
             self.auth_status = Some(ColabAuthStatus::SignedOut {
@@ -2276,13 +2501,15 @@ impl ColabPanel {
         self.error = None;
         let accelerator = self.accelerator;
         let engine = self.engine;
+        let resolved = self.resolved_engine();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let query_for_msg = query.clone();
-            let safetensors_mode = engine.is_vllm_or_sglang()
-                || (accelerator.is_tpu() && engine != ColabServingEngine::LlamaServer);
-            let gpu_auto_mode = engine == ColabServingEngine::Auto && accelerator.is_gpu();
+            let safetensors_mode = resolved.is_vllm_or_sglang();
+            let gpu_auto_mode = !safetensors_mode
+                && engine == ColabServingEngine::Auto
+                && accelerator.is_gpu();
             let outcome = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -2982,7 +3209,7 @@ impl ColabPanel {
             match msg {
                 WorkerMsg::AuthRefreshed {
                     seq,
-                    auth,
+                    mut auth,
                     detected_binary,
                     public_api,
                 } => {
@@ -2990,7 +3217,33 @@ impl ColabPanel {
                         continue;
                     }
                     self.busy_auth = false;
-                    if !auth.is_signed_in() {
+                    // Preserve cached email if a background refresh returned SignedIn without email.
+                    let signed_in_mode = if let ColabAuthStatus::SignedIn {
+                        auth_mode: new_mode,
+                        email: new_email,
+                        ..
+                    } = &mut auth
+                    {
+                        if new_email.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                            if let Some(ColabAuthStatus::SignedIn {
+                                auth_mode: prev_mode,
+                                email: Some(prev_email),
+                                ..
+                            }) = &self.auth_status
+                            {
+                                if *prev_mode == *new_mode && !prev_email.trim().is_empty() {
+                                    *new_email = Some(prev_email.clone());
+                                }
+                            }
+                        }
+                        Some(*new_mode)
+                    } else {
+                        None
+                    };
+                    if let Some(mode) = signed_in_mode {
+                        remember_signed_in_auth(mode, &auth);
+                    } else {
+                        clear_remembered_signed_in_auth();
                         self.usage_info = None;
                         self.sessions.clear();
                     }
@@ -3162,6 +3415,7 @@ impl ColabPanel {
                             self.auth_mode = ColabAuthMode::OAuth2;
                             match &status {
                                 ColabAuthStatus::SignedIn { .. } => {
+                                    remember_signed_in_auth(ColabAuthMode::OAuth2, &status);
                                     self.error = None;
                                     self.notice =
                                         Some(format!("Google Colab sign-in complete: {summary}"));
@@ -3286,25 +3540,76 @@ impl ColabPanel {
                         self.rebuild_presets();
                         self.rebuild_ranked();
                         let hw_lbl = self.accelerator.short_label(self.high_mem);
-                        if let Some(exact) = outcome.exact_preset.filter(|p| {
-                            accelerators::preset_compatible_with_accelerator(p, self.accelerator)
-                        }) {
-                            self.select_preset(&exact, false);
-                            self.user_edited = true;
-                            self.error = None;
-                            selection_changed = true;
-                            self.notice = Some(format!(
-                                "Loaded '{}' ({} · ~{:.1} GB) from Hugging Face for {hw_lbl}.",
-                                exact.display_name, exact.quant, exact.size_gb
-                            ));
+                        let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                        let mem_cap = colab_usable_accel_memory_gb(
+                            self.accelerator,
+                            self.high_mem,
+                            obs_vram,
+                        );
+                        if let Some(exact) = outcome.exact_preset {
+                            if colab_preset_usable(&exact, self.accelerator, mem_cap) {
+                                self.select_preset(&exact, false);
+                                self.user_edited = true;
+                                self.error = None;
+                                selection_changed = true;
+                                self.notice = Some(format!(
+                                    "Loaded '{}' ({} · ~{:.1} GB) from Hugging Face for {hw_lbl}.",
+                                    exact.display_name, exact.quant, exact.size_gb
+                                ));
+                            } else {
+                                self.notice = Some(format!(
+                                    "Found '{}' (~{:.1} GB), which does not fit on {hw_lbl}. Uncheck 'Runnable only' to inspect it or switch to a larger accelerator.",
+                                    exact.display_name,
+                                    colab_preset_required_memory_gb(&exact)
+                                ));
+                            }
                         } else if preset_count > 0 && gguf_count > 0 {
                             self.notice = Some(format!(
                                 "Added {preset_count} safetensors and {gguf_count} GGUF Hugging Face option(s) for {hw_lbl}."
                             ));
                         } else if preset_count > 0 {
-                            self.notice = Some(format!(
-                                "Added {preset_count} Hugging Face safetensors model(s) for {hw_lbl}."
-                            ));
+                            if !self.resolved_engine().is_vllm_or_sglang()
+                                && self.engine != ColabServingEngine::Auto
+                            {
+                                self.notice = Some(format!(
+                                    "Added {preset_count} Hugging Face safetensors model(s) — switch Serving engine to vLLM / Auto to select them."
+                                ));
+                            } else {
+                                self.notice = Some(format!(
+                                    "Added {preset_count} Hugging Face safetensors model(s) for {hw_lbl}."
+                                ));
+                            }
+                        } else if self.resolved_engine().is_vllm_or_sglang() {
+                            if self.engine == ColabServingEngine::Auto {
+                                if let Some(first_gguf) = self
+                                    .ranked
+                                    .iter()
+                                    .find(|m| {
+                                        self.last_search_ids.contains(&m.spec.model_id)
+                                            && colab_gguf_fits_memory(
+                                                m,
+                                                self.accelerator,
+                                                self.high_mem,
+                                            )
+                                    })
+                                    .map(|m| m.spec.clone())
+                                {
+                                    self.select_gguf_spec(&first_gguf, true);
+                                    selection_changed = true;
+                                    self.notice = Some(format!(
+                                        "Loaded GGUF '{}' ({}) via llama-server for {hw_lbl}.",
+                                        first_gguf.display_name, first_gguf.quant
+                                    ));
+                                } else {
+                                    self.notice = Some(format!(
+                                        "Found {gguf_count} GGUF option(s) — switch Serving engine to llama-server to view them."
+                                    ));
+                                }
+                            } else {
+                                self.notice = Some(format!(
+                                    "Found {gguf_count} GGUF option(s) — switch Serving engine to llama-server or Auto to view them."
+                                ));
+                            }
                         } else {
                             self.notice = Some(format!(
                                 "Added {gguf_count} Hugging Face GGUF option(s) ranked for {hw_lbl}."
@@ -3580,6 +3885,19 @@ impl ColabPanel {
                             let had_412 = self.error.as_deref().is_some_and(|e| {
                                 classify_colab_error_kind(e) == ColabErrorKind::SessionLimit412
                             });
+                            let prev_live_ep = self
+                                .cached_live_state
+                                .as_ref()
+                                .and_then(|ms| ms.colab_endpoint_id.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                            let prev_live_name = self
+                                .cached_live_state
+                                .as_ref()
+                                .map(|ms| ms.colab_session_name.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
                             if outcome.stopped {
                                 if let Ok(mut guard) = self.last_prefetch_key.lock() {
                                     *guard = None;
@@ -3588,6 +3906,47 @@ impl ColabPanel {
                                 self.server_status = None;
                                 self.last_requested_accelerator = None;
                                 self.last_requested_high_mem = false;
+                                if outcome.remote_vm_stopped {
+                                    // Immediately drop stopped remote session(s) and zero cached
+                                    // live burn rate/assignment count so the UI never flashes a
+                                    // stale "ACTIVE COLAB VM · BRIDGE DISCONNECTED · 1 VM" banner
+                                    // while background probe_usage/list_sessions confirms from Colab.
+                                    self.sessions.retain(|s| {
+                                        if !s.is_orphan {
+                                            return false;
+                                        }
+                                        if let Some(ep) = prev_live_ep.as_deref() {
+                                            if !s.endpoint.trim().is_empty()
+                                                && s.endpoint.trim() == ep
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                        if let Some(name) = prev_live_name.as_deref() {
+                                            if !s.name.trim().is_empty()
+                                                && s.name.trim().eq_ignore_ascii_case(name)
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                        true
+                                    });
+                                    let active_remaining = self
+                                        .sessions
+                                        .iter()
+                                        .filter(|s| session_entry_is_active(s))
+                                        .count()
+                                        as u32;
+                                    if let Some(usage) = self.usage_info.as_mut() {
+                                        if active_remaining == 0 {
+                                            usage.consumption_rate_hourly = 0.0;
+                                            usage.active_assignments = 0;
+                                        } else {
+                                            usage.active_assignments =
+                                                usage.active_assignments.min(active_remaining);
+                                        }
+                                    }
+                                }
                                 self.rebuild_ranked();
                                 self.error = None;
                                 self.notice = Some(if outcome.message.trim().is_empty() {
@@ -3621,6 +3980,7 @@ impl ColabPanel {
                         Err(e) => self.error = Some(e),
                     }
                     self.trigger_refresh_all(ctx);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -3659,7 +4019,7 @@ impl ColabPanel {
                 || self.in_flight_probe
                 || self.pending_probe
                 || self.server_status.is_none();
-            let selector_differs = self.running_selector_differs_strict();
+            let selector_differs = self.running_hw_or_engine_differs();
             let last_requested = self
                 .last_requested_accelerator
                 .map(|a| (a, self.last_requested_high_mem));
@@ -3684,12 +4044,15 @@ impl ColabPanel {
             );
             if running_action.stop_vm && !self.defer_lifecycle_actions {
                 self.trigger_stop(ctx);
+                ui.ctx().request_repaint();
             }
             if running_action.use_running && self.apply_running_instance_to_selection() {
                 changed = true;
+                ui.ctx().request_repaint();
             }
             if running_action.copied_model {
                 self.notice = Some("Copied running model ID to clipboard.".into());
+                ui.ctx().request_repaint();
             }
             if let Some((req_accel, req_hm)) = running_action.retry_requested {
                 self.error = None;
@@ -3711,6 +4074,7 @@ impl ColabPanel {
                         req_accel.short_label(req_hm)
                     ));
                 }
+                ui.ctx().request_repaint();
             }
             ui.add_space(7.0_f32);
         }
@@ -3882,6 +4246,13 @@ impl ColabPanel {
                                 || !self.probed_once
                             {
                                 design::inline_calm_spinner(ui, 12.0_f32, auth_tone);
+                                if self.busy_auth && self.is_signed_in() {
+                                    ui.label(
+                                        RichText::new("Refreshing…")
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    );
+                                }
                             }
                         });
 
@@ -4264,39 +4635,50 @@ impl ColabPanel {
         if copied_adc_cmd {
             self.notice =
                 Some("Copied `gcloud auth application-default login` command to clipboard.".into());
+            ui.ctx().request_repaint();
         }
         if low_cu_switch_t4 {
             self.on_accelerator_changed(ColabAccelerator::T4, false);
             changed = true;
+            ui.ctx().request_repaint();
         } else if low_cu_switch_cpu {
             self.on_accelerator_changed(ColabAccelerator::Cpu, false);
             changed = true;
+            ui.ctx().request_repaint();
         }
         if do_stop && !self.defer_lifecycle_actions {
             self.trigger_stop(ctx);
+            ui.ctx().request_repaint();
         }
         if do_install_cli {
             self.trigger_install_cli(ctx);
+            ui.ctx().request_repaint();
         }
         if do_begin_login {
             self.trigger_begin_login(ctx);
+            ui.ctx().request_repaint();
         }
         if do_submit_code {
             self.trigger_submit_login_code();
+            ui.ctx().request_repaint();
         }
         if do_cancel_login {
             self.cancel_login();
             self.trigger_auth_refresh(ctx);
+            ui.ctx().request_repaint();
         }
         if auth_mode_changed {
             if self.auth_mode != ColabAuthMode::OAuth2 {
                 self.cancel_login();
             }
+            self.auth_status = load_cached_auth_status_fast(self.auth_mode);
             self.user_edited = true;
             changed = true;
             self.trigger_auth_refresh(ctx);
+            ui.ctx().request_repaint();
         } else if do_refresh_all {
             self.trigger_refresh_all(ctx);
+            ui.ctx().request_repaint();
         }
 
         let endpoint_ok = runtime::normalize_colab_endpoint_base(&self.endpoint_base).is_ok();
@@ -4392,14 +4774,17 @@ impl ColabPanel {
                     self.user_edited = true;
                     self.trigger_auth_refresh(ctx);
                     changed = true;
+                    ui.ctx().request_repaint();
                 } else if keyring_copy_adc {
                     self.notice = Some(
                         "Copied `gcloud auth application-default login` command to clipboard."
                             .into(),
                     );
+                    ui.ctx().request_repaint();
                 } else if keyring_retry {
                     self.error = None;
                     self.trigger_auth_refresh(ctx);
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -4575,6 +4960,7 @@ impl ColabPanel {
             paint_left_accent_spine(ui, disc_resp.rect, p.ink_on(p.amber, disc_fill));
             if stop_disconnected_vm && !self.defer_lifecycle_actions {
                 self.trigger_stop(ctx);
+                ui.ctx().request_repaint();
             } else if let Some(target) = reconnect_target {
                 self.error = None;
                 if let Some((accel, high_mem)) = target {
@@ -4605,6 +4991,7 @@ impl ColabPanel {
                 {
                     self.trigger_start(ctx);
                 }
+                ui.ctx().request_repaint();
             }
         }
         let orphan_sessions: Vec<ColabSessionEntry> = self
@@ -4740,19 +5127,21 @@ impl ColabPanel {
                 {
                     self.trigger_start(ctx);
                 }
+                ui.ctx().request_repaint();
             }
         }
 
         // 2. GPU / TPU / CPU Hardware Selector + Serving Engine Selector
         ui.add_space(7.0_f32);
-        let accel_tone = if self.accelerator.is_tpu() {
-            p.purple
-        } else if self.accelerator.is_gpu() {
-            p.green
-        } else {
-            p.teal
+        let accel_tone_for = |accel: ColabAccelerator| {
+            if accel.is_tpu() {
+                p.purple
+            } else if accel.is_gpu() {
+                p.green
+            } else {
+                p.teal
+            }
         };
-        let mut hw_switch_vm_clicked = false;
         let hw_card = egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
@@ -4760,10 +5149,22 @@ impl ColabPanel {
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let selected_obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                    ui.label(design::caption("Colab Hardware Accelerator", p.muted));
+                // Reserve the header slot above the two-pass chip row so clicking any
+                // accelerator or High-RAM chip updates BOTH the hardware spec summary
+                // header and every chip highlight on the very same frame.
+                let header_avail_w = ui.available_width().max(1.0_f32);
+                let header_caption_galley = egui::WidgetText::from(design::caption(
+                    "Colab Hardware Accelerator",
+                    p.muted,
+                ))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                );
+                let pre_obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                let pre_mem_note = {
                     let ram_gb = self.accelerator.system_ram_gb(self.high_mem);
                     let (cu_hr, cu_is_live) =
                         self.effective_cu_rate_per_hour(self.accelerator, self.high_mem);
@@ -4771,147 +5172,252 @@ impl ColabPanel {
                     let mem_summary = colab_accel_memory_summary(
                         self.accelerator,
                         self.high_mem,
-                        selected_obs_vram,
+                        pre_obs_vram,
+                    );
+                    if mem_summary.is_empty() {
+                        format!("{} GB RAM · {rate_str}", fmt_gb(ram_gb))
+                    } else {
+                        format!("{mem_summary} · {} GB RAM · {rate_str}", fmt_gb(ram_gb))
+                    }
+                };
+                let pre_note_galley = egui::WidgetText::from(
+                    RichText::new(pre_mem_note).monospace().size(10.5_f32),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                );
+                let header_gap_x = 6.0_f32;
+                let header_gap_y = 3.0_f32;
+                let header_wraps =
+                    header_caption_galley.size().x + header_gap_x + pre_note_galley.size().x
+                        > header_avail_w;
+                let header_h = if header_wraps {
+                    (header_caption_galley.size().y + header_gap_y + pre_note_galley.size().y)
+                        .ceil()
+                } else {
+                    header_caption_galley
+                        .size()
+                        .y
+                        .max(pre_note_galley.size().y)
+                        .ceil()
+                };
+                let (header_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(header_avail_w, header_h), Sense::hover());
+
+                ui.add_space(5.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 5.0_f32);
+                    // Pass 1: allocate all chip slots and apply click mutations before any paint.
+                    let mut chip_slots: Vec<(HardwareChoice, Color32, Rect, egui::Response)> =
+                        Vec::with_capacity(HARDWARE_CHOICES.len());
+                    for choice in HARDWARE_CHOICES {
+                        let tone = accel_tone_for(choice.accelerator);
+                        let choice_obs_vram =
+                            self.observed_vram_gb_for(choice.accelerator, choice.high_mem);
+                        let (choice_rate, choice_rate_live) =
+                            self.effective_cu_rate_per_hour(choice.accelerator, choice.high_mem);
+                        let (rect, resp) = allocate_toggle_chip_slot(
+                            ui,
+                            choice.label,
+                            can_edit,
+                            11.5_f32,
+                            24.0_f32,
+                        );
+                        let resp = resp.on_hover_ui(move |ui| {
+                            let tp = theme::palette(ui);
+                            ui.set_max_width(340.0_f32);
+                            let title = if choice.accelerator == ColabAccelerator::T4 {
+                                if choice.high_mem {
+                                    "NVIDIA T4 GPU (16 GB GPU · 15 GB usable VRAM · High-RAM 51 GB)"
+                                } else {
+                                    "NVIDIA T4 GPU (16 GB GPU · 15 GB usable VRAM · 12.7 GB RAM)"
+                                }
+                            } else {
+                                choice.accelerator.display_label(choice.high_mem)
+                            };
+                            ui.label(design::semibold(title, 12.0_f32).color(tp.text));
+                            let ram = choice.accelerator.system_ram_gb(choice.high_mem);
+                            let rate_str = format_cu_rate_label(choice_rate, choice_rate_live);
+                            let mem_summary = colab_accel_memory_summary(
+                                choice.accelerator,
+                                choice.high_mem,
+                                choice_obs_vram,
+                            );
+                            let spec_line = if mem_summary.is_empty() {
+                                format!("{} GB host RAM · {rate_str}", fmt_gb(ram))
+                            } else {
+                                format!(
+                                    "{mem_summary} · {} GB host RAM · {rate_str}",
+                                    fmt_gb(ram)
+                                )
+                            };
+                            ui.label(
+                                RichText::new(spec_line)
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(tp.muted),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    choice.accelerator.capability_tier(choice.high_mem),
+                                )
+                                .size(11.0_f32)
+                                .color(tp.muted),
+                            );
+                        });
+                        if can_edit && resp.clicked() {
+                            self.on_accelerator_changed(choice.accelerator, choice.high_mem);
+                            changed = true;
+                            ui.ctx().request_repaint();
+                        }
+                        chip_slots.push((choice, tone, rect, resp));
+                    }
+
+                    let mut high_mem_slot: Option<(Rect, egui::Response)> = None;
+                    if self.accelerator.supports_high_mem()
+                        && self.accelerator != ColabAccelerator::A100
+                    {
+                        // Reserve width for "✓ High-RAM" so toggling never shifts or clips on click frame.
+                        let (rect, resp) = allocate_toggle_chip_slot(
+                            ui,
+                            "✓ High-RAM",
+                            can_edit,
+                            11.5_f32,
+                            24.0_f32,
+                        );
+                        let resp = resp.on_hover_text(
+                            "Request High-RAM Colab runtime shape for this accelerator",
+                        );
+                        if can_edit && resp.clicked() {
+                            self.high_mem = !self.high_mem;
+                            self.user_edited = true;
+                            self.rebuild_ranked();
+                            if self.custom_model_input.trim().is_empty()
+                                && self.selected_model_exceeds_memory()
+                            {
+                                self.pick_fitting_model_for_accelerator();
+                            }
+                            changed = true;
+                            ui.ctx().request_repaint();
+                        }
+                        high_mem_slot = Some((rect, resp));
+                    }
+
+                    // Pass 2: paint every chip with the post-click accelerator/High-RAM state.
+                    for (choice, tone, rect, resp) in chip_slots {
+                        let active = self.accelerator == choice.accelerator
+                            && (choice.accelerator != ColabAccelerator::A100
+                                || self.high_mem == choice.high_mem);
+                        paint_toggle_chip_slot(
+                            ui,
+                            rect,
+                            &resp,
+                            choice.label,
+                            active,
+                            can_edit,
+                            tone,
+                            p,
+                            11.5_f32,
+                            5,
+                        );
+                    }
+                    if let Some((rect, resp)) = high_mem_slot {
+                        let hr_label = if self.high_mem {
+                            "✓ High-RAM"
+                        } else {
+                            "High-RAM"
+                        };
+                        paint_toggle_chip_slot(
+                            ui,
+                            rect,
+                            &resp,
+                            hr_label,
+                            self.high_mem,
+                            can_edit,
+                            p.amber,
+                            p,
+                            11.5_f32,
+                            5,
+                        );
+                    }
+                });
+
+                // Paint the reserved hardware spec summary header using the updated post-click state.
+                if ui.is_rect_visible(header_rect) {
+                    let header_accel_tone = accel_tone_for(self.accelerator);
+                    let header_obs_vram =
+                        self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                    let ram_gb = self.accelerator.system_ram_gb(self.high_mem);
+                    let (cu_hr, cu_is_live) =
+                        self.effective_cu_rate_per_hour(self.accelerator, self.high_mem);
+                    let rate_str = format_cu_rate_label(cu_hr, cu_is_live);
+                    let mem_summary = colab_accel_memory_summary(
+                        self.accelerator,
+                        self.high_mem,
+                        header_obs_vram,
                     );
                     let mem_note = if mem_summary.is_empty() {
                         format!("{} GB RAM · {rate_str}", fmt_gb(ram_gb))
                     } else {
                         format!("{mem_summary} · {} GB RAM · {rate_str}", fmt_gb(ram_gb))
                     };
-                    ui.label(
-                        RichText::new(mem_note)
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(p.ink(accel_tone)),
-                    );
-                    if !standalone_cta
-                        && !self.is_selected_running()
-                        && !self.selected_model_id.trim().is_empty()
-                        && self.is_signed_in()
-                        && endpoint_ok
-                        && !self.busy_starting
-                        && !self.busy_stopping
-                        && !self.is_probing()
-                    {
-                        let hw_lbl = self.accelerator.short_label(self.high_mem);
-                        let btn_lbl = if self.cached_live_state.is_some()
-                            || self.server_status.as_ref().is_some_and(|s| s.healthy)
-                        {
-                            format!("Switch VM to {hw_lbl}")
-                        } else {
-                            format!("Start {hw_lbl} VM")
-                        };
-                        let hw_btn = ui
-                            .add_enabled_ui(can_edit && !self.defer_lifecycle_actions, |ui| {
-                                theme::tinted_btn(ui, &btn_lbl, p.accent)
-                            })
-                            .inner
-                            .on_hover_text(
-                                "Start or switch the Google Colab VM & model directly (independent of workspace persona state).",
-                            );
-                        let hw_btn = if self.defer_lifecycle_actions {
-                            hw_btn.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
-                        } else {
-                            hw_btn
-                        };
-                        if hw_btn.clicked() {
-                            hw_switch_vm_clicked = true;
-                        }
-                    }
-                });
-
-                ui.add_space(5.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 5.0_f32);
-                    for choice in HARDWARE_CHOICES {
-                        let active = self.accelerator == choice.accelerator
-                            && (choice.accelerator != ColabAccelerator::A100
-                                || self.high_mem == choice.high_mem);
-                        let tone = if choice.accelerator.is_tpu() {
-                            p.purple
-                        } else if choice.accelerator.is_gpu() {
-                            p.green
-                        } else {
-                            p.teal
-                        };
-                        let choice_obs_vram =
-                            self.observed_vram_gb_for(choice.accelerator, choice.high_mem);
-                        let (choice_rate, choice_rate_live) =
-                            self.effective_cu_rate_per_hour(choice.accelerator, choice.high_mem);
-                        if toggle_chip(ui, choice.label, active, can_edit, tone, p)
-                            .on_hover_ui(move |ui| {
-                                let tp = theme::palette(ui);
-                                ui.set_max_width(340.0_f32);
-                                let title = if choice.accelerator == ColabAccelerator::T4 {
-                                    if choice.high_mem {
-                                        "NVIDIA T4 GPU (16 GB GPU · 15 GB usable VRAM · High-RAM 51 GB)"
-                                    } else {
-                                        "NVIDIA T4 GPU (16 GB GPU · 15 GB usable VRAM · 12.7 GB RAM)"
-                                    }
-                                } else {
-                                    choice.accelerator.display_label(choice.high_mem)
-                                };
-                                ui.label(design::semibold(title, 12.0_f32).color(tp.text));
-                                let ram = choice.accelerator.system_ram_gb(choice.high_mem);
-                                let rate_str = format_cu_rate_label(choice_rate, choice_rate_live);
-                                let mem_summary = colab_accel_memory_summary(
-                                    choice.accelerator,
-                                    choice.high_mem,
-                                    choice_obs_vram,
-                                );
-                                let spec_line = if mem_summary.is_empty() {
-                                    format!("{} GB host RAM · {rate_str}", fmt_gb(ram))
-                                } else {
-                                    format!(
-                                        "{mem_summary} · {} GB host RAM · {rate_str}",
-                                        fmt_gb(ram)
-                                    )
-                                };
-                                ui.label(
-                                    RichText::new(spec_line)
-                                        .monospace()
-                                        .size(11.0_f32)
-                                        .color(tp.muted),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        choice.accelerator.capability_tier(choice.high_mem),
-                                    )
-                                    .size(11.0_f32)
-                                    .color(tp.muted),
-                                );
-                            })
-                            .clicked()
-                        {
-                            self.on_accelerator_changed(choice.accelerator, choice.high_mem);
-                            changed = true;
-                        }
-                    }
-                    if self.accelerator.supports_high_mem()
-                        && self.accelerator != ColabAccelerator::A100
-                    {
-                        if toggle_chip(
-                            ui,
-                            if self.high_mem {
-                                "✓ High-RAM"
-                            } else {
-                                "High-RAM"
-                            },
-                            self.high_mem,
-                            can_edit,
-                            p.amber,
-                            p,
+                    let note_color = p.ink(header_accel_tone);
+                    let cap_w = header_caption_galley.size().x;
+                    let cap_h = header_caption_galley.size().y;
+                    let painter = ui.painter();
+                    if header_wraps {
+                        painter.galley(header_rect.min, header_caption_galley, p.muted);
+                        let note_galley = egui::WidgetText::from(
+                            RichText::new(mem_note)
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(note_color),
                         )
-                        .on_hover_text("Request High-RAM Colab runtime shape for this accelerator")
-                        .clicked()
-                        {
-                            self.high_mem = !self.high_mem;
-                            self.user_edited = true;
-                            self.rebuild_ranked();
-                            changed = true;
-                        }
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            header_rect.width().max(1.0_f32),
+                            egui::FontSelection::Default,
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                header_rect.left(),
+                                header_rect.top() + cap_h + header_gap_y,
+                            ),
+                            note_galley,
+                            note_color,
+                        );
+                    } else {
+                        let cap_y = header_rect.center().y - cap_h * 0.5_f32;
+                        painter.galley(
+                            egui::pos2(header_rect.left(), cap_y),
+                            header_caption_galley,
+                            p.muted,
+                        );
+                        let note_max_w = (header_rect.width() - cap_w - header_gap_x).max(1.0_f32);
+                        let note_galley = egui::WidgetText::from(
+                            RichText::new(mem_note)
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(note_color),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            note_max_w,
+                            egui::FontSelection::Default,
+                        );
+                        let note_y = header_rect.center().y - note_galley.size().y * 0.5_f32;
+                        painter.galley(
+                            egui::pos2(header_rect.left() + cap_w + header_gap_x, note_y),
+                            note_galley,
+                            note_color,
+                        );
                     }
-                });
+                }
 
                 if self.accelerator.is_high_end() {
                     ui.add_space(5.0_f32);
@@ -4932,6 +5438,7 @@ impl ColabPanel {
                         self.allow_low_tier_fallback = !strict_high_end;
                         self.user_edited = true;
                         changed = true;
+                        ui.ctx().request_repaint();
                     }
                 }
 
@@ -5002,6 +5509,7 @@ impl ColabPanel {
                         if tpu_switch_l4 {
                             self.on_accelerator_changed(ColabAccelerator::L4, false);
                             changed = true;
+                            ui.ctx().request_repaint();
                         } else if tpu_pick_safetensors {
                             let tpu_eng = if self.engine.is_tpu_native() {
                                 self.engine
@@ -5013,20 +5521,27 @@ impl ColabPanel {
                                 self.high_mem,
                                 tpu_eng,
                             )
+                            .filter(|pr| !is_filtered_preset(pr))
                             .or_else(|| {
+                                let obs_vram =
+                                    self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                                let mem = colab_usable_accel_memory_gb(
+                                    self.accelerator,
+                                    self.high_mem,
+                                    obs_vram,
+                                );
                                 self.merged_presets
                                     .iter()
                                     .find(|pr| {
                                         pr.hf_file.is_none()
-                                            && accelerators::preset_compatible_with_accelerator(
-                                                pr,
-                                                self.accelerator,
-                                            )
+                                            && colab_preset_usable(pr, self.accelerator, mem)
+                                            && !is_filtered_preset(pr)
                                     })
                                     .cloned()
                             }) {
                                 self.select_preset(&preset, true);
                                 changed = true;
+                                ui.ctx().request_repaint();
                             }
                         }
                     } else {
@@ -5067,7 +5582,6 @@ impl ColabPanel {
                 }
 
                 ui.add_space(8.0_f32);
-                let resolved_engine = self.resolved_engine();
                 let current_accel = self.accelerator;
                 let current_high_mem = self.high_mem;
                 ui.horizontal_wrapped(|ui| {
@@ -5111,37 +5625,84 @@ impl ColabPanel {
                         });
                         if eng_resp.clicked() && supported {
                             self.engine = eng;
+                            self.show_all_presets = false;
+                            self.show_all_gguf = false;
                             let has_custom = !self.custom_model_input.trim().is_empty();
                             let cur_is_ollama =
                                 accelerators::looks_like_ollama_tag(&self.selected_model_id);
                             let cur_is_gguf_or_ollama = self.selected_hf_file.is_some()
                                 || accelerators::looks_like_gguf_selector(&self.selected_model_id)
                                 || cur_is_ollama;
-                            if eng == ColabServingEngine::LlamaServer
+                            if eng == ColabServingEngine::Auto && !has_custom {
+                                if self.engine.auto_prefers_safetensors_preset(self.accelerator)
+                                    && cur_is_gguf_or_ollama
+                                {
+                                    self.pick_default_model_for_accelerator();
+                                } else if !self
+                                    .engine
+                                    .auto_prefers_safetensors_preset(self.accelerator)
+                                    && !cur_is_gguf_or_ollama
+                                {
+                                    self.pick_default_model_for_accelerator();
+                                }
+                            } else if eng == ColabServingEngine::LlamaServer
                                 && self.selected_hf_file.is_none()
                                 && (!has_custom || cur_is_ollama)
                             {
-                                if let Some(spec) = self
-                                    .ranked
-                                    .iter()
-                                    .find(|m| m.is_suggested_best)
-                                    .or_else(|| {
-                                        self.ranked.iter().find(|m| m.estimate.fit.runnable())
-                                    })
-                                    .or_else(|| self.ranked.first())
-                                    .map(|m| m.spec.clone())
-                                {
+                                let t4_default = (self.accelerator == ColabAccelerator::T4)
+                                    .then(accelerators::default_t4_gguf_spec)
+                                    .flatten();
+                                if let Some(spec) = t4_default.or_else(|| {
+                                    self.ranked
+                                        .iter()
+                                        .find(|m| {
+                                            m.is_suggested_best
+                                                && m.estimate.fit.runnable()
+                                                && !is_filtered_gguf_spec(&m.spec)
+                                        })
+                                        .or_else(|| {
+                                            self.ranked.iter().find(|m| {
+                                                m.estimate.fit.runnable()
+                                                    && !is_filtered_gguf_spec(&m.spec)
+                                            })
+                                        })
+                                        .or_else(|| {
+                                            self.ranked.iter().find(|m| m.estimate.fit.runnable())
+                                        })
+                                        .or_else(|| self.ranked.first())
+                                        .map(|m| m.spec.clone())
+                                }) {
                                     self.selected_model_id = spec.model_id;
                                     self.selected_hf_repo = Some(spec.hf_repo);
                                     self.selected_hf_file = Some(spec.hf_file);
                                     self.custom_model_input.clear();
                                 }
                             } else if eng.is_vllm_or_sglang() && cur_is_gguf_or_ollama {
+                                let obs_vram =
+                                    self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                                let mem = colab_usable_accel_memory_gb(
+                                    self.accelerator,
+                                    self.high_mem,
+                                    obs_vram,
+                                );
                                 if let Some(preset) = accelerators::default_preset_for_accelerator(
                                     self.accelerator,
                                     self.high_mem,
                                     eng,
-                                ) {
+                                )
+                                .filter(|pr| {
+                                    colab_preset_usable(pr, self.accelerator, mem)
+                                        && !is_filtered_preset(pr)
+                                })
+                                .or_else(|| {
+                                    self.merged_presets
+                                        .iter()
+                                        .find(|pr| {
+                                            colab_preset_usable(pr, self.accelerator, mem)
+                                                && !is_filtered_preset(pr)
+                                        })
+                                        .cloned()
+                                }) {
                                     self.selected_model_id = preset.model_id;
                                     self.selected_hf_repo = Some(preset.hf_repo);
                                     self.selected_hf_file = preset.hf_file;
@@ -5150,11 +5711,13 @@ impl ColabPanel {
                             }
                             self.user_edited = true;
                             changed = true;
+                            ui.ctx().request_repaint();
                         }
                     }
                     if self.engine == ColabServingEngine::Auto {
+                        let resolved_label = self.resolved_engine().label();
                         ui.label(
-                            RichText::new(format!("→ {}", resolved_engine.label()))
+                            RichText::new(format!("→ {resolved_label}"))
                                 .monospace()
                                 .size(10.5_f32)
                                 .color(p.muted),
@@ -5165,6 +5728,8 @@ impl ColabPanel {
                 // 2-Track Truthful Accelerator VRAM/HBM & Stacked Host RAM Readiness Meter
                 {
                     let resolved_after = self.resolved_engine();
+                    let meter_obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+                    let meter_accel_tone = accel_tone_for(self.accelerator);
                     let sel_id = self.selected_model_id.trim();
                     let sel_preset = self.selected_preset();
                     let sel_ranked = (!sel_id.is_empty())
@@ -5175,169 +5740,131 @@ impl ColabPanel {
                         ui,
                         self.accelerator,
                         self.high_mem,
-                        selected_obs_vram,
+                        meter_obs_vram,
                         resolved_after,
                         sel_preset,
                         sel_ranked,
-                        accel_tone,
+                        meter_accel_tone,
                         p,
                         dark,
                     );
                 }
 
-                // Proactive FP8-on-T4 / A100 / TPU v5e-1 / CPU incompatibility banner
+                // Consolidated proactive hardware/model compatibility banner (at most ONE coral banner)
+                let error_already_covers_hw_compat = self.error.as_deref().is_some_and(|e| {
+                    matches!(
+                        classify_colab_error_kind(e),
+                        ColabErrorKind::Fp8Unsupported | ColabErrorKind::Oom
+                    )
+                });
                 if !self.is_selected_running()
                     && !self.is_starting_selected_target()
-                    && self.selected_model_is_unsupported_fp8()
+                    && !error_already_covers_hw_compat
                 {
-                    let mut fp8_switch_bf16 = false;
-                    let mut fp8_switch_l4 = false;
-                    let fp8_msg = if self.accelerator.is_cpu() {
-                        "FP8 models are not supported on Colab CPU. Switch to an open GGUF/BF16 model or move to an Ada+ GPU (L4, H100, G4) or TPU v6e-1."
-                    } else if self.accelerator == ColabAccelerator::TpuV5e1 {
-                        "Cloud TPU v5e-1 (16 GB HBM) does not support native FP8 models. Pick an open BF16 model or switch to TPU v6e-1 / L4 (24G)."
-                    } else if self.accelerator == ColabAccelerator::A100 {
-                        "NVIDIA A100 (Ampere sm_80) does not support native FP8 models. Pick an open BF16/AWQ/GGUF model or switch to L4 (24G) / H100 / G4 / TPU v6e-1."
-                    } else {
-                        "NVIDIA T4 (Turing sm_75) does not support native FP8 models. Pick an open BF16/GGUF model or switch to L4 (24G) / TPU v6e-1."
-                    };
-                    ui.add_space(7.0_f32);
-                    let fp8_fill = p.wash(p.coral);
-                    let fp8_resp = egui::Frame::new()
-                        .fill(fp8_fill)
-                        .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
-                        .corner_radius(7)
-                        .inner_margin(egui::Margin {
-                            left: 13,
-                            right: 10,
-                            top: 7,
-                            bottom: 7,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                                design::pill_tag(ui, "FP8 UNSUPPORTED", p.coral, true, true);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(fp8_msg).size(11.0_f32).color(p.text),
-                                    )
-                                    .wrap(),
-                                );
-                                if ui
-                                    .add_enabled_ui(can_edit, |ui| {
-                                        theme::tinted_btn(ui, "Switch to open BF16 model", p.teal)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    fp8_switch_bf16 = true;
-                                }
-                                if ui
-                                    .add_enabled_ui(can_edit, |ui| {
-                                        theme::tinted_btn(ui, "Switch to L4 (24G)", p.green)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    fp8_switch_l4 = true;
-                                }
-                            });
-                        })
-                        .response;
-                    paint_left_accent_spine(ui, fp8_resp.rect, p.ink_on(p.coral, fp8_fill));
-                    if fp8_switch_bf16 {
-                        if let Some(preset) = accelerators::default_preset_for_accelerator(
-                            self.accelerator,
-                            self.high_mem,
-                            ColabServingEngine::Auto,
-                        ) {
-                            self.select_preset(&preset, true);
-                        } else {
-                            self.pick_default_model_for_accelerator();
-                            self.user_edited = true;
-                        }
-                        changed = true;
-                    } else if fp8_switch_l4 {
-                        self.on_accelerator_changed(ColabAccelerator::L4, false);
-                        changed = true;
-                    }
-                }
-
-                // Proactive Model-Too-Large memory warning banner
-                if !self.is_selected_running()
-                    && !self.is_starting_selected_target()
-                    && self.selected_model_exceeds_memory()
-                {
-                    let mut pick_fitting = false;
-                    let selected_req_gb = self.selected_required_memory_gb();
-                    let (mem_label, mem_cap) = self.selected_memory_budget();
-                    let accel_lbl = self.accelerator.short_label(self.high_mem);
-                    let mem_msg = if let Some(fit_note) = self
-                        .ranked
-                        .iter()
-                        .find(|m| m.spec.model_id == self.selected_model_id.trim())
-                        .filter(|m| !m.estimate.fit.runnable() && !m.estimate.fit_note.is_empty())
-                        .map(|m| m.estimate.fit_note.as_str())
-                    {
-                        format!(
-                            "Selected model exceeds {accel_lbl} memory: {fit_note}. Pick a smaller model or upgrade your Colab hardware."
-                        )
-                    } else {
-                        let budget_desc = if mem_label == "GPU VRAM" {
-                            colab_accel_memory_summary(
-                                self.accelerator,
-                                self.high_mem,
-                                self.observed_vram_gb_for(self.accelerator, self.high_mem),
+                    let is_fp8_bad = self.selected_model_is_unsupported_fp8();
+                    let is_too_large = self.selected_model_exceeds_memory();
+                    if is_fp8_bad || is_too_large {
+                        let best_fit_lbl = match self.best_fit_model_display_name() {
+                            Some(name) => format!("Pick Best Fit ({name})"),
+                            None => "Pick Best Fit".to_owned(),
+                        };
+                        let mut pick_best_fit = false;
+                        let mut fp8_switch_l4 = false;
+                        let (pill_lbl, banner_msg) = if is_fp8_bad {
+                            let accel_lbl = self.accelerator.short_label(self.high_mem);
+                            (
+                                "FP8 UNSUPPORTED",
+                                format!(
+                                    "{accel_lbl} does not support native FP8 models. Pick a fitting model or switch to L4 (24G)."
+                                ),
                             )
                         } else {
-                            format!("{} GB {mem_label}", fmt_gb(mem_cap))
-                        };
-                        format!(
-                            "Selected model requires ~{selected_req_gb:.1} GB, exceeding {accel_lbl} ({budget_desc}). Pick a smaller model or upgrade your Colab hardware."
-                        )
-                    };
-                    ui.add_space(7.0_f32);
-                    let mem_fill = p.wash(p.coral);
-                    let mem_resp = egui::Frame::new()
-                        .fill(mem_fill)
-                        .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
-                        .corner_radius(7)
-                        .inner_margin(egui::Margin {
-                            left: 13,
-                            right: 10,
-                            top: 7,
-                            bottom: 7,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                                design::pill_tag(ui, "MODEL TOO LARGE", p.coral, true, true);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(mem_msg)
-                                            .size(11.0_f32)
-                                            .color(p.text),
+                            let selected_req_gb = self.selected_required_memory_gb();
+                            let (mem_label, mem_cap) = self.selected_memory_budget();
+                            let accel_lbl = self.accelerator.short_label(self.high_mem);
+                            let msg = if let Some(fit_note) = self
+                                .ranked
+                                .iter()
+                                .find(|m| m.spec.model_id == self.selected_model_id.trim())
+                                .filter(|m| {
+                                    !m.estimate.fit.runnable() && !m.estimate.fit_note.is_empty()
+                                })
+                                .map(|m| m.estimate.fit_note.as_str())
+                            {
+                                format!("Exceeds {accel_lbl} memory ({fit_note}).")
+                            } else {
+                                let budget_desc = if mem_label == "GPU VRAM" {
+                                    colab_accel_memory_summary(
+                                        self.accelerator,
+                                        self.high_mem,
+                                        self.observed_vram_gb_for(self.accelerator, self.high_mem),
                                     )
-                                    .wrap(),
-                                );
-                                if ui
-                                    .add_enabled_ui(can_edit, |ui| {
-                                        theme::tinted_btn(ui, "Pick fitting model", p.teal)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    pick_fitting = true;
-                                }
-                            });
-                        })
-                        .response;
-                    paint_left_accent_spine(ui, mem_resp.rect, p.ink_on(p.coral, mem_fill));
-                    if pick_fitting {
-                        self.pick_fitting_model_for_accelerator();
-                        changed = true;
+                                } else {
+                                    format!("{} GB {mem_label}", fmt_gb(mem_cap))
+                                };
+                                format!(
+                                    "Requires ~{selected_req_gb:.1} GB, exceeding {accel_lbl} ({budget_desc})."
+                                )
+                            };
+                            ("MODEL TOO LARGE", msg)
+                        };
+                        ui.add_space(7.0_f32);
+                        let warn_fill = p.wash(p.coral);
+                        let warn_resp = egui::Frame::new()
+                            .fill(warn_fill)
+                            .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin {
+                                left: 13,
+                                right: 10,
+                                top: 6,
+                                bottom: 6,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                    design::pill_tag(ui, pill_lbl, p.coral, true, true);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(banner_msg)
+                                                .size(11.0_f32)
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, &best_fit_lbl, p.teal)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        pick_best_fit = true;
+                                    }
+                                    if is_fp8_bad
+                                        && ui
+                                            .add_enabled_ui(can_edit, |ui| {
+                                                theme::tinted_btn(ui, "Switch to L4 (24G)", p.green)
+                                            })
+                                            .inner
+                                            .clicked()
+                                    {
+                                        fp8_switch_l4 = true;
+                                    }
+                                });
+                            })
+                            .response;
+                        paint_left_accent_spine(ui, warn_resp.rect, p.ink_on(p.coral, warn_fill));
+                        if pick_best_fit {
+                            self.pick_fitting_model_for_accelerator();
+                            changed = true;
+                            ui.ctx().request_repaint();
+                        } else if fp8_switch_l4 {
+                            self.on_accelerator_changed(ColabAccelerator::L4, false);
+                            changed = true;
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
 
@@ -5503,10 +6030,12 @@ impl ColabPanel {
                         paint_left_accent_spine(ui, gate_resp.rect, p.ink_on(p.amber, gate_fill));
                         if self.apply_hf_token_action(hf_token_action) {
                             changed = true;
+                            ui.ctx().request_repaint();
                         }
                         if switch_to_open_model {
                             self.pick_open_model_for_accelerator();
                             changed = true;
+                            ui.ctx().request_repaint();
                         }
                     } else {
                         let mut clear_token = false;
@@ -5542,6 +6071,7 @@ impl ColabPanel {
                             });
                         if clear_token && self.apply_hf_token_action(HfTokenAction::Clear) {
                             changed = true;
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
@@ -5551,15 +6081,12 @@ impl ColabPanel {
             ui.painter(),
             hw_card.rect,
             9.0_f32,
-            Some(accel_tone),
+            Some(accel_tone_for(self.accelerator)),
             p,
             dark,
         );
-        if hw_switch_vm_clicked && !self.defer_lifecycle_actions {
-            self.trigger_start(ctx);
-        }
 
-        // 3. Live Served Models Chips (when bridge is healthy and reports served models)
+        // 3. Live Served Models Chips (ONLY clickable when targeting the same accelerator & engine)
         let live_served: Vec<String> = self
             .server_status
             .as_ref()
@@ -5567,75 +6094,127 @@ impl ColabPanel {
             .map(|st| st.served_models.clone())
             .unwrap_or_default();
         if !live_served.is_empty() {
+            let resolved_now = self.resolved_engine();
+            let desired_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+            let live_ms = self.active_managed_state().cloned();
+            let hw_matches_live = live_ms.as_ref().is_none_or(|ms| {
+                ms.accelerator == self.accelerator && ms.high_mem == desired_high_mem
+            });
+            let engine_matches_live = live_ms
+                .as_ref()
+                .is_none_or(|ms| ms.engine == resolved_now);
+
             ui.add_space(7.0_f32);
-            let live_fill = p.wash(p.green);
-            let live_resp = egui::Frame::new()
-                .fill(live_fill)
-                .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
-                .corner_radius(7)
-                .inner_margin(egui::Margin {
-                    left: 13,
-                    right: 10,
-                    top: 8,
-                    bottom: 8,
-                })
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                        design::pill_tag(ui, "LIVE ON BRIDGE", p.green, true, true);
-                        ui.label(
-                            RichText::new("Served models (click to select):")
-                                .size(11.0_f32)
-                                .color(p.muted),
+            if hw_matches_live && engine_matches_live {
+                let live_fill = p.wash(p.green);
+                let live_resp = egui::Frame::new()
+                    .fill(live_fill)
+                    .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin {
+                        left: 13,
+                        right: 10,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                            design::pill_tag(ui, "LIVE ON BRIDGE", p.green, true, true);
+                            ui.label(
+                                RichText::new("Served models (click to select):")
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            );
+                        });
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                            let live_is_ollama = resolved_now == ColabServingEngine::Ollama
+                                || live_ms
+                                    .as_ref()
+                                    .is_some_and(|ms| ms.engine == ColabServingEngine::Ollama);
+                            for served_id in &live_served {
+                                let active = model_id_matches_served(
+                                    served_id,
+                                    &self.selected_model_id,
+                                    live_is_ollama,
+                                );
+                                if toggle_chip(ui, served_id, active, can_edit, p.green, p)
+                                    .on_hover_ui(|ui| {
+                                        let tp = theme::palette(ui);
+                                        ui.set_max_width(300.0_f32);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "Use live served model '{served_id}' on {}",
+                                                    self.endpoint_base
+                                                ))
+                                                .size(12.0_f32)
+                                                .color(tp.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    })
+                                    .clicked()
+                                {
+                                    self.select_served_model(served_id.clone(), true);
+                                    changed = true;
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        });
+                    })
+                    .response;
+                paint_left_accent_spine(ui, live_resp.rect, p.ink_on(p.green, live_fill));
+            } else if let Some(ms) = live_ms.as_ref() {
+                let live_accel_lbl = ms.accelerator.short_label(ms.high_mem);
+                let live_model_lbl = self
+                    .server_status
+                    .as_ref()
+                    .and_then(|st| st.active_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ms.model_id.trim());
+                let target_accel_lbl = self.accelerator.short_label(self.high_mem);
+                let note_text = if !hw_matches_live {
+                    format!(
+                        "Currently live on {live_accel_lbl} ({live_model_lbl}) — switching to {target_accel_lbl} will load your selected model below."
+                    )
+                } else {
+                    format!(
+                        "Currently live on {live_accel_lbl} via {} ({live_model_lbl}) — switching to {} will load your selected model below.",
+                        engine_chip_label(ms.engine),
+                        engine_chip_label(resolved_now),
+                    )
+                };
+                egui::Frame::new()
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.85_f32, p.hairline))
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(note_text).size(11.0_f32).color(p.muted),
+                            )
+                            .wrap(),
                         );
                     });
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                        let live_is_ollama = self.engine == ColabServingEngine::Ollama
-                            || self
-                                .cached_live_state
-                                .as_ref()
-                                .is_some_and(|ms| ms.engine == ColabServingEngine::Ollama);
-                        for served_id in &live_served {
-                            let active = model_id_matches_served(
-                                served_id,
-                                &self.selected_model_id,
-                                live_is_ollama,
-                            );
-                            if toggle_chip(ui, served_id, active, can_edit, p.green, p)
-                                .on_hover_ui(|ui| {
-                                    let tp = theme::palette(ui);
-                                    ui.set_max_width(300.0_f32);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "Use live served model '{served_id}' on {}",
-                                                self.endpoint_base
-                                            ))
-                                            .size(12.0_f32)
-                                            .color(tp.text),
-                                        )
-                                        .wrap(),
-                                    );
-                                })
-                                .clicked()
-                            {
-                                self.select_served_model(served_id.clone(), true);
-                                changed = true;
-                            }
-                        }
-                    });
-                })
-                .response;
-            paint_left_accent_spine(ui, live_resp.rect, p.ink_on(p.green, live_fill));
+            }
         }
 
         // 4. Accelerator-Ranked Model Picker (Dynamic HF Discovery + Safetensors Presets + Ranked GGUF + Custom ID)
-        let safetensors_primary = self.engine.is_vllm_or_sglang()
-            || (self.accelerator.is_tpu() && self.engine != ColabServingEngine::LlamaServer);
+        let resolved_engine = self.resolved_engine();
+        let active_safetensors = resolved_engine.is_vllm_or_sglang();
+        let active_gguf = matches!(
+            resolved_engine,
+            ColabServingEngine::LlamaServer | ColabServingEngine::Ollama
+        );
         let high_throughput_gpu_auto = self.engine == ColabServingEngine::Auto
+            && active_safetensors
             && matches!(
                 self.accelerator,
                 ColabAccelerator::L4
@@ -5644,15 +6223,13 @@ impl ColabPanel {
                     | ColabAccelerator::H100
             );
 
-        // Live HF Hub Search (GGUF + Safetensors) + Refresh HF Catalog + Sort Tabs + Format Filter
+        // Live HF Hub Search (GGUF + Safetensors) + Refresh HF Catalog + Sort Tabs + Runnable Filter
         ui.add_space(7.0_f32);
         let mut do_search = false;
         let mut do_refresh_catalog = false;
         let has_query = !self.search_query.trim().is_empty();
-        let search_hint = if safetensors_primary {
+        let search_hint = if active_safetensors {
             "Filter or search HF owner/repo / safetensors (FP8, AWQ, NVFP4, BF16)…"
-        } else if self.accelerator.is_gpu() && self.engine == ColabServingEngine::Auto {
-            "Filter or search HF owner/repo (GGUF or safetensors FP8/AWQ/NVFP4)…"
         } else {
             "Filter gallery or search HF owner/repo / GGUF…"
         };
@@ -5719,6 +6296,7 @@ impl ColabPanel {
                                     self.last_search_ids.clear();
                                     self.last_search_preset_ids.clear();
                                 }
+                                ui.ctx().request_repaint();
                             }
                             if had_focus
                                 && !ui.memory(|m| m.has_focus(edit_id))
@@ -5734,15 +6312,17 @@ impl ColabPanel {
         });
         if do_search {
             self.trigger_hf_search(ctx);
+            ui.ctx().request_repaint();
         }
         if do_refresh_catalog {
             self.refresh_trending_catalog(ctx, true);
+            ui.ctx().request_repaint();
         }
 
         ui.add_space(5.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
-            design::segmented_tabs(
+            if design::segmented_tabs(
                 ui,
                 "colab-model-sort-tabs",
                 &mut self.sort_mode,
@@ -5753,7 +6333,9 @@ impl ColabPanel {
                     (SortMode::Smallest, "Smallest", None),
                 ],
                 None,
-            );
+            ) {
+                ui.ctx().request_repaint();
+            }
             if toggle_chip_sized(
                 ui,
                 if self.runnable_only {
@@ -5769,32 +6351,27 @@ impl ColabPanel {
                 32.0_f32,
                 7,
             )
-            .on_hover_text("Hide models that exceed the chosen Colab accelerator's VRAM / HBM / RAM")
+            .on_hover_text(
+                "Strictly hide any model that exceeds the selected accelerator's usable memory or is incompatible with this hardware/engine",
+            )
             .clicked()
             {
                 self.runnable_only = !self.runnable_only;
-            }
-            if high_throughput_gpu_auto {
-                design::segmented_tabs(
-                    ui,
-                    "colab-auto-format-filter",
-                    &mut self.auto_model_filter,
-                    &[
-                        (AutoModelFilter::All, "All", None),
-                        (AutoModelFilter::Safetensors, "vLLM / SGLang", None),
-                        (AutoModelFilter::Gguf, "GGUF", None),
-                    ],
-                    Some(p.teal),
-                );
+                ui.ctx().request_repaint();
             }
         });
 
         let search_toks = search_tokens(&self.search_query);
         let match_live_search_preset_ids = !self.last_search_preset_ids.is_empty()
             && self.search_query.trim() == self.last_search_query;
-        let preset_mem_cap = self.accelerator.usable_accelerator_memory_gb(self.high_mem);
-        let preset_engine_for_default = if self.engine.is_vllm_or_sglang() {
-            self.engine
+        let obs_vram_for_picker = self.observed_vram_gb_for(self.accelerator, self.high_mem);
+        let preset_mem_cap = colab_usable_accel_memory_gb(
+            self.accelerator,
+            self.high_mem,
+            obs_vram_for_picker,
+        );
+        let preset_engine_for_default = if resolved_engine.is_vllm_or_sglang() {
+            resolved_engine
         } else if self.accelerator.is_tpu() {
             ColabServingEngine::VllmTpu
         } else {
@@ -5804,7 +6381,10 @@ impl ColabPanel {
             self.accelerator,
             self.high_mem,
             preset_engine_for_default,
-        );
+        )
+        .filter(|pr| {
+            colab_preset_usable(pr, self.accelerator, preset_mem_cap) && !is_filtered_preset(pr)
+        });
         let default_preset_id = default_preset.as_ref().map(|pr| pr.model_id.clone());
 
         let mut presets_for_accel: Vec<ColabPresetModel> = self
@@ -5822,7 +6402,9 @@ impl ColabPanel {
                         && self.last_search_preset_ids.contains(&pr.model_id))
                     || preset_matches_tokens(pr, &search_toks)
             })
-            .filter(|pr| !self.runnable_only || pr.min_memory_gb <= preset_mem_cap)
+            .filter(|pr| {
+                !self.runnable_only || colab_preset_usable(pr, self.accelerator, preset_mem_cap)
+            })
             .cloned()
             .collect();
 
@@ -5833,12 +6415,12 @@ impl ColabPanel {
                         && self.last_search_preset_ids.contains(&a.model_id);
                     let b_searched = match_live_search_preset_ids
                         && self.last_search_preset_ids.contains(&b.model_id);
-                    let a_fits = a.min_memory_gb <= preset_mem_cap
-                        && accelerators::preset_compatible_with_accelerator(a, self.accelerator);
-                    let b_fits = b.min_memory_gb <= preset_mem_cap
-                        && accelerators::preset_compatible_with_accelerator(b, self.accelerator);
+                    let a_fits = colab_preset_usable(a, self.accelerator, preset_mem_cap);
+                    let b_fits = colab_preset_usable(b, self.accelerator, preset_mem_cap);
                     let a_rec = default_preset_id.as_deref() == Some(a.model_id.as_str());
                     let b_rec = default_preset_id.as_deref() == Some(b.model_id.as_str());
+                    let a_filtered = is_filtered_preset(a);
+                    let b_filtered = is_filtered_preset(b);
                     let a_gated = a.gated
                         || accelerators::model_looks_likely_gated(&a.hf_repo, Some(&a.notes));
                     let b_gated = b.gated
@@ -5847,6 +6429,7 @@ impl ColabPanel {
                         .cmp(&a_searched)
                         .then_with(|| b_rec.cmp(&a_rec))
                         .then_with(|| b_fits.cmp(&a_fits))
+                        .then_with(|| a_filtered.cmp(&b_filtered))
                         .then_with(|| a_gated.cmp(&b_gated))
                         .then_with(|| a.dynamic.cmp(&b.dynamic))
                         .then_with(|| b.min_memory_gb.total_cmp(&a.min_memory_gb))
@@ -5854,8 +6437,8 @@ impl ColabPanel {
             }
             SortMode::FastestTokS => {
                 presets_for_accel.sort_by(|a, b| {
-                    let a_fits = a.min_memory_gb <= preset_mem_cap;
-                    let b_fits = b.min_memory_gb <= preset_mem_cap;
+                    let a_fits = colab_preset_usable(a, self.accelerator, preset_mem_cap);
+                    let b_fits = colab_preset_usable(b, self.accelerator, preset_mem_cap);
                     let a_act = if a.active_params_b > 0.0 {
                         a.active_params_b
                     } else {
@@ -5874,8 +6457,8 @@ impl ColabPanel {
             }
             SortMode::HighestQuality => {
                 presets_for_accel.sort_by(|a, b| {
-                    let a_fits = a.min_memory_gb <= preset_mem_cap;
-                    let b_fits = b.min_memory_gb <= preset_mem_cap;
+                    let a_fits = colab_preset_usable(a, self.accelerator, preset_mem_cap);
+                    let b_fits = colab_preset_usable(b, self.accelerator, preset_mem_cap);
                     b_fits
                         .cmp(&a_fits)
                         .then_with(|| b.params_b.total_cmp(&a.params_b))
@@ -5884,36 +6467,28 @@ impl ColabPanel {
             }
             SortMode::Smallest => {
                 presets_for_accel.sort_by(|a, b| {
-                    a.size_gb
-                        .total_cmp(&b.size_gb)
+                    let a_fits = colab_preset_usable(a, self.accelerator, preset_mem_cap);
+                    let b_fits = colab_preset_usable(b, self.accelerator, preset_mem_cap);
+                    b_fits
+                        .cmp(&a_fits)
+                        .then_with(|| a.size_gb.total_cmp(&b.size_gb))
                         .then_with(|| a.min_memory_gb.total_cmp(&b.min_memory_gb))
                 });
             }
         }
 
-        // Suggested Best Safetensors Spotlight (when in vLLM / SGLang / TPU mode)
-        if safetensors_primary {
-            if let Some(best_preset) = default_preset.clone() {
+        let visible_cap = if max_list_height.is_some() { 6usize } else { 8usize };
+        let filtering_by_search = !search_toks.is_empty();
+
+        // Suggested Best Safetensors Spotlight (ONLY when a Safetensors/TPU engine is active and best is not already selected)
+        if active_safetensors {
+            if let Some(best_preset) = default_preset
+                .as_ref()
+                .filter(|pr| pr.model_id != self.selected_model_id)
+                .cloned()
+            {
                 ui.add_space(7.0_f32);
-                let mut use_and_start_best = false;
                 let mut select_best_only = false;
-                let best_running = self.server_status.as_ref().is_some_and(|st| {
-                    if !(st.healthy
-                        && st.active_model.as_deref() == Some(best_preset.model_id.as_str()))
-                    {
-                        return false;
-                    }
-                    if st.managed {
-                        if let Some(ms) = st.managed_state.as_ref() {
-                            return self.managed_state_matches_target(
-                                ms,
-                                Some(best_preset.hf_repo.as_str()),
-                                best_preset.hf_file.as_deref(),
-                            );
-                        }
-                    }
-                    true
-                });
                 let spotlight_tone = if self.accelerator.is_tpu() {
                     p.purple
                 } else {
@@ -5929,45 +6504,17 @@ impl ColabPanel {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                if best_running {
-                                    design::pill_tag(ui, "LIVE NOW", p.green, true, true);
-                                } else if self.is_signed_in() && endpoint_ok {
-                                    let probing = self.is_probing();
-                                    let best_btn_lbl = if probing {
-                                        "Checking Colab…"
-                                    } else {
-                                        "Use & Start"
-                                    };
-                                    if probing {
-                                        design::inline_calm_spinner(ui, 11.0_f32, p.teal);
-                                    }
-                                    let best_st_resp = ui
-                                        .add_enabled_ui(
-                                            can_edit && !probing && !self.defer_lifecycle_actions,
-                                            |ui| theme::tinted_btn(ui, best_btn_lbl, spotlight_tone),
-                                        )
-                                        .inner
-                                        .on_hover_text(
-                                            "Select this accelerator-matched safetensors model and immediately provision & start on Google Colab.",
-                                        );
-                                    let best_st_resp = if self.defer_lifecycle_actions {
-                                        best_st_resp.on_disabled_hover_text(DEFER_LIFECYCLE_TOOLTIP)
-                                    } else {
-                                        best_st_resp
-                                    };
-                                    if best_st_resp.clicked() {
-                                        use_and_start_best = true;
-                                    }
-                                } else if self.selected_model_id != best_preset.model_id {
-                                    if ui
-                                        .add_enabled_ui(can_edit, |ui| {
-                                            theme::tinted_btn(ui, "Select best", spotlight_tone)
-                                        })
-                                        .inner
-                                        .clicked()
-                                    {
-                                        select_best_only = true;
-                                    }
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Select best", spotlight_tone)
+                                    })
+                                    .inner
+                                    .on_hover_text(
+                                        "Select this accelerator-matched safetensors model.",
+                                    )
+                                    .clicked()
+                                {
+                                    select_best_only = true;
                                 }
                                 ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -6024,24 +6571,16 @@ impl ColabPanel {
                     p,
                     dark,
                 );
-                if use_and_start_best {
+                if select_best_only {
                     self.select_preset(&best_preset, true);
                     changed = true;
-                    if !self.defer_lifecycle_actions {
-                        self.trigger_start(ctx);
-                    }
-                } else if select_best_only {
-                    self.select_preset(&best_preset, true);
-                    changed = true;
+                    ui.ctx().request_repaint();
                 }
             }
         }
 
-        let show_safetensors_section = !self.accelerator.is_cpu()
-            && self.engine != ColabServingEngine::LlamaServer
-            && self.engine != ColabServingEngine::Ollama
-            && (!high_throughput_gpu_auto || self.auto_model_filter != AutoModelFilter::Gguf);
-        if show_safetensors_section && (!presets_for_accel.is_empty() || safetensors_primary) {
+        // Safetensors / TPU Model Catalog (ONLY when a Safetensors/TPU engine is active, zero nested ScrollArea)
+        if active_safetensors {
             ui.add_space(7.0_f32);
             let preset_tone = if self.accelerator.is_tpu() {
                 p.purple
@@ -6049,8 +6588,24 @@ impl ColabPanel {
                 p.teal
             };
             let has_hf_token = runtime::has_effective_hf_token();
-            let current_engine = self.engine;
+            let current_engine = resolved_engine;
             let mut picked_preset: Option<ColabPresetModel> = None;
+            let mut toggle_expand_presets = false;
+            let total_presets = presets_for_accel.len();
+            let show_preset_expand = !filtering_by_search && total_presets > visible_cap;
+            let visible_preset_indices: Vec<usize> = if show_preset_expand && !self.show_all_presets
+            {
+                let mut idxs: Vec<usize> = (0..visible_cap).collect();
+                if let Some(sel_idx) = presets_for_accel[visible_cap..]
+                    .iter()
+                    .position(|pr| pr.model_id == self.selected_model_id)
+                {
+                    idxs.push(visible_cap + sel_idx);
+                }
+                idxs
+            } else {
+                (0..total_presets).collect()
+            };
             let presets_card = egui::Frame::new()
                 .fill(p.panel)
                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -6061,17 +6616,15 @@ impl ColabPanel {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                         let hdr_label = if self.accelerator.is_tpu() {
-                            if self.engine == ColabServingEngine::SglangJax {
+                            if resolved_engine == ColabServingEngine::SglangJax {
                                 "TPU Safetensors Models (SGLang-JAX)"
                             } else {
                                 "TPU Safetensors Models (vLLM-TPU / SGLang-JAX)"
                             }
-                        } else if self.engine == ColabServingEngine::Sglang {
+                        } else if resolved_engine == ColabServingEngine::Sglang {
                             "GPU Safetensors Models (SGLang · RadixAttention)"
-                        } else if self.engine == ColabServingEngine::Vllm {
+                        } else if resolved_engine == ColabServingEngine::Vllm {
                             "GPU Safetensors Models (vLLM)"
-                        } else if high_throughput_gpu_auto {
-                            "High-Throughput vLLM / SGLang Safetensors"
                         } else {
                             "vLLM / SGLang Safetensors Models"
                         };
@@ -6090,8 +6643,7 @@ impl ColabPanel {
                         }
                         ui.label(
                             RichText::new(format!(
-                                "{} models · for {}",
-                                presets_for_accel.len(),
+                                "{total_presets} models · for {}",
                                 self.accelerator.short_label(self.high_mem)
                             ))
                             .size(11.0_f32)
@@ -6099,119 +6651,110 @@ impl ColabPanel {
                         );
                     });
                     ui.add_space(6.0_f32);
-                    if presets_for_accel.is_empty() {
+                    if visible_preset_indices.is_empty() {
                         design::state_card(
                             ui,
                             design::StateKind::Empty,
                             "No matching safetensors models",
-                            "Click 'Search HF Hub' above to inspect any Hugging Face owner/repo (FP8, AWQ, NVFP4, BF16), or click 'Refresh HF Catalog'.",
+                            "Click 'Search HF Hub' above to inspect any Hugging Face owner/repo (FP8, AWQ, NVFP4, BF16), or uncheck 'Runnable only' to browse larger models.",
                             |_| {},
                         );
                     } else {
-                        let render_preset_rows =
-                            |ui: &mut Ui, picked: &mut Option<ColabPresetModel>| {
-                                for (row_idx, preset) in presets_for_accel.iter().enumerate() {
-                                    if row_idx > 0 {
-                                        ui.add_space(4.0_f32);
-                                    }
-                                    let fits = preset.min_memory_gb <= preset_mem_cap;
-                                    let selected = self.selected_model_id == preset.model_id;
-                                    let is_recommended = default_preset_id.as_deref()
-                                        == Some(preset.model_id.as_str());
-                                    let is_live =
-                                        self.server_status.as_ref().is_some_and(|st| {
-                                            if !(st.healthy
-                                                && st.active_model.as_deref()
-                                                    == Some(preset.model_id.as_str()))
-                                            {
-                                                return false;
-                                            }
-                                            if st.managed {
-                                                if let Some(ms) = st.managed_state.as_ref() {
-                                                    return self.managed_state_matches_target(
-                                                        ms,
-                                                        Some(preset.hf_repo.as_str()),
-                                                        preset.hf_file.as_deref(),
-                                                    );
-                                                }
-                                            }
-                                            true
-                                        });
-                                    if paint_preset_model_row(
-                                        ui,
-                                        preset,
-                                        self.accelerator,
-                                        current_engine,
-                                        selected,
-                                        is_live,
-                                        is_recommended,
-                                        has_hf_token,
-                                        can_edit,
-                                        fits,
-                                        preset_mem_cap,
-                                        preset_tone,
-                                        p,
-                                        dark,
-                                    ) {
-                                        *picked = Some(preset.clone());
+                        for (row_idx, idx) in visible_preset_indices.into_iter().enumerate() {
+                            if row_idx > 0 {
+                                ui.add_space(4.0_f32);
+                            }
+                            let preset = &presets_for_accel[idx];
+                            let fits = colab_preset_fits_memory(preset, preset_mem_cap);
+                            let selected = self.selected_model_id == preset.model_id;
+                            let is_recommended =
+                                default_preset_id.as_deref() == Some(preset.model_id.as_str());
+                            let is_live = self.server_status.as_ref().is_some_and(|st| {
+                                if !(st.healthy
+                                    && st.active_model.as_deref()
+                                        == Some(preset.model_id.as_str()))
+                                {
+                                    return false;
+                                }
+                                if st.managed {
+                                    if let Some(ms) = st.managed_state.as_ref() {
+                                        return self.managed_state_matches_target(
+                                            ms,
+                                            Some(preset.hf_repo.as_str()),
+                                            preset.hf_file.as_deref(),
+                                        );
                                     }
                                 }
-                            };
-                        if presets_for_accel.len() > 5 {
-                            let scroll_h = if safetensors_primary {
-                                max_list_height
-                                    .map(|h| h.clamp(220.0_f32, 320.0_f32))
-                                    .unwrap_or(280.0_f32)
-                            } else {
-                                max_list_height
-                                    .map(|h| h.clamp(180.0_f32, 240.0_f32))
-                                    .unwrap_or(220.0_f32)
-                            };
-                            egui::ScrollArea::vertical()
-                                .id_salt(ui.id().with("colab-safetensors-preset-scroll"))
-                                .min_scrolled_height(scroll_h)
-                                .max_height(scroll_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| render_preset_rows(ui, &mut picked_preset));
-                        } else {
-                            render_preset_rows(ui, &mut picked_preset);
+                                true
+                            });
+                            if paint_preset_model_row(
+                                ui,
+                                preset,
+                                self.accelerator,
+                                current_engine,
+                                selected,
+                                is_live,
+                                is_recommended,
+                                has_hf_token,
+                                can_edit,
+                                fits,
+                                preset_mem_cap,
+                                preset_tone,
+                                p,
+                                dark,
+                            ) {
+                                picked_preset = Some(preset.clone());
+                            }
+                        }
+                        if show_preset_expand {
+                            ui.add_space(6.0_f32);
+                            ui.horizontal(|ui| {
+                                let lbl = if self.show_all_presets {
+                                    "Show fewer ▴".to_owned()
+                                } else {
+                                    format!("Show all {total_presets} models ▾")
+                                };
+                                if theme::ghost_btn(ui, &lbl).clicked() {
+                                    toggle_expand_presets = true;
+                                }
+                            });
                         }
                     }
                 })
                 .response;
             design::specimen_card_chrome(ui.painter(), presets_card.rect, 8.0_f32, None, p, dark);
+            if toggle_expand_presets {
+                self.show_all_presets = !self.show_all_presets;
+                ui.ctx().request_repaint();
+            }
             if let Some(preset) = picked_preset {
                 self.select_preset(&preset, true);
                 changed = true;
+                ui.ctx().request_repaint();
             }
         }
 
-        let show_gguf_directly = !safetensors_primary
-            && (!high_throughput_gpu_auto || self.auto_model_filter != AutoModelFilter::Safetensors);
-
-        // Suggested Best GGUF Spotlight (for GPU Auto / LlamaServer & CPU)
-        if show_gguf_directly {
-            if let Some(best) = self.ranked.iter().find(|m| m.is_suggested_best).cloned() {
+        // Suggested Best GGUF Spotlight — ONLY when resolved engine is a GGUF engine (llama-server or Ollama)
+        // and the recommended clean model is not already selected.
+        if active_gguf {
+            if let Some(best) = self
+                .ranked
+                .iter()
+                .find(|m| {
+                    m.is_suggested_best
+                        && colab_gguf_is_runnable(
+                            m,
+                            self.accelerator,
+                            self.high_mem,
+                            resolved_engine,
+                        )
+                        && !is_filtered_gguf_spec(&m.spec)
+                        && m.spec.model_id != self.selected_model_id
+                })
+                .cloned()
+            {
                 ui.add_space(7.0_f32);
-                let mut use_and_start_best = false;
                 let mut select_best_only = false;
-                let best_repo =
-                    (!best.spec.hf_repo.trim().is_empty()).then_some(best.spec.hf_repo.trim());
-                let best_file =
-                    (!best.spec.hf_file.trim().is_empty()).then_some(best.spec.hf_file.trim());
-                let best_running = self.server_status.as_ref().is_some_and(|st| {
-                    if !(st.healthy
-                        && st.active_model.as_deref() == Some(best.spec.model_id.as_str()))
-                    {
-                        return false;
-                    }
-                    if st.managed {
-                        if let Some(ms) = st.managed_state.as_ref() {
-                            return self.managed_state_matches_target(ms, best_repo, best_file);
-                        }
-                    }
-                    true
-                });
                 let best_resp = egui::Frame::new()
                     .fill(p.wash(p.green))
                     .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
@@ -6222,47 +6765,15 @@ impl ColabPanel {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                if best_running {
-                                    design::pill_tag(ui, "LIVE NOW", p.green, true, true);
-                                } else if self.is_signed_in() && endpoint_ok {
-                                    let probing = self.is_probing();
-                                    let best_btn_lbl = if probing {
-                                        "Checking Colab…"
-                                    } else {
-                                        "Use & Start"
-                                    };
-                                    if probing {
-                                        design::inline_calm_spinner(ui, 11.0_f32, p.teal);
-                                    }
-                                    let disabled_hint = if self.defer_lifecycle_actions {
-                                        DEFER_LIFECYCLE_TOOLTIP
-                                    } else {
-                                        "Checking Google Colab CLI authentication and loopback bridge status…"
-                                    };
-                                    if ui
-                                        .add_enabled_ui(
-                                            can_edit && !probing && !self.defer_lifecycle_actions,
-                                            |ui| theme::tinted_btn(ui, best_btn_lbl, p.green),
-                                        )
-                                        .inner
-                                        .on_hover_text(
-                                            "Select this accelerator-matched model and immediately provision & start on Google Colab.",
-                                        )
-                                        .on_disabled_hover_text(disabled_hint)
-                                        .clicked()
-                                    {
-                                        use_and_start_best = true;
-                                    }
-                                } else if self.selected_model_id != best.spec.model_id {
-                                    if ui
-                                        .add_enabled_ui(can_edit, |ui| {
-                                            theme::tinted_btn(ui, "Select best", p.green)
-                                        })
-                                        .inner
-                                        .clicked()
-                                    {
-                                        select_best_only = true;
-                                    }
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Select best", p.green)
+                                    })
+                                    .inner
+                                    .on_hover_text("Select this accelerator-matched GGUF model.")
+                                    .clicked()
+                                {
+                                    select_best_only = true;
                                 }
                                 ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -6313,7 +6824,14 @@ impl ColabPanel {
                                 .wrap(),
                         )
                         .on_hover_ui(|ui| {
-                            show_colab_benchmark_tooltip(ui, &best, self.accelerator, self.high_mem)
+                            show_colab_benchmark_tooltip(
+                                ui,
+                                &best,
+                                self.accelerator,
+                                self.high_mem,
+                                resolved_engine,
+                                true,
+                            )
                         });
                     })
                     .response;
@@ -6325,20 +6843,15 @@ impl ColabPanel {
                     p,
                     dark,
                 );
-                if use_and_start_best {
+                if select_best_only {
                     self.select_gguf_spec(&best.spec, true);
                     changed = true;
-                    if !self.defer_lifecycle_actions {
-                        self.trigger_start(ctx);
-                    }
-                } else if select_best_only {
-                    self.select_gguf_spec(&best.spec, true);
-                    changed = true;
+                    ui.ctx().request_repaint();
                 }
             }
         }
 
-        // Ranked GGUF Model Specimen Gallery
+        // Ranked GGUF Model Specimen Gallery (ONLY when a GGUF engine is active, zero nested ScrollArea)
         let tokens = search_tokens(&self.search_query);
         let match_live_search_ids = !self.last_search_ids.is_empty()
             && self.search_query.trim() == self.last_search_query;
@@ -6346,7 +6859,10 @@ impl ColabPanel {
             .ranked
             .iter()
             .enumerate()
-            .filter(|(_, m)| !self.runnable_only || m.estimate.fit.runnable())
+            .filter(|(_, m)| {
+                !self.runnable_only
+                    || colab_gguf_is_runnable(m, self.accelerator, self.high_mem, resolved_engine)
+            })
             .filter(|(_, m)| {
                 tokens.is_empty()
                     || (match_live_search_ids && self.last_search_ids.contains(&m.spec.model_id))
@@ -6374,7 +6890,7 @@ impl ColabPanel {
             && self.last_search_ids.is_empty()
             && self.last_search_preset_ids.is_empty()
             && !already_in_presets
-            && (searched_empty_gguf || indices.is_empty())
+            && (searched_empty_gguf || (active_gguf && indices.is_empty()) || active_safetensors)
         {
             ui.add_space(6.0_f32);
             let mut use_safetensors_repo = false;
@@ -6429,6 +6945,7 @@ impl ColabPanel {
                     "Selected '{cleaned_search_repo}' for vLLM / SGLang / TPU (safetensors)."
                 ));
                 changed = true;
+                ui.ctx().request_repaint();
             }
         }
         match self.sort_mode {
@@ -6472,10 +6989,17 @@ impl ColabPanel {
             }
             SortMode::Smallest => {
                 indices.sort_by(|&a, &b| {
-                    self.ranked[a]
-                        .spec
-                        .size_bytes
-                        .cmp(&self.ranked[b].spec.size_bytes)
+                    self.ranked[b]
+                        .estimate
+                        .fit
+                        .runnable()
+                        .cmp(&self.ranked[a].estimate.fit.runnable())
+                        .then_with(|| {
+                            self.ranked[a]
+                                .spec
+                                .size_bytes
+                                .cmp(&self.ranked[b].spec.size_bytes)
+                        })
                 });
             }
         }
@@ -6483,36 +7007,30 @@ impl ColabPanel {
         let cur_accel = self.accelerator;
         let cur_high_mem = self.high_mem;
         let mut picked_spec: Option<LocalModelSpec> = None;
-        let render_rows = |ui: &mut Ui, picked: &mut Option<LocalModelSpec>| {
-            for (row_idx, &idx) in indices.iter().enumerate() {
-                if row_idx > 0 {
-                    ui.add_space(4.0_f32);
-                }
-                let m = &self.ranked[idx];
-                let selected = self.selected_model_id == m.spec.model_id;
-                if paint_gguf_specimen_row(
-                    ui,
-                    m,
-                    selected,
-                    can_edit,
-                    cur_accel,
-                    cur_high_mem,
-                    p,
-                    dark,
-                ) {
-                    *picked = Some(m.spec.clone());
-                }
-            }
-        };
+        let mut toggle_expand_gguf = false;
 
-        if show_gguf_directly {
+        if active_gguf {
             ui.add_space(6.0_f32);
-            if indices.is_empty() {
+            let total_gguf = indices.len();
+            let show_gguf_expand = !filtering_by_search && total_gguf > visible_cap;
+            let visible_gguf: Vec<usize> = if show_gguf_expand && !self.show_all_gguf {
+                let mut slice = indices[..visible_cap].to_vec();
+                if let Some(&sel_idx) = indices[visible_cap..]
+                    .iter()
+                    .find(|&&i| self.ranked[i].spec.model_id == self.selected_model_id)
+                {
+                    slice.push(sel_idx);
+                }
+                slice
+            } else {
+                indices
+            };
+            if visible_gguf.is_empty() {
                 design::state_card(
                     ui,
                     design::StateKind::Empty,
                     "No matching GGUF models in gallery",
-                    "Click 'Search HF Hub' above to inspect any Hugging Face repository, or enter a custom model ID below.",
+                    "Click 'Search HF Hub' above to inspect any Hugging Face repository, or uncheck 'Runnable only' to browse larger models.",
                     |_| {},
                 );
             } else {
@@ -6524,52 +7042,50 @@ impl ColabPanel {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0_f32;
-                        if let Some(max_h) = max_list_height {
-                            let capped_height = max_h.clamp(190.0_f32, 300.0_f32);
-                            egui::ScrollArea::vertical()
-                                .id_salt(ui.id().with("colab-gguf-model-scroll"))
-                                .min_scrolled_height(capped_height)
-                                .max_height(capped_height)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| render_rows(ui, &mut picked_spec));
-                        } else {
-                            render_rows(ui, &mut picked_spec);
+                        for (row_idx, idx) in visible_gguf.into_iter().enumerate() {
+                            if row_idx > 0 {
+                                ui.add_space(4.0_f32);
+                            }
+                            let m = &self.ranked[idx];
+                            let selected = self.selected_model_id == m.spec.model_id;
+                            if paint_gguf_specimen_row(
+                                ui,
+                                m,
+                                selected,
+                                can_edit,
+                                cur_accel,
+                                cur_high_mem,
+                                resolved_engine,
+                                p,
+                                dark,
+                            ) {
+                                picked_spec = Some(m.spec.clone());
+                            }
+                        }
+                        if show_gguf_expand {
+                            ui.add_space(6.0_f32);
+                            ui.horizontal(|ui| {
+                                let lbl = if self.show_all_gguf {
+                                    "Show fewer ▴".to_owned()
+                                } else {
+                                    format!("Show all {total_gguf} models ▾")
+                                };
+                                if theme::ghost_btn(ui, &lbl).clicked() {
+                                    toggle_expand_gguf = true;
+                                }
+                            });
                         }
                     });
             }
-        } else if safetensors_primary && !indices.is_empty() {
-            ui.add_space(6.0_f32);
-            let gguf_hdr = if self.accelerator.is_tpu() {
-                format!(
-                    "GGUF models ({} — llama-server host-CPU fallback)",
-                    indices.len()
-                )
-            } else {
-                format!("GGUF models ({} — llama-server)", indices.len())
-            };
-            ui.collapsing(gguf_hdr, |ui| {
-                egui::Frame::new()
-                    .fill(p.field)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::same(4))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 0.0_f32;
-                        let capped_height = max_list_height
-                            .map(|h| h.clamp(160.0_f32, 240.0_f32))
-                            .unwrap_or(200.0_f32);
-                        egui::ScrollArea::vertical()
-                            .id_salt(ui.id().with("colab-gguf-fallback-scroll"))
-                            .max_height(capped_height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| render_rows(ui, &mut picked_spec));
-                    });
-            });
+        }
+        if toggle_expand_gguf {
+            self.show_all_gguf = !self.show_all_gguf;
+            ui.ctx().request_repaint();
         }
         if let Some(spec) = picked_spec {
             self.select_gguf_spec(&spec, true);
             changed = true;
+            ui.ctx().request_repaint();
         }
 
         // Custom Model ID input row
@@ -6696,6 +7212,7 @@ impl ColabPanel {
             });
             if do_start && !self.defer_lifecycle_actions {
                 self.trigger_start(ctx);
+                ui.ctx().request_repaint();
             }
         }
 
@@ -6705,6 +7222,7 @@ impl ColabPanel {
             let cancelling = self.cancel.load(Ordering::Acquire);
             if paint_provisioning_progress_card(ui, &prog, cancelling, p, dark) {
                 self.cancel_start();
+                ui.ctx().request_repaint();
             }
         }
 
@@ -6719,11 +7237,6 @@ impl ColabPanel {
                 )
                 .wrap(),
             );
-        }
-
-        // 5d. Bottom Action-Required Error Recovery Card (mirrored here when scrolled down)
-        if self.show_error_recovery_card(ui, ctx, can_edit, endpoint_ok, p, "colab-err-bottom") {
-            changed = true;
         }
 
         // 5e. Collapsible Advanced Colab Runtime Settings
@@ -6775,6 +7288,7 @@ impl ColabPanel {
                 });
                 if do_probe {
                     self.trigger_probe(ctx);
+                    ui.ctx().request_repaint();
                 }
 
                 if let Err(err) = runtime::normalize_colab_endpoint_base(&self.endpoint_base) {
@@ -6994,6 +7508,7 @@ impl ColabPanel {
         );
         if let Some(proj_opt) = public_api_action {
             self.trigger_configure_public_api_project(ctx, proj_opt);
+            ui.ctx().request_repaint();
         }
         if !self.auto_stop_on_exit && adv_resp.body_returned.is_none() {
             ui.add_space(5.0_f32);
@@ -7013,6 +7528,9 @@ impl ColabPanel {
             }
         }
 
+        if changed {
+            ui.ctx().request_repaint();
+        }
         changed
     }
 
@@ -7411,14 +7929,18 @@ impl ColabPanel {
         });
 
         let mut changed = false;
+        let mut any_action = false;
         if let Some(note) = copied_notice {
             self.notice = Some(note.to_owned());
+            any_action = true;
         }
         if self.apply_hf_token_action(hf_token_action) {
             changed = true;
+            any_action = true;
         }
         if install_cli_clicked {
             self.trigger_install_cli(ctx);
+            any_action = true;
         } else if switch_adc_clicked {
             self.auth_mode = ColabAuthMode::Adc;
             self.cancel_login();
@@ -7426,6 +7948,7 @@ impl ColabPanel {
             self.user_edited = true;
             self.trigger_auth_refresh(ctx);
             changed = true;
+            any_action = true;
         } else if switch_oauth_clicked {
             self.auth_mode = ColabAuthMode::OAuth2;
             self.cancel_login();
@@ -7433,50 +7956,67 @@ impl ColabPanel {
             self.user_edited = true;
             self.trigger_auth_refresh(ctx);
             changed = true;
+            any_action = true;
         } else if sign_in_clicked {
             self.trigger_begin_login(ctx);
+            any_action = true;
         } else if switch_t4_clicked {
             self.error = None;
             self.on_accelerator_changed(ColabAccelerator::T4, false);
             changed = true;
+            any_action = true;
         } else if switch_cpu_clicked {
             self.error = None;
             self.on_accelerator_changed(ColabAccelerator::Cpu, false);
             changed = true;
+            any_action = true;
         } else if switch_l4_clicked {
             self.error = None;
             self.on_accelerator_changed(ColabAccelerator::L4, false);
             changed = true;
+            any_action = true;
         } else if switch_bf16_clicked {
             self.error = None;
             if let Some(preset) = accelerators::default_preset_for_accelerator(
                 self.accelerator,
                 self.high_mem,
                 ColabServingEngine::Auto,
-            ) {
+            )
+            .filter(|pr| !is_filtered_preset(pr))
+            {
                 self.select_preset(&preset, true);
             } else {
                 self.pick_default_model_for_accelerator();
                 self.user_edited = true;
             }
             changed = true;
+            any_action = true;
         } else if stop_sessions_clicked && !self.defer_lifecycle_actions {
             self.trigger_stop(ctx);
+            any_action = true;
         } else if pick_open_model_clicked {
             self.error = None;
             self.pick_open_model_for_accelerator();
             changed = true;
+            any_action = true;
         } else if pick_smaller_model_clicked {
             self.error = None;
             self.pick_smaller_runnable_model();
             changed = true;
+            any_action = true;
         } else if retry_clicked && !self.defer_lifecycle_actions {
             self.trigger_start(ctx);
+            any_action = true;
         } else if refresh_clicked {
             self.error = None;
             self.trigger_refresh_all(ctx);
+            any_action = true;
         } else if dismiss_clicked {
             self.error = None;
+            any_action = true;
+        }
+        if any_action {
+            ui.ctx().request_repaint();
         }
         changed
     }
@@ -7487,7 +8027,7 @@ impl ColabPanel {
             return 0.0;
         }
         if let Some(p) = self.merged_presets.iter().find(|p| p.model_id == sel) {
-            return p.min_memory_gb;
+            return colab_preset_required_memory_gb(p);
         }
         if let Some(m) = self.ranked.iter().find(|m| m.spec.model_id == sel) {
             return m.estimate.required_memory_gb;
@@ -7563,6 +8103,146 @@ fn colab_usable_accel_memory_gb(
         return obs.min(cap);
     }
     accelerator.usable_accelerator_memory_gb(high_mem)
+}
+
+fn contains_rp_tag(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (idx, _) in lower.match_indices("rp") {
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let next_is_sep_or_end = bytes
+            .get(idx + 2)
+            .is_none_or(|&b| !b.is_ascii_alphanumeric());
+        if prev_ok && next_is_sep_or_end {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_filtered_recommendation_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const BLOCKED: [&str; 7] = [
+        "abliterated",
+        "uncensored",
+        "heretic",
+        "unbound",
+        "nsfw",
+        "roleplay",
+        "erotica",
+    ];
+    BLOCKED.iter().any(|kw| lower.contains(kw)) || contains_rp_tag(&lower)
+}
+
+fn is_filtered_gguf_spec(spec: &LocalModelSpec) -> bool {
+    is_filtered_recommendation_text(&spec.model_id)
+        || is_filtered_recommendation_text(&spec.display_name)
+        || is_filtered_recommendation_text(&spec.hf_repo)
+        || is_filtered_recommendation_text(&spec.hf_file)
+        || is_filtered_recommendation_text(&spec.notes)
+}
+
+fn is_filtered_preset(preset: &ColabPresetModel) -> bool {
+    is_filtered_recommendation_text(&preset.model_id)
+        || is_filtered_recommendation_text(&preset.display_name)
+        || is_filtered_recommendation_text(&preset.hf_repo)
+        || is_filtered_recommendation_text(&preset.notes)
+}
+
+fn sanitize_colab_suggested_best(ranked: &mut [RankedLocalModel]) {
+    let mut has_clean_best = false;
+    for item in ranked.iter_mut() {
+        if item.is_suggested_best {
+            if !item.estimate.fit.runnable() || is_filtered_gguf_spec(&item.spec) {
+                item.is_suggested_best = false;
+                if item.badge.as_deref() == Some("SUGGESTED BEST") {
+                    item.badge = None;
+                }
+            } else {
+                has_clean_best = true;
+            }
+        }
+    }
+    if !has_clean_best {
+        if let Some(best) = ranked
+            .iter_mut()
+            .find(|m| m.estimate.fit.runnable() && !is_filtered_gguf_spec(&m.spec))
+        {
+            best.is_suggested_best = true;
+            best.badge = Some("SUGGESTED BEST".into());
+        }
+    }
+}
+
+fn colab_preset_required_memory_gb(preset: &ColabPresetModel) -> f64 {
+    let req = preset.min_memory_gb.max(preset.size_gb);
+    if req.is_finite() { req.max(0.0) } else { 0.0 }
+}
+
+fn colab_preset_fits_memory(preset: &ColabPresetModel, mem_cap: f64) -> bool {
+    let req = colab_preset_required_memory_gb(preset);
+    mem_cap > 0.5 && req <= mem_cap + 0.05
+}
+
+fn colab_preset_usable(
+    preset: &ColabPresetModel,
+    accelerator: ColabAccelerator,
+    mem_cap: f64,
+) -> bool {
+    accelerators::preset_compatible_with_accelerator(preset, accelerator)
+        && colab_preset_fits_memory(preset, mem_cap)
+}
+
+fn colab_gguf_fits_memory(
+    m: &RankedLocalModel,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+) -> bool {
+    if !m.estimate.fit.runnable() {
+        return false;
+    }
+    let req = m.estimate.required_memory_gb.max(m.spec.size_gb());
+    if !req.is_finite() || req <= 0.0 {
+        return true;
+    }
+    let usable_ram = if accelerator == ColabAccelerator::TpuV6e1 {
+        colab_usable_ram_gb(accelerator, high_mem).min(10.9)
+    } else {
+        colab_usable_ram_gb(accelerator, high_mem)
+    };
+    let max_pool = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => {
+            if accelerator.is_gpu() {
+                accelerator.usable_accelerator_memory_gb(high_mem)
+            } else {
+                usable_ram
+            }
+        }
+        ExecutionFit::GpuPartial => {
+            if accelerator.is_gpu() {
+                accelerator.usable_accelerator_memory_gb(high_mem) + usable_ram
+            } else {
+                usable_ram
+            }
+        }
+        ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => usable_ram,
+        ExecutionFit::TooLarge => return false,
+    };
+    max_pool > 0.5 && req <= max_pool + 0.25
+}
+
+fn colab_gguf_is_runnable(
+    m: &RankedLocalModel,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    resolved_engine: ColabServingEngine,
+) -> bool {
+    if resolved_engine.is_vllm_or_sglang() {
+        return false;
+    }
+    colab_gguf_fits_memory(m, accelerator, high_mem)
 }
 
 fn colab_accel_memory_summary(
@@ -8205,12 +8885,33 @@ fn paint_session_status_strip(
         }
         parts.push(ms.bridge_kind.label().to_owned());
     };
+    let in_flight_boot = (!busy_starting)
+        .then(runtime::in_flight_colab_boot_status)
+        .flatten();
+    let in_flight_boot_active = in_flight_boot.is_some();
+    if in_flight_boot_active {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+    }
     let (dot_tone, label, items): (Color32, &str, Vec<String>) = if busy_starting {
         (
             p.accent,
             "STARTING",
             vec!["Provisioning Colab runtime & local bridge…".to_owned()],
         )
+    } else if let Some((boot_accel, boot_high_mem, boot_progress)) = in_flight_boot {
+        let mut parts = vec![boot_accel.short_label(boot_high_mem).to_owned()];
+        if let Some(prog) = boot_progress {
+            let msg = prog.message.trim();
+            if !msg.is_empty() {
+                parts.push(msg.to_owned());
+            } else {
+                parts.push("Provisioning Colab runtime & local bridge…".to_owned());
+            }
+        } else {
+            parts.push("Provisioning Colab runtime & local bridge…".to_owned());
+        }
+        (p.accent, "PROVISIONING", parts)
     } else {
         match status {
             Some(st) if st.healthy => {
@@ -8316,8 +9017,12 @@ fn paint_session_status_strip(
             .circle_filled(dot_rect.center(), 4.5_f32, dot_ink.gamma_multiply(0.24_f32));
         ui.painter().circle_filled(dot_rect.center(), 2.6_f32, dot_ink);
         ui.label(design::mono_bold(label, 11.0_f32).color(dot_ink));
-        if probing_bridge && !busy_starting && !busy_stopping {
-            design::inline_calm_spinner(ui, 11.0_f32, p.teal);
+        if (probing_bridge || in_flight_boot_active) && !busy_starting && !busy_stopping {
+            design::inline_calm_spinner(
+                ui,
+                11.0_f32,
+                if in_flight_boot_active { p.accent } else { p.teal },
+            );
         }
         if let Some((fb_tag, fb_note)) = fallback_pill {
             let resp = design::pill_tag(ui, &fb_tag, p.amber, true, true);
@@ -8982,7 +9687,10 @@ fn paint_preset_model_row(
     dark: bool,
 ) -> bool {
     let accel_compat = accelerators::preset_compatible_with_accelerator(preset, accelerator);
+    let req_gb = colab_preset_required_memory_gb(preset);
+    let fits = fits && colab_preset_fits_memory(preset, mem_cap);
     let usable = fits && accel_compat;
+    let clickable = editable && usable;
     let is_gated = preset.gated
         || accelerators::model_looks_likely_gated(&preset.hf_repo, Some(&preset.notes))
         || accelerators::model_looks_likely_gated(&preset.model_id, None);
@@ -8995,7 +9703,7 @@ fn paint_preset_model_row(
     };
     let bar_tone = if !usable {
         p.coral
-    } else if mem_cap > 0.5 && preset.min_memory_gb > mem_cap * 0.88 {
+    } else if mem_cap > 0.5 && req_gb > mem_cap * 0.88 {
         p.amber
     } else if is_recommended {
         p.green
@@ -9015,7 +9723,10 @@ fn paint_preset_model_row(
 
     let base_fill = if selected {
         p.wash(tone)
-    } else if is_recommended && usable {
+    } else if !usable {
+        p.panel
+            .gamma_multiply(if dark { 0.45_f32 } else { 0.55_f32 })
+    } else if is_recommended {
         p.field
             .lerp_to_gamma(p.green, if dark { 0.055_f32 } else { 0.038_f32 })
     } else {
@@ -9023,7 +9734,9 @@ fn paint_preset_model_row(
     };
     let base_stroke = if selected {
         Stroke::new(1.1_f32, p.border_for(tone))
-    } else if is_recommended && usable {
+    } else if !usable {
+        Stroke::new(0.65_f32, p.hairline.gamma_multiply(0.7_f32))
+    } else if is_recommended {
         Stroke::new(0.9_f32, p.border_for(p.green))
     } else {
         Stroke::new(0.75_f32, p.hairline)
@@ -9079,7 +9792,7 @@ fn paint_preset_model_row(
                     let track_bg = if dark { p.plinth } else { p.header };
                     ui.painter().rect_filled(bar_rect, 2.0_f32, track_bg);
                     let ratio = if mem_cap > 0.05 {
-                        (preset.min_memory_gb / mem_cap) as f32
+                        (req_gb / mem_cap) as f32
                     } else {
                         1.0_f32
                     };
@@ -9092,7 +9805,7 @@ fn paint_preset_model_row(
                     );
                     let mem_line = format!(
                         "{} / {} GB {pool_unit}",
-                        fmt_gb(preset.min_memory_gb),
+                        fmt_gb(req_gb),
                         fmt_gb(mem_cap)
                     );
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -9204,9 +9917,13 @@ fn paint_preset_model_row(
         let mut interact = ui.interact(
             row_resp.rect,
             ui.id().with("colab-preset-click"),
-            Sense::click(),
+            if clickable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
-        if editable {
+        if clickable {
             interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
             if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
                 prepared.frame.fill =
@@ -9216,6 +9933,8 @@ fn paint_preset_model_row(
                     p.border.lerp_to_gamma(p.muted, 0.45_f32),
                 );
             }
+        } else if editable && !usable {
+            interact = interact.on_hover_cursor(egui::CursorIcon::NotAllowed);
         }
         prepared.paint(ui);
         if (is_recommended && usable) || selected {
@@ -9230,6 +9949,7 @@ fn paint_preset_model_row(
             show_preset_tooltip(
                 ui,
                 preset,
+                accelerator,
                 resolved_engine,
                 pool_unit,
                 mem_cap,
@@ -9238,7 +9958,11 @@ fn paint_preset_model_row(
                 is_gated,
             )
         });
-        editable && interact.clicked()
+        let clicked = clickable && interact.clicked();
+        if clicked {
+            ui.ctx().request_repaint();
+        }
+        clicked
     })
     .inner
 }
@@ -9253,15 +9977,21 @@ fn paint_gguf_specimen_row(
     editable: bool,
     accelerator: ColabAccelerator,
     high_mem: bool,
+    resolved_engine: ColabServingEngine,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let runnable = m.estimate.fit.runnable();
-    let fit_tone = match m.estimate.fit {
-        ExecutionFit::GpuOptimal => p.green,
-        ExecutionFit::CpuOptimal => p.teal,
-        ExecutionFit::GpuPartial | ExecutionFit::CpuTight => p.amber,
-        ExecutionFit::TooLarge => p.coral,
+    let runnable = colab_gguf_is_runnable(m, accelerator, high_mem, resolved_engine);
+    let clickable = editable && runnable;
+    let fit_tone = if !runnable {
+        p.coral
+    } else {
+        match m.estimate.fit {
+            ExecutionFit::GpuOptimal => p.green,
+            ExecutionFit::CpuOptimal => p.teal,
+            ExecutionFit::GpuPartial | ExecutionFit::CpuTight => p.amber,
+            ExecutionFit::TooLarge => p.coral,
+        }
     };
     // On Cloud TPU, GGUF executes via llama-server on the VM's host CPU RAM (matching rank_models_for_colab_with_running).
     let has_gpu_for_gguf = accelerator.is_gpu();
@@ -9316,6 +10046,9 @@ fn paint_gguf_specimen_row(
 
     let base_fill = if selected {
         p.wash(p.teal)
+    } else if !runnable {
+        p.panel
+            .gamma_multiply(if dark { 0.45_f32 } else { 0.55_f32 })
     } else if m.is_suggested_best {
         p.field
             .lerp_to_gamma(p.green, if dark { 0.055_f32 } else { 0.038_f32 })
@@ -9324,6 +10057,8 @@ fn paint_gguf_specimen_row(
     };
     let base_stroke = if selected {
         Stroke::new(1.1_f32, p.border_for(p.teal))
+    } else if !runnable {
+        Stroke::new(0.65_f32, p.hairline.gamma_multiply(0.7_f32))
     } else if m.is_suggested_best {
         Stroke::new(0.9_f32, p.border_for(p.green))
     } else {
@@ -9353,7 +10088,14 @@ fn paint_gguf_specimen_row(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0_f32;
                     let (tps_text, tps_col) = if !runnable {
-                        ("Exceeds mem".to_owned(), p.ink(p.coral))
+                        (
+                            if resolved_engine.is_vllm_or_sglang() {
+                                "GGUF engine only".to_owned()
+                            } else {
+                                "Exceeds mem".to_owned()
+                            },
+                            p.ink(p.coral),
+                        )
                     } else if let Some(meas) = m.measured_decode_tok_s {
                         (format!("{meas:.1} tok/s ✓"), p.ink(p.green))
                     } else {
@@ -9417,7 +10159,7 @@ fn paint_gguf_specimen_row(
                         );
                         if m.running {
                             design::pill_tag(ui, "LIVE", p.green, true, true);
-                        } else if m.is_suggested_best {
+                        } else if m.is_suggested_best && runnable {
                             design::pill_tag(ui, "BEST", p.green, true, false);
                         }
                     });
@@ -9488,9 +10230,13 @@ fn paint_gguf_specimen_row(
         let mut interact = ui.interact(
             row_resp.rect,
             ui.id().with("colab-gguf-click"),
-            Sense::click(),
+            if clickable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
-        if editable {
+        if clickable {
             interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
             if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
                 prepared.frame.fill =
@@ -9500,10 +10246,12 @@ fn paint_gguf_specimen_row(
                     p.border.lerp_to_gamma(p.muted, 0.45_f32),
                 );
             }
+        } else if editable && !runnable {
+            interact = interact.on_hover_cursor(egui::CursorIcon::NotAllowed);
         }
         prepared.paint(ui);
-        if m.is_suggested_best || selected {
-            let spine_col = if m.is_suggested_best {
+        if (m.is_suggested_best && runnable) || selected {
+            let spine_col = if m.is_suggested_best && runnable {
                 p.ink(p.green)
             } else {
                 p.ink(p.teal)
@@ -9511,9 +10259,20 @@ fn paint_gguf_specimen_row(
             paint_left_accent_spine(ui, row_resp.rect, spine_col);
         }
         interact = interact.on_hover_ui(|ui| {
-            show_colab_benchmark_tooltip(ui, m, accelerator, high_mem)
+            show_colab_benchmark_tooltip(
+                ui,
+                m,
+                accelerator,
+                high_mem,
+                resolved_engine,
+                runnable,
+            )
         });
-        editable && interact.clicked()
+        let clicked = clickable && interact.clicked();
+        if clicked {
+            ui.ctx().request_repaint();
+        }
+        clicked
     })
     .inner
 }
@@ -9522,6 +10281,7 @@ fn paint_gguf_specimen_row(
 fn show_preset_tooltip(
     ui: &mut Ui,
     preset: &ColabPresetModel,
+    accelerator: ColabAccelerator,
     resolved_engine: ColabServingEngine,
     pool_unit: &str,
     mem_cap: f64,
@@ -9530,7 +10290,43 @@ fn show_preset_tooltip(
     is_gated: bool,
 ) {
     let tp = theme::palette(ui);
+    let req_gb = colab_preset_required_memory_gb(preset);
     ui.set_max_width(340.0_f32);
+    if !accel_compat {
+        let reason = if !accelerator.supports_fp8()
+            && accelerators::model_looks_fp8(&preset.model_id, Some(&preset.quant))
+        {
+            format!(
+                "Cannot select: {} does not support native FP8 models. Choose a BF16/INT4 model or switch to L4 / G4 / H100.",
+                accelerator.short_label(false)
+            )
+        } else {
+            format!(
+                "Cannot select: incompatible with {}. Switch hardware or choose a compatible model.",
+                accelerator.short_label(false)
+            )
+        };
+        ui.add(
+            egui::Label::new(design::semibold(reason, 11.5_f32).color(tp.ink(tp.coral))).wrap(),
+        );
+        ui.add_space(4.0_f32);
+    } else if !fits {
+        ui.add(
+            egui::Label::new(
+                design::semibold(
+                    format!(
+                        "Cannot select: requires {} GB, exceeding {} GB usable {pool_unit}. Choose a smaller model or larger accelerator.",
+                        fmt_gb(req_gb),
+                        fmt_gb(mem_cap)
+                    ),
+                    11.5_f32,
+                )
+                .color(tp.ink(tp.coral)),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0_f32);
+    }
     ui.label(design::semibold(&preset.display_name, 12.0_f32).color(tp.text));
     ui.label(
         RichText::new(format!("Repo: {}", preset.hf_repo))
@@ -9566,7 +10362,7 @@ fn show_preset_tooltip(
     ui.label(
         RichText::new(format!(
             "Memory requirement: min {} GB / {} GB {pool_unit}",
-            fmt_gb(preset.min_memory_gb),
+            fmt_gb(req_gb),
             fmt_gb(mem_cap)
         ))
         .monospace()
@@ -9602,9 +10398,35 @@ fn show_colab_benchmark_tooltip(
     m: &RankedLocalModel,
     accelerator: ColabAccelerator,
     high_mem: bool,
+    resolved_engine: ColabServingEngine,
+    runnable: bool,
 ) {
     let tp = theme::palette(ui);
     ui.set_max_width(340.0_f32);
+    if !runnable {
+        let reason = if resolved_engine.is_vllm_or_sglang() {
+            format!(
+                "Cannot select: GGUF models require llama-server or Ollama (current engine: {}).",
+                resolved_engine.label()
+            )
+        } else if !m.estimate.fit_note.trim().is_empty() {
+            format!(
+                "Cannot select: {} on {} — enable 'Runnable only' or switch to a larger accelerator.",
+                m.estimate.fit_note.trim(),
+                accelerator.short_label(high_mem)
+            )
+        } else {
+            format!(
+                "Cannot select: requires {:.1} GB, exceeding available memory on {}.",
+                m.estimate.required_memory_gb.max(m.spec.size_gb()),
+                accelerator.short_label(high_mem)
+            )
+        };
+        ui.add(
+            egui::Label::new(design::semibold(reason, 11.5_f32).color(tp.ink(tp.coral))).wrap(),
+        );
+        ui.add_space(4.0_f32);
+    }
     let mut lines = Vec::new();
     if !m.spec.hf_repo.trim().is_empty() {
         lines.push(format!("Repo: {}", m.spec.hf_repo));
@@ -9616,7 +10438,7 @@ fn show_colab_benchmark_tooltip(
             "Estimated baseline: ~{:.1} tok/s decode · ~{:.0} tok/s prefill",
             m.estimate.estimated_decode_tok_s, m.estimate.estimated_prefill_tok_s
         ));
-    } else if m.estimate.fit.runnable() {
+    } else if runnable {
         lines.push(format!(
             "Estimated throughput: ~{:.1} tok/s decode · ~{:.0} tok/s prefill",
             m.estimate.estimated_decode_tok_s, m.estimate.estimated_prefill_tok_s
@@ -10327,7 +11149,7 @@ fn model_id_matches_served(served: &str, selected: &str, is_ollama: bool) -> boo
     if served_t.is_empty() || selected_t.is_empty() {
         return false;
     }
-    if served_t == selected_t {
+    if served_t.eq_ignore_ascii_case(selected_t) {
         return true;
     }
     let (sel_base, sel_had_prefix) = strip_ollama_prefix(selected_t);
@@ -10339,19 +11161,19 @@ fn model_id_matches_served(served: &str, selected: &str, is_ollama: bool) -> boo
     if !treat_as_ollama {
         return false;
     }
-    if srv_base == sel_base {
+    if srv_base.eq_ignore_ascii_case(sel_base) {
         return true;
     }
-    if !sel_base.contains(':') && srv_base == format!("{sel_base}:latest") {
+    if !sel_base.contains(':') && srv_base.eq_ignore_ascii_case(&format!("{sel_base}:latest")) {
         return true;
     }
     if let Some(stripped) = sel_base.strip_suffix(":latest") {
-        if srv_base == stripped {
+        if srv_base.eq_ignore_ascii_case(stripped) {
             return true;
         }
     }
     if let Some(stripped) = srv_base.strip_suffix(":latest") {
-        if sel_base == stripped {
+        if sel_base.eq_ignore_ascii_case(stripped) {
             return true;
         }
     }
@@ -10515,9 +11337,127 @@ fn toggle_chip_sized(
         .min_size(egui::vec2(0.0_f32, min_h))
         .wrap_mode(egui::TextWrapMode::Extend);
     let resp = ui.add_enabled(enabled, btn);
+    if resp.clicked() {
+        ui.ctx().request_repaint();
+    }
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         resp
     }
+}
+
+fn allocate_toggle_chip_slot(
+    ui: &mut Ui,
+    measure_label: &str,
+    enabled: bool,
+    font_size: f32,
+    min_h: f32,
+) -> (Rect, egui::Response) {
+    let measure_galley = egui::WidgetText::from(design::semibold(measure_label, font_size))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+    let pad = ui.spacing().button_padding;
+    let sz = egui::vec2(
+        (measure_galley.size().x + pad.x * 2.0_f32).ceil(),
+        (measure_galley.size().y + pad.y * 2.0_f32)
+            .max(min_h)
+            .max(ui.spacing().interact_size.y)
+            .ceil(),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(sz, sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    (rect, resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_toggle_chip_slot(
+    ui: &Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    tone: Color32,
+    p: theme::Palette,
+    font_size: f32,
+    corner_radius: u8,
+) {
+    if ui.is_rect_visible(rect) {
+        let mut fill = if selected {
+            p.panel
+                .lerp_to_gamma(tone, if p.dark { 0.28 } else { 0.18 })
+        } else if enabled && resp.hovered() {
+            p.hover
+        } else {
+            p.header
+        };
+        let mut ink = if selected {
+            p.ink_on(tone, fill)
+        } else {
+            p.text
+        };
+        let mut border = if selected {
+            p.border
+                .lerp_to_gamma(ink, if p.dark { 0.55 } else { 0.45 })
+        } else if enabled && resp.hovered() {
+            p.border.lerp_to_gamma(p.muted, 0.45)
+        } else {
+            p.border
+        };
+        if !enabled {
+            let alpha = ui.visuals().disabled_alpha();
+            fill = fill.gamma_multiply(alpha);
+            ink = ink.gamma_multiply(alpha);
+            border = border.gamma_multiply(alpha);
+        }
+        let text = if selected {
+            design::semibold(label, font_size).color(ink)
+        } else {
+            design::medium(label, font_size).color(ink)
+        };
+        let galley = egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            corner_radius,
+            fill,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        if enabled && resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5_f32),
+                corner_radius.saturating_add(1),
+                Stroke::new(1.25_f32, p.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        painter.galley(pos, galley, ink);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, label)
+    });
 }

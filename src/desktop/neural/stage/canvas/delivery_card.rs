@@ -4,10 +4,13 @@ use super::super::super::{widgets, TEAL};
 use super::super::{
     clock,
     model::{clip, DeliveryNode, Node},
-    Focus, View,
+    Action, Actions, Focus, Tool, View,
 };
 use super::{
-    delta_stage::{compact_bytes, delta_is_visual, match_delivery_revision, revision_headline},
+    delta_stage::{
+        compact_bytes, delta_is_visual, match_delivery_revision, revision_format_badge,
+        revision_headline,
+    },
     lit_opacity, stage_hover_text, tooltips_allowed, DeliveryFilter, DeliveryListCache, LitSet,
     StageDeltaView, State, COL_INSET_X, CORAL_ISSUE,
 };
@@ -16,21 +19,22 @@ use crate::desktop::{
         service::{DeltaService, Priority},
         ui as delta_ui, DeltaResult, FileRevision, FileRevisionLedger,
     },
-    design, theme,
+    design, document, theme,
 };
 use eframe::egui::{
     self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText, Sense,
     Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-const DELIVERY_CARD_H: f32 = 110.0_f32;
+const DELIVERY_CARD_H: f32 = 128.0_f32;
 
 #[derive(Clone, Copy)]
 struct DeliveryCardMetrics {
     card_h: f32,
     header_h: f32,
     title_h: f32,
+    summary_h: f32,
     footer_h: f32,
 }
 
@@ -45,16 +49,18 @@ impl DeliveryCardMetrics {
             .fonts_mut(|f| f.row_height(&FontId::proportional(11.5_f32)))
             .max(14.0_f32);
         let header_h = (small_line + 7.0_f32).max(22.0_f32);
-        let title_h = (body_line * 2.0_f32 + 4.0_f32).max(36.0_f32);
+        let title_h = (body_line * 2.0_f32 + 3.0_f32).max(34.0_f32);
+        let summary_h = (small_line + 1.0_f32).max(15.0_f32);
         let footer_h = (small_line + 6.0_f32).max(22.0_f32);
         // 7px top + 7px bottom padding + inter-row breathing room
-        let card_h = (14.0_f32 + header_h + 3.0_f32 + title_h + 4.0_f32 + footer_h)
+        let card_h = (14.0_f32 + header_h + 3.0_f32 + title_h + 3.0_f32 + summary_h + 4.0_f32 + footer_h)
             .ceil()
             .max(DELIVERY_CARD_H);
         Self {
             card_h,
             header_h,
             title_h,
+            summary_h,
             footer_h,
         }
     }
@@ -311,6 +317,7 @@ pub(super) fn paint_deliveries_column<'a>(
     active_lit: &LitSet,
     has_focus: bool,
     focus: &mut Focus,
+    actions: &mut Actions,
     next_hovered: &mut Option<Node>,
     delivery_rects: &mut Vec<(&'a str, &'a str, &'a str, Rect)>,
     p: theme::Palette,
@@ -399,24 +406,46 @@ pub(super) fn paint_deliveries_column<'a>(
     );
 
     if ordered_indices.is_empty() {
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+        egui::ScrollArea::vertical()
+            .id_salt("stage-deliveries-empty")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(10.0_f32);
-                let msg = if total_n == 0 {
-                    "No deliverables yet."
-                } else {
-                    "No deliverables match this filter."
-                };
-                ui.label(RichText::new(msg).size(12.0_f32).color(p.muted));
-                if state.delivery_filter != DeliveryFilter::All
-                    && ui
-                        .small_button("Show all")
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                {
-                    state.delivery_filter = DeliveryFilter::All;
-                }
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.set_max_width(card_w);
+                        ui.add_space(10.0_f32);
+                        let msg = if total_n == 0 {
+                            "No deliverables yet."
+                        } else {
+                            "No deliverables match this filter."
+                        };
+                        ui.label(RichText::new(msg).size(12.0_f32).color(p.muted));
+                        if state.delivery_filter != DeliveryFilter::All {
+                            ui.add_space(4.0_f32);
+                            if ui
+                                .small_button("Show all")
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.delivery_filter = DeliveryFilter::All;
+                            }
+                        } else if total_n == 0 {
+                            paint_empty_deliveries_workspace_drafts(
+                                ui,
+                                view,
+                                ledger,
+                                delta_view,
+                                card_w,
+                                allow_tooltips,
+                                actions,
+                                p,
+                                dark,
+                            );
+                        }
+                        ui.add_space(12.0_f32);
+                    });
             });
         return;
     }
@@ -599,10 +628,13 @@ fn paint_delivery_card(
         view.color(&d.owner)
     };
 
+    let is_unreviewed = delivery_is_unreviewed(d);
     let fill = if selected {
         p.panel.lerp_to_gamma(owner_col, if dark { 0.14_f32 } else { 0.08_f32 })
     } else if hovered {
         p.panel.lerp_to_gamma(p.hover, if dark { 0.55_f32 } else { 0.45_f32 })
+    } else if is_unreviewed {
+        p.panel.lerp_to_gamma(p.amber, if dark { 0.036_f32 } else { 0.024_f32 })
     } else {
         p.panel
     };
@@ -614,6 +646,12 @@ fn paint_delivery_card(
         Stroke::new(1.35_f32, col.gamma_multiply(0.82_f32))
     } else if is_lit && !active_lit.is_empty() {
         Stroke::new(1.2_f32, widgets::dual_border(p, dark, owner_col))
+    } else if is_unreviewed {
+        let col = p.border.lerp_to_gamma(
+            p.ink_on(p.amber, fill),
+            if dark { 0.48_f32 } else { 0.42_f32 },
+        );
+        Stroke::new(1.15_f32, col)
     } else {
         Stroke::new(1.0_f32, p.border)
     };
@@ -688,6 +726,37 @@ fn paint_delivery_card(
             ui.painter()
                 .with_clip_rect(title_clip)
                 .galley(title_rect.min, title_galley, p.text);
+        }
+
+        // Row 2.5: Clean 1-line readable summary preview from `supported_use`
+        let summary_top = title_rect.bottom() + 3.0_f32;
+        let summary_rect = Rect::from_min_size(
+            pos2(inner_rect.left(), summary_top),
+            vec2(left_w, metrics.summary_h),
+        );
+        let summary_clip = summary_rect.intersect(ui.clip_rect());
+        if summary_clip.is_positive() {
+            let summary_line = if !d.supported_use.trim().is_empty() {
+                Some(document::excerpt(&d.supported_use, 150))
+            } else if let Some(rem) = d.remaining.first().filter(|r| !r.trim().is_empty()) {
+                Some(format!("Remaining: {}", clip(rem, 110)))
+            } else {
+                None
+            };
+            if let Some(summary_txt) = summary_line.filter(|s| !s.is_empty()) {
+                let sum_galley = WidgetText::from(
+                    RichText::new(summary_txt).size(11.0_f32).color(p.muted),
+                )
+                .into_galley(ui, Some(TextWrapMode::Truncate), left_w, TextStyle::Small);
+                ui.painter().with_clip_rect(summary_clip).galley(
+                    pos2(
+                        summary_rect.left(),
+                        summary_rect.center().y - sum_galley.size().y * 0.5_f32,
+                    ),
+                    sum_galley,
+                    p.muted,
+                );
+            }
         }
 
         // Row 3: Bottom-pinned primary artifact filename + byte size (or record-only metadata)
@@ -806,6 +875,37 @@ fn paint_delivery_card(
             }
         }
 
+        let resp = if resp.hovered() && !peer_hovered && !thumb_hovered && allow_tooltips {
+            let mut tip = d.title.clone();
+            if !d.supported_use.trim().is_empty() {
+                tip.push_str(&format!("\n{}", document::excerpt(&d.supported_use, 240)));
+            }
+            if !d.artifacts.is_empty() {
+                let names: Vec<&str> = d
+                    .artifacts
+                    .iter()
+                    .take(4)
+                    .map(|a| {
+                        if !a.name.trim().is_empty() {
+                            a.name.as_str()
+                        } else {
+                            a.path.as_str()
+                        }
+                    })
+                    .collect();
+                let suffix = if d.artifacts.len() > 4 {
+                    format!(" (+{} more)", d.artifacts.len() - 4)
+                } else {
+                    String::new()
+                };
+                tip.push_str(&format!("\nFiles: {}{suffix}", names.join(", ")));
+            }
+            tip.push_str("\nClick to inspect summary & preview files");
+            resp.on_hover_text(tip)
+        } else {
+            resp
+        };
+
         if resp.hovered() || thumb_hovered || peer_hovered {
             *next_hovered = Some(Node::Delivery(d.reference.clone()));
         }
@@ -819,6 +919,330 @@ fn paint_delivery_card(
     });
 
     card_rect
+}
+
+struct DraftFileRow<'a> {
+    latest: &'a FileRevision,
+    edit_count: usize,
+}
+
+fn collect_scoped_draft_files<'a>(
+    ledger: &'a FileRevisionLedger,
+    scope_work: Option<&str>,
+    max_rows: usize,
+) -> (Vec<DraftFileRow<'a>>, usize) {
+    let raw: Vec<&FileRevision> = match scope_work {
+        Some(wid) => ledger.latest_for_work(wid, 96),
+        None => ledger.latest_revisions(96),
+    };
+    let mut rows: Vec<DraftFileRow<'a>> = Vec::new();
+    let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
+    for rev in raw {
+        let key = {
+            let trimmed = rev
+                .current
+                .path
+                .trim()
+                .trim_start_matches("./")
+                .trim_start_matches('/');
+            if !trimmed.is_empty() {
+                trimmed.to_ascii_lowercase()
+            } else {
+                rev.short_name().to_ascii_lowercase()
+            }
+        };
+        if let Some(&idx) = by_path.get(&key) {
+            rows[idx].edit_count = rows[idx].edit_count.saturating_add(1);
+        } else {
+            let idx = rows.len();
+            by_path.insert(key, idx);
+            rows.push(DraftFileRow {
+                latest: rev,
+                edit_count: 1,
+            });
+        }
+    }
+    let total_unique = rows.len();
+    rows.truncate(max_rows);
+    (rows, total_unique)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_empty_deliveries_workspace_drafts(
+    ui: &mut Ui,
+    view: &View,
+    ledger: &FileRevisionLedger,
+    delta_view: &mut StageDeltaView,
+    card_w: f32,
+    allow_tooltips: bool,
+    actions: &mut Actions,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let (draft_files, total_unique) = collect_scoped_draft_files(ledger, view.scope_work, 4);
+    if draft_files.is_empty() {
+        ui.add_space(4.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new("Formal packages appear here when a persona delivers results.")
+                    .size(11.2_f32)
+                    .color(p.muted_subtle()),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0_f32);
+        if ui
+            .add(
+                egui::Button::new(
+                    design::medium("Browse Files ↗", 11.2_f32).color(p.ink(TEAL)),
+                )
+                .fill(widgets::dual_wash(p, dark, TEAL))
+                .stroke(Stroke::new(0.8_f32, widgets::dual_border(p, dark, TEAL)))
+                .corner_radius(6),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Browse workspace files & artifacts")
+            .clicked()
+        {
+            actions.push(Action::OpenTool(Tool::Artifacts));
+        }
+        return;
+    }
+
+    ui.add_space(8.0_f32);
+    let inner_w = (card_w - 20.0_f32).max(80.0_f32);
+    let card_fill = p
+        .panel
+        .lerp_to_gamma(TEAL, if dark { 0.038_f32 } else { 0.025_f32 });
+    egui::Frame::new()
+        .fill(card_fill)
+        .stroke(Stroke::new(0.9_f32, widgets::dual_border(p, dark, TEAL)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(10, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 5.0_f32;
+
+            let heading_lbl = if inner_w < 210.0_f32 {
+                "DRAFT FILES"
+            } else {
+                "IN-PROGRESS WORKSPACE FILES"
+            };
+            let count_txt = if total_unique == 1 {
+                "1 file".to_owned()
+            } else {
+                format!("{total_unique} files")
+            };
+            egui::Sides::new()
+                .height(16.0_f32)
+                .spacing(6.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                design::mono_bold(heading_lbl, 9.6_f32)
+                                    .extra_letter_spacing(0.8_f32)
+                                    .color(p.ink_on(TEAL, card_fill)),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    },
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&count_txt)
+                                    .monospace()
+                                    .size(9.8_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap_mode(TextWrapMode::Extend)
+                            .selectable(false),
+                        );
+                    },
+                );
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Saved in workspace — not formally delivered yet.")
+                        .size(11.0_f32)
+                        .color(p.muted),
+                )
+                .wrap()
+                .selectable(false),
+            );
+
+            ui.add_space(1.0_f32);
+            for row in &draft_files {
+                let rev = row.latest;
+                let (fmt_tag, fmt_col) = revision_format_badge(rev, None);
+                let author_name = view.model.label(&rev.persona_id);
+                let author_hue = view.color(&rev.persona_id);
+                let edits_txt = if row.edit_count > 1 {
+                    if inner_w < 215.0_f32 {
+                        format!("{}×", row.edit_count)
+                    } else {
+                        format!("{} edits", row.edit_count)
+                    }
+                } else {
+                    rev.rev_badge()
+                };
+
+                let row_h = 26.0_f32;
+                let (rect, resp) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::click());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                let hovered = resp.hovered() || resp.has_focus();
+                let row_fill = if hovered {
+                    p.hover
+                } else {
+                    p.canvas
+                        .lerp_to_gamma(p.panel, if dark { 0.55_f32 } else { 0.65_f32 })
+                };
+                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                painter.rect(
+                    rect,
+                    CornerRadius::same(6),
+                    row_fill,
+                    Stroke::new(
+                        0.75_f32,
+                        if hovered {
+                            widgets::dual_border(p, dark, TEAL)
+                        } else {
+                            p.hairline
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+
+                let cy = rect.center().y;
+                let mut left_x = rect.left() + 6.0_f32;
+                let mut right_x = rect.right() - 7.0_f32;
+
+                // Format tag pill
+                let badge_fill = widgets::dual_wash(p, dark, fmt_col);
+                let badge_ink = p.ink_on(fmt_col, badge_fill);
+                let bg = WidgetText::from(design::mono_bold(fmt_tag, 8.8_f32).color(badge_ink))
+                    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+                let bw = bg.size().x + 8.0_f32;
+                let bh = 16.0_f32;
+                let brect = Rect::from_min_size(pos2(left_x, cy - bh * 0.5_f32), vec2(bw, bh));
+                painter.rect(
+                    brect,
+                    CornerRadius::same(4),
+                    badge_fill,
+                    Stroke::new(0.65_f32, badge_ink.gamma_multiply(0.35_f32)),
+                    StrokeKind::Inside,
+                );
+                painter.galley(
+                    pos2(
+                        brect.center().x - bg.size().x * 0.5_f32,
+                        brect.center().y - bg.size().y * 0.5_f32,
+                    ),
+                    bg,
+                    badge_ink,
+                );
+                left_x = brect.right() + 6.0_f32;
+
+                // Author dot + edit count on right
+                let dot_ink = p.ink_on(author_hue, row_fill);
+                painter.circle_filled(pos2(right_x - 3.0_f32, cy), 2.8_f32, dot_ink);
+                right_x -= 10.0_f32;
+
+                let ed_g = WidgetText::from(
+                    RichText::new(&edits_txt)
+                        .monospace()
+                        .size(9.5_f32)
+                        .color(p.muted),
+                )
+                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+                let ed_sz = ed_g.size();
+                if right_x - ed_sz.x - left_x >= 44.0_f32 {
+                    painter.galley(pos2(right_x - ed_sz.x, cy - ed_sz.y * 0.5_f32), ed_g, p.muted);
+                    right_x -= ed_sz.x + 6.0_f32;
+                }
+
+                // Truncated filename
+                let name_w = (right_x - left_x).max(20.0_f32);
+                let name_g = WidgetText::from(
+                    design::semibold(rev.short_name(), 11.5_f32).color(p.text),
+                )
+                .into_galley(ui, Some(TextWrapMode::Truncate), name_w, TextStyle::Small);
+                painter.galley(
+                    pos2(left_x, cy - name_g.size().y * 0.5_f32),
+                    name_g,
+                    p.text,
+                );
+
+                let resp = stage_hover_text(
+                    resp,
+                    allow_tooltips,
+                    format!(
+                        "{} · {}\nBy {author_name}\nClick to inspect file & diffs on Stage",
+                        rev.current.path,
+                        if row.edit_count > 1 {
+                            format!("{} edits", row.edit_count)
+                        } else {
+                            rev.rev_badge()
+                        }
+                    ),
+                );
+                if resp.clicked() {
+                    delta_view.open_revision(rev.id, None, true);
+                }
+            }
+
+            if total_unique > draft_files.len() {
+                let more = total_unique - draft_files.len();
+                ui.label(
+                    RichText::new(format!(
+                        "+{more} more {} in workspace",
+                        if more == 1 { "file" } else { "files" }
+                    ))
+                    .size(10.5_f32)
+                    .color(p.muted),
+                );
+            }
+
+            ui.add_space(2.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
+                let files_fill = widgets::dual_wash(p, dark, TEAL);
+                let files_ink = p.ink_on(TEAL, files_fill);
+                if ui
+                    .add(
+                        egui::Button::new(design::semibold("Open Files ↗", 11.0_f32).color(files_ink))
+                            .fill(files_fill)
+                            .stroke(Stroke::new(0.8_f32, widgets::dual_border(p, dark, TEAL)))
+                            .corner_radius(6),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Browse & read all workspace files")
+                    .clicked()
+                {
+                    actions.push(Action::OpenTool(Tool::Artifacts));
+                }
+                if ui
+                    .add(
+                        egui::Button::new(design::medium("View diffs ↗", 11.0_f32).color(p.text))
+                            .fill(p.panel)
+                            .stroke(Stroke::new(0.8_f32, p.border))
+                            .corner_radius(6),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Open In-Place Visual Delta Stage")
+                    .clicked()
+                {
+                    delta_view.persona_filter = None;
+                    delta_view.file_filter = None;
+                    delta_view.follow_live = true;
+                    delta_view.playing = false;
+                    delta_view.expanded = true;
+                }
+            });
+        });
 }
 
 /// Single-pass 2-line wrapped layout for a Deliverable card title (zero binary-search shaping).

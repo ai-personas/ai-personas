@@ -159,6 +159,7 @@ impl ColabAccelerator {
                     (Self::A100, true),
                     (Self::A100, false),
                     (Self::L4, false),
+                    (Self::TpuV6e1, false),
                 ];
                 if allow_low_tier_fallback {
                     v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
@@ -171,6 +172,7 @@ impl ColabAccelerator {
                     (Self::A100, true),
                     (Self::A100, false),
                     (Self::L4, false),
+                    (Self::TpuV6e1, false),
                 ];
                 if allow_low_tier_fallback {
                     v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
@@ -183,6 +185,7 @@ impl ColabAccelerator {
                     (Self::G4, false),
                     (Self::A100, false),
                     (Self::L4, false),
+                    (Self::TpuV6e1, false),
                 ];
                 if allow_low_tier_fallback {
                     v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
@@ -195,6 +198,7 @@ impl ColabAccelerator {
                     (Self::G4, false),
                     (Self::H100, false),
                     (Self::L4, false),
+                    (Self::TpuV6e1, false),
                 ];
                 if allow_low_tier_fallback {
                     v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
@@ -746,6 +750,21 @@ impl ColabServingEngine {
         matches!(self, Self::VllmTpu | Self::SglangJax)
     }
 
+    /// Whether `self` on `accelerator` defaults to a curated safetensors preset
+    /// (`vLLM` / `SGLang` / `vLLM-TPU` / `SGLang-JAX`) rather than a GGUF (`llama-server`).
+    ///
+    /// - `T4 + Auto` -> `false` (`llama-server` + 4-slot `Qwen3.5-9B-GGUF:Q4_K_M`)
+    /// - `L4 / A100 / H100 / G4 + Auto` -> `true` (`vLLM`, 8–16 slots)
+    /// - `TPU v5e-1 / TPU v6e-1 + Auto` -> `true` (`vLLM-TPU`, 4–8 slots)
+    pub fn auto_prefers_safetensors_preset(self, accelerator: ColabAccelerator) -> bool {
+        if self.is_vllm_or_sglang() {
+            return self.supports_accelerator(accelerator);
+        }
+        self == Self::Auto
+            && (accelerator.is_tpu()
+                || (accelerator.is_gpu() && accelerator != ColabAccelerator::T4))
+    }
+
     /// Resolve an engine selection into a concrete non-`Auto` serving engine that
     /// matches the chosen Colab accelerator and model format.
     pub fn resolve(
@@ -775,6 +794,13 @@ impl ColabServingEngine {
                     Self::LlamaServer
                 } else if is_gguf {
                     Self::LlamaServer
+                } else if accelerator == ColabAccelerator::T4 {
+                    let trimmed = model_id.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                        Self::LlamaServer
+                    } else {
+                        Self::Vllm
+                    }
                 } else {
                     Self::Vllm
                 }
@@ -947,7 +973,7 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             min_memory_gb: 12.0,
             supports_tpu: true,
             supports_gpu: true,
-            notes: "Fast ungated 4B instruct model (256K ctx, tool calling) — default for TPU v5e-1 (16 GB HBM) and T4/L4 GPUs.".into(),
+            notes: "Fast ungated 4B instruct model (256K ctx, tool calling) — default for TPU v5e-1 (16 GB HBM) and T4 (16 GB).".into(),
             context_length: 262_144,
             active_params_b: 4.0,
             gated: false,
@@ -965,7 +991,7 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             min_memory_gb: 14.0,
             supports_tpu: true,
             supports_gpu: true,
-            notes: "Ungated 8.2B FP8 model (40K ctx, strong structured JSON & tool calling) — fits TPU v6e-1 Trillium (31.25 GB HBM) and L4/G4/H100 GPUs.".into(),
+            notes: "Ungated 8.2B FP8 model (40K ctx, strong structured JSON & tool calling) — default for TPU v6e-1 Trillium (31.25 GB HBM, fast XLA compile) and fits L4/G4/H100 GPUs.".into(),
             context_length: 40_960,
             active_params_b: 8.2,
             gated: false,
@@ -1743,12 +1769,75 @@ fn is_gated_preset(preset: &ColabPresetModel) -> bool {
         || model_looks_likely_gated(&preset.model_id, None)
 }
 
+/// Estimated KV cache headroom (GiB) left after loading `preset`'s weights and
+/// runtime/CUDA-graph/XLA overhead inside the serving engine's utilization budget.
+pub(crate) fn preset_kv_headroom_gb(
+    preset: &ColabPresetModel,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+) -> f64 {
+    let mem_gb = accelerator.usable_accelerator_memory_gb(high_mem);
+    let (util, overhead_gb) = if accelerator.is_gpu() {
+        let u = if mem_gb >= 38.0 { 0.90 } else { 0.85 };
+        (u, 1.5)
+    } else if accelerator.is_tpu() {
+        (0.90, 2.0)
+    } else {
+        return 0.0;
+    };
+    mem_gb * util - preset.size_gb * 1.08 - overhead_gb
+}
+
+/// Minimum KV cache headroom (GiB) required for a default preset to batch
+/// concurrent personas cleanly at 16K–40K context without OOM step-downs.
+fn min_default_multi_seq_kv_headroom_gb(
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+) -> f64 {
+    let mem_gb = accelerator.usable_accelerator_memory_gb(high_mem);
+    if mem_gb >= 36.0 {
+        8.0
+    } else if mem_gb >= 20.0 {
+        5.5
+    } else {
+        2.0
+    }
+}
+
+/// Whether `preset` is architecturally compatible with `accelerator` and leaves
+/// enough KV cache headroom inside vLLM / SGLang / vLLM-TPU's utilization budget
+/// to serve multiple concurrent personas comfortably without context truncation.
+pub(crate) fn preset_fits_multi_seq_on_accelerator(
+    preset: &ColabPresetModel,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+) -> bool {
+    preset_compatible_with_accelerator(preset, accelerator)
+        && preset.min_memory_gb <= accelerator.usable_accelerator_memory_gb(high_mem)
+        && preset_kv_headroom_gb(preset, accelerator, high_mem)
+            >= min_default_multi_seq_kv_headroom_gb(accelerator, high_mem)
+}
+
+/// Default 4-slot unified-KV GGUF model selected out of the box for Google Colab T4
+/// (`Auto` / `llama-server`) so 4 personas stream concurrently on 15 GiB VRAM.
+pub const DEFAULT_T4_AUTO_GGUF_MODEL_ID: &str = "hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M";
+
+/// Look up the curated `LocalModelSpec` for [`DEFAULT_T4_AUTO_GGUF_MODEL_ID`].
+pub fn default_t4_gguf_spec() -> Option<LocalModelSpec> {
+    curated_catalog()
+        .into_iter()
+        .find(|s| s.model_id.eq_ignore_ascii_case(DEFAULT_T4_AUTO_GGUF_MODEL_ID))
+}
+
 /// Select the best curated `vLLM` / `SGLang` / `vLLM-TPU` / `SGLang-JAX` preset that
 /// fits `accelerator` (and `high_mem`) for the requested `engine`.
 ///
-/// Prefers ungated presets so default launches succeed without `HF_TOKEN`,
-/// then selects the largest fitting memory tier and tie-breaks by earliest
-/// curated index (`ib.cmp(ia)`).
+/// Prefers ungated presets with comfortable multi-sequence KV cache headroom so
+/// default launches succeed without `HF_TOKEN` and batch 4–16 concurrent personas
+/// at 16K–64K context, then picks the strongest model capability (`params_b`),
+/// prefers quantized checkpoints with greater KV headroom on ties (e.g. FP8/AWQ
+/// over BF16 of equal size), and tie-breaks deterministically by earliest curated
+/// index (`ib.cmp(ia)`).
 pub fn default_preset_for_accelerator(
     accelerator: ColabAccelerator,
     high_mem: bool,
@@ -1757,21 +1846,24 @@ pub fn default_preset_for_accelerator(
     match engine {
         ColabServingEngine::VllmTpu | ColabServingEngine::SglangJax if accelerator.is_tpu() => {}
         ColabServingEngine::Vllm | ColabServingEngine::Sglang if accelerator.is_gpu() => {}
-        ColabServingEngine::Auto if accelerator.is_tpu() || accelerator.is_gpu() => {}
+        ColabServingEngine::Auto
+            if accelerator.is_tpu()
+                || (accelerator.is_gpu() && accelerator != ColabAccelerator::T4) => {}
         _ => return None,
     }
 
     let mem_gb = accelerator.usable_accelerator_memory_gb(high_mem);
-    // Account for vLLM/SGLang's --gpu-memory-utilization (0.90 on >=38 GiB, 0.85 on T4/L4)
-    // plus ~1.8 GiB KV/CUDA-graph multi-sequence headroom so default presets batch 4-12
-    // concurrent personas without OOM step-downs to max_num_seqs=1.
-    let multi_seq_weight_cap = if accelerator.is_gpu() {
-        let util = if mem_gb >= 38.0 { 0.90 } else { 0.85 };
-        (mem_gb * util - 1.8).max(1.0)
-    } else {
-        (mem_gb * 0.92 - 1.8).max(1.0)
+    let fits_multi_seq =
+        |p: &ColabPresetModel| preset_fits_multi_seq_on_accelerator(p, accelerator, high_mem);
+    // On Cloud TPU (`vllm-torchtpu` / `vllm-tpu`), cold XLA FX-graph compilation time scales
+    // steeply with layer count and weight footprint: 40-layer 14B models (e.g. Qwen3-14B-FP8,
+    // 16.3 GB) exceed 10 minutes across bucket ranges, whereas <=10B / <=12 GB models
+    // (e.g. Qwen3-8B-FP8, 8.6 GB, 36 layers) compile in ~3-5 minutes and leave 20+ GB HBM for
+    // multi-persona KV cache. Prefer fast-compiling TPU presets as the default while keeping
+    // larger curated models (such as Qwen3-14B-FP8) explicitly selectable.
+    let fast_tpu_compile = |p: &ColabPresetModel| {
+        !accelerator.is_tpu() || (p.params_b <= 10.0 && p.size_gb <= 12.0)
     };
-    let fits_multi_seq = |p: &ColabPresetModel| p.size_gb <= multi_seq_weight_cap;
     let presets = curated_tpu_vllm_models();
     presets
         .into_iter()
@@ -1783,9 +1875,15 @@ pub fn default_preset_for_accelerator(
             (!is_gated_preset(a))
                 .cmp(&!is_gated_preset(b))
                 .then_with(|| fits_multi_seq(a).cmp(&fits_multi_seq(b)))
+                .then_with(|| fast_tpu_compile(a).cmp(&fast_tpu_compile(b)))
                 .then_with(|| {
-                    a.min_memory_gb
-                        .partial_cmp(&b.min_memory_gb)
+                    a.params_b
+                        .partial_cmp(&b.params_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    preset_kv_headroom_gb(a, accelerator, high_mem)
+                        .partial_cmp(&preset_kv_headroom_gb(b, accelerator, high_mem))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .then_with(|| ib.cmp(ia))
@@ -1997,4 +2095,3 @@ fn recompute_colab_ranking_and_badges(ranked: &mut [RankedLocalModel]) {
         }
     }
 }
-

@@ -486,12 +486,25 @@ impl Monitor {
             .filter_map(|c| {
                 let id = c["id"].as_str()?;
                 let mut progress = neural::live::read(root, id)?;
-                if progress.reply_draft.is_some() {
-                    let (work, actor) = (c["work"].as_str()?, c["actor"].as_str()?);
-                    if c["state"] != "dispatched" || c["stage"] != "ordinary"
-                        || !runner.has_worker(work, actor)
-                        || !matches!(store::stopped(db, work, actor), Ok(None)) {
+                if progress.reply_draft.is_some() || progress.live_preview.is_some() {
+                    let worker_active = c["work"]
+                        .as_str()
+                        .zip(c["actor"].as_str())
+                        .is_some_and(|(work, actor)| {
+                            runner.has_worker(work, actor)
+                                && matches!(store::stopped(db, work, actor), Ok(None))
+                        });
+                    if progress.reply_draft.is_some()
+                        && (c["state"] != "dispatched"
+                            || c["stage"] != "ordinary"
+                            || !worker_active)
+                    {
                         progress.reply_draft = None;
+                    }
+                    // Preserve `live_preview` across all active live stages
+                    // (appraisal, ordinary, probe/assessment, initialization, context_recovery).
+                    if progress.live_preview.is_some() && !worker_active {
+                        progress.live_preview = None;
                     }
                 }
                 Some((id.to_owned(), progress))

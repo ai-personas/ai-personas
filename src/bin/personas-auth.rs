@@ -175,7 +175,7 @@ pub(crate) async fn run(cli: Cli) -> Result<i32> {
             let vault = cli.vault.ok_or(AuthError::Vault)?;
             cancellable(sign_in(&vault, callback_port, json_events)).await?;
         }
-        Command::Refresh { authorize: _ } => {
+        Command::Refresh {} => {
             let vault = cli.vault.ok_or(AuthError::Vault)?;
             cancellable(refresh(&vault)).await?;
         }

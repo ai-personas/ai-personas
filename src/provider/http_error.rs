@@ -349,7 +349,9 @@ pub(super) fn is_context_length_exceeded_message(message: &str) -> bool {
         return true;
     }
     let lower = message.to_ascii_lowercase();
-    lower.contains("maximum model length") || lower.contains("max_model_len")
+    lower.contains("maximum model length")
+        || lower.contains("max_model_len")
+        || (lower.contains("max_tokens must be at least 1") && lower.contains("got "))
 }
 
 pub(super) fn is_colab_quota_exhausted_message(message: &str) -> bool {

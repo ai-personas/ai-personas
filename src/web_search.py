@@ -4,6 +4,7 @@ import html as html_mod
 from html.parser import HTMLParser
 import ipaddress
 import json
+import os
 import re
 import socket
 import sys
@@ -12,6 +13,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+
+# Prevent cwd or the temp script directory from shadowing installed search packages.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path = [p for p in sys.path if p not in ("", _SCRIPT_DIR)]
 
 
 USER_AGENT = (
@@ -41,7 +46,7 @@ BOT_ERROR_MARKERS = (
 
 TOTAL_TIME_BUDGET_SECS = 32.0
 DDGS_TIME_BUDGET_SECS = 22.0
-PREFERRED_DDGS_BACKENDS = ["auto", "duckduckgo", "brave", "startpage", "yahoo", "mojeek"]
+PREFERRED_DDGS_BACKENDS = ["auto", "startpage", "yahoo", "duckduckgo", "brave", "mojeek"]
 MAX_TITLE_CHARS = 200
 MAX_SNIPPET_CHARS = 300
 MAX_URL_CHARS = 360
@@ -52,6 +57,18 @@ MAX_ERROR_RESPONSE_BYTES = 256 * 1024
 SOCKET_READ_CHUNK_BYTES = 16 * 1024
 MAX_STDIN_BYTES = 1024 * 1024
 MAX_HTTP_REDIRECTS = 5
+_ENCYCLOPEDIA_HOSTS = frozenset({"wikipedia.org", "grokipedia.com"})
+_TITLE_TRAILING_SEP = frozenset("-|—–:/·•")
+_TIMELIMIT_ALIASES = {
+    "d": "d",
+    "day": "d",
+    "w": "w",
+    "week": "w",
+    "m": "m",
+    "month": "m",
+    "y": "y",
+    "year": "y",
+}
 
 # Precompiled module-level regular expressions.
 _HTTP_429_RE = re.compile(r"\b429\b")
@@ -105,7 +122,7 @@ def cap_url(url, limit=MAX_URL_CHARS):
     return trimmed
 
 
-def normalize_result(item):
+def _normalize_uncapped_result(item):
     title = _WHITESPACE_RE.sub(" ", str(item.get("title") or "")).strip()
     url = str(item.get("href") or item.get("url") or item.get("link") or "").strip()
     snippet = _WHITESPACE_RE.sub(
@@ -118,10 +135,115 @@ def normalize_result(item):
     if not url or not (url.startswith("http://") or url.startswith("https://")):
         return None
     return {
-        "title": title[:MAX_TITLE_CHARS],
+        "title": title,
         "url": url,
-        "snippet": snippet[:MAX_SNIPPET_CHARS],
+        "snippet": snippet,
     }
+
+
+def clean_concatenated_results(entries):
+    """Strip leaked neighbor titles/snippets caused by nested search-engine HTML containers (e.g. Yahoo)."""
+    if len(entries) < 2:
+        return entries
+    titles = [it["title"] for it in entries]
+    snippets = [it["snippet"] for it in entries]
+    cleaned = []
+    for idx, it in enumerate(entries):
+        title = it["title"]
+        snippet = it["snippet"]
+
+        # Yahoo/ddgs joins nested <h3> text nodes with "" (no space), gluing neighbor titles
+        # directly onto the previous title (e.g. "...Built InBrowse AI Jobs...").
+        cut_t = None
+        for j, other in enumerate(titles):
+            if j == idx or len(other) < 14:
+                continue
+            probe = other.rstrip(" .…")
+            if len(probe) < 14:
+                continue
+            candidates = [probe]
+            if len(probe) > 36:
+                candidates.append(probe[:36])
+            for cand in candidates:
+                pos = title.find(cand, 10)
+                if pos != -1:
+                    if title[pos - 1].isspace():
+                        continue
+                    prefix = title[:pos].rstrip()
+                    if prefix and len(prefix) >= 10 and prefix[-1] not in _TITLE_TRAILING_SEP:
+                        if cut_t is None or pos < cut_t:
+                            cut_t = pos
+                        break
+        if cut_t is not None:
+            title = title[:cut_t].strip()
+
+        cut_s = None
+        if len(snippet) >= 120:
+            for j, other_s in enumerate(snippets):
+                if j == idx or len(other_s) < 40:
+                    continue
+                probe_s = other_s[:48].strip()
+                if len(probe_s) < 36:
+                    continue
+                pos = snippet.find(probe_s, 30)
+                if pos != -1:
+                    if cut_s is None or pos < cut_s:
+                        cut_s = pos
+        if cut_s is not None:
+            snippet = snippet[:cut_s].strip()
+
+        cleaned.append({"title": title, "url": it["url"], "snippet": snippet})
+    return cleaned
+
+
+def normalize_result(item):
+    norm = _normalize_uncapped_result(item)
+    if norm is None:
+        return None
+    return {
+        "title": norm["title"][:MAX_TITLE_CHARS],
+        "url": norm["url"],
+        "snippet": norm["snippet"][:MAX_SNIPPET_CHARS],
+    }
+
+
+def finalize_results(raw_items, max_results):
+    deduped = []
+    seen = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        norm = _normalize_uncapped_result(item)
+        if norm and norm["url"] not in seen:
+            seen.add(norm["url"])
+            deduped.append(norm)
+            if len(deduped) >= max_results:
+                break
+    cleaned = clean_concatenated_results(deduped)
+    return [
+        {
+            "title": it["title"][:MAX_TITLE_CHARS],
+            "url": it["url"],
+            "snippet": it["snippet"][:MAX_SNIPPET_CHARS],
+        }
+        for it in cleaned
+    ]
+
+
+def _is_encyclopedia_only(results):
+    if not results:
+        return False
+    for r in results:
+        host = (urllib.parse.urlsplit(r.get("url") or "").hostname or "").lower()
+        if not any(host == dom or host.endswith("." + dom) for dom in _ENCYCLOPEDIA_HOSTS):
+            return False
+    return True
+
+
+def normalize_timelimit(timelimit):
+    if not timelimit:
+        return None
+    return _TIMELIMIT_ALIASES.get(str(timelimit).strip().lower())
 
 
 def resolve_ddgs_backends(pkg_name):
@@ -142,6 +264,68 @@ def resolve_ddgs_backends(pkg_name):
     return list(PREFERRED_DDGS_BACKENDS)
 
 
+_REGION_ALIASES = {
+    "global": "wt-wt",
+    "world": "wt-wt",
+    "worldwide": "wt-wt",
+    "any": "wt-wt",
+    "all": "wt-wt",
+    "europe": "wt-wt",
+    "eu": "wt-wt",
+    "remote": "wt-wt",
+    "us": "us-en",
+    "usa": "us-en",
+    "united states": "us-en",
+    "en-us": "us-en",
+    "uk": "uk-en",
+    "gb": "uk-en",
+    "united kingdom": "uk-en",
+    "en-gb": "uk-en",
+    "en-uk": "uk-en",
+    "ca": "ca-en",
+    "canada": "ca-en",
+    "en-ca": "ca-en",
+    "au": "au-en",
+    "australia": "au-en",
+    "en-au": "au-en",
+    "nz": "nz-en",
+    "en-nz": "nz-en",
+    "in": "in-en",
+    "india": "in-en",
+    "en-in": "in-en",
+    "ie": "ie-en",
+    "en-ie": "ie-en",
+    "sg": "sg-en",
+    "en-sg": "sg-en",
+    "de": "de-de",
+    "germany": "de-de",
+    "fr": "fr-fr",
+    "france": "fr-fr",
+    "es": "es-es",
+    "it": "it-it",
+    "nl": "nl-nl",
+    "jp": "jp-jp",
+    "kr": "kr-kr",
+    "cn": "cn-zh",
+    "br": "br-pt",
+}
+_VALID_REGION_RE = re.compile(r"^[a-z]{2,3}-[a-z]{2,3}$")
+
+
+def normalize_ddgs_region(region):
+    """Ensure region is a valid xx-yy code so ddgs backends never crash unpacking region.split('-')."""
+    if not region:
+        return None
+    cleaned = str(region).strip().lower().replace("_", "-")
+    if not cleaned:
+        return None
+    if cleaned in _REGION_ALIASES:
+        return _REGION_ALIASES[cleaned]
+    if _VALID_REGION_RE.match(cleaned):
+        return cleaned
+    return "wt-wt"
+
+
 def search_ddgs(query, max_results, region, timelimit, deadline=None):
     ddgs_cls = None
     pkg_name = "ddgs"
@@ -159,9 +343,12 @@ def search_ddgs(query, max_results, region, timelimit, deadline=None):
     if deadline is None:
         deadline = time.monotonic() + DDGS_TIME_BUDGET_SECS
 
+    norm_region = normalize_ddgs_region(region)
+    norm_timelimit = normalize_timelimit(timelimit)
     backends = resolve_ddgs_backends(pkg_name)
     backend_errors = []
     bot_challenge_detected = False
+    fallback_res = None
     for backend in backends:
         remaining = deadline - time.monotonic()
         if remaining <= 1.0:
@@ -169,10 +356,11 @@ def search_ddgs(query, max_results, region, timelimit, deadline=None):
             break
         per_backend_timeout = max(2, min(8, int(remaining)))
         kwargs = {"max_results": max_results}
-        if region:
-            kwargs["region"] = region
-        if timelimit:
-            kwargs["timelimit"] = timelimit
+        # Only duckduckgo accepts "wt-wt"; Startpage/Mojeek/Wikipedia fail on "wt_WT"/"wt.wikipedia.org".
+        if norm_region and (norm_region != "wt-wt" or backend == "duckduckgo"):
+            kwargs["region"] = norm_region
+        if norm_timelimit:
+            kwargs["timelimit"] = norm_timelimit
         if pkg_name == "ddgs":
             kwargs["backend"] = backend
         try:
@@ -197,24 +385,25 @@ def search_ddgs(query, max_results, region, timelimit, deadline=None):
                 bot_challenge_detected = True
             continue
 
-        results = []
-        seen = set()
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            norm = normalize_result(item)
-            if norm and norm["url"] not in seen:
-                seen.add(norm["url"])
-                results.append(norm)
-                if len(results) >= max_results:
-                    break
+        results = finalize_results(raw, max_results)
         if results:
-            return {
+            candidate = {
                 "success": True,
                 "engine": f"{pkg_name}:{backend}",
                 "results": results,
                 "bot_challenge_detected": False,
             }
+            # In ddgs `auto` mode, Wikipedia/Grokipedia run at priority 2 and can return a
+            # lone encyclopedia stub when web backends fail; keep probing real web engines.
+            if backend == "auto" and (
+                _is_encyclopedia_only(results) or (len(results) < 2 and max_results >= 3)
+            ):
+                if fallback_res is None or len(results) > len(fallback_res["results"]):
+                    fallback_res = candidate
+                continue
+            return candidate
+    if fallback_res is not None:
+        return fallback_res
     return {
         "success": False,
         "engine": pkg_name,
@@ -534,10 +723,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def search_ddg_lite(query, max_results, region, timelimit, deadline=None):
     params = {"q": query}
-    if region:
-        params["kl"] = region
-    if timelimit:
-        params["df"] = timelimit
+    norm_region = normalize_ddgs_region(region)
+    if norm_region:
+        params["kl"] = norm_region
+    norm_timelimit = normalize_timelimit(timelimit)
+    if norm_timelimit:
+        params["df"] = norm_timelimit
     data = urllib.parse.urlencode(params).encode("utf-8")
     base_headers = {
         "User-Agent": USER_AGENT,
@@ -673,20 +864,15 @@ def search_ddg_lite(query, max_results, region, timelimit, deadline=None):
     parser.feed(body)
     parser.close()
 
-    results = []
-    seen = set()
-    for entry in parser.entries:
-        url = decode_ddg_href(entry["href"])
-        norm = normalize_result({
+    raw_entries = [
+        {
             "title": entry["title"],
-            "url": url,
+            "url": decode_ddg_href(entry["href"]),
             "snippet": entry["snippet"],
-        })
-        if norm and norm["url"] not in seen:
-            seen.add(norm["url"])
-            results.append(norm)
-            if len(results) >= max_results:
-                break
+        }
+        for entry in parser.entries
+    ]
+    results = finalize_results(raw_entries, max_results)
     return {
         "success": len(results) > 0,
         "engine": "duckduckgo_lite",

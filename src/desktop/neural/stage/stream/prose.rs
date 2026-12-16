@@ -816,7 +816,8 @@ pub(crate) fn paint_cadence_wave(
     p: theme::Palette,
     dark: bool,
 ) {
-    let has_real_flow = trace.is_some_and(|t| t.window_peak() > 0.5_f32);
+    let has_bps = trace.is_some_and(|t| t.bytes_per_sec > 0.0_f32 && t.bytes_per_sec.is_finite());
+    let has_real_flow = trace.is_some_and(|t| t.window_peak() > 0.5_f32) || has_bps;
     if !person.state.is_live() && !has_real_flow {
         return;
     }
@@ -838,36 +839,37 @@ pub(crate) fn paint_cadence_wave(
         StrokeKind::Inside,
     );
 
-    let inner = rect.shrink2(vec2(6.0_f32, 2.5_f32));
+    let pad_x = if w < 130.0_f32 { 4.5_f32 } else { 6.0_f32 };
+    let inner = rect.shrink2(vec2(pad_x, 2.5_f32));
     let cy = inner.center().y;
     let ink = p.ink_on(hue, well_fill);
 
     if let Some(tr) = trace.filter(|_| has_real_flow) {
-        // Reserve explicit rate readout on the right when wide enough (`1.4 KB/s` or `4.2 KB`).
-        let rate_str: Option<String> = if tr.bytes_per_sec >= 1.0_f32 {
-            Some(format_rate(tr.bytes_per_sec))
+        // Reserve explicit rate readout on the right whenever sparkline + rate fit cleanly (`14.2 KB/s`, `380 B/s`, or `4.2 KB`).
+        let rate_str: Option<String> = if tr.bytes_per_sec > 0.0_f32 && tr.bytes_per_sec.is_finite()
+        {
+            Some(format_rate(tr.bytes_per_sec.max(1.0_f32)))
         } else if person.stream_bytes > 0 {
             Some(format_bytes(person.stream_bytes))
         } else {
             None
         };
-        let rate_galley = rate_str
-            .as_deref()
-            .filter(|_| inner.width() >= 104.0_f32)
-            .map(|s| {
-                WidgetText::from(design::mono_bold(s, 9.0_f32).color(ink)).into_galley(
-                    ui,
-                    Some(TextWrapMode::Extend),
-                    f32::INFINITY,
-                    TextStyle::Small,
-                )
-            });
+        let rate_gap = if w < 130.0_f32 { 5.0_f32 } else { 7.0_f32 };
+        let rate_galley = rate_str.as_deref().and_then(|s| {
+            let g = WidgetText::from(design::mono_bold(s, 9.0_f32).color(ink)).into_galley(
+                ui,
+                Some(TextWrapMode::Extend),
+                f32::INFINITY,
+                TextStyle::Small,
+            );
+            (g.size().x.ceil() + rate_gap + 16.0_f32 <= inner.width()).then_some(g)
+        });
         let rate_reserve = rate_galley
             .as_ref()
-            .map_or(0.0_f32, |g| g.size().x.ceil() + 7.0_f32);
+            .map_or(0.0_f32, |g| g.size().x.ceil() + rate_gap);
         let wave_rect = Rect::from_min_max(
             inner.min,
-            pos2((inner.right() - rate_reserve).max(inner.left() + 24.0_f32), inner.bottom()),
+            pos2((inner.right() - rate_reserve).max(inner.left() + 16.0_f32), inner.bottom()),
         );
 
         // Subtle calibration baseline across center of sparkline zone
@@ -876,12 +878,21 @@ pub(crate) fn paint_cadence_wave(
             Stroke::new(0.65_f32, p.hairline.gamma_multiply(0.85_f32)),
         );
 
+        let visible_bars = if wave_rect.width() < 42.0_f32 {
+            8usize
+        } else if wave_rect.width() < 76.0_f32 {
+            14usize
+        } else {
+            WAVE_SAMPLES
+        };
         let samples = tr.samples();
-        let norm_peak = tr.window_peak().max(140.0_f32);
-        let slot_w = wave_rect.width() / WAVE_SAMPLES as f32;
-        let bar_w = (slot_w - 1.5_f32).clamp(1.5_f32, 4.0_f32);
+        let tail_start = samples.len().saturating_sub(visible_bars);
+        let tail_len = samples.len().saturating_sub(tail_start);
+        let norm_peak = tr.window_peak().max(tr.bytes_per_sec).max(140.0_f32);
+        let slot_w = wave_rect.width() / visible_bars as f32;
+        let bar_w = (slot_w - 1.4_f32).clamp(1.5_f32, 4.0_f32);
         let max_half_h = (wave_rect.height() * 0.5_f32).max(2.0_f32);
-        let offset = WAVE_SAMPLES.saturating_sub(samples.len());
+        let offset = visible_bars.saturating_sub(tail_len);
         let recently_active = person.state.is_live() && tr.recently_received(time);
         let live_pulse = if recently_active && time > 0.0_f64 {
             0.90_f32 + 0.14_f32 * ((time * 6.0_f64).sin() as f32)
@@ -889,17 +900,17 @@ pub(crate) fn paint_cadence_wave(
             1.0_f32
         };
 
-        for slot in 0..WAVE_SAMPLES {
+        for slot in 0..visible_bars {
             let x_center = wave_rect.left() + (slot as f32 + 0.5_f32) * slot_w;
             let val = if slot >= offset {
                 samples
-                    .get(slot.saturating_sub(offset))
+                    .get(tail_start + slot.saturating_sub(offset))
                     .copied()
                     .unwrap_or(0.0_f32)
             } else {
                 0.0_f32
             };
-            let age_t = (slot as f32) / (WAVE_SAMPLES.saturating_sub(1).max(1) as f32);
+            let age_t = (slot as f32) / (visible_bars.saturating_sub(1).max(1) as f32);
             if val <= 0.5_f32 {
                 let tick_col = p.muted.gamma_multiply(0.16_f32 + 0.12_f32 * age_t);
                 painter.rect_filled(
@@ -910,7 +921,7 @@ pub(crate) fn paint_cadence_wave(
                 continue;
             }
             let norm = (val / norm_peak).clamp(0.0_f32, 1.0_f32).powf(0.68_f32);
-            let is_tip = slot == WAVE_SAMPLES.saturating_sub(1);
+            let is_tip = slot == visible_bars.saturating_sub(1);
             let boost = if is_tip { live_pulse } else { 1.0_f32 };
             let half_h = (1.6_f32 + (max_half_h - 1.6_f32) * norm * boost).min(max_half_h);
             let alpha = (0.36_f32 + 0.62_f32 * age_t)
@@ -1005,9 +1016,9 @@ pub(crate) fn paint_cadence_wave(
     let phase_label = MindPhase::from_persona(person).map(MindPhase::label);
     let bps = trace.map_or(0.0_f32, |t| t.bytes_per_sec);
     resp.on_hover_ui(move |ui| {
-        if stream_bytes > 0 {
-            let rate_str = if bps >= 1.0_f32 {
-                format!(" · {}", format_rate(bps))
+        if stream_bytes > 0 || (bps > 0.0_f32 && bps.is_finite()) {
+            let rate_str = if bps > 0.0_f32 && bps.is_finite() {
+                format!(" · {}", format_rate(bps.max(1.0_f32)))
             } else {
                 String::new()
             };

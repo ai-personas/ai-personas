@@ -44,7 +44,7 @@ pub enum Action {
 pub struct Browse {
     /// HTTP(S) URL to open in a real headless Chromium/Chrome browser. No provider credentials are attached.
     pub url: String,
-    /// Optional CSS selector to wait for after navigation before extracting content.
+    /// Optional CSS selector to wait for after navigation before extracting content. Leave null unless you already observed that exact CSS selector on the page.
     #[serde(default)]
     pub wait_selector: Option<String>,
     /// Optional settle delay in milliseconds after load for JS/SPA hydration (default 1500, max 30000).
@@ -56,7 +56,7 @@ pub struct Browse {
     /// Extract deduplicated visible HTTP(S) links [{text, href}] from the rendered DOM (default true).
     #[serde(default = "default_true")]
     pub extract_links: bool,
-    /// Optional CSS selector to scope extracted text and links (defaults to full document body).
+    /// Optional CSS selector to scope extracted text and links (leave null for full document body unless you know the exact selector).
     #[serde(default)]
     pub selector: Option<String>,
     /// Capture a rendered PNG screenshot retained as screenshot_reference (object:<sha256>, viewable via next_context.references or asset.register). Default false.
@@ -158,6 +158,9 @@ pub(super) fn browse(
                 }
                 if parsed["sandbox_fallback"] == true {
                     receipt["sandbox_fallback"] = json!(true);
+                }
+                if let Some(warn) = parsed.get("warning").filter(|v| !v.is_null()) {
+                    receipt["warning"] = warn.clone();
                 }
                 if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
                     receipt["error"] = err.clone();

@@ -2037,13 +2037,12 @@ pub fn is_software_gl() -> bool {
 
 /// Calm 12 Hz rotating 270° minimalist arc spinner painted inside `rect`.
 ///
-/// Returns `default_ms` on hardware-GPU + hardware-GL hosts, or throttles
-/// animations to at least 300ms (~3.3 Hz) on software-GL or CPU-only hosts so
-/// UI redraws do not burn CPU cores or starve a local LLM server.
+/// Returns `default_ms` on hardware-accelerated GL displays (including remote
+/// Colab / cloud API hosts without a local CUDA GPU), or throttles animations
+/// to at least 300ms (~3.3 Hz) strictly on software OpenGL rasterizers so UI
+/// redraws do not burn CPU cores.
 pub fn calm_animation_interval(default_ms: u64) -> std::time::Duration {
-    let ms = if is_software_gl()
-        || !ai_personas::local_llm::hardware::try_cached_has_gpu().unwrap_or(false)
-    {
+    let ms = if is_software_gl() {
         default_ms.max(300)
     } else {
         default_ms

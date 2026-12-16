@@ -21,6 +21,7 @@ import codecs
 import concurrent.futures
 import collections
 import datetime
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -30,9 +31,11 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -53,6 +56,8 @@ HEARTBEAT_INTERVAL_SECS = 15.0
 SSE_KEEPALIVE_BYTES = b": keep-alive\n\n"
 MUX_FRAME_PREFIX = "__AP_MUX2__:"
 DEFAULT_MAX_STREAMS_PER_KERNEL = 16
+MUX_MAX_SHARD_KERNELS = 3
+MUX_SHARD_STREAM_THRESHOLD = 4
 RECENT_HEALTH_FASTPATH_SECS = 10.0
 RECENT_MODELS_FASTPATH_SECS = 30.0
 
@@ -828,8 +833,8 @@ def _build_remote_forwarder_code(
         "        EOFError,\n"
         "    )\n"
         f"{hb_setup}"
+        "    resp = None\n"
         "    try:\n"
-        "        resp = None\n"
         "        for _attempt in range(2):\n"
         "            try:\n"
         "                if getattr(conn, 'sock', None) is None:\n"
@@ -900,6 +905,17 @@ def _build_remote_forwarder_code(
         "                    pass\n"
         "            conns[port] = conn\n"
         "        else:\n"
+        "            _sock = getattr(conn, 'sock', None)\n"
+        "            if _sock is not None:\n"
+        "                try:\n"
+        "                    _sock.shutdown(socket.SHUT_RDWR)\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            if resp is not None:\n"
+        "                try:\n"
+        "                    resp.close()\n"
+        "                except Exception:\n"
+        "                    pass\n"
         "            try:\n"
         "                conn.close()\n"
         "            except Exception:\n"
@@ -1077,15 +1093,38 @@ def _chunk_string_exact(s: str) -> List[str]:
 
 _REMOTE_MUX_DAEMON_BOOT_SRC = r"""
 def _ap_boot_mux():
-    import base64, builtins, collections, http.client, json, os, socket, sys, threading, time, uuid, zlib
+    import base64, builtins, collections, http.client, json, os, socket, struct, sys, threading, time, uuid, zlib
     existing = getattr(builtins, '_AP_MUX', None)
-    if existing is not None and getattr(existing, 'VERSION', 0) == 2 and not getattr(existing, '_closed', True):
+    if existing is not None and getattr(existing, 'VERSION', 0) == 4 and not getattr(existing, '_closed', True):
         existing.emit_boot()
         return
+    if existing is not None and not getattr(existing, '_closed', True):
+        try:
+            if callable(getattr(existing, 'shutdown', None)):
+                existing.shutdown()
+            else:
+                existing._closed = True
+                for _ev_name in ('_urgent_evt', '_dirty_evt', '_stop_evt'):
+                    _ev = getattr(existing, _ev_name, None)
+                    if _ev is not None:
+                        _ev.set()
+                _old_conns = getattr(existing, '_active_conns', None) or {}
+                for _entry in list(_old_conns.values()):
+                    _c = _entry[0] if isinstance(_entry, tuple) else _entry
+                    _s = _entry[1] if (isinstance(_entry, tuple) and len(_entry) > 1) else getattr(_c, 'sock', None)
+                    if _s is not None:
+                        try:
+                            _s.shutdown(socket.SHUT_RDWR)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
 
     class _ApRemoteMuxV2:
-        VERSION = 2
+        VERSION = 4
         MAX_CACHE_BYTES = 32 * 1024 * 1024
+        URGENT_BATCH_BYTES = 16384
+        _HDR_PACK = struct.Struct('!BHI').pack
 
         def __init__(self):
             self.boot_id = uuid.uuid4().hex[:12]
@@ -1099,13 +1138,16 @@ def _ap_boot_mux():
             self._conns_lock = threading.Lock()
             self._conn_pools = {}
             self._key_cache = {}
+            self._active_lock = threading.Lock()
             self._active_conns = {}
-            self._cancelled = set()
-            self._pending_events = []
-            self._stream_z = {}
-            self._stream_buf = {}
+            self._cancel_evts = {}
+            self._active_streams = 0
+            self._cancelled = collections.OrderedDict()
+            self._q = []
+            self._q_bytes = 0
             self._dirty_evt = threading.Event()
             self._urgent_evt = threading.Event()
+            self._stop_evt = threading.Event()
             self._req_zdec = zlib.decompressobj()
             self._req_seq = 0
             self._pool = __import__('concurrent.futures').futures.ThreadPoolExecutor(
@@ -1116,11 +1158,87 @@ def _ap_boot_mux():
             self._hb = threading.Thread(target=self._hb_loop, daemon=True, name='ap-mux-hb')
             self._hb.start()
 
-        def _write_events(self, events):
-            if not events:
+        def _enqueue(self, item, nbytes=0, urgent=False):
+            with self._q_lock:
+                self._q.append(item)
+                if nbytes:
+                    self._q_bytes += nbytes
+                self._dirty_evt.set()
+                if urgent or self._q_bytes >= self.URGENT_BATCH_BYTES:
+                    self._urgent_evt.set()
+
+        def _enqueue_many(self, items, nbytes=0, urgent=False):
+            with self._q_lock:
+                self._q.extend(items)
+                if nbytes:
+                    self._q_bytes += nbytes
+                self._dirty_evt.set()
+                if urgent or self._q_bytes >= self.URGENT_BATCH_BYTES:
+                    self._urgent_evt.set()
+
+        def _encode_and_write(self, batch):
+            if not batch:
                 return
-            raw = json.dumps(events, separators=(',', ':')).encode('utf-8')
-            comp = zlib.compress(raw, 6)
+            pack = self._HDR_PACK
+            parts = [b'\x01']
+            d_buf = {}
+
+            def _flush_rid(rid):
+                chunks = d_buf.pop(rid, None)
+                if chunks:
+                    data = chunks[0] if len(chunks) == 1 else b''.join(chunks)
+                    rid_b = rid.encode('ascii')
+                    parts.append(pack(100, len(rid_b), len(data)))
+                    parts.append(rid_b)
+                    parts.append(data)
+
+            for kind, rid, val in batch:
+                if kind == 'd':
+                    if val:
+                        lst = d_buf.get(rid)
+                        if lst is None:
+                            d_buf[rid] = [val]
+                        else:
+                            lst.append(val)
+                    continue
+                if rid and rid in d_buf:
+                    _flush_rid(rid)
+                if kind == 'm':
+                    rid_b = rid.encode('ascii')
+                    pb = json.dumps(val, separators=(',', ':')).encode('utf-8')
+                    parts.append(pack(109, len(rid_b), len(pb)))
+                    parts.append(rid_b)
+                    parts.append(pb)
+                elif kind == 'e':
+                    rid_b = rid.encode('ascii')
+                    parts.append(pack(101, len(rid_b), 0))
+                    parts.append(rid_b)
+                elif kind == 'x':
+                    rid_b = rid.encode('ascii')
+                    pb = str(val or '').encode('utf-8', errors='replace')
+                    parts.append(pack(120, len(rid_b), len(pb)))
+                    parts.append(rid_b)
+                    parts.append(pb)
+                elif kind == 'M':
+                    rid_b = rid.encode('ascii')
+                    pb = json.dumps(val, separators=(',', ':')).encode('utf-8')
+                    parts.append(pack(77, len(rid_b), len(pb)))
+                    parts.append(rid_b)
+                    parts.append(pb)
+                elif kind == 'p':
+                    parts.append(pack(112, 0, 0))
+                elif kind == 'B':
+                    rid_b = str(rid).encode('utf-8')
+                    parts.append(pack(66, len(rid_b), 0))
+                    parts.append(rid_b)
+
+            for rid in list(d_buf.keys()):
+                _flush_rid(rid)
+
+            if len(parts) <= 1:
+                return
+            raw = b''.join(parts)
+            comp = zlib.compress(raw, 1)
             b85 = base64.b85encode(comp).decode('ascii')
             line = '\n__AP_MUX2__:' + b85 + '\n'
             with self._out_lock:
@@ -1128,33 +1246,7 @@ def _ap_boot_mux():
                 sys.stdout.flush()
 
         def emit_boot(self):
-            self._write_events([['boot', self.boot_id]])
-
-        def _flush_locked_collect(self):
-            for rid, buf in list(self._stream_buf.items()):
-                if buf:
-                    zobj = self._stream_z.get(rid)
-                    if zobj is not None:
-                        zbytes = zobj.compress(bytes(buf)) + zobj.flush(zlib.Z_SYNC_FLUSH)
-                        self._pending_events.append(['z', rid, base64.b85encode(zbytes).decode('ascii')])
-                    buf.clear()
-            if not self._pending_events:
-                return None
-            evs = self._pending_events
-            self._pending_events = []
-            return evs
-
-        def flush_now(self):
-            with self._out_lock:
-                with self._q_lock:
-                    evs = self._flush_locked_collect()
-                    self._dirty_evt.clear()
-                if evs:
-                    raw = json.dumps(evs, separators=(',', ':')).encode('utf-8')
-                    comp = zlib.compress(raw, 6)
-                    b85 = base64.b85encode(comp).decode('ascii')
-                    sys.stdout.write('\n__AP_MUX2__:' + b85 + '\n')
-                    sys.stdout.flush()
+            self._encode_and_write([('B', self.boot_id, None)])
 
         def _flusher_loop(self):
             while not self._closed:
@@ -1162,24 +1254,29 @@ def _ap_boot_mux():
                     continue
                 if self._closed:
                     break
-                self._urgent_evt.wait(0.016)
-                if self._closed:
-                    break
-                try:
-                    self.flush_now()
-                except Exception:
-                    pass
-
-        def _hb_loop(self):
-            while not self._closed:
-                time.sleep(15.0)
+                if not self._urgent_evt.is_set():
+                    delay = 0.002 if self._active_streams <= 2 else 0.005
+                    self._urgent_evt.wait(delay)
                 if self._closed:
                     break
                 with self._q_lock:
-                    has_active = bool(self._stream_z) or bool(self._active_conns)
-                    if has_active:
-                        self._pending_events.append(['p'])
-                        self._dirty_evt.set()
+                    batch = self._q
+                    self._q = []
+                    self._q_bytes = 0
+                    self._dirty_evt.clear()
+                    self._urgent_evt.clear()
+                if batch:
+                    try:
+                        self._encode_and_write(batch)
+                    except Exception:
+                        pass
+
+        def _hb_loop(self):
+            while not self._stop_evt.wait(15.0):
+                if self._closed:
+                    break
+                if self._active_streams > 0:
+                    self._enqueue(('p', '', None), urgent=True)
 
         def _put_cache(self, blobs):
             if not blobs:
@@ -1308,14 +1405,49 @@ def _ap_boot_mux():
             except Exception:
                 pass
 
+        def _register_active_conn(self, rid, conn, cancel_evt):
+            sock = getattr(conn, 'sock', None)
+            with self._active_lock:
+                cancelled = cancel_evt.is_set() or (rid in self._cancelled)
+                if not cancelled:
+                    self._active_conns[rid] = (conn, sock)
+            if cancelled:
+                cancel_evt.set()
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                raise RuntimeError('request cancelled')
+
         def c(self, rid):
-            self._cancelled.add(rid)
-            conn = self._active_conns.pop(rid, None)
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            # Non-blocking per-request cancellation: MUST NEVER call conn.close() on the
+            # Jupyter kernel main thread because HTTPConnection.close() calls resp.fp.close(),
+            # which blocks on BufferedReader's lock while _run_one is inside resp.read1(),
+            # freezing all concurrent streams on this kernel. Calling socket.shutdown(SHUT_RDWR)
+            # returns immediately, sends TCP FIN/EOF to vLLM so GPU generation aborts at once,
+            # and unblocks _run_one so its worker thread closes resp & conn cleanly in finally.
+            try:
+                rid = str(rid)
+                with self._active_lock:
+                    self._cancelled[rid] = None
+                    self._cancelled.move_to_end(rid)
+                    while len(self._cancelled) > 4096:
+                        self._cancelled.popitem(last=False)
+                    ev = self._cancel_evts.get(rid)
+                    entry = self._active_conns.pop(rid, None)
+                if ev is not None:
+                    ev.set()
+                if entry is not None:
+                    conn, sock = entry
+                    live_sock = sock if sock is not None else getattr(conn, 'sock', None)
+                    if live_sock is not None:
+                        try:
+                            live_sock.shutdown(socket.SHUT_RDWR)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
 
         def s(self, packed_b85):
             raw = zlib.decompress(base64.b85decode(packed_b85))
@@ -1340,56 +1472,65 @@ def _ap_boot_mux():
                 self._pool.submit(self._run_one, req)
 
         def _run_one(self, req):
-            rid = req['id']
-            if rid in self._cancelled:
-                self._cancelled.discard(rid)
-                return
-            if 'doc' in req:
-                missing = []
-                doc = self._rehydrate_body(req['doc'], missing)
-                if missing:
-                    seen = set()
-                    uniq = [x for x in missing if not (x in seen or seen.add(x))]
-                    with self._q_lock:
-                        self._pending_events.append(['miss', rid, uniq])
-                    self.flush_now()
+            rid = str(req['id'])
+            cancel_evt = threading.Event()
+            with self._active_lock:
+                if rid in self._cancelled:
+                    self._cancelled.pop(rid, None)
                     return
-                body = json.dumps(doc, separators=(',', ':')).encode('utf-8')
-            elif req.get('body_b85'):
-                body = base64.b85decode(req['body_b85'])
-            else:
-                body = b''
-
-            hdrs = {str(k): str(v) for k, v in (req.get('headers') or [])}
-            if req.get('send_auth'):
-                rkey = self._load_rkey(req.get('rkey'))
-                if rkey:
-                    hdrs['Authorization'] = 'Bearer ' + rkey
-            if body and 'Content-Length' not in hdrs and 'content-length' not in hdrs:
-                hdrs['Content-Length'] = str(len(body))
-
+                self._cancel_evts[rid] = cancel_evt
+                self._active_streams += 1
             port = int(req['port'])
-            req_timeout = max(5, int(req.get('timeout') or 30))
-            conn, reused = self._pop_conn(port, req_timeout)
-            self._active_conns[rid] = conn
+            conn = None
+            resp = None
             meta_sent = False
             keep_conn = False
-            _reconnect_errs = (
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine,
-                http.client.CannotSendRequest,
-                http.client.ResponseNotReady,
-                BrokenPipeError,
-                ConnectionResetError,
-                ConnectionAbortedError,
-                EOFError,
-            )
             try:
-                resp = None
+                if 'doc' in req:
+                    missing = []
+                    doc = self._rehydrate_body(req['doc'], missing)
+                    if missing:
+                        seen = set()
+                        uniq = [x for x in missing if not (x in seen or seen.add(x))]
+                        self._enqueue(('M', rid, uniq), urgent=True)
+                        return
+                    body = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+                elif req.get('body_b85'):
+                    body = base64.b85decode(req['body_b85'])
+                else:
+                    body = b''
+
+                if cancel_evt.is_set():
+                    return
+
+                hdrs = {str(k): str(v) for k, v in (req.get('headers') or [])}
+                if req.get('send_auth'):
+                    rkey = self._load_rkey(req.get('rkey'))
+                    if rkey:
+                        hdrs['Authorization'] = 'Bearer ' + rkey
+                if body and 'Content-Length' not in hdrs and 'content-length' not in hdrs:
+                    hdrs['Content-Length'] = str(len(body))
+
+                req_timeout = max(5, int(req.get('timeout') or 30))
+                conn, reused = self._pop_conn(port, req_timeout)
+                _reconnect_errs = (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    http.client.CannotSendRequest,
+                    http.client.ResponseNotReady,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    EOFError,
+                )
+                self._register_active_conn(rid, conn, cancel_evt)
                 for attempt in range(2):
                     try:
+                        if cancel_evt.is_set():
+                            raise RuntimeError('request cancelled')
                         if getattr(conn, 'sock', None) is None:
                             conn.connect()
+                        self._register_active_conn(rid, conn, cancel_evt)
                         if getattr(conn, 'sock', None) is not None:
                             try:
                                 conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1403,13 +1544,15 @@ def _ap_boot_mux():
                             conn.close()
                         except Exception:
                             pass
-                        if reused and attempt == 0 and rid not in self._cancelled:
+                        if reused and attempt == 0 and not cancel_evt.is_set():
                             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=req_timeout)
-                            self._active_conns[rid] = conn
+                            self._register_active_conn(rid, conn, cancel_evt)
                             reused = False
                             continue
                         raise
 
+                if cancel_evt.is_set():
+                    return
                 ctype = resp.getheader('Content-Type') or ''
                 meta = {
                     'status': int(resp.status),
@@ -1417,64 +1560,79 @@ def _ap_boot_mux():
                     'content_type': ctype,
                     'headers': [[str(k), str(v)] for k, v in resp.getheaders()],
                 }
-                zobj = zlib.compressobj(6)
                 has_body = req['method'].upper() != 'HEAD' and resp.status not in (204, 304)
                 is_sse = has_body and 'text/event-stream' in ctype.lower()
                 first_chunk = b''
                 read_fn = getattr(resp, 'read1', resp.read)
-                if has_body and not is_sse:
-                    first_chunk = read_fn(16384) or b''
-                with self._q_lock:
-                    self._stream_z[rid] = zobj
-                    self._stream_buf[rid] = bytearray()
-                    self._pending_events.append(['m', rid, meta])
-                    if first_chunk:
-                        zbytes = zobj.compress(first_chunk) + zobj.flush(zlib.Z_SYNC_FLUSH)
-                        self._pending_events.append(['z', rid, base64.b85encode(zbytes).decode('ascii')])
-                meta_sent = True
-                # Flush headers (+ first chunk for non-SSE) immediately for 0ms TTFT overhead!
-                self.flush_now()
+                if not has_body:
+                    if not resp.isclosed():
+                        resp.read()
+                    if cancel_evt.is_set():
+                        return
+                    if not resp.will_close and resp.isclosed():
+                        keep_conn = True
+                    self._enqueue_many([('m', rid, meta), ('e', rid, None)], urgent=True)
+                    meta_sent = True
+                    return
 
-                if has_body and (is_sse or first_chunk):
-                    sent_first_sse = not is_sse
-                    while rid not in self._cancelled:
+                if not is_sse and not cancel_evt.is_set():
+                    first_chunk = read_fn(16384) or b''
+                    if cancel_evt.is_set():
+                        return
+                    if resp.isclosed():
+                        if not resp.will_close:
+                            keep_conn = True
+                        items = [('m', rid, meta)]
+                        if first_chunk:
+                            items.append(('d', rid, first_chunk))
+                        items.append(('e', rid, None))
+                        self._enqueue_many(items, nbytes=len(first_chunk), urgent=True)
+                        meta_sent = True
+                        return
+
+                if cancel_evt.is_set():
+                    return
+                if first_chunk:
+                    self._enqueue_many(
+                        [('m', rid, meta), ('d', rid, first_chunk)],
+                        nbytes=len(first_chunk),
+                        urgent=True,
+                    )
+                else:
+                    self._enqueue(('m', rid, meta), urgent=True)
+                meta_sent = True
+
+                if is_sse or first_chunk:
+                    sent_first_data = bool(first_chunk)
+                    while not cancel_evt.is_set():
                         chunk = read_fn(16384)
                         if not chunk:
                             break
-                        flush_immediate = False
-                        with self._q_lock:
-                            buf = self._stream_buf.get(rid)
-                            if buf is not None:
-                                buf.extend(chunk)
-                                if not sent_first_sse or len(buf) >= 32768:
-                                    sent_first_sse = True
-                                    flush_immediate = True
-                                else:
-                                    self._dirty_evt.set()
-                        if flush_immediate:
-                            self.flush_now()
-                if not resp.isclosed() and rid not in self._cancelled:
-                    tail = resp.read()
-                    if tail and has_body:
-                        with self._q_lock:
-                            buf = self._stream_buf.get(rid)
-                            if buf is not None:
-                                buf.extend(tail)
-                if not resp.will_close and resp.isclosed() and rid not in self._cancelled:
-                    keep_conn = True
-                with self._q_lock:
-                    buf = self._stream_buf.pop(rid, None)
-                    z_end = self._stream_z.pop(rid, None)
-                    if buf and z_end is not None:
-                        zbytes = z_end.compress(bytes(buf)) + z_end.flush(zlib.Z_SYNC_FLUSH)
-                        self._pending_events.append(['z', rid, base64.b85encode(zbytes).decode('ascii')])
-                    self._pending_events.append(['e', rid])
-                self.flush_now()
+                        if cancel_evt.is_set():
+                            break
+                        urgent = not sent_first_data
+                        if urgent:
+                            sent_first_data = True
+                        self._enqueue(('d', rid, chunk), nbytes=len(chunk), urgent=urgent)
+
+                if not cancel_evt.is_set():
+                    tail = b''
+                    if not resp.isclosed():
+                        tail = resp.read() or b''
+                    if not resp.will_close and resp.isclosed() and not cancel_evt.is_set():
+                        keep_conn = True
+                    if not cancel_evt.is_set():
+                        if tail:
+                            self._enqueue_many(
+                                [('d', rid, tail), ('e', rid, None)],
+                                nbytes=len(tail),
+                                urgent=True,
+                            )
+                        else:
+                            self._enqueue(('e', rid, None), urgent=True)
             except Exception as exc:
-                if rid in self._cancelled:
-                    with self._q_lock:
-                        self._stream_buf.pop(rid, None)
-                        self._stream_z.pop(rid, None)
+                if cancel_evt.is_set():
+                    pass
                 elif not meta_sent:
                     err_body = json.dumps({
                         'error': {'message': f'Remote inference server unreachable: {exc}', 'type': 'proxy_error'}
@@ -1485,39 +1643,51 @@ def _ap_boot_mux():
                         'content_type': 'application/json',
                         'headers': [['Content-Type', 'application/json']],
                     }
-                    zobj = zlib.compressobj(6)
-                    zbytes = zobj.compress(err_body) + zobj.flush(zlib.Z_SYNC_FLUSH)
-                    with self._q_lock:
-                        self._pending_events.append(['m', rid, meta])
-                        self._pending_events.append(['z', rid, base64.b85encode(zbytes).decode('ascii')])
-                        self._pending_events.append(['e', rid])
-                    self.flush_now()
+                    self._enqueue_many(
+                        [('m', rid, meta), ('d', rid, err_body), ('e', rid, None)],
+                        nbytes=len(err_body),
+                        urgent=True,
+                    )
                 else:
-                    with self._q_lock:
-                        self._stream_buf.pop(rid, None)
-                        self._stream_z.pop(rid, None)
-                        self._pending_events.append(['x', rid, str(exc)])
-                    self.flush_now()
+                    self._enqueue(('x', rid, str(exc)), urgent=True)
             finally:
-                self._cancelled.discard(rid)
-                self._active_conns.pop(rid, None)
-                if keep_conn and not self._closed:
-                    self._push_conn(port, conn)
-                else:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+                with self._active_lock:
+                    was_cancelled = (self._cancelled.pop(rid, None) is not None) or cancel_evt.is_set()
+                    self._cancel_evts.pop(rid, None)
+                    self._active_conns.pop(rid, None)
+                    self._active_streams = max(0, self._active_streams - 1)
+                if conn is not None:
+                    if keep_conn and not was_cancelled and not self._closed:
+                        self._push_conn(port, conn)
+                    else:
+                        if resp is not None:
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
 
         def shutdown(self):
             self._closed = True
+            self._stop_evt.set()
             self._urgent_evt.set()
             self._dirty_evt.set()
-            for c in list(self._active_conns.values()):
-                try:
-                    c.close()
-                except Exception:
-                    pass
+            with self._active_lock:
+                entries = list(self._active_conns.values())
+                self._active_conns.clear()
+                evts = list(self._cancel_evts.values())
+            for ev in evts:
+                ev.set()
+            for conn, sock in entries:
+                live_sock = sock if sock is not None else getattr(conn, 'sock', None)
+                if live_sock is not None:
+                    try:
+                        live_sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
             with self._conns_lock:
                 for dq in self._conn_pools.values():
                     while dq:
@@ -1540,6 +1710,33 @@ del _ap_boot_mux
 """
 
 
+def _enable_ws_tcp_nodelay(ws_client: Any) -> None:
+    """Best-effort enable TCP_NODELAY on the underlying Colab Jupyter WebSocket TCP socket."""
+    if ws_client is None:
+        return
+    visited: set[int] = set()
+    stack: List[Any] = [ws_client]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in visited:
+            continue
+        visited.add(id(obj))
+        setsockopt = getattr(obj, "setsockopt", None)
+        if callable(setsockopt):
+            try:
+                setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return
+            except Exception:
+                pass
+        for attr in ("kernel_socket", "_ws", "ws", "sock", "_sock"):
+            try:
+                child = getattr(obj, attr, None)
+            except Exception:
+                child = None
+            if child is not None and id(child) not in visited:
+                stack.append(child)
+
+
 class _MuxStreamHandle:
     """Per-request state for an in-flight multiplexed stream on a single kernel."""
 
@@ -1548,20 +1745,28 @@ class _MuxStreamHandle:
     def __init__(self, req_id: str) -> None:
         self.req_id = req_id
         self.events: queue.Queue[Tuple[str, Any]] = queue.Queue()
-        self.zdec = zlib.decompressobj()
+        self.zdec: Optional[Any] = None
 
 
 class _SlotMuxDriver:
     """Multiplexes up to `max_streams` concurrent HTTP/SSE requests simultaneously
     over a single Jupyter KernelWebSocketClient with content-addressed schema and
-    prompt segment deduplication, zero IPython history leaks, and stateful per-stream
-    zlib+Base85 compression."""
+    prompt segment deduplication, zero IPython history leaks, and single-pass
+    zlib(1)+Base85 batch framing."""
 
     MAX_KNOWN_KEYS = 8192
+    _BIN_HDR_UNPACK = struct.Struct("!BHI").unpack_from
 
-    def __init__(self, ws_client: Any, max_streams: int = DEFAULT_MAX_STREAMS_PER_KERNEL) -> None:
+    def __init__(
+        self,
+        ws_client: Any,
+        max_streams: int = DEFAULT_MAX_STREAMS_PER_KERNEL,
+        on_release: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.ws = ws_client
         self.max_streams = max(1, int(max_streams))
+        self._on_release = on_release
+        _enable_ws_tcp_nodelay(ws_client)
         self._ws_send_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._cache_lock = threading.Lock()
@@ -1571,6 +1776,8 @@ class _SlotMuxDriver:
         self._tx_zcomp = zlib.compressobj(6)
         self._tx_seq = 0
         self._streams: Dict[str, _MuxStreamHandle] = {}
+        self._reserved = 0
+        self._unreserved_streams = 0
         self._next_id = 0
         self._closed = False
         self._broken_reason: Optional[str] = None
@@ -1593,13 +1800,28 @@ class _SlotMuxDriver:
 
     def active_count(self) -> int:
         with self._state_lock:
-            return len(self._streams)
+            return self._reserved + self._unreserved_streams
 
-    def try_reserve_capacity(self) -> bool:
+    def try_reserve_capacity(self, max_load: Optional[int] = None) -> bool:
+        """Atomically reserve one stream slot under `_state_lock` before dispatching."""
         with self._state_lock:
             if self._closed or self._broken_reason is not None:
                 return False
-            return len(self._streams) < self.max_streams
+            limit = self.max_streams if max_load is None else min(self.max_streams, max_load)
+            if (self._reserved + self._unreserved_streams) >= limit:
+                return False
+            self._reserved += 1
+            return True
+
+    def release_capacity(self) -> None:
+        with self._state_lock:
+            self._reserved = max(0, self._reserved - 1)
+        cb = self._on_release
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _ws_execute_silent(self, code: str) -> str:
         with self._ws_send_lock:
@@ -1630,6 +1852,7 @@ class _SlotMuxDriver:
             raise TimeoutError("Timed out bootstrapping remote Colab multiplexer daemon")
         if not self.is_healthy:
             raise RuntimeError(self._broken_reason or "Mux bootstrap failed")
+        _enable_ws_tcp_nodelay(self.ws)
 
     def _fail_all(self, reason: str) -> None:
         with self._state_lock:
@@ -1641,6 +1864,12 @@ class _SlotMuxDriver:
         self._boot_evt.set()
         for h in handles:
             h.events.put(("transport_err", reason))
+        cb = self._on_release
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _demux_loop(self) -> None:
         idle_polls = 0
@@ -1653,7 +1882,7 @@ class _SlotMuxDriver:
                 for _ in range(64):
                     if self._closed:
                         break
-                    msg = self.ws.get_iopub_msg(timeout=0.001)
+                    msg = self.ws.get_iopub_msg(timeout=0.0)
                     self._on_iopub_msg(msg)
             except queue.Empty:
                 pass
@@ -1684,6 +1913,10 @@ class _SlotMuxDriver:
                 if raw_ws is not None and getattr(raw_ws, "close_code", None) is not None:
                     self._fail_all("Colab kernel WebSocket closed remotely")
                     return
+                conn_ready = getattr(self.ws, "connection_ready", None)
+                if isinstance(conn_ready, threading.Event) and not conn_ready.is_set():
+                    self._fail_all("Colab kernel WebSocket closed remotely")
+                    return
             else:
                 idle_polls = 0
 
@@ -1705,6 +1938,110 @@ class _SlotMuxDriver:
             evalue = content.get("evalue", "")
             self._fail_all(f"Remote kernel mux error: {ename}: {evalue}")
 
+    def _handle_boot_id(self, new_boot: str) -> None:
+        if self._boot_id is not None and self._boot_id != new_boot:
+            with self._cache_lock:
+                self._known_remote_keys.clear()
+            with self._ws_send_lock:
+                self._tx_seq = 0
+        self._boot_id = new_boot
+        self._boot_evt.set()
+
+    def _process_mux_frame(self, raw: bytes) -> None:
+        if not raw:
+            return
+        if raw[0] == 1:
+            n = len(raw)
+            pos = 1
+            unpack_hdr = self._BIN_HDR_UNPACK
+            while pos + 7 <= n:
+                kind_code, rid_len, pay_len = unpack_hdr(raw, pos)
+                pos += 7
+                end = pos + rid_len + pay_len
+                if end > n:
+                    break
+                rid_bytes = raw[pos : pos + rid_len]
+                pay_bytes = raw[pos + rid_len : end]
+                pos = end
+
+                if kind_code == 100:  # 'd' raw data chunk (hot path)
+                    if not pay_bytes:
+                        continue
+                    rid = rid_bytes.decode("ascii")
+                    with self._state_lock:
+                        handle = self._streams.get(rid)
+                    if handle is not None:
+                        handle.events.put(("d", pay_bytes))
+                elif kind_code == 109:  # 'm' metadata JSON
+                    rid = rid_bytes.decode("ascii")
+                    try:
+                        meta = json.loads(pay_bytes.decode("utf-8"))
+                    except Exception as exc:
+                        _log(f"Malformed mux meta payload ignored: {exc}")
+                        continue
+                    with self._state_lock:
+                        handle = self._streams.get(rid)
+                    if handle is not None:
+                        handle.events.put(("m", meta))
+                elif kind_code == 101:  # 'e' stream end
+                    rid = rid_bytes.decode("ascii")
+                    with self._state_lock:
+                        handle = self._streams.get(rid)
+                    if handle is not None:
+                        handle.events.put(("e", None))
+                elif kind_code == 120:  # 'x' stream error
+                    rid = rid_bytes.decode("ascii")
+                    err_msg = pay_bytes.decode("utf-8", errors="replace")
+                    with self._state_lock:
+                        handle = self._streams.get(rid)
+                    if handle is not None:
+                        handle.events.put(("x", err_msg))
+                elif kind_code == 77:  # 'M' cache miss
+                    rid = rid_bytes.decode("ascii")
+                    try:
+                        missed = json.loads(pay_bytes.decode("utf-8"))
+                    except Exception:
+                        missed = []
+                    with self._state_lock:
+                        handle = self._streams.get(rid)
+                    if handle is not None:
+                        handle.events.put(("miss", missed))
+                elif kind_code == 112:  # 'p' heartbeat ping
+                    with self._state_lock:
+                        handles = list(self._streams.values())
+                    for h in handles:
+                        h.events.put(("p", None))
+                elif kind_code == 66:  # 'B' boot
+                    self._handle_boot_id(rid_bytes.decode("utf-8", errors="replace"))
+            return
+
+        # Legacy v3 JSON frame compatibility
+        try:
+            events = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            _log(f"Malformed mux frame ignored: {exc}")
+            return
+        if not isinstance(events, list):
+            return
+        for ev in events:
+            if not isinstance(ev, list) or not ev:
+                continue
+            kind = ev[0]
+            if kind == "boot" and len(ev) >= 2:
+                self._handle_boot_id(str(ev[1]))
+            elif kind == "p":
+                with self._state_lock:
+                    handles = list(self._streams.values())
+                for h in handles:
+                    h.events.put(("p", None))
+            elif len(ev) >= 2:
+                rid = str(ev[1])
+                with self._state_lock:
+                    handle = self._streams.get(rid)
+                if handle is not None:
+                    payload = ev[2] if len(ev) >= 3 else None
+                    handle.events.put((kind, payload))
+
     def _feed_stdout(self, text: str) -> None:
         if "\n" not in text:
             if len(self._line_buf) + len(text) <= MAX_STREAM_LINE_BYTES * 2:
@@ -1719,38 +2056,11 @@ class _SlotMuxDriver:
                 continue
             b85_payload = line[len(MUX_FRAME_PREFIX) :]
             try:
-                raw_json = zlib.decompress(base64.b85decode(b85_payload))
-                events = json.loads(raw_json.decode("utf-8"))
+                raw_bytes = zlib.decompress(base64.b85decode(b85_payload))
             except Exception as exc:
                 _log(f"Malformed mux frame ignored: {exc}")
                 continue
-            if not isinstance(events, list):
-                continue
-            for ev in events:
-                if not isinstance(ev, list) or not ev:
-                    continue
-                kind = ev[0]
-                if kind == "boot" and len(ev) >= 2:
-                    new_boot = str(ev[1])
-                    if self._boot_id is not None and self._boot_id != new_boot:
-                        with self._cache_lock:
-                            self._known_remote_keys.clear()
-                        with self._ws_send_lock:
-                            self._tx_seq = 0
-                    self._boot_id = new_boot
-                    self._boot_evt.set()
-                elif kind == "p":
-                    with self._state_lock:
-                        handles = list(self._streams.values())
-                    for h in handles:
-                        h.events.put(("p", None))
-                elif len(ev) >= 2:
-                    rid = str(ev[1])
-                    with self._state_lock:
-                        handle = self._streams.get(rid)
-                    if handle is not None:
-                        payload = ev[2] if len(ev) >= 3 else None
-                        handle.events.put((kind, payload))
+            self._process_mux_frame(raw_bytes)
 
     def _remember_keys_locked(self, keys: List[str]) -> None:
         for k in keys:
@@ -1891,13 +2201,26 @@ class _SlotMuxDriver:
             return
 
         try:
+            first_iter = True
             while True:
-                # Tiny micro-yield lets co-waking persona threads join the same frame
-                time.sleep(0.0015)
+                other_active = self.active_count() > 1
                 with self._batch_lock:
                     if not self._batch_queue:
                         self._batch_sending = False
-                        return
+                        break
+                    # Only yield briefly once to coalesce co-waking burst requests
+                    # when other submitters are active or already queued; never
+                    # double-sleep after the queue is drained.
+                    should_coalesce = first_iter and (
+                        len(self._batch_queue) > 1 or other_active
+                    )
+                if should_coalesce:
+                    time.sleep(0.0015)
+                first_iter = False
+                with self._batch_lock:
+                    if not self._batch_queue:
+                        self._batch_sending = False
+                        break
                     batch = self._batch_queue
                     self._batch_queue = []
 
@@ -1948,6 +2271,10 @@ class _SlotMuxDriver:
                 for _, _, d_evt, e_box in batch:
                     e_box[0] = send_exc
                     d_evt.set()
+                with self._batch_lock:
+                    if not self._batch_queue:
+                        self._batch_sending = False
+                        break
         finally:
             orphans = []
             with self._batch_lock:
@@ -1964,6 +2291,14 @@ class _SlotMuxDriver:
         if err_box[0] is not None:
             raise err_box[0]
 
+    def _cancel_remote(self, req_id: str) -> None:
+        try:
+            self._ws_execute_silent(
+                f"(_m:=getattr(__import__('builtins'),'_AP_MUX',None)) and _m.c({req_id!r})"
+            )
+        except Exception:
+            pass
+
     def execute_http(
         self,
         remote_port: int,
@@ -1979,7 +2314,11 @@ class _SlotMuxDriver:
         on_chunk: Callable[[bytes], None],
         on_error: Callable[[str], None],
         on_heartbeat: Optional[Callable[[], None]] = None,
+        is_disconnected: Optional[Callable[[], bool]] = None,
+        _pre_reserved: bool = False,
     ) -> Tuple[bool, Optional[str]]:
+        if is_disconnected is not None and is_disconnected():
+            return False, "Client disconnected"
         self.ensure_bootstrapped(timeout=min(15.0, exec_timeout))
         try:
             rt_val = float(remote_timeout)
@@ -1990,6 +2329,9 @@ class _SlotMuxDriver:
         conn_timeout = max(5, min(int(MAX_IDLE_TIMEOUT_SECS), int(round(rt_val))))
 
         for _miss_retry in range(2):
+            if is_disconnected is not None and is_disconnected():
+                return False, "Client disconnected"
+            counted_unreserved = False
             with self._state_lock:
                 if self._closed or self._broken_reason is not None:
                     return False, self._broken_reason or "Mux driver closed"
@@ -1997,6 +2339,9 @@ class _SlotMuxDriver:
                 req_id = f"{self._next_id:x}"
                 handle = _MuxStreamHandle(req_id)
                 self._streams[req_id] = handle
+                if not _pre_reserved:
+                    self._unreserved_streams += 1
+                    counted_unreserved = True
 
             meta_received = False
             try:
@@ -2014,46 +2359,57 @@ class _SlotMuxDriver:
                 self._submit_batched(req_obj, new_blobs)
 
                 deadline = time.monotonic() + exec_timeout
+                last_disc_check = time.monotonic()
                 missed_keys: Optional[List[str]] = None
                 while True:
-                    rem = deadline - time.monotonic()
+                    now = time.monotonic()
+                    if is_disconnected is not None and (now - last_disc_check) >= 0.25:
+                        last_disc_check = now
+                        if is_disconnected():
+                            raise _ClientDisconnected("Client disconnected")
+                    rem = deadline - now
                     if rem <= 0:
-                        try:
-                            self._ws_execute_silent(
-                                f"__import__('builtins')._AP_MUX.c({req_id!r})"
-                            )
-                        except Exception:
-                            pass
+                        self._cancel_remote(req_id)
                         return meta_received, "Colab kernel multiplexed stream timed out"
                     try:
-                        kind, payload = handle.events.get(timeout=min(1.0, rem))
+                        kind, payload = handle.events.get(timeout=min(0.25, rem))
                     except queue.Empty:
                         if self._closed:
                             return meta_received, self._broken_reason or "Colab kernel proxy shutting down"
+                        if is_disconnected is not None:
+                            last_disc_check = time.monotonic()
+                            if is_disconnected():
+                                raise _ClientDisconnected("Client disconnected")
                         continue
 
-                    if kind == "miss":
-                        missed_keys = [str(k) for k in (payload or [])]
-                        break
-                    if kind == "m":
+                    if kind == "d":
+                        if payload:
+                            on_chunk(payload)
+                    elif kind == "m":
                         if isinstance(payload, dict):
                             on_meta(payload)
                             meta_received = True
+                    elif kind == "e":
+                        if handle.zdec is not None:
+                            tail = handle.zdec.flush()
+                            if tail:
+                                on_chunk(tail)
+                        if not meta_received:
+                            return False, "Remote mux stream ended without HTTP metadata"
+                        return True, None
                     elif kind == "z":
                         if isinstance(payload, str) and payload:
+                            if handle.zdec is None:
+                                handle.zdec = zlib.decompressobj()
                             raw_bytes = handle.zdec.decompress(base64.b85decode(payload))
                             if raw_bytes:
                                 on_chunk(raw_bytes)
                     elif kind == "p":
                         if on_heartbeat is not None:
                             on_heartbeat()
-                    elif kind == "e":
-                        tail = handle.zdec.flush()
-                        if tail:
-                            on_chunk(tail)
-                        if not meta_received:
-                            return False, "Remote mux stream ended without HTTP metadata"
-                        return True, None
+                    elif kind == "miss":
+                        missed_keys = [str(k) for k in (payload or [])]
+                        break
                     elif kind == "x":
                         msg = str(payload or "Remote stream error")
                         on_error(msg)
@@ -2069,16 +2425,19 @@ class _SlotMuxDriver:
                     continue
                 return False, "Remote mux cache miss recovery exhausted"
             except _ClientDisconnected:
-                try:
-                    self._ws_execute_silent(
-                        f"__import__('builtins')._AP_MUX.c({req_id!r})"
-                    )
-                except Exception:
-                    pass
+                _log(f"Client disconnected mid-stream (mux req {req_id}); aborting remote request.")
+                self._cancel_remote(req_id)
                 return meta_received, "Client disconnected"
             finally:
                 with self._state_lock:
                     self._streams.pop(req_id, None)
+                    if counted_unreserved:
+                        self._unreserved_streams = max(0, self._unreserved_streams - 1)
+                if counted_unreserved and self._on_release is not None:
+                    try:
+                        self._on_release()
+                    except Exception:
+                        pass
 
         return False, "Multiplexed request retry exhausted"
 
@@ -2116,15 +2475,27 @@ class _KernelSlot:
         self.session_name = session_name
         self.runtime: Any = None
         self.mux_driver: Optional[_SlotMuxDriver] = None
+        self.is_mux_slot = False
+        self._legacy_busy = False
         # Owned exclusively by _ColabKernelPool._mark_stream_healthy / _mark_stream_in_flight.
         self.active_healthy_stream = False
         self.active_in_flight_stream = False
         self._lock = threading.Lock()
+        self._init_lock = threading.Lock()
         self._closed = False
 
     def has_runtime(self) -> bool:
         with self._lock:
             return self.runtime is not None
+
+    @staticmethod
+    def _safe_manager_client(mgr: Any) -> Any:
+        if mgr is None:
+            return None
+        try:
+            return getattr(mgr, "client", None)
+        except Exception:
+            return None
 
     @staticmethod
     def _stop_runtime(rt: Any) -> None:
@@ -2140,7 +2511,7 @@ class _KernelSlot:
             except Exception:
                 pass
             return
-        ws_client = getattr(mgr, "client", None)
+        ws_client = _KernelSlot._safe_manager_client(mgr)
         if ws_client is not None:
             try:
                 ks = getattr(ws_client, "kernel_socket", None)
@@ -2201,26 +2572,92 @@ class _KernelSlot:
         return new_rt
 
     @staticmethod
-    def _extract_ws_client(rt: Any) -> Any:
-        if rt is None:
+    def _is_valid_ws_client(cand: Any) -> bool:
+        return (
+            cand is not None
+            and callable(getattr(cand, "execute", None))
+            and callable(getattr(cand, "get_iopub_msg", None))
+            and callable(getattr(cand, "get_shell_msg", None))
+        )
+
+    @staticmethod
+    def _is_ws_alive(ws: Any) -> bool:
+        if ws is None:
+            return False
+        raw_ws = getattr(ws, "_ws", None)
+        if raw_ws is not None and getattr(raw_ws, "close_code", None) is not None:
+            return False
+        conn_ready = getattr(ws, "connection_ready", None)
+        if isinstance(conn_ready, threading.Event) and not conn_ready.is_set():
+            return False
+        ks = getattr(ws, "kernel_socket", None)
+        if ks is not None and getattr(ks, "sock", None) is None and getattr(ks, "connected", None) is False:
+            return False
+        return True
+
+    @staticmethod
+    def _extract_ws_from_kc(kc: Any) -> Any:
+        if kc is None:
             return None
-        for getter in (
-            lambda r: getattr(r, "_ws_client", None),
-            lambda r: getattr(getattr(getattr(r, "_kernel_client", None), "_manager", None), "client", None),
-            lambda r: getattr(getattr(r, "_kernel_client", None), "_ws_client", None),
+        for cand in (
+            _KernelSlot._safe_manager_client(getattr(kc, "_manager", None)),
+            _KernelSlot._safe_manager_client(getattr(kc, "manager", None)),
+            getattr(kc, "_ws_client", None),
+            getattr(kc, "ws_client", None),
+            getattr(kc, "client", None),
         ):
-            cand = getter(rt)
-            if (
-                cand is not None
-                and callable(getattr(cand, "execute", None))
-                and callable(getattr(cand, "get_iopub_msg", None))
-                and callable(getattr(cand, "get_shell_msg", None))
-            ):
+            if _KernelSlot._is_valid_ws_client(cand):
                 return cand
         return None
 
+    @staticmethod
+    def _is_kernel_client_alive(rt: Any) -> bool:
+        if rt is None:
+            return False
+        kc = getattr(rt, "_kernel_client", None)
+        if kc is None:
+            return False
+        is_alive_fn = getattr(kc, "is_alive", None)
+        if callable(is_alive_fn):
+            try:
+                if not is_alive_fn():
+                    return False
+            except Exception:
+                pass
+        mgr = getattr(kc, "_manager", None) or getattr(kc, "manager", None)
+        if mgr is not None:
+            mgr_alive = getattr(mgr, "is_alive", None)
+            if callable(mgr_alive):
+                try:
+                    if not mgr_alive():
+                        return False
+                except Exception:
+                    pass
+        ws = _KernelSlot._extract_ws_from_kc(kc)
+        if ws is not None:
+            return _KernelSlot._is_ws_alive(ws)
+        return mgr is not None
+
+    @staticmethod
+    def _extract_ws_client(rt: Any) -> Any:
+        if rt is None:
+            return None
+        for direct_attr in ("_ws_client", "ws_client"):
+            cand = getattr(rt, direct_attr, None)
+            if _KernelSlot._is_valid_ws_client(cand):
+                return cand
+        kc = getattr(rt, "_kernel_client", None)
+        cand = _KernelSlot._extract_ws_from_kc(kc)
+        if cand is not None:
+            return cand
+        return None
+
     def ensure_mux_driver(
-        self, url: str, token: str, max_streams: int = DEFAULT_MAX_STREAMS_PER_KERNEL
+        self,
+        url: str,
+        token: str,
+        max_streams: int = DEFAULT_MAX_STREAMS_PER_KERNEL,
+        on_release: Optional[Callable[[], None]] = None,
     ) -> Optional[_SlotMuxDriver]:
         rt = self.ensure_runtime(url, token)
         if rt is None:
@@ -2233,9 +2670,29 @@ class _KernelSlot:
             self.mux_driver = None
 
         ws = self._extract_ws_client(rt)
+        if ws is not None and not self._is_ws_alive(ws):
+            ws = None
+        if ws is None:
+            # If kernel_client is already attached, try starting channels / extracting WS
+            # without incurring a wasted dummy execute_code("") cold-start RTT.
+            kc = getattr(rt, "_kernel_client", None)
+            if kc is not None:
+                for kc_meth in ("start", "start_channels"):
+                    fn = getattr(kc, kc_meth, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+                        ws = self._extract_ws_client(rt)
+                        if ws is not None and self._is_ws_alive(ws):
+                            break
+                        ws = None
         if ws is None:
             for connect_meth in (
                 "_ensure_connected",
+                "_connect",
+                "connect",
                 "_get_kernel_client",
                 "_ensure_kernel_client",
                 "_start",
@@ -2248,9 +2705,20 @@ class _KernelSlot:
                     except Exception:
                         pass
                     ws = self._extract_ws_client(rt)
-                    if ws is not None:
+                    if ws is not None and self._is_ws_alive(ws):
                         break
+                    ws = None
         if ws is None:
+            # Try property-based lazy kernel_client accessor if present.
+            try:
+                kc_prop = getattr(rt, "kernel_client", None)
+            except Exception:
+                kc_prop = None
+            if kc_prop is not None:
+                cand = self._extract_ws_from_kc(kc_prop)
+                if cand is not None and self._is_ws_alive(cand):
+                    ws = cand
+        if ws is None and not self._is_kernel_client_alive(rt):
             try:
                 rt.execute_code("", timeout=15)
                 ws = self._extract_ws_client(rt)
@@ -2259,12 +2727,13 @@ class _KernelSlot:
         if ws is None:
             return None
 
+        _enable_ws_tcp_nodelay(ws)
         with self._lock:
             if self._closed:
                 return None
             if self.mux_driver is not None and self.mux_driver.is_healthy:
                 return self.mux_driver
-            drv = _SlotMuxDriver(ws, max_streams=max_streams)
+            drv = _SlotMuxDriver(ws, max_streams=max_streams, on_release=on_release)
             self.mux_driver = drv
             return drv
 
@@ -2335,6 +2804,9 @@ class _ColabKernelPool:
         self._has_ever_succeeded = False
         self._last_healthy_monotonic = 0.0
         self._mux_init_lock = threading.Lock()
+        self._mux_cap_cond = threading.Condition()
+        self._mux_shard_lock = threading.Lock()
+        self._mux_shard_spawning = 0
         self._prewarm_started = False
         self._prewarm_stop = threading.Event()
 
@@ -2584,12 +3056,21 @@ class _ColabKernelPool:
         except Exception:
             pass
 
-    def _try_spawn_secondary_slot(self) -> Optional[_KernelSlot]:
+    def _try_spawn_secondary_slot(
+        self,
+        is_mux_slot: bool = False,
+        max_slots: Optional[int] = None,
+    ) -> Optional[_KernelSlot]:
+        cap = (
+            self.max_kernels
+            if max_slots is None
+            else min(self.max_kernels, max(1, int(max_slots)))
+        )
         with self._lock:
             if (
                 self._closed
                 or self._secondary_rejected
-                or len(self._all_slots) + self._pending_spawns >= self.max_kernels
+                or len(self._all_slots) + self._pending_spawns >= cap
             ):
                 return None
             try:
@@ -2617,7 +3098,7 @@ class _ColabKernelPool:
                     if permanent_reject:
                         self._secondary_rejected = True
                     return None
-                if self._closed or len(self._all_slots) >= self.max_kernels:
+                if self._closed or len(self._all_slots) >= cap:
                     delete_orphan = True
                     return None
                 slot_idx = len(self._all_slots)
@@ -2630,6 +3111,7 @@ class _ColabKernelPool:
                     owned=True,
                     session_name=self.session_name,
                 )
+                created_slot.is_mux_slot = bool(is_mux_slot)
                 self._all_slots.append(created_slot)
         finally:
             if not spawn_released:
@@ -2654,7 +3136,7 @@ class _ColabKernelPool:
         live_sid = None
         if kc is not None:
             mgr = getattr(kc, "_manager", None)
-            ws_client = getattr(mgr, "client", None) if mgr is not None else None
+            ws_client = _KernelSlot._safe_manager_client(mgr)
             ws_sess = getattr(ws_client, "session", None) if ws_client is not None else None
             live_sid = getattr(ws_sess, "session", None) if ws_sess is not None else None
 
@@ -2795,12 +3277,9 @@ class _ColabKernelPool:
                     f"Kernel slot #{slot.slot_index}{kid_info} established first "
                     "healthy connection to remote inference server."
                 )
-                if (
-                    not self._use_subprocess_fallback
-                    and self.max_kernels > 1
-                    and (slot.mux_driver is None or self.max_streams_per_kernel <= 1)
-                ):
-                    self._start_prewarm_secondary_kernels()
+                if not self._use_subprocess_fallback and self.max_kernels > 1:
+                    is_mux = slot.mux_driver is not None and self.max_streams_per_kernel > 1
+                    self._start_prewarm_secondary_kernels(mux_mode=is_mux)
             else:
                 _log(
                     "Established first healthy connection to remote inference server "
@@ -2808,16 +3287,133 @@ class _ColabKernelPool:
                 )
         return flipped
 
-    def _start_prewarm_secondary_kernels(self) -> None:
+    def _notify_mux_capacity(self) -> None:
+        with self._mux_cap_cond:
+            self._mux_cap_cond.notify_all()
+
+    @staticmethod
+    def _is_mux_slot(slot: _KernelSlot) -> bool:
+        if slot.is_mux_slot:
+            return True
+        drv = slot.mux_driver
+        return drv is not None and (drv.is_healthy or drv.active_count() > 0)
+
+    def _has_any_mux_slot(self) -> bool:
+        with self._lock:
+            slots = list(self._all_slots)
+        return any(self._is_mux_slot(sl) for sl in slots)
+
+    def _bootstrap_mux_on_slot(
+        self, slot: _KernelSlot, force_refresh: bool = False
+    ) -> Optional[_SlotMuxDriver]:
+        with slot._init_lock:
+            if self._closed:
+                return None
+            with slot._lock:
+                if slot._legacy_busy:
+                    return None
+                existing = slot.mux_driver
+                if existing is not None and existing.is_healthy:
+                    slot.is_mux_slot = True
+                    return existing
+            if existing is not None and not existing.is_healthy:
+                slot.close_connection(permanent=False)
+            url, token = self._get_fresh_credentials(force=force_refresh)
+            drv = slot.ensure_mux_driver(
+                url,
+                token,
+                max_streams=self.max_streams_per_kernel,
+                on_release=self._notify_mux_capacity,
+            )
+            if drv is None:
+                return None
+            drv.ensure_bootstrapped(timeout=15.0)
+            self._sync_slot_ids(slot, slot.runtime)
+            if drv.is_healthy:
+                with slot._lock:
+                    slot.is_mux_slot = True
+                self._notify_mux_capacity()
+                return drv
+            return None
+
+    def _maybe_trigger_mux_shard(self, target_shards: int) -> None:
+        if (
+            self._closed
+            or self._secondary_rejected
+            or self._use_subprocess_fallback
+            or self.max_kernels < 2
+            or self.max_streams_per_kernel <= 1
+        ):
+            return
+        capped_target = min(self.max_kernels, MUX_MAX_SHARD_KERNELS, max(2, target_shards))
+        with self._mux_shard_lock:
+            with self._lock:
+                slots = list(self._all_slots)
+                pending = self._pending_spawns
+            healthy_mux = sum(
+                1 for s in slots if s.mux_driver is not None and s.mux_driver.is_healthy
+            )
+            if healthy_mux + self._mux_shard_spawning >= capped_target:
+                return
+            dead_mux_slots = [
+                s
+                for s in slots
+                if s.is_mux_slot
+                and not s._legacy_busy
+                and (s.mux_driver is None or not s.mux_driver.is_healthy)
+            ]
+            if not dead_mux_slots and (len(slots) + pending) >= capped_target:
+                return
+            self._mux_shard_spawning += 1
+            revive_slot = dead_mux_slots[0] if dead_mux_slots else None
+
+        def _shard_worker() -> None:
+            try:
+                if self._closed or self._prewarm_stop.is_set() or self._secondary_rejected:
+                    return
+                slot = revive_slot
+                if slot is None:
+                    slot = self._try_spawn_secondary_slot(
+                        is_mux_slot=True, max_slots=capped_target
+                    )
+                if slot is None or self._closed:
+                    return
+                try:
+                    drv = self._bootstrap_mux_on_slot(slot, force_refresh=False)
+                    if drv is not None:
+                        _log(
+                            f"Sharded mux kernel slot #{slot.slot_index} ready "
+                            f"(capacity={drv.max_streams} streams)."
+                        )
+                except Exception as exc:
+                    _log(
+                        f"Mux shard bootstrap for slot #{slot.slot_index} deferred ({exc}); "
+                        "continuing with existing mux kernel(s)."
+                    )
+                    slot.close_connection(permanent=False)
+            finally:
+                with self._mux_shard_lock:
+                    self._mux_shard_spawning = max(0, self._mux_shard_spawning - 1)
+
+        threading.Thread(
+            target=_shard_worker,
+            name="colab-mux-shard",
+            daemon=True,
+        ).start()
+
+    def _start_prewarm_secondary_kernels(self, mux_mode: bool = False) -> None:
         with self._lock:
             if self._prewarm_started or self._closed or self._secondary_rejected:
                 return
             self._prewarm_started = True
-        target_warm = min(self.max_kernels, 6)
+        target_warm = (
+            min(self.max_kernels, 2) if mux_mode else min(self.max_kernels, 6)
+        )
         if target_warm <= 1:
             return
 
         def _prewarm_worker() -> None:
+            stagger_secs = 0.25 if mux_mode else 0.85
             for _ in range(target_warm - 1):
                 if self._closed or self._prewarm_stop.is_set() or self._secondary_rejected:
                     return
@@ -2826,18 +3422,39 @@ class _ColabKernelPool:
                         return
                 # Stagger secondary spawns so Colab's Jupyter gateway never hits
                 # thundering-herd 503 / WebSocket drops when multi-persona bursts arrive.
-                if self._prewarm_stop.wait(0.85):
+                if self._prewarm_stop.wait(stagger_secs):
                     return
                 if self._closed or self._secondary_rejected:
                     return
-                slot = self._try_spawn_secondary_slot()
+                slot = self._try_spawn_secondary_slot(
+                    is_mux_slot=mux_mode, max_slots=target_warm
+                )
                 if slot is None:
+                    continue
+                if mux_mode:
+                    try:
+                        drv = self._bootstrap_mux_on_slot(slot, force_refresh=False)
+                        if drv is not None:
+                            _log(
+                                f"Pre-warmed mux kernel slot #{slot.slot_index} "
+                                f"ready for sharded streaming (capacity={drv.max_streams})."
+                            )
+                    except Exception as exc:
+                        _log(
+                            f"Pre-warm mux connect for slot #{slot.slot_index} deferred ({exc}); "
+                            "slot will connect on demand."
+                        )
+                        slot.close_connection(permanent=False)
                     continue
                 try:
                     url, token = self._get_fresh_credentials(force=False)
                     rt = slot.ensure_runtime(url, token)
                     if rt is not None and not self._closed:
-                        rt.execute_code("1", timeout=15)
+                        if not _KernelSlot._is_kernel_client_alive(rt):
+                            rt.execute_code("1", timeout=15)
+                        ws = _KernelSlot._extract_ws_client(rt)
+                        if ws is not None:
+                            _enable_ws_tcp_nodelay(ws)
                         self._sync_slot_ids(slot, rt)
                         _log(
                             f"Pre-warmed kernel slot #{slot.slot_index} WebSocket ready for concurrent streaming."
@@ -2887,6 +3504,26 @@ class _ColabKernelPool:
                 self._active_healthy_streams = max(0, self._active_healthy_streams - 1)
                 self._last_healthy_monotonic = now
 
+    def _claim_non_mux_slot(self, cand: _KernelSlot) -> Optional[_KernelSlot]:
+        """Validate that `cand` is NOT a live/designated mux slot and mark it busy
+        for legacy non-mux execution. Returns `cand` if claimed, else None."""
+        if self._is_mux_slot(cand):
+            # Permanently drop mux slots from legacy `_available` queue (they stay
+            # managed in `_all_slots`) so non-mux fallback can never corrupt active
+            # mux streams or busy-spin on them.
+            return None
+        if self._closed:
+            self._available.put(cand)
+            return None
+        with cand._lock:
+            if cand.is_mux_slot or (
+                cand.mux_driver is not None
+                and (cand.mux_driver.is_healthy or cand.mux_driver.active_count() > 0)
+            ):
+                return None
+            cand._legacy_busy = True
+        return cand
+
     def _acquire_slot(
         self,
         is_health_probe: bool = False,
@@ -2908,33 +3545,18 @@ class _ColabKernelPool:
             )
         ):
             return None
-        deferred_mux_slots: List[_KernelSlot] = []
-        try:
-            picked_slot: Optional[_KernelSlot] = None
-            while True:
+        while True:
+            try:
                 cand = self._available.get_nowait()
-                if self._closed:
-                    self._available.put(cand)
-                    for ds in deferred_mux_slots:
-                        self._available.put(ds)
+            except queue.Empty:
+                if is_background_task:
                     return None
-                drv = cand.mux_driver
-                if drv is not None and drv.is_healthy:
-                    deferred_mux_slots.append(cand)
-                    continue
-                picked_slot = cand
                 break
-            for ds in deferred_mux_slots:
-                self._available.put(ds)
-            if picked_slot is not None:
-                return picked_slot
-        except queue.Empty:
-            for ds in deferred_mux_slots:
-                self._available.put(ds)
-            if is_background_task:
+            claimed = self._claim_non_mux_slot(cand)
+            if claimed is not None:
+                return claimed
+            if self._closed:
                 return None
-
-        is_lightweight_probe = is_health_probe or is_models_probe
 
         # If all kernel slots are currently busy executing live inference/prefill,
         # immediately let lightweight /health and /v1/models probes fast-path instead
@@ -2956,11 +3578,13 @@ class _ColabKernelPool:
         # but ALLOW them during cold start (not _has_ever_succeeded) or live
         # recovery probes so a wedged slot #0 never blocks verification.
         if (not is_lightweight_probe or cold_start or force_live_probe) and not self._closed:
-            spawned = self._try_spawn_secondary_slot()
+            spawned = self._try_spawn_secondary_slot(is_mux_slot=False)
             if spawned is not None:
                 if self._closed:
                     self._available.put(spawned)
                     return None
+                with spawned._lock:
+                    spawned._legacy_busy = True
                 return spawned
 
         if self._closed:
@@ -2986,16 +3610,16 @@ class _ColabKernelPool:
                     return None
                 try:
                     slot = self._available.get(timeout=min(0.25, rem))
-                    if self._closed:
-                        self._available.put(slot)
-                        return None
-                    return slot
                 except queue.Empty:
                     continue
+                claimed = self._claim_non_mux_slot(slot)
+                if claimed is not None:
+                    return claimed
             return None
 
         # Queue incoming inference requests cleanly with backpressure while
         # polling self._closed every 1s so proxy shutdown never stalls.
+        # Never hand an active mux kernel slot to non-mux fallback!
         deadline = time.monotonic() + self.idle_timeout
         while not self._closed:
             rem = deadline - time.monotonic()
@@ -3003,12 +3627,11 @@ class _ColabKernelPool:
                 return None
             try:
                 slot = self._available.get(timeout=min(1.0, rem))
-                if self._closed:
-                    self._available.put(slot)
-                    return None
-                return slot
             except queue.Empty:
                 continue
+            claimed = self._claim_non_mux_slot(slot)
+            if claimed is not None:
+                return claimed
         return None
 
     def _emit_fast_json_ok(
@@ -3053,70 +3676,130 @@ class _ColabKernelPool:
             on_chunk,
         )
 
-    def _select_mux_slot(self) -> Optional[Tuple[_KernelSlot, _SlotMuxDriver]]:
-        """Return a (_KernelSlot, _SlotMuxDriver) with free concurrent stream capacity
-        without locking out concurrent callers."""
-        if self._closed or self._use_subprocess_fallback or self.max_streams_per_kernel <= 1:
-            return None
+    def _try_pick_least_loaded_mux(
+        self, max_load: Optional[int] = None
+    ) -> Optional[Tuple[_KernelSlot, _SlotMuxDriver]]:
+        """Atomically reserve one stream slot on the least-loaded healthy mux kernel,
+        and proactively trigger sharded secondary mux kernels when load grows."""
         with self._lock:
             slots = list(self._all_slots)
-        # Fast path: pick least-loaded healthy mux driver already initialized
-        best_pair: Optional[Tuple[int, _KernelSlot, _SlotMuxDriver]] = None
+        healthy: List[Tuple[int, int, _KernelSlot, _SlotMuxDriver]] = []
         for sl in slots:
             drv = sl.mux_driver
             if drv is not None and drv.is_healthy:
-                cnt = drv.active_count()
-                if cnt < drv.max_streams:
-                    if best_pair is None or cnt < best_pair[0]:
-                        best_pair = (cnt, sl, drv)
-        if best_pair is not None:
-            return best_pair[1], best_pair[2]
+                healthy.append((drv.active_count(), sl.slot_index, sl, drv))
+        if not healthy:
+            return None
+        healthy.sort(key=lambda t: (t[0], t[1]))
+        picked: Optional[Tuple[_KernelSlot, _SlotMuxDriver]] = None
+        for _, _, sl, drv in healthy:
+            if drv.try_reserve_capacity(max_load=max_load):
+                picked = (sl, drv)
+                break
+        if picked is not None and self.max_kernels >= 2 and not self._secondary_rejected:
+            shard_cap = min(self.max_kernels, MUX_MAX_SHARD_KERNELS)
+            if len(healthy) < shard_cap:
+                # Re-evaluate load after atomic reservation (this stream is now counted).
+                post_loads = [d.active_count() for _, _, _, d in healthy]
+                min_load = min(post_loads)
+                total_active = sum(post_loads)
+                if (
+                    min_load >= MUX_SHARD_STREAM_THRESHOLD
+                    or (len(healthy) == 1 and total_active >= MUX_SHARD_STREAM_THRESHOLD)
+                ):
+                    self._maybe_trigger_mux_shard(
+                        target_shards=min(shard_cap, len(healthy) + 1)
+                    )
+        return picked
 
-        # Serialize initial connection/bootstrap on primary slot #0 so bursts share 1 connection
+    def _select_mux_slot(
+        self,
+        is_disconnected: Optional[Callable[[], bool]] = None,
+        wait_timeout: Optional[float] = None,
+    ) -> Optional[Tuple[_KernelSlot, _SlotMuxDriver]]:
+        """Atomically reserve and return a (_KernelSlot, _SlotMuxDriver) with free
+        concurrent stream capacity, sharding across up to `min(max_kernels, 3)`
+        active mux kernels by least-loaded routing."""
+        if self._closed or self._use_subprocess_fallback or self.max_streams_per_kernel <= 1:
+            return None
+
+        # Fast path: atomically reserve on least-loaded healthy mux kernel.
+        picked = self._try_pick_least_loaded_mux()
+        if picked is not None:
+            return picked
+
+        # Slow path: bootstrap primary slot (or revive dead mux slot / spawn overflow shard).
         with self._mux_init_lock:
             if self._closed:
                 return None
+            picked = self._try_pick_least_loaded_mux()
+            if picked is not None:
+                return picked
             with self._lock:
                 slots = list(self._all_slots)
-            for sl in slots:
-                drv = sl.mux_driver
-                if drv is not None and drv.is_healthy and drv.active_count() < drv.max_streams:
-                    return sl, drv
-            target_slot = slots[0] if slots else None
-            if target_slot is None:
+            if not slots:
                 return None
-            existing_drv = target_slot.mux_driver
-            if existing_drv is None or not existing_drv.is_healthy:
-                try:
-                    url, token = self._get_fresh_credentials(force=False)
-                    drv = target_slot.ensure_mux_driver(
-                        url, token, max_streams=self.max_streams_per_kernel
-                    )
-                    if drv is not None:
-                        drv.ensure_bootstrapped(timeout=15.0)
-                        self._sync_slot_ids(target_slot, target_slot.runtime)
-                        if drv.is_healthy and drv.active_count() < drv.max_streams:
-                            return target_slot, drv
-                except Exception as exc:
-                    _log(f"Mux initialization note on slot #{target_slot.slot_index}: {exc}")
-                    return None
 
-            # All existing mux slots are at max_streams capacity; lazily spawn a secondary kernel
-            spawned = self._try_spawn_secondary_slot()
-            if spawned is not None:
+            # Try bootstrapping slot #0 or any designated mux slot whose driver died.
+            candidates = [
+                sl
+                for sl in slots
+                if (sl.slot_index == 0 or sl.is_mux_slot)
+                and not sl._legacy_busy
+                and (sl.mux_driver is None or not sl.mux_driver.is_healthy)
+            ]
+            for target_slot in candidates:
+                existing_drv = target_slot.mux_driver
                 try:
-                    url, token = self._get_fresh_credentials(force=False)
-                    drv = spawned.ensure_mux_driver(
-                        url, token, max_streams=self.max_streams_per_kernel
+                    drv = self._bootstrap_mux_on_slot(
+                        target_slot,
+                        force_refresh=(existing_drv is not None),
                     )
-                    if drv is not None:
-                        drv.ensure_bootstrapped(timeout=15.0)
-                        self._sync_slot_ids(spawned, spawned.runtime)
-                        if drv.is_healthy:
+                    if drv is not None and drv.try_reserve_capacity():
+                        return target_slot, drv
+                    if (
+                        target_slot.slot_index == 0
+                        and drv is None
+                        and not target_slot.is_mux_slot
+                    ):
+                        # SDK/mock does not expose a KernelWebSocketClient; allow legacy fallback.
+                        return None
+                except Exception as exc:
+                    _log(
+                        f"Mux initialization note on slot #{target_slot.slot_index}: {exc}"
+                    )
+                    if target_slot.slot_index == 0 and not target_slot.is_mux_slot:
+                        return None
+
+            # All existing mux slots are at max_streams capacity; lazily spawn a secondary mux kernel.
+            if self._has_any_mux_slot():
+                spawned = self._try_spawn_secondary_slot(is_mux_slot=True)
+                if spawned is not None:
+                    try:
+                        drv = self._bootstrap_mux_on_slot(spawned, force_refresh=False)
+                        if drv is not None and drv.try_reserve_capacity():
                             return spawned, drv
-                except Exception:
-                    spawned.close_connection(permanent=False)
+                    except Exception:
+                        spawned.close_connection(permanent=False)
+
+        # If mux mode is active and all mux kernels are at full capacity, wait cleanly
+        # for capacity release instead of falling through to non-mux fallback.
+        if not self._has_any_mux_slot():
             return None
+        budget = self.idle_timeout if wait_timeout is None else max(0.5, float(wait_timeout))
+        deadline = time.monotonic() + budget
+        while not self._closed:
+            if is_disconnected is not None and is_disconnected():
+                return None
+            picked = self._try_pick_least_loaded_mux()
+            if picked is not None:
+                return picked
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            with self._mux_cap_cond:
+                self._mux_cap_cond.wait(timeout=min(0.25, rem))
+        return None
 
     def execute_http_forward(
         self,
@@ -3136,9 +3819,12 @@ class _ColabKernelPool:
         get_cached_models: Optional[Callable[[], Optional[Tuple[bytes, str]]]] = None,
         on_heartbeat: Optional[Callable[[], None]] = None,
         force_live_probe: bool = False,
+        is_disconnected: Optional[Callable[[], bool]] = None,
     ) -> Tuple[bool, Optional[str]]:
         if self._closed:
             return False, "Colab kernel proxy is shutting down"
+        if is_disconnected is not None and is_disconnected():
+            return False, "Client disconnected"
 
         if not force_live_probe:
             if is_health_probe and self.is_recently_healthy(RECENT_HEALTH_FASTPATH_SECS):
@@ -3158,9 +3844,18 @@ class _ColabKernelPool:
                         extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
                     )
 
-        mux_pair = self._select_mux_slot()
+        mux_wait_timeout = (
+            min(PROBE_KERNEL_TIMEOUT_SECS, self.idle_timeout)
+            if (is_health_probe or is_models_probe)
+            else self.idle_timeout
+        )
+        mux_pair = self._select_mux_slot(
+            is_disconnected=is_disconnected,
+            wait_timeout=mux_wait_timeout,
+        )
         if mux_pair is not None:
             slot, drv = mux_pair
+            reserved_drv: Optional[_SlotMuxDriver] = drv
             is_inference_req = not is_health_probe and not is_models_probe
             exec_timeout = (
                 min(PROBE_KERNEL_TIMEOUT_SECS, self.exec_timeout)
@@ -3191,23 +3886,37 @@ class _ColabKernelPool:
                 for attempt in range(2):
                     if self._closed:
                         return meta_sent_flag[0], "Colab kernel proxy is shutting down"
+                    if is_disconnected is not None and is_disconnected():
+                        return meta_sent_flag[0], "Client disconnected"
                     if attempt > 0:
-                        with self._mux_init_lock:
-                            cur_drv = slot.mux_driver
-                            if cur_drv is not None and cur_drv is not drv and cur_drv.is_healthy:
-                                drv = cur_drv
+                        if reserved_drv is not None:
+                            reserved_drv.release_capacity()
+                            reserved_drv = None
+                        # Prefer another already-healthy mux shard if one has free capacity.
+                        alt = self._try_pick_least_loaded_mux()
+                        if alt is not None:
+                            slot, drv = alt
+                            reserved_drv = drv
+                        else:
+                            try:
+                                new_drv = self._bootstrap_mux_on_slot(
+                                    slot, force_refresh=True
+                                )
+                            except Exception as exc:
+                                return meta_sent_flag[0], f"Colab mux reconnect failed: {exc}"
+                            if new_drv is None:
+                                return (
+                                    meta_sent_flag[0],
+                                    "Colab mux reconnect failed: WebSocket client unavailable",
+                                )
+                            drv = new_drv
+                            if drv.try_reserve_capacity():
+                                reserved_drv = drv
                             else:
-                                try:
-                                    url, token = self._get_fresh_credentials(force=True)
-                                    slot.close_connection(permanent=False)
-                                    new_drv = slot.ensure_mux_driver(
-                                        url, token, max_streams=self.max_streams_per_kernel
-                                    )
-                                    if new_drv is None:
-                                        break
-                                    drv = new_drv
-                                except Exception as exc:
-                                    return meta_sent_flag[0], f"Colab mux reconnect failed: {exc}"
+                                return (
+                                    meta_sent_flag[0],
+                                    "Colab mux reconnect capacity exhausted",
+                                )
                     try:
                         ok, err = drv.execute_http(
                             remote_port=remote_port,
@@ -3223,20 +3932,45 @@ class _ColabKernelPool:
                             on_chunk=on_chunk,
                             on_error=on_error,
                             on_heartbeat=on_heartbeat,
+                            is_disconnected=is_disconnected,
+                            _pre_reserved=(reserved_drv is drv),
                         )
-                        if not ok and not meta_sent_flag[0] and attempt == 0 and not drv.is_healthy:
+                        if err == "Client disconnected":
+                            return meta_sent_flag[0], err
+                        if (
+                            not ok
+                            and not meta_sent_flag[0]
+                            and attempt == 0
+                            and not drv.is_healthy
+                            and not (is_disconnected is not None and is_disconnected())
+                        ):
                             continue
                         return meta_sent_flag[0] or ok, err
                     except Exception as exc:
-                        if not meta_sent_flag[0] and attempt == 0 and not self._closed:
+                        if (
+                            not meta_sent_flag[0]
+                            and attempt == 0
+                            and not self._closed
+                            and not (is_disconnected is not None and is_disconnected())
+                        ):
                             slot.close_connection(permanent=False)
                             continue
                         return meta_sent_flag[0], f"Colab mux execution failed: {_format_exc_with_status(exc)}"
             finally:
+                if reserved_drv is not None:
+                    reserved_drv.release_capacity()
                 if marked_healthy[0]:
                     self._mark_stream_healthy(slot, False, multiplexed=True)
                 if marked_in_flight[0]:
                     self._mark_stream_in_flight(slot, False, multiplexed=True)
+
+        # Never fall back to non-mux single-slot execution when mux kernels are active.
+        if self._has_any_mux_slot():
+            if self._closed:
+                return False, "Colab kernel proxy is shutting down"
+            if is_disconnected is not None and is_disconnected():
+                return False, "Client disconnected"
+            return False, "Timed out waiting for an available Colab mux stream slot"
 
         # Fallback path: legacy single-request code forwarder (subprocess or custom SDK mock)
         code = _build_remote_forwarder_code(
@@ -3260,6 +3994,7 @@ class _ColabKernelPool:
             get_cached_models=get_cached_models,
             on_heartbeat=on_heartbeat,
             force_live_probe=force_live_probe,
+            is_disconnected=is_disconnected,
         )
 
     def execute_forward(
@@ -3274,11 +4009,14 @@ class _ColabKernelPool:
         on_heartbeat: Optional[Callable[[], None]] = None,
         is_background_task: bool = False,
         force_live_probe: bool = False,
+        is_disconnected: Optional[Callable[[], bool]] = None,
     ) -> Tuple[bool, Optional[str]]:
         """Execute forwarder snippet in a pooled Colab kernel (or `colab exec`
         fallback). Returns (meta_was_sent, error_message_if_any)."""
         if self._closed:
             return False, "Colab kernel proxy is shutting down"
+        if is_disconnected is not None and is_disconnected():
+            return False, "Client disconnected"
 
         if self._use_subprocess_fallback:
             return self._execute_via_subprocess(
@@ -3292,6 +4030,7 @@ class _ColabKernelPool:
                 on_heartbeat=on_heartbeat,
                 is_background_task=is_background_task,
                 force_live_probe=force_live_probe,
+                is_disconnected=is_disconnected,
             )
 
         if is_background_task and not self._use_subprocess_fallback:
@@ -3397,6 +4136,9 @@ class _ColabKernelPool:
                             slot.close_connection(permanent=True)
                             _KernelSlot._stop_runtime(rt)
                         return meta_sent_flag[0], "Colab kernel proxy is shutting down"
+                    ws_live = _KernelSlot._extract_ws_client(rt)
+                    if ws_live is not None:
+                        _enable_ws_tcp_nodelay(ws_live)
                     decoder = _StreamLineDecoder(
                         wrapped_on_meta,
                         on_chunk,
@@ -3404,7 +4146,15 @@ class _ColabKernelPool:
                         on_heartbeat=on_heartbeat,
                     )
 
+                    last_hook_disc_check = [time.monotonic()]
+
                     def output_hook(out: Dict[str, Any]) -> None:
+                        if is_disconnected is not None:
+                            now_hook = time.monotonic()
+                            if (now_hook - last_hook_disc_check[0]) >= 0.25:
+                                last_hook_disc_check[0] = now_hook
+                                if is_disconnected():
+                                    raise _ClientDisconnected("Client disconnected")
                         if not isinstance(out, dict):
                             return
                         otype = out.get("output_type")
@@ -3424,11 +4174,44 @@ class _ColabKernelPool:
                             if ename != "SystemExit":
                                 decoder.stream_error = f"Kernel error: {ename}: {evalue}"
 
-                    outputs = rt.execute_code(
-                        code,
-                        output_hook=output_hook,
-                        timeout=exec_timeout,
-                    )
+                    watch_stop = threading.Event()
+                    disconnected_by_watcher = [False]
+                    watch_thread: Optional[threading.Thread] = None
+                    if is_inference_req and is_disconnected is not None:
+                        def _disconnect_watch() -> None:
+                            while not watch_stop.wait(0.5):
+                                if self._closed:
+                                    return
+                                try:
+                                    if is_disconnected():
+                                        disconnected_by_watcher[0] = True
+                                        self._sync_slot_ids(slot, rt)
+                                        self._best_effort_interrupt(slot)
+                                        return
+                                except Exception:
+                                    return
+
+                        watch_thread = threading.Thread(
+                            target=_disconnect_watch,
+                            name=f"colab-disconnect-watch-{slot.slot_index}",
+                            daemon=True,
+                        )
+                        watch_thread.start()
+
+                    try:
+                        outputs = rt.execute_code(
+                            code,
+                            output_hook=output_hook,
+                            timeout=exec_timeout,
+                        )
+                    finally:
+                        watch_stop.set()
+                        if watch_thread is not None and watch_thread.is_alive():
+                            watch_thread.join(timeout=1.0)
+                    if disconnected_by_watcher[0] or (
+                        is_disconnected is not None and is_disconnected()
+                    ):
+                        raise _ClientDisconnected("Client disconnected")
                     decoder.finish()
                     self._sync_slot_ids(slot, rt)
 
@@ -3479,6 +4262,10 @@ class _ColabKernelPool:
 
                     return True, None
                 except _ClientDisconnected:
+                    _log(
+                        f"Client disconnected mid-stream on kernel slot #{slot.slot_index}; "
+                        "interrupting remote execution."
+                    )
                     self._sync_slot_ids(slot, rt)
                     self._best_effort_interrupt(slot)
                     slot.close_connection()
@@ -3564,9 +4351,13 @@ class _ColabKernelPool:
                 self._mark_stream_healthy(slot, False)
             if marked_in_flight[0]:
                 self._mark_stream_in_flight(slot, False)
+            with slot._lock:
+                slot._legacy_busy = False
+                requeue = not slot.is_mux_slot
             if self._closed:
                 slot.close_connection(permanent=True)
-            self._available.put(slot)
+            if requeue:
+                self._available.put(slot)
 
     def _execute_via_subprocess(
         self,
@@ -3580,6 +4371,7 @@ class _ColabKernelPool:
         on_heartbeat: Optional[Callable[[], None]] = None,
         is_background_task: bool = False,
         force_live_probe: bool = False,
+        is_disconnected: Optional[Callable[[], bool]] = None,
     ) -> Tuple[bool, Optional[str]]:
         if not self.colab_bin:
             return False, "Neither colab_cli Python SDK nor 'colab' binary is available"
@@ -3742,6 +4534,7 @@ class _ColabKernelPool:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=0,
                 env=sub_env,
             )
             with self._lock:
@@ -3800,6 +4593,16 @@ class _ColabKernelPool:
 
             utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while True:
+                if is_disconnected is not None and is_disconnected():
+                    raise _ClientDisconnected("Client disconnected")
+                if os.name != "nt" and is_disconnected is not None:
+                    rlist, _, _ = select.select([proc.stdout], [], [], 0.25)
+                    if not rlist:
+                        if proc.poll() is not None:
+                            # Drain any remaining bytes after process exit.
+                            pass
+                        else:
+                            continue
                 raw_chunk = proc.stdout.read(4096)
                 if not raw_chunk:
                     tail_txt = utf8_dec.decode(b"", final=True)
@@ -3855,11 +4658,19 @@ class _ColabKernelPool:
                 return meta_sent[0], detail
             return True, None
         except _ClientDisconnected:
+            _log("Client disconnected mid-stream (subprocess mode); interrupting colab exec.")
             if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                if os.name != "nt":
+                    try:
+                        proc.send_signal(signal.SIGINT)
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
             return meta_sent[0], "Client disconnected"
         except Exception as exc:
             return meta_sent[0], f"colab exec fallback failed: {exc}"
@@ -3904,6 +4715,7 @@ class _ColabKernelPool:
             sess = self._session
             subproc = self._active_subproc
             self._active_subproc = None
+        self._notify_mux_capacity()
 
         if subproc is not None:
             try:
@@ -3961,6 +4773,7 @@ class _ColabKernelPool:
 class _ProxyHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    block_on_close = False
     request_queue_size = 128
 
     def __init__(
@@ -4391,6 +5204,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         use_chunked = [False]
         is_sse = [False]
         client_broken = [False]
+        fin_probe_sent = [False]
         last_write_monotonic = [time.monotonic()]
         keepalive_stop = threading.Event()
         keepalive_thread: List[Optional[threading.Thread]] = [None]
@@ -4402,20 +5216,23 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         models_capture_overflow = [False]
 
         def _write_chunk_locked(data: bytes) -> None:
-            header = f"{len(data):x}\r\n".encode("ascii")
-            self.wfile.write(header)
-            self.wfile.write(data)
-            self.wfile.write(b"\r\n")
+            self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
             self.wfile.flush()
             last_write_monotonic[0] = time.monotonic()
 
-        def _maybe_send_sse_keepalive(min_idle_secs: float = HEARTBEAT_INTERVAL_SECS) -> None:
+        def _maybe_send_sse_keepalive(
+            min_idle_secs: float = HEARTBEAT_INTERVAL_SECS,
+            raise_on_broken: bool = False,
+        ) -> None:
             with write_lock:
+                if client_broken[0]:
+                    if raise_on_broken:
+                        raise _ClientDisconnected("Client disconnected")
+                    return
                 if (
                     not response_started[0]
                     or not use_chunked[0]
                     or not is_sse[0]
-                    or client_broken[0]
                     or keepalive_stop.is_set()
                 ):
                     return
@@ -4423,8 +5240,94 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                     return
                 try:
                     _write_chunk_locked(SSE_KEEPALIVE_BYTES)
-                except Exception:
+                except Exception as exc:
                     client_broken[0] = True
+                    if raise_on_broken:
+                        raise _ClientDisconnected(
+                            "Client disconnected while writing SSE keep-alive"
+                        ) from exc
+
+        def _is_client_disconnected() -> bool:
+            if client_broken[0]:
+                return True
+            sock = getattr(self, "connection", None)
+            if sock is None:
+                with write_lock:
+                    client_broken[0] = True
+                return True
+            try:
+                if sock.fileno() < 0:
+                    with write_lock:
+                        client_broken[0] = True
+                    return True
+                so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if so_err != 0:
+                    with write_lock:
+                        client_broken[0] = True
+                    return True
+                rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+                if not rlist and not xlist:
+                    return False
+                if hasattr(socket, "MSG_DONTWAIT"):
+                    peek = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                else:
+                    with write_lock:
+                        prev_timeout = sock.gettimeout()
+                        try:
+                            sock.setblocking(False)
+                            peek = sock.recv(1, socket.MSG_PEEK)
+                        finally:
+                            sock.settimeout(prev_timeout)
+                if peek == b"":
+                    # Peer sent TCP FIN.
+                    # On an HTTP/1.1 keep-alive connection prior to headers, clients
+                    # do not half-close while waiting for a response.
+                    if not response_started[0]:
+                        if not want_close:
+                            with write_lock:
+                                client_broken[0] = True
+                            return True
+                        return False
+                    # Once SSE headers are sent, probe once with an SSE keep-alive
+                    # comment: a closed peer triggers an immediate RST/EPIPE, while
+                    # a half-closed reader accepts the comment cleanly.
+                    if is_sse[0] and not fin_probe_sent[0]:
+                        fin_probe_sent[0] = True
+                        try:
+                            with write_lock:
+                                if (
+                                    response_started[0]
+                                    and use_chunked[0]
+                                    and is_sse[0]
+                                    and not client_broken[0]
+                                ):
+                                    _write_chunk_locked(SSE_KEEPALIVE_BYTES)
+                        except Exception:
+                            with write_lock:
+                                client_broken[0] = True
+                            return True
+                        try:
+                            if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                                with write_lock:
+                                    client_broken[0] = True
+                                return True
+                        except OSError:
+                            with write_lock:
+                                client_broken[0] = True
+                            return True
+                return False
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                with write_lock:
+                    client_broken[0] = True
+                return True
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    return False
+                with write_lock:
+                    client_broken[0] = True
+                return True
+            except Exception:
+                return client_broken[0]
 
         def _sse_keepalive_worker() -> None:
             while not keepalive_stop.wait(5.0):
@@ -4434,7 +5337,9 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
 
         def on_meta(meta: Dict[str, Any]) -> None:
             with write_lock:
-                if response_started[0] or client_broken[0]:
+                if client_broken[0]:
+                    raise _ClientDisconnected("Client disconnected before response headers")
+                if response_started[0]:
                     return
                 status = int(meta.get("status", 502) or 502)
                 reason = str(meta.get("reason") or "")
@@ -4503,7 +5408,9 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             if not data:
                 return
             with write_lock:
-                if not response_started[0] or not use_chunked[0] or client_broken[0]:
+                if client_broken[0]:
+                    raise _ClientDisconnected("Client disconnected during response stream")
+                if not response_started[0] or not use_chunked[0]:
                     return
                 if (
                     is_models_get
@@ -4526,7 +5433,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                     ) from exc
 
         def on_heartbeat() -> None:
-            _maybe_send_sse_keepalive(min_idle_secs=10.0)
+            _maybe_send_sse_keepalive(min_idle_secs=10.0, raise_on_broken=True)
 
         safe_path = self.path.split("?", 1)[0]
 
@@ -4554,6 +5461,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 get_cached_models=self.server.get_cached_models if is_models_get else None,
                 on_heartbeat=on_heartbeat,
                 force_live_probe=force_live_probe,
+                is_disconnected=_is_client_disconnected,
             )
         finally:
             keepalive_stop.set()

@@ -172,7 +172,6 @@ impl Helpers {
         Ok(Self {
             copies: Arc::new(copies),
             installation: mapping,
-            snapshots: Arc::default(),
         })
     }
     pub fn call(&self, name: &str, args: &[String]) -> Result<Value> {
