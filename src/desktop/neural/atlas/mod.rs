@@ -600,7 +600,7 @@ impl Panel {
                     .or_else(|| epochs.last())?;
                 let evolved = epochs.len() > 1 && chosen.epoch > first.epoch;
                 let has_e1_ghost = evolved
-                    && first.package != chosen.package
+                    && first.numerical != chosen.numerical
                     && !first.inclinations.is_empty();
                 let e1_ghost = has_e1_ghost.then_some(&first.inclinations);
                 let mut shifts: Vec<ConstellationShift> = if has_e1_ghost {
@@ -1961,6 +1961,17 @@ impl Panel {
                                     .as_deref()
                                     .is_some_and(|h| h == entry.owner);
                                 let prev_focus = self.focus;
+                                let persona_origin = self
+                                    .models_cache
+                                    .as_ref()
+                                    .filter(|m| identities_match(&m.identities, people))
+                                    .and_then(|m| m.persona_origin(&entry.owner).cloned())
+                                    .or_else(|| {
+                                        people
+                                            .iter()
+                                            .find(|pr| s(&pr["body"], "id") == entry.owner)
+                                            .map(|pr| character::parse_persona_origin(&pr["body"]))
+                                    });
                                 let (choice, result, card_hovered) = portrait::show(
                                     ui,
                                     entry,
@@ -1971,6 +1982,7 @@ impl Panel {
                                     &mut self.focus,
                                     selected,
                                     report.source.as_ref(),
+                                    persona_origin.as_ref(),
                                     pair_spotlight,
                                     hover_highlight,
                                 );

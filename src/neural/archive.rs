@@ -1,9 +1,10 @@
-use super::{failure, store::Store, Result};
-use rusqlite::{backup::Backup, Connection, OpenFlags};
+use super::{asset_feedback, failure, handoff, runner::RunnerLock, store::Store, Result};
+use crate::persona_model::{FeatureContract, ModelPackage};
+use rusqlite::{backup::Backup, params, Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read, Seek},
     path::{Path, PathBuf},
@@ -186,10 +187,244 @@ fn inspect(path: &Path) -> Result<()> {
                 .map_err(|err| failure(format!("Archive Colab CLI endpoint is invalid: {err}")))?;
         }
     }
+    validate_archive_models(&db)?;
     super::provider_evidence::archive_check(&db)
 }
 
+fn validate_archive_models(db: &Connection) -> Result<()> {
+    let contract = FeatureContract::standard();
+    for persona in super::store::list(db, "persona")? {
+        let owner = &persona.reference.id;
+        if let Some(model_digest) = persona.body["model"].as_str().filter(|s| !s.is_empty()) {
+            let package: ModelPackage = super::store::object(db, model_digest).map_err(|err| {
+                failure(format!(
+                    "Archive persona {owner} active model object {model_digest} is invalid or missing: {err}"
+                ))
+            })?;
+            package.validate(&contract).map_err(|err| {
+                failure(format!(
+                    "Archive persona {owner} active model failed FeatureContract validation: {err}"
+                ))
+            })?;
+            if package.persona != *owner {
+                return Err(failure(format!(
+                    "Archive persona {owner} active model belongs to {:?}, not {owner}",
+                    package.persona
+                )));
+            }
+            let wrapper_digest = package.digest().map_err(|err| {
+                failure(format!(
+                    "Archive persona {owner} active model digest check failed: {err}"
+                ))
+            })?;
+            if wrapper_digest != model_digest {
+                return Err(failure(format!(
+                    "Archive persona {owner} active model wrapper digest mismatch (stored {model_digest}, computed {wrapper_digest})"
+                )));
+            }
+            package.numerical_digest(&contract).map_err(|err| {
+                failure(format!(
+                    "Archive persona {owner} active model numerical digest check failed: {err}"
+                ))
+            })?;
+        }
+    }
+    for cand in super::store::list(db, "candidate")? {
+        let cand_handle = cand.reference.handle();
+        let owner = cand.body["owner"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| failure(format!("Archive candidate {cand_handle} is missing owner")))?;
+        let model_digest = cand.body["model"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                failure(format!(
+                    "Archive candidate {cand_handle} is missing model digest"
+                ))
+            })?;
+        let package: ModelPackage = super::store::object(db, model_digest).map_err(|err| {
+            failure(format!(
+                "Archive candidate {cand_handle} model object {model_digest} is invalid or missing: {err}"
+            ))
+        })?;
+        package.validate(&contract).map_err(|err| {
+            failure(format!(
+                "Archive candidate {cand_handle} failed FeatureContract validation: {err}"
+            ))
+        })?;
+        if package.persona != owner {
+            return Err(failure(format!(
+                "Archive candidate {cand_handle} model belongs to {:?}, not owner {owner}",
+                package.persona
+            )));
+        }
+        let wrapper_digest = package.digest().map_err(|err| {
+            failure(format!(
+                "Archive candidate {cand_handle} wrapper digest check failed: {err}"
+            ))
+        })?;
+        if wrapper_digest != model_digest {
+            return Err(failure(format!(
+                "Archive candidate {cand_handle} wrapper digest mismatch (stored {model_digest}, computed {wrapper_digest})"
+            )));
+        }
+        let computed_numerical = package.numerical_digest(&contract).map_err(|err| {
+            failure(format!(
+                "Archive candidate {cand_handle} numerical digest check failed: {err}"
+            ))
+        })?;
+        if let Some(stored_numerical) = cand.body["numerical"].as_str() {
+            if stored_numerical != computed_numerical {
+                return Err(failure(format!(
+                    "Archive candidate {cand_handle} numerical digest mismatch (stored {stored_numerical}, computed {computed_numerical})"
+                )));
+            }
+        }
+        if let (Some(pred_digest), Some(stored_prior_num)) = (
+            package.predecessor.as_deref(),
+            cand.body["prior_numerical"].as_str(),
+        ) {
+            let pred_pkg: ModelPackage =
+                super::store::object(db, pred_digest).map_err(|err| {
+                    failure(format!(
+                        "Archive candidate {cand_handle} predecessor model {pred_digest} is invalid or missing: {err}"
+                    ))
+                })?;
+            pred_pkg.validate(&contract).map_err(|err| {
+                failure(format!(
+                    "Archive candidate {cand_handle} predecessor model failed FeatureContract validation: {err}"
+                ))
+            })?;
+            if pred_pkg.persona != owner {
+                return Err(failure(format!(
+                    "Archive candidate {cand_handle} predecessor model belongs to {:?}, not owner {owner}",
+                    pred_pkg.persona
+                )));
+            }
+            let pred_wrapper = pred_pkg.digest().map_err(|err| {
+                failure(format!(
+                    "Archive candidate {cand_handle} predecessor wrapper digest check failed: {err}"
+                ))
+            })?;
+            if pred_wrapper != pred_digest {
+                return Err(failure(format!(
+                    "Archive candidate {cand_handle} predecessor wrapper digest mismatch"
+                )));
+            }
+            let pred_numerical = pred_pkg.numerical_digest(&contract).map_err(|err| {
+                failure(format!(
+                    "Archive candidate {cand_handle} predecessor numerical digest check failed: {err}"
+                ))
+            })?;
+            if pred_numerical != stored_prior_num {
+                return Err(failure(format!(
+                    "Archive candidate {cand_handle} prior_numerical digest mismatch"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_provider_output_for_scan<'a>(
+    bytes: &'a [u8],
+    max_bytes: usize,
+) -> std::borrow::Cow<'a, [u8]> {
+    const PROVIDER_OUTPUT_ZSTD_MAGIC: &[u8; 8] = b"\0AIPZST1";
+    if bytes.starts_with(PROVIDER_OUTPUT_ZSTD_MAGIC) && bytes.len() >= 16 {
+        let raw_len = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        if let Ok(cap) = usize::try_from(raw_len) {
+            if cap <= max_bytes {
+                if let Ok(raw) = zstd::bulk::decompress(&bytes[16..], cap) {
+                    return std::borrow::Cow::Owned(raw);
+                }
+            }
+        }
+        if let Ok(decoder) = zstd::stream::Decoder::new(std::io::Cursor::new(&bytes[16..])) {
+            let mut bounded = Vec::new();
+            let mut limited = decoder.take(max_bytes as u64);
+            if limited.read_to_end(&mut bounded).is_ok() && !bounded.is_empty() {
+                return std::borrow::Cow::Owned(bounded);
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(bytes)
+}
+
+fn scan_archive_for_secrets(
+    staged_path: &Path,
+    live_secrets: &crate::secret_hygiene::LiveSecretSet,
+) -> Result<crate::secret_hygiene::ScanReport> {
+    const MAX_ARCHIVE_SCAN_OBJECT_BYTES: usize = 8 * 1024 * 1024;
+    let db = Connection::open_with_flags(staged_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")?;
+    let mut head_labels: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = db.prepare("SELECT kind, id, digest FROM heads")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let digest: String = row.get(2)?;
+            head_labels.entry(digest).or_insert_with(|| format!("{kind}:{id}"));
+        }
+    }
+    let mut scan = crate::secret_hygiene::ScanReport::default();
+    {
+        let mut stmt =
+            db.prepare("SELECT digest, bytes FROM objects WHERE length(bytes) <= ?1")?;
+        let mut rows = stmt.query([MAX_ARCHIVE_SCAN_OBJECT_BYTES as i64])?;
+        while let Some(row) = rows.next()? {
+            let digest: String = row.get(0)?;
+            let bytes = row.get_ref(1)?.as_blob()?;
+            let label = head_labels
+                .get(&digest)
+                .cloned()
+                .unwrap_or_else(|| format!("object:{}", &digest[..digest.len().min(12)]));
+            scan.merge(crate::secret_hygiene::scan_bytes(
+                &label,
+                bytes,
+                live_secrets,
+            ));
+        }
+    }
+    if let Ok(mut stmt) =
+        db.prepare("SELECT receipt, bytes FROM provider_outputs WHERE length(bytes) <= ?1")
+    {
+        if let Ok(mut rows) = stmt.query([MAX_ARCHIVE_SCAN_OBJECT_BYTES as i64]) {
+            while let Ok(Some(row)) = rows.next() {
+                let Ok(receipt) = row.get::<_, String>(0) else {
+                    continue;
+                };
+                let Ok(bytes) = row
+                    .get_ref(1)
+                    .and_then(|v| v.as_blob().map_err(rusqlite::Error::from))
+                else {
+                    continue;
+                };
+                let decoded =
+                    decode_provider_output_for_scan(bytes, MAX_ARCHIVE_SCAN_OBJECT_BYTES);
+                let label = format!("provider_output:{}", &receipt[..receipt.len().min(12)]);
+                scan.merge(crate::secret_hygiene::scan_bytes(
+                    &label,
+                    decoded.as_ref(),
+                    live_secrets,
+                ));
+            }
+        }
+    }
+    Ok(scan)
+}
+
+#[allow(dead_code)]
 pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
+    backup_with_options(store, path, false)
+}
+
+pub fn backup_with_options(store: &Store, path: &Path, allow_secrets: bool) -> Result<Value> {
     let stage = tempfile::Builder::new()
         .prefix(".personas-archive-")
         .tempdir_in(parent(path))?;
@@ -229,6 +464,38 @@ pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
         destination.close().map_err(|(_, e)| e)?;
     }
     inspect(&staged_path)?;
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(&store.db, &[]);
+    let scan = scan_archive_for_secrets(&staged_path, &live_secrets)?;
+    let included = vec![
+        "workspace database snapshot (neural.sqlite: metadata, heads, versions, events, invocations, outbox, objects, asset_index, controls, provider_outputs, workspace_files, web_cache, object_provenance)".to_owned(),
+    ];
+    let excluded_local_only = vec![
+        "provider key files (platform_key_file, openrouter_key_file)".to_owned(),
+        "SIWC vaults and OAuth/sign-in tokens".to_owned(),
+        "Codex credentials and auth_route codex_home".to_owned(),
+        "Colab credentials, keyring, and local tunnel state".to_owned(),
+        "host working directory".to_owned(),
+        "host environment".to_owned(),
+    ];
+    let export_border = if scan.is_clean() {
+        crate::secret_hygiene::ExportBorderReport::clean(
+            "workspace_archive_backup",
+            included,
+            excluded_local_only,
+        )
+    } else if allow_secrets {
+        crate::secret_hygiene::ExportBorderReport::overridden(
+            "workspace_archive_backup",
+            included,
+            excluded_local_only,
+            scan.findings.len(),
+        )
+    } else {
+        return Err(failure(scan.format_block_error(
+            "workspace archive backup",
+            "Remove or remediate retained secrets, or pass --allow-secrets to override this export border block.",
+        )));
+    };
     let sha256 = {
         let mut staged_file = OpenOptions::new()
             .read(true)
@@ -240,9 +507,16 @@ pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
     publish_noclobber(&staged_path, path)?;
     #[cfg(unix)]
     File::open(parent(path))?.sync_all()?;
-    Ok(
-        json!({"archive":path.to_string_lossy(),"sha256":sha256,"format":"neural-runtime-v2","execution_started":false}),
-    )
+    Ok(json!({
+        "archive": path.to_string_lossy(),
+        "sha256": sha256,
+        "format": "neural-runtime-v2",
+        "execution_started": false,
+        "export_border": &export_border,
+        "included_in_archive": &export_border.included,
+        "excluded_local_only": &export_border.excluded_local_only,
+        "secret_findings_count": scan.findings.len(),
+    }))
 }
 
 fn expand_tilde_path(raw: &str) -> PathBuf {
@@ -422,6 +696,152 @@ fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path
         "config":config.handle(),"files_copied":false}))
 }
 
+fn rebuild_asset_index(db: &Connection) -> Result<usize> {
+    db.execute("DELETE FROM asset_index", [])?;
+    let mut rebuilt = 0usize;
+    for asset in super::store::list(db, "asset")? {
+        let path = asset.body["path"].as_str().ok_or_else(|| {
+            failure(format!("Archive asset {} is missing path", asset.reference.id))
+        })?;
+        let owner = asset.body["owner"].as_str().ok_or_else(|| {
+            failure(format!(
+                "Archive asset {} is missing owner",
+                asset.reference.id
+            ))
+        })?;
+        let cues = serde_json::to_string(asset.body.get("cues").unwrap_or(&json!([])))?;
+        db.execute(
+            "INSERT INTO asset_index(id, path, owner, cues) VALUES(?1, ?2, ?3, ?4)",
+            params![asset.reference.id, path, owner, cues],
+        )?;
+        rebuilt += 1;
+    }
+    Ok(rebuilt)
+}
+
+struct MovingDaySummary {
+    rebuilt_asset_index_entries: usize,
+    reconciled_dispatched_invocations: usize,
+    reconciled_dispatched_outbox: usize,
+    stopped_participations_preserved: usize,
+    open_outcomes_preserved: usize,
+    active_pegboard_warnings_preserved: usize,
+    unresolved_lane_c_invocations: usize,
+    unresolved_lane_c_outbox: usize,
+}
+
+fn reconcile_restored_state(db: &Connection) -> Result<MovingDaySummary> {
+    let rebuilt_asset_index_entries = rebuild_asset_index(db)?;
+
+    // Reconcile any hot-copied dispatched invocations into Lane C ('uncertain')
+    // without waking or modifying any sleeping Stopped participation.
+    let dispatched_invocations: Vec<(String, String, String, String)> = {
+        let mut stmt = db.prepare(
+            "SELECT id, work, actor, state FROM invocations
+             WHERE state IN ('dispatched', 'probe_dispatched')
+             ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let reconciled_dispatched_invocations = dispatched_invocations.len();
+    for (call, work, actor, prior_state) in dispatched_invocations {
+        db.execute(
+            "UPDATE invocations SET state = 'uncertain', updated = ?2 WHERE id = ?1",
+            params![call, super::now()],
+        )?;
+        super::store::event(
+            db,
+            &work,
+            "runtime",
+            &actor,
+            "recovered_invocation",
+            &json!({
+                "invocation": call,
+                "prior_state": prior_state,
+                "remote_result_unknown": true,
+                "automatic_retry": false,
+                "restored_from_archive": true,
+            }),
+            Some(&call),
+        )?;
+    }
+
+    // Reconcile any hot-copied dispatched outbox rows into Lane C ('uncertain')
+    // without replaying host commands or waking sleeping participations.
+    let dispatched_outbox: Vec<(String, String, String, String)> = {
+        let mut stmt = db.prepare(
+            "SELECT id, work, actor, invocation FROM outbox
+             WHERE state = 'dispatched'
+             ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let reconciled_dispatched_outbox = dispatched_outbox.len();
+    for (effect, work, actor, call) in dispatched_outbox {
+        db.execute(
+            "UPDATE outbox SET state = 'uncertain' WHERE id = ?1 AND state = 'dispatched'",
+            [&effect],
+        )?;
+        super::store::clear_outbox_claims_for(db, &effect)?;
+        super::store::event(
+            db,
+            &work,
+            "runtime",
+            &actor,
+            "uncertain_effect",
+            &json!({
+                "effect": effect,
+                "automatic_retry": false,
+                "restored_from_archive": true,
+                "action": "Inspect the actual host state before deciding any new action",
+            }),
+            Some(&call),
+        )?;
+    }
+
+    let stopped_participations_preserved = super::store::list(db, "participation")?
+        .into_iter()
+        .filter(|p| {
+            p.body["continuation"]["kind"] == "stop" && p.body["pending_resume"].is_null()
+        })
+        .count();
+    let open_outcomes_preserved = super::store::list(db, "outcome")?
+        .into_iter()
+        .filter(|o| handoff::unfinished(&o.body))
+        .count();
+    let mut active_pegboard_warnings_preserved = 0usize;
+    for asset in super::store::list(db, "asset")? {
+        active_pegboard_warnings_preserved +=
+            asset_feedback::active_warnings(db, &asset.reference.id)?.len();
+    }
+    let unresolved_lane_c_invocations: i64 = db.query_row(
+        "SELECT COUNT(*) FROM invocations WHERE state = 'uncertain'",
+        [],
+        |r| r.get(0),
+    )?;
+    let unresolved_lane_c_outbox: i64 = db.query_row(
+        "SELECT COUNT(*) FROM outbox WHERE state = 'uncertain'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(MovingDaySummary {
+        rebuilt_asset_index_entries,
+        reconciled_dispatched_invocations,
+        reconciled_dispatched_outbox,
+        stopped_participations_preserved,
+        open_outcomes_preserved,
+        active_pegboard_warnings_preserved,
+        unresolved_lane_c_invocations: usize::try_from(unresolved_lane_c_invocations).unwrap_or(0),
+        unresolved_lane_c_outbox: usize::try_from(unresolved_lane_c_outbox).unwrap_or(0),
+    })
+}
+
 pub(super) fn restore(
     root: &Path,
     path: &Path,
@@ -471,18 +891,39 @@ pub(super) fn restore(
         ));
     }
     inspect(file.path())?;
-    let (selected_project, colab_binary_cleared) = {
+    let (selected_project, colab_binary_cleared, summary) = {
         let mut db = Connection::open(file.path())?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL")?;
         let tx = db.transaction()?;
         let colab_binary_cleared = sanitize_restored_colab_config(&tx)?;
-        let selected = working_directory.map(|p| select_project(&tx, p, root, path)).transpose()?;
-        let mut record = json!({"archive_sha256":sha256,"operator":operator,"restored_at":super::now(),
-            "source_format":"neural-runtime-v2","execution_started":false});
+        let selected = working_directory
+            .map(|p| select_project(&tx, p, root, path))
+            .transpose()?;
+        let summary = reconcile_restored_state(&tx)?;
+        let mut record = json!({
+            "archive_sha256": sha256,
+            "operator": operator,
+            "restored_at": super::now(),
+            "source_format": "neural-runtime-v2",
+            "execution_started": false,
+            "rebuilt_asset_index_entries": summary.rebuilt_asset_index_entries,
+            "reconciled_dispatched_invocations": summary.reconciled_dispatched_invocations,
+            "reconciled_dispatched_outbox": summary.reconciled_dispatched_outbox,
+            "stopped_participations_preserved": summary.stopped_participations_preserved,
+            "stopped_participations_resumed": false,
+            "open_outcomes_preserved": summary.open_outcomes_preserved,
+            "active_pegboard_warnings_preserved": summary.active_pegboard_warnings_preserved,
+            "unresolved_lane_c_invocations": summary.unresolved_lane_c_invocations,
+            "unresolved_lane_c_outbox": summary.unresolved_lane_c_outbox,
+            "backfilled_comparisons": false,
+            "fresh_live_proof_required": true,
+        });
         if colab_binary_cleared {
             record["colab_binary_cleared"] = json!(true);
         }
-        if let Some(project) = &selected { record["selected_project"] = project.clone(); }
+        if let Some(project) = &selected {
+            record["selected_project"] = project.clone();
+        }
         super::store::write(&tx, "restoration", &super::id("restore")?, 0, &record, None)?;
         tx.commit()?;
         // Flush every WAL frame into the single main file and clear -wal/-shm
@@ -495,21 +936,370 @@ pub(super) fn restore(
         }
         db.execute_batch("PRAGMA journal_mode=DELETE;")?;
         db.close().map_err(|(_, error)| error)?;
-        (selected, colab_binary_cleared)
+        (selected, colab_binary_cleared, summary)
     };
     file.as_file().sync_all()?;
     file.persist_noclobber(root.join("neural.sqlite"))
         .map_err(|e| e.error)?;
+    super::store::invalidate_verified_schema(root);
     #[cfg(unix)]
     File::open(root)?.sync_all()?;
-    let mut result = json!({"workspace":root.to_string_lossy(),"archive_sha256":sha256,"format":"neural-runtime-v2","execution_started":false,
-        "provider_files_and_shared_directory":"existing local configuration references","source_activity_after_snapshot":"unknown"});
+    let mut result = json!({
+        "workspace": root.to_string_lossy(),
+        "archive_sha256": sha256,
+        "format": "neural-runtime-v2",
+        "execution_started": false,
+        "provider_files_and_shared_directory": "existing local configuration references",
+        "source_activity_after_snapshot": "unknown",
+        "rebuilt_asset_index_entries": summary.rebuilt_asset_index_entries,
+        "reconciled_dispatched_invocations": summary.reconciled_dispatched_invocations,
+        "reconciled_dispatched_outbox": summary.reconciled_dispatched_outbox,
+        "stopped_participations_preserved": summary.stopped_participations_preserved,
+        "stopped_participations_resumed": false,
+        "open_outcomes_preserved": summary.open_outcomes_preserved,
+        "active_pegboard_warnings_preserved": summary.active_pegboard_warnings_preserved,
+        "unresolved_lane_c_invocations": summary.unresolved_lane_c_invocations,
+        "unresolved_lane_c_outbox": summary.unresolved_lane_c_outbox,
+        "backfilled_comparisons": false,
+        "fresh_live_proof_required": true,
+    });
     if colab_binary_cleared {
         result["colab_binary_cleared"] = json!(true);
     }
     if let Some(project) = selected_project {
-        result["provider_files_and_shared_directory"] = json!("existing provider references; operator-selected project folder");
+        result["provider_files_and_shared_directory"] =
+            json!("existing provider references; operator-selected project folder");
         result["selected_project"] = project;
     }
     Ok(result)
+}
+
+fn scrub_url_for_disclosure(raw: &str, live: &crate::secret_hygiene::LiveSecretSet) -> String {
+    let trimmed = raw.trim();
+    let stripped = crate::secret_hygiene::strip_url_userinfo(trimmed)
+        .unwrap_or_else(|| trimmed.to_owned());
+    crate::secret_hygiene::redact_text(&stripped, live).text
+}
+
+fn inspect_external_footprint_before_erasure(db_path: &Path) -> (Option<String>, Value) {
+    let mut providers = BTreeSet::<String>::new();
+    let mut models = BTreeSet::<String>::new();
+    let mut web_destinations = BTreeSet::<String>::new();
+    let mut working_directory: Option<String> = None;
+    let mut inspection_error: Option<String> = None;
+
+    if db_path.is_file() {
+        match Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(db) => {
+                let _ = db.execute_batch("PRAGMA trusted_schema=OFF");
+                let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(&db, &[]);
+                if let Ok(Some(runtime)) = super::store::head(&db, "config", "runtime") {
+                    working_directory = runtime.body["working_directory"]
+                        .as_str()
+                        .map(str::to_owned);
+                    if let Some(local) = runtime.body.get("local_llm") {
+                        if let Some(ep) = local.get("endpoint_base").and_then(Value::as_str) {
+                            providers.insert(format!(
+                                "local_llm:{}",
+                                scrub_url_for_disclosure(ep, &live_secrets)
+                            ));
+                        }
+                    }
+                    if let Some(colab) = runtime.body.get("colab_cli") {
+                        if let Some(ep) = colab.get("endpoint_base").and_then(Value::as_str) {
+                            providers.insert(format!(
+                                "colab_cli:{}",
+                                scrub_url_for_disclosure(ep, &live_secrets)
+                            ));
+                        }
+                    }
+                    if runtime.body.get("auth_route").is_some_and(|v| !v.is_null()) {
+                        providers.insert("codex_auth_route".to_owned());
+                    }
+                }
+                if let Ok(personas) = super::store::list(&db, "persona") {
+                    for persona in personas {
+                        if let Some(provider) = persona.body.get("provider") {
+                            let mode = provider["mode"].as_str().unwrap_or("");
+                            let endpoint = provider["endpoint_url"].as_str().unwrap_or("");
+                            if !mode.is_empty() || !endpoint.is_empty() {
+                                let cleaned = if endpoint.is_empty() {
+                                    mode.to_owned()
+                                } else {
+                                    format!(
+                                        "{mode}:{}",
+                                        scrub_url_for_disclosure(endpoint, &live_secrets)
+                                    )
+                                };
+                                providers.insert(cleaned);
+                            }
+                            if let Some(model) = provider["model"]
+                                .as_str()
+                                .filter(|m| !m.trim().is_empty())
+                            {
+                                models.insert(model.to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = db.prepare(
+                    "SELECT DISTINCT o.bytes FROM invocations i JOIN objects o ON o.digest = i.receipt WHERE i.receipt IS NOT NULL",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)) {
+                        for bytes in rows.flatten() {
+                            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                                continue;
+                            };
+                            for key in [
+                                "endpoint",
+                                "endpoint_url",
+                                "url",
+                                "provider",
+                                "transport_profile",
+                            ] {
+                                if let Some(s) = val.get(key).and_then(Value::as_str) {
+                                    if !s.trim().is_empty() {
+                                        providers
+                                            .insert(scrub_url_for_disclosure(s, &live_secrets));
+                                    }
+                                }
+                            }
+                            if let Some(tp) = val
+                                .get("audit")
+                                .and_then(|a| a.get("transport_profile"))
+                                .and_then(Value::as_str)
+                            {
+                                if !tp.trim().is_empty() {
+                                    providers.insert(scrub_url_for_disclosure(tp, &live_secrets));
+                                }
+                            }
+                            for key in ["model", "requested_model", "reported_model"] {
+                                if let Some(model) = val.get(key).and_then(Value::as_str) {
+                                    if !model.trim().is_empty() {
+                                        models.insert(model.trim().to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = db.prepare(
+                    "SELECT DISTINCT o.bytes
+                     FROM objects o
+                     WHERE o.digest IN (
+                         SELECT digest FROM versions WHERE kind = 'configuration_change'
+                         UNION
+                         SELECT digest FROM heads WHERE kind = 'configuration_change'
+                     )",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)) {
+                        for bytes in rows.flatten() {
+                            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                                continue;
+                            };
+                            for side_key in ["previous", "selected"] {
+                                let Some(side) = val.get(side_key).and_then(Value::as_object)
+                                else {
+                                    continue;
+                                };
+                                let mode = side
+                                    .get("mode")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                let endpoint = side
+                                    .get("endpoint_url")
+                                    .or_else(|| side.get("endpoint"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if !mode.is_empty() || !endpoint.is_empty() {
+                                    let cleaned = if mode.is_empty() {
+                                        scrub_url_for_disclosure(endpoint, &live_secrets)
+                                    } else if endpoint.is_empty() {
+                                        scrub_url_for_disclosure(mode, &live_secrets)
+                                    } else {
+                                        format!(
+                                            "{}:{}",
+                                            scrub_url_for_disclosure(mode, &live_secrets),
+                                            scrub_url_for_disclosure(endpoint, &live_secrets)
+                                        )
+                                    };
+                                    providers.insert(cleaned);
+                                }
+                                for key in ["transport_profile", "provider"] {
+                                    if let Some(s) = side
+                                        .get(key)
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        providers
+                                            .insert(scrub_url_for_disclosure(s, &live_secrets));
+                                    }
+                                }
+                                for model_key in ["model", "requested_model", "reported_model"] {
+                                    if let Some(model) = side
+                                        .get(model_key)
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|m| !m.is_empty())
+                                    {
+                                        models.insert(model.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = db.prepare("SELECT DISTINCT kind, cache_key FROM web_cache") {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for row in rows.flatten() {
+                            let (kind, key) = row;
+                            if key.starts_with("http://") || key.starts_with("https://") {
+                                web_destinations
+                                    .insert(scrub_url_for_disclosure(&key, &live_secrets));
+                            } else if !key.trim().is_empty() {
+                                let redacted =
+                                    crate::secret_hygiene::redact_text(&key, &live_secrets).text;
+                                web_destinations.insert(format!("{kind}:{redacted}"));
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = db.prepare(
+                    "SELECT o.bytes FROM outbox ob JOIN objects o ON o.digest = ob.operation
+                     WHERE json_valid(CAST(o.bytes AS TEXT))
+                       AND json_extract(CAST(o.bytes AS TEXT), '$.tool') IN ('web.browse', 'web.fetch', 'web.search')",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)) {
+                        for bytes in rows.flatten() {
+                            let Ok(op) = serde_json::from_slice::<Value>(&bytes) else {
+                                continue;
+                            };
+                            if let Some(url) = op["input"]["url"].as_str() {
+                                if !url.trim().is_empty() {
+                                    web_destinations
+                                        .insert(scrub_url_for_disclosure(url, &live_secrets));
+                                }
+                            }
+                            if let Some(query) = op["input"]["query"].as_str() {
+                                if !query.trim().is_empty() {
+                                    let redacted =
+                                        crate::secret_hygiene::redact_text(query, &live_secrets)
+                                            .text;
+                                    web_destinations.insert(format!("search:{redacted}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                inspection_error = Some(err.to_string());
+            }
+        }
+    }
+
+    let mut report = json!({
+        "providers": providers.into_iter().collect::<Vec<_>>(),
+        "models": models.into_iter().collect::<Vec<_>>(),
+        "web_destinations": web_destinations.into_iter().collect::<Vec<_>>(),
+        "working_directory_untouched": &working_directory,
+        "note": "Remote provider logs, model inference copies, visited web destinations, exported archives/deliveries, credential files outside the state root, and the host working directory are outside local state-root control and were NOT erased.",
+    });
+    if let Some(err) = inspection_error {
+        report["pre_erasure_inspection_error"] = json!(err);
+    }
+    (working_directory, report)
+}
+
+/// Remove only local runtime state-root database, lock, session, stream, and
+/// staging files after acquiring `RunnerLock` (guaranteeing no active runner).
+/// Never modifies or deletes `working_directory` or any remote/exported copies.
+pub fn erase_workspace(root: &Path, reason: &str) -> Result<Value> {
+    if reason.trim().is_empty() {
+        return Err(failure(
+            "Give a non-empty reason for erasing the local workspace state",
+        ));
+    }
+    if !root.is_dir() {
+        return Err(failure(format!(
+            "Workspace state root does not exist or is not a directory: {}",
+            root.display()
+        )));
+    }
+    let lock = RunnerLock::acquire(root)?;
+    let db_path = root.join("neural.sqlite");
+    let (working_directory, external_copies_outside_host_control) =
+        inspect_external_footprint_before_erasure(&db_path);
+
+    let mut deleted_local_files = Vec::new();
+    let known_files = [
+        "neural.sqlite",
+        "neural.sqlite-wal",
+        "neural.sqlite-shm",
+        "neural.sqlite-journal",
+        ".runner-session.json",
+        ".runner-workers.json",
+    ];
+    for name in known_files {
+        let candidate = root.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_file() {
+                std::fs::remove_file(&candidate)?;
+                deleted_local_files.push(name.to_owned());
+            }
+        }
+    }
+    super::store::invalidate_verified_schema(root);
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if name
+            .strip_prefix(".stream-")
+            .is_some_and(|suffix| suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+            && file_type.is_file()
+        {
+            std::fs::remove_file(entry.path())?;
+            deleted_local_files.push(name.into_owned());
+        } else if (name.starts_with(".personas-init-")
+            || name.starts_with(".personas-restore-")
+            || name.starts_with(".personas-archive-"))
+            && file_type.is_dir()
+        {
+            std::fs::remove_dir_all(entry.path())?;
+            deleted_local_files.push(name.into_owned());
+        }
+    }
+    drop(lock);
+    let lock_path = root.join("runner.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_file() {
+            std::fs::remove_file(&lock_path)?;
+            deleted_local_files.push("runner.lock".to_owned());
+        }
+    }
+    #[cfg(unix)]
+    let _ = File::open(root).and_then(|d| d.sync_all());
+    Ok(json!({
+        "workspace": root.to_string_lossy(),
+        "reason": reason,
+        "erased_at": super::now(),
+        "erasure_scope": "local_state_root_only",
+        "remote_copies_erased": false,
+        "working_directory_erased": false,
+        "working_directory": working_directory,
+        "deleted_local_files": deleted_local_files,
+        "external_copies_outside_host_control": external_copies_outside_host_control,
+    }))
 }

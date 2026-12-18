@@ -90,6 +90,44 @@ impl KicadDoc {
             }
         }
     }
+
+    pub fn parse_warning_summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        match self {
+            Self::Schematic(doc) | Self::SymbolLib(doc) => {
+                if doc.depth_capped {
+                    parts.push("S-expression nesting exceeded depth limit (512); trailing content omitted".to_owned());
+                }
+                if doc.had_unclosed_lists {
+                    parts.push("Unclosed S-expression lists at EOF — file may be incomplete".to_owned());
+                }
+            }
+            Self::Pcb(doc) | Self::Footprint(doc) => {
+                if doc.depth_capped {
+                    parts.push("S-expression nesting exceeded depth limit (512); trailing content omitted".to_owned());
+                }
+                if doc.had_unclosed_lists {
+                    parts.push("Unclosed S-expression lists at EOF — file may be incomplete".to_owned());
+                }
+                if doc.omitted_zone_polys > 0 {
+                    let noun = if doc.omitted_zone_polys == 1 {
+                        "polygon"
+                    } else {
+                        "polygons"
+                    };
+                    parts.push(format!(
+                        "{} filled copper zone {noun} omitted (2,000-polygon render cap)",
+                        doc.omitted_zone_polys
+                    ));
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +250,8 @@ pub struct SchematicDoc {
     pub texts: Vec<SchText>,
     pub net_names: Vec<String>,
     pub bounds: BBox,
+    pub had_unclosed_lists: bool,
+    pub depth_capped: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +380,9 @@ pub struct PcbDoc {
     pub graphics: Vec<PcbGraphic>,
     pub edge_cuts_bbox: BBox,
     pub bounds: BBox,
+    pub had_unclosed_lists: bool,
+    pub depth_capped: bool,
+    pub omitted_zone_polys: usize,
 }
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 //! Only inspect provider evidence when someone opens this participant's terms.
 mod offers;
 use super::Event;
-use crate::neural::{accepted_choice::Choice, failure, store, tools, Result};
+use crate::neural::{accepted_choice::Choice, failure, store, tools, tray, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,7 +60,7 @@ fn previous_wording(
             .map(|p| json!(p.reference))
             .ok_or_else(|| failure("No verified previous wording for this revision"));
     }
-    let supplied = &choice.accepted.snapshot.data["participation"]["commitment"];
+    let supplied = &tray::participation(&choice.accepted.snapshot.data)["commitment"];
     if supplied.is_null() {
         return Ok(Value::Null);
     }
@@ -136,12 +136,8 @@ fn authored(
     // claim that a later proposal was accepted, or the first read in history.
     let mut incoming = Vec::new();
     let mut gaps = Vec::new();
-    if s.data["context_recovery"].is_null() {
-        for event in s.data["new_events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|e| {
+    if !tray::has_context_recovery(&s.data) {
+        for event in tray::new_events(&s.data).iter().filter(|e| {
                 e["target"] == s.actor
                     && matches!(
                         e["kind"].as_str(),

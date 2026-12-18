@@ -108,6 +108,144 @@ pub(super) fn fmt_cache_pct(ratio: Option<f64>) -> String {
         .unwrap_or_else(|| "—".to_owned())
 }
 
+pub fn fmt_bytes_compact(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format compact Colab Compute Units burned (`1.7` for `>= 0.1`, `0.04` below).
+pub(super) fn fmt_colab_cu_compact(cu: f64) -> String {
+    if cu >= 0.1_f64 {
+        format!("{cu:.1}")
+    } else {
+        format!("{cu:.2}")
+    }
+}
+
+/// Format billed USD while explicitly surfacing any calls with unknown/unreported cost.
+/// Never renders `$0.00` when spend is unmeasured/unknown.
+pub(super) fn fmt_billed_usd(actual_usd: f64, unreported_cost_calls: u64) -> String {
+    if unreported_cost_calls == 0 {
+        fmt_usd(actual_usd)
+    } else if actual_usd > 1e-9 {
+        format!("{} + {} unknown", fmt_usd(actual_usd), unreported_cost_calls)
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+pub(super) fn fmt_billed_usd_short(actual_usd: f64, unreported_cost_calls: u64) -> String {
+    if unreported_cost_calls == 0 {
+        fmt_usd_short(actual_usd)
+    } else if actual_usd > 1e-9 {
+        format!(
+            "{} + {} unknown",
+            fmt_usd_short(actual_usd),
+            unreported_cost_calls
+        )
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// Format token volume while noting any calls whose provider did not report tokens.
+pub(super) fn fmt_tokens_with_unknown(total_tokens: u64, unreported_token_calls: u64) -> String {
+    if unreported_token_calls == 0 {
+        compact_tokens(total_tokens)
+    } else if total_tokens > 0 {
+        format!(
+            "{} + {} unknown",
+            compact_tokens(total_tokens),
+            unreported_token_calls
+        )
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// Format hypothetical commercial market value honestly when token usage is unreported/unknown.
+pub(super) fn fmt_market_equiv_usd(
+    market_usd: f64,
+    total_tokens: u64,
+    unreported_token_calls: u64,
+) -> String {
+    if unreported_token_calls == 0 {
+        format!("~{}", fmt_usd(market_usd))
+    } else if total_tokens > 0 && market_usd > 1e-9 {
+        format!("~{} + {} unknown", fmt_usd(market_usd), unreported_token_calls)
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// Compact topbar-pill formatting for hypothetical commercial market value
+/// (uses `fmt_usd_short`, e.g., `~$7.5K` for `>= $1000`, consistent with compact mode).
+pub(super) fn fmt_market_equiv_usd_short(
+    market_usd: f64,
+    total_tokens: u64,
+    unreported_token_calls: u64,
+) -> String {
+    if unreported_token_calls == 0 {
+        format!("~{}", fmt_usd_short(market_usd))
+    } else if total_tokens > 0 && market_usd > 1e-9 {
+        format!(
+            "~{} + {} unknown",
+            fmt_usd_short(market_usd),
+            unreported_token_calls
+        )
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+pub(super) fn fmt_raw_bytes_summary(m: &MetricBucket) -> Option<String> {
+    if !m.has_raw_bytes() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(4);
+    if m.prompt_bytes > 0 {
+        parts.push(format!("{} prompt", fmt_bytes_compact(m.prompt_bytes)));
+    }
+    if m.request_bytes > 0 {
+        parts.push(format!("{} req", fmt_bytes_compact(m.request_bytes)));
+    }
+    if m.schema_bytes > 0 {
+        parts.push(format!("{} schema", fmt_bytes_compact(m.schema_bytes)));
+    }
+    if m.stream_bytes > 0 {
+        parts.push(format!("{} stream", fmt_bytes_compact(m.stream_bytes)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub(super) fn fmt_call_raw_bytes(c: &CallRecord) -> Option<String> {
+    let mut parts = Vec::with_capacity(4);
+    if c.prompt_bytes > 0 {
+        parts.push(format!("prompt {}", fmt_bytes_compact(c.prompt_bytes)));
+    }
+    if c.request_bytes > 0 {
+        parts.push(format!("req {}", fmt_bytes_compact(c.request_bytes)));
+    }
+    if c.schema_bytes > 0 {
+        parts.push(format!("schema {}", fmt_bytes_compact(c.schema_bytes)));
+    }
+    if c.stream_bytes > 0 {
+        parts.push(format!("stream {}", fmt_bytes_compact(c.stream_bytes)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 pub(super) fn billed_spend_tag(
     m: &MetricBucket,
     est_label: &'static str,
@@ -117,6 +255,8 @@ pub(super) fn billed_spend_tag(
         "Measured"
     } else if m.has_estimated_spend() && !m.has_measured_spend() {
         est_label
+    } else if m.has_unknown_cost() && !m.has_measured_spend() && !m.has_estimated_spend() {
+        "Cost"
     } else {
         fallback_label
     }
@@ -146,36 +286,44 @@ pub(super) fn is_true_rate_limit_or_quota(c: &CallRecord) -> bool {
         || (c.is_rate_limit && !is_colab_disconnect_call(c))
 }
 
-/// Format call outcome sub-counts so every non-zero state (including `abandoned` and `live`)
-/// is explicitly accounted for and always adds up to `m.calls`.
+/// Format call outcome sub-counts so every non-zero state (including `rehearsals`,
+/// Lane C `uncertain`, `abandoned`, and `live`) is explicitly accounted for and always adds up to `m.calls`.
 pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
     let total = m.calls;
     let accepted = m.accepted;
-    let appraisals = m.appraisals;
+    let rehearsals = m.rehearsals;
     let rejected = m.rejected;
     let failed = m.provider_failed;
+    let uncertain = m.uncertain_calls;
     let abandoned = m.abandoned;
     let live = m.in_flight;
     let accounted = accepted
-        .saturating_add(appraisals)
+        .saturating_add(rehearsals)
         .saturating_add(rejected)
         .saturating_add(failed)
+        .saturating_add(uncertain)
         .saturating_add(abandoned)
         .saturating_add(live);
     let other = total.saturating_sub(accounted);
-    let mut parts: Vec<String> = Vec::with_capacity(6);
+    let mut parts: Vec<String> = Vec::with_capacity(7);
     if compact {
         if accepted > 0 || total == 0 {
             parts.push(format!("{accepted} ok"));
         }
-        if appraisals > 0 {
-            parts.push(format!("{appraisals} appr"));
+        if rehearsals > 0 {
+            parts.push(format!(
+                "{rehearsals} {}",
+                plural(rehearsals, "rehearsal", "rehearsals")
+            ));
         }
         if rejected > 0 {
             parts.push(format!("{rejected} rej"));
         }
         if failed > 0 {
             parts.push(format!("{failed} fail"));
+        }
+        if uncertain > 0 {
+            parts.push(format!("{uncertain} uncertain (Lane C)"));
         }
         if abandoned > 0 {
             parts.push(format!("{abandoned} abandoned"));
@@ -194,10 +342,10 @@ pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
         if accepted > 0 || total == 0 {
             parts.push(format!("{accepted} accepted"));
         }
-        if appraisals > 0 {
+        if rehearsals > 0 {
             parts.push(format!(
-                "{appraisals} {}",
-                plural(appraisals, "appraisal", "appraisals")
+                "{rehearsals} {}",
+                plural(rehearsals, "rehearsal", "rehearsals")
             ));
         }
         if rejected > 0 {
@@ -205,6 +353,9 @@ pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
         }
         if failed > 0 {
             parts.push(format!("{failed} failed"));
+        }
+        if uncertain > 0 {
+            parts.push(format!("{uncertain} uncertain (Lane C)"));
         }
         if abandoned > 0 {
             parts.push(format!("{abandoned} abandoned"));

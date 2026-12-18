@@ -115,6 +115,8 @@ pub struct ManagedServerState {
     pub parallel_slots: u32,
     #[serde(default)]
     pub per_slot_context_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget: Option<u32>,
     pub started_unix: u64,
     pub log_path: PathBuf,
     #[serde(default)]
@@ -1288,8 +1290,22 @@ fn llama_server_exe_name() -> &'static str {
     }
 }
 
+fn strip_secret_env_vars(cmd: &mut Command) {
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        if crate::secret_hygiene::is_secret_env_key(&key)
+            || crate::secret_hygiene::env_value_contains_secret(&key, &v.to_string_lossy())
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env_remove("LLAMA_API_KEY")
+        .env_remove("LLAMA_ARG_API_KEY_FILE");
+}
+
 fn verify_llama_binary(bin: &Path, lib_dir: Option<&Path>) -> bool {
     let mut cmd = Command::new(bin);
+    strip_secret_env_vars(&mut cmd);
     cmd.arg("--version");
     if let Some(dir) = lib_dir {
         apply_library_path(&mut cmd, dir);
@@ -1299,6 +1315,7 @@ fn verify_llama_binary(bin: &Path, lib_dir: Option<&Path>) -> bool {
 
 fn binary_help_text(bin: &Path, lib_dir: Option<&Path>) -> String {
     let mut cmd = Command::new(bin);
+    strip_secret_env_vars(&mut cmd);
     cmd.arg("--help");
     if let Some(dir) = lib_dir {
         apply_library_path(&mut cmd, dir);
@@ -1493,6 +1510,7 @@ fn parse_llama_gpu_devices_stream(text: &str) -> Vec<String> {
 
 fn probe_llama_gpu_devices_checked(bin: &Path, lib_dir: Option<&Path>) -> Option<Vec<String>> {
     let mut cmd = Command::new(bin);
+    strip_secret_env_vars(&mut cmd);
     cmd.arg("--list-devices");
     if let Some(dir) = lib_dir {
         apply_library_path(&mut cmd, dir);
@@ -1750,6 +1768,7 @@ fn extract_archive(archive_path: &Path, asset_name: &str, extract_dir: &Path) ->
     fs::create_dir_all(extract_dir).map_err(|e| format!("Failed creating extract dir: {e}"))?;
     if asset_name.ends_with(".tar.gz") {
         let mut cmd = Command::new("tar");
+        strip_secret_env_vars(&mut cmd);
         cmd.args(["--no-same-owner", "-xzf"])
             .arg(archive_path)
             .arg("-C")
@@ -3945,6 +3964,140 @@ fn open_server_log(log_path: &Path, append_log: bool, banner: Option<&str>) -> R
     Ok(file)
 }
 
+fn is_valid_mmproj_gguf(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if !lower.contains("mmproj") || !lower.ends_with(".gguf") {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 1024 {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+fn mmproj_preference_rank(name_lower: &str) -> u8 {
+    if name_lower.contains("bf16") {
+        0
+    } else if name_lower.contains("f16") || name_lower.contains("fp16") {
+        1
+    } else if name_lower.contains("q8_0") {
+        2
+    } else if name_lower.contains("f32") || name_lower.contains("fp32") {
+        3
+    } else {
+        4
+    }
+}
+
+fn find_companion_mmproj(spec: &LocalModelSpec, model_path: &Path) -> Option<PathBuf> {
+    let parent_dir = model_path.parent()?;
+    for extra in &spec.hf_extra_files {
+        let lower = extra.to_ascii_lowercase();
+        if !lower.contains("mmproj") || !lower.ends_with(".gguf") {
+            continue;
+        }
+        let local_cand = parent_dir.join(spec.local_filename_for(extra));
+        if is_valid_mmproj_gguf(&local_cand) {
+            return Some(local_cand);
+        }
+        if let Some(base) = Path::new(extra).file_name() {
+            let direct_cand = parent_dir.join(base);
+            if is_valid_mmproj_gguf(&direct_cand) {
+                return Some(direct_cand);
+            }
+        }
+    }
+
+    let entries = fs::read_dir(parent_dir).ok()?;
+    let model_name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let model_name_lower = model_name.to_ascii_lowercase();
+    let repo_prefix_lower: Option<String> = model_name
+        .split_once("__")
+        .map(|(prefix, _)| format!("{}__", prefix.to_ascii_lowercase()))
+        .or_else(|| {
+            let trimmed_repo = spec.hf_repo.trim();
+            if trimmed_repo.is_empty() {
+                None
+            } else {
+                let sanitized: String = trimmed_repo
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                Some(format!("{}__", sanitized.to_ascii_lowercase()))
+            }
+        });
+
+    let in_shared_models_dir = super::models_dir().is_some_and(|md| md.as_path() == parent_dir);
+    let model_no_ext = model_name_lower
+        .strip_suffix(".gguf")
+        .unwrap_or(&model_name_lower);
+    let model_stem_prefix = model_no_ext
+        .split_once("__")
+        .map(|(_, rest)| rest)
+        .unwrap_or(model_no_ext);
+    let base_stem = model_stem_prefix
+        .rsplit_once('-')
+        .map(|(head, _)| head)
+        .filter(|head| head.len() >= 6)
+        .unwrap_or(model_stem_prefix);
+
+    let mut repo_matches: Vec<(u8, String, PathBuf)> = Vec::new();
+    let mut sibling_matches: Vec<(u8, String, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let cand_path = entry.path();
+        if cand_path.as_path() == model_path || !is_valid_mmproj_gguf(&cand_path) {
+            continue;
+        }
+        let Some(fname) = cand_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let fname_lower = fname.to_ascii_lowercase();
+        let rank = mmproj_preference_rank(&fname_lower);
+        if let Some(ref prefix) = repo_prefix_lower {
+            if fname_lower.starts_with(prefix) {
+                repo_matches.push((rank, fname_lower, cand_path));
+                continue;
+            }
+        }
+        if !fname_lower.contains("__") {
+            let shares_stem = base_stem.len() >= 6 && fname_lower.contains(base_stem);
+            if !in_shared_models_dir || shares_stem {
+                sibling_matches.push((rank, fname_lower, cand_path));
+            }
+        }
+    }
+
+    if !repo_matches.is_empty() {
+        repo_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return repo_matches.into_iter().next().map(|(_, _, p)| p);
+    }
+    if !sibling_matches.is_empty() {
+        sibling_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return sibling_matches.into_iter().next().map(|(_, _, p)| p);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn launch_llama_server(
     bin_path: &Path,
@@ -3999,9 +4152,8 @@ async fn launch_llama_server(
     let supports_flag = |flag: &str| help_supports_flag(help_text, flag);
 
     let mut cmd = Command::new(bin_path);
-    cmd.env_remove("LLAMA_API_KEY")
-        .env_remove("LLAMA_ARG_API_KEY_FILE")
-        .arg("--model")
+    strip_secret_env_vars(&mut cmd);
+    cmd.arg("--model")
         .arg(model_path)
         .arg("--alias")
         .arg(&spec.model_id)
@@ -4030,6 +4182,11 @@ async fn launch_llama_server(
         .arg("--api-key-file")
         .arg(&key_path);
 
+    if supports_flag("--mmproj") {
+        if let Some(mmproj_path) = find_companion_mmproj(spec, model_path) {
+            cmd.arg("--mmproj").arg(&mmproj_path);
+        }
+    }
     if supports_flag("--cont-batching") {
         cmd.arg("--cont-batching");
     }
@@ -4052,10 +4209,10 @@ async fn launch_llama_server(
         cmd.arg("--cache-reuse").arg("256");
     }
     if supports_flag("--slot-prompt-similarity") {
-        cmd.arg("--slot-prompt-similarity").arg("0.25");
+        cmd.arg("--slot-prompt-similarity").arg("0.15");
     }
     if supports_flag("--checkpoint-min-step") {
-        cmd.arg("--checkpoint-min-step").arg("1024");
+        cmd.arg("--checkpoint-min-step").arg("128");
     }
     if supports_flag("--ctx-checkpoints") {
         cmd.arg("--ctx-checkpoints").arg("32");
@@ -4128,10 +4285,17 @@ async fn launch_llama_server(
     }
 
     // Cap runaway thinking traces on CPU for thinking-capable models so structured persona turns stay fast.
-    if spec.supports_thinking && cfg.recorded_gpu_layers == 0 && supports_flag("--reasoning-budget")
+    let reasoning_budget = if spec.supports_thinking
+        && cfg.recorded_gpu_layers == 0
+        && supports_flag("--reasoning-budget")
     {
-        cmd.arg("--reasoning-budget").arg("512");
-    }
+        const CPU_THINKING_REASONING_BUDGET: u32 = 512;
+        cmd.arg("--reasoning-budget")
+            .arg(CPU_THINKING_REASONING_BUDGET.to_string());
+        Some(CPU_THINKING_REASONING_BUDGET)
+    } else {
+        None
+    };
 
     if let Some(dir) = lib_dir {
         apply_library_path(&mut cmd, dir);
@@ -4211,6 +4375,7 @@ async fn launch_llama_server(
         ctx_size: cfg.ctx_size,
         parallel_slots: cfg.parallel_slots,
         per_slot_context_tokens,
+        reasoning_budget,
         started_unix,
         log_path: log_path.clone(),
         auth_enabled: true,
@@ -4396,6 +4561,10 @@ fn read_log_tail(path: &Path, max_lines: usize) -> String {
     };
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    let tail = lines[start..].join("\n");
+    let managed_key = load_server_key();
+    let extra: Vec<&str> = managed_key.as_deref().into_iter().collect();
+    let live = crate::secret_hygiene::collect_live_secrets(&extra);
+    crate::secret_hygiene::redact_text(&tail, &live).text
 }
 

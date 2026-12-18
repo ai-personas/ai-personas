@@ -21,6 +21,7 @@ pub(super) struct Window {
     term: String,
     regex: bool,
     history: bool,
+    pegboard_only: bool,
     nearby: usize,
     offset: usize,
     pending: Option<Receiver<Result<Reply, String>>>,
@@ -116,6 +117,7 @@ impl Window {
                 author: None,
                 same_content: self.same_content.clone(),
                 work: None,
+                pegboard_only: self.pegboard_only,
             };
             self.worker(ctx, root, move |db| {
                 Ok(Reply::Page(discovery::catalog(db, &catalog)?))
@@ -218,7 +220,7 @@ impl Window {
                                             .hint_text(if self.document.is_some() {
                                                 "Text or pattern…"
                                             } else {
-                                                "Name, cue or qualification…"
+                                                "Name, cue, qualification or pegboard…"
                                             })
                                             .desired_width(text_w),
                                     );
@@ -270,8 +272,13 @@ impl Window {
                             ui.add(egui::DragValue::new(&mut self.nearby).range(0..=10))
                                 .changed()
                         } else {
-                            ui.checkbox(&mut self.history, "Include earlier revisions")
-                                .changed()
+                            let hist = ui
+                                .checkbox(&mut self.history, "Include earlier revisions")
+                                .changed();
+                            let peg = ui
+                                .checkbox(&mut self.pegboard_only, "Community Pegboard only")
+                                .changed();
+                            hist || peg
                         };
                         pattern || scope
                     })
@@ -291,6 +298,7 @@ impl Window {
                             || self.error.is_some()
                             || self.pending.is_some()
                             || self.same_content.is_some()
+                            || self.pegboard_only
                             || has_query_now);
                     if should_rerun {
                         self.offset = 0;
@@ -442,12 +450,28 @@ impl Window {
                         number((self.offset + items.len()) as u64)
                     )
                 };
-                ui.label(
-                    RichText::new(&range_text)
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0_f32;
+                    ui.label(
+                        RichText::new(&range_text)
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    if self.document.is_none() {
+                        if let Some(scanned) = report["scanned_revisions"].as_u64() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Scanned {} · metadata leads only (bodies not loaded)",
+                                    counted(scanned, "revision", "revisions"),
+                                ))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                            );
+                        }
+                    }
+                });
                 ui.add_space(4.0_f32);
 
                 let mut next = None;
@@ -535,6 +559,11 @@ impl Window {
                                                     (!media.is_empty()).then_some(media),
                                                 );
                                                 let reference = s(item, "reference");
+                                                let pegboard = item["pegboard"].as_object();
+                                                let active_warnings = item["active_warnings"]
+                                                    .as_array()
+                                                    .map(Vec::as_slice)
+                                                    .unwrap_or_default();
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing =
                                                         egui::vec2(6.0_f32, 3.0_f32);
@@ -545,10 +574,32 @@ impl Window {
                                                         true,
                                                         false,
                                                     );
+                                                    if pegboard.is_some() {
+                                                        design::pill_tag(
+                                                            ui,
+                                                            "Pegboard",
+                                                            TEAL,
+                                                            false,
+                                                            true,
+                                                        );
+                                                    }
                                                     ui.label(
                                                         design::semibold(path, 13.5_f32)
                                                             .color(p.text),
                                                     );
+                                                    if !active_warnings.is_empty() {
+                                                        let warn_label = format!(
+                                                            "Active warning ({})",
+                                                            active_warnings.len()
+                                                        );
+                                                        design::pill_tag(
+                                                            ui,
+                                                            &warn_label,
+                                                            theme::CORAL,
+                                                            false,
+                                                            true,
+                                                        );
+                                                    }
                                                     if item["retired"] == true {
                                                         design::pill_tag(
                                                             ui,
@@ -559,6 +610,116 @@ impl Window {
                                                         );
                                                     }
                                                 });
+                                                if !active_warnings.is_empty() {
+                                                    let preview = active_warnings
+                                                        .first()
+                                                        .and_then(|w| w["text"].as_str())
+                                                        .unwrap_or("");
+                                                    if !preview.is_empty() {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "Active warning: {}",
+                                                                    excerpt(preview, 140)
+                                                                ))
+                                                                .size(11.5_f32)
+                                                                .color(p.ink(theme::CORAL)),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(peg) = pegboard {
+                                                    let join_list = |key: &str| -> Option<String> {
+                                                        let vals: Vec<&str> = peg
+                                                            .get(key)
+                                                            .and_then(Value::as_array)
+                                                            .into_iter()
+                                                            .flatten()
+                                                            .filter_map(Value::as_str)
+                                                            .map(str::trim)
+                                                            .filter(|v| !v.is_empty())
+                                                            .collect();
+                                                        (!vals.is_empty()).then(|| vals.join(", "))
+                                                    };
+                                                    if let Some(purpose) = peg
+                                                        .get("purpose")
+                                                        .and_then(Value::as_str)
+                                                        .map(str::trim)
+                                                        .filter(|v| !v.is_empty())
+                                                    {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "Purpose: {purpose}"
+                                                                ))
+                                                                .size(11.5_f32)
+                                                                .color(p.text),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    if let Some(deps) = join_list("dependencies") {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "Dependencies: {deps}"
+                                                                ))
+                                                                .size(11.0_f32)
+                                                                .color(p.muted),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    if let Some(limits) = join_list("failure_limits") {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "Failure limits: {limits}"
+                                                                ))
+                                                                .size(11.0_f32)
+                                                                .color(p.ink(p.amber)),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    if let Some(tests) = join_list("test_evidence") {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "Test evidence: {tests}"
+                                                                ))
+                                                                .size(11.0_f32)
+                                                                .color(p.muted),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    if let Some(ancestor) = peg
+                                                        .get("adapted_from")
+                                                        .and_then(Value::as_str)
+                                                        .map(str::trim)
+                                                        .filter(|v| !v.is_empty())
+                                                    {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if ui
+                                                                .link(format!(
+                                                                    "Adapted from {ancestor}"
+                                                                ))
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .on_hover_text(format!(
+                                                                    "Open ancestor lineage reference\n{ancestor}"
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                open_reference =
+                                                                    Some(ancestor.to_owned());
+                                                            }
+                                                        });
+                                                    }
+                                                }
                                                 if item["reference"] != item["current_reference"] {
                                                     ui.label(
                                                         RichText::new(format!(

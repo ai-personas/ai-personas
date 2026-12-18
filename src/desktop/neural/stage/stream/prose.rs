@@ -694,7 +694,7 @@ pub(crate) fn paint_phase_stepper(
         return;
     }
 
-    let labels: [&str; 4] = MindPhase::ALL.map(|ph| {
+    let labels: [&str; 3] = MindPhase::ALL.map(|ph| {
         if compact {
             ph.short_label()
         } else {
@@ -733,8 +733,8 @@ pub(crate) fn paint_phase_stepper(
         })
         .collect();
     let total_nodes_w: f32 = node_widths.iter().sum();
-    let conn_w = ((avail_w - total_nodes_w) / 3.0_f32).clamp(6.0_f32, 26.0_f32);
-    let used_w = (total_nodes_w + conn_w * 3.0_f32).min(avail_w);
+    let conn_w = ((avail_w - total_nodes_w) / 2.0_f32).clamp(6.0_f32, 26.0_f32);
+    let used_w = (total_nodes_w + conn_w * 2.0_f32).min(avail_w);
 
     let (rect, _) = ui.allocate_exact_size(vec2(used_w, 20.0_f32), Sense::hover());
     let painter = ui
@@ -961,8 +961,6 @@ pub(crate) fn paint_cadence_wave(
             || person.tool.is_some()
         {
             "Running tool…"
-        } else if person.call_stage == "appraisal" {
-            "Appraising…"
         } else {
             "Awaiting response…"
         };
@@ -1007,6 +1005,22 @@ pub(crate) fn paint_cadence_wave(
                 phase_ink,
             );
         }
+    } else if person.state == NowState::Uncertain {
+        let unc_ink = p.ink_on(super::CORAL, well_fill);
+        let dot_c = pos2(inner.left() + 3.0_f32, cy);
+        painter.circle_filled(dot_c, 3.4_f32, unc_ink.gamma_multiply(0.24_f32));
+        painter.circle_filled(dot_c, 2.0_f32, unc_ink);
+        let text_l = inner.left() + 10.0_f32;
+        let text_max_w = (inner.right() - text_l).max(20.0_f32);
+        let st_g = WidgetText::from(
+            design::mono_bold("Uncertain outcome", 9.2_f32).color(unc_ink),
+        )
+        .into_galley(ui, Some(TextWrapMode::Truncate), text_max_w, TextStyle::Small);
+        painter.galley(
+            pos2(text_l, cy - st_g.size().y * 0.5_f32),
+            st_g,
+            unc_ink,
+        );
     }
 
     // Lazy hover tooltip explaining exact telemetry (zero allocation unless hovered)

@@ -25,6 +25,7 @@ use crate::local_llm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{hash_map::DefaultHasher, BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
@@ -35,7 +36,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -332,14 +333,11 @@ pub fn request_remote_prefetch_blocking(
     };
     let base = norm.trim_end_matches('/').trim_end_matches("/v1");
     let url = format!("{base}/_ap/prefetch");
-    let mut body = serde_json::json!({
+    let body = serde_json::json!({
         "model_id": model_id,
         "hf_repo": hf_repo,
         "hf_file": hf_file,
     });
-    if let Some(tok) = effective_hf_token() {
-        body["hf_token"] = Value::String(tok);
-    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -466,6 +464,8 @@ pub struct ManagedColabState {
     pub prefix_caching: Option<bool>,
     #[serde(default)]
     pub kv_cache_dtype: Option<String>,
+    #[serde(default)]
+    pub proxy_script_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -479,6 +479,8 @@ pub struct ColabStopOutcome {
 pub struct ColabServerStatus {
     pub endpoint_base: String,
     pub healthy: bool,
+    #[serde(default)]
+    pub busy_but_alive: bool,
     pub managed: bool,
     pub active_model: Option<String>,
     pub served_models: Vec<String>,
@@ -495,10 +497,6 @@ pub enum ResolvedColabApiKey {
     UnauthenticatedDefault,
 }
 
-fn default_true_bool() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ColabStartRequest {
     pub model_id: String,
@@ -512,7 +510,7 @@ pub struct ColabStartRequest {
     pub colab_binary: Option<String>,
     pub port: u16,
     pub auto_stop_on_exit: bool,
-    #[serde(default = "default_true_bool")]
+    #[serde(default)]
     pub allow_low_tier_fallback: bool,
 }
 
@@ -1012,6 +1010,173 @@ pub fn load_colab_state() -> Option<ManagedColabState> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[derive(Clone, Debug, Default)]
+struct LiveUsageSnapshot {
+    balance_cu: Option<f64>,
+    rate_hourly: Option<f64>,
+    active_assignments: Option<u32>,
+    updated_unix: u64,
+}
+
+static LIVE_USAGE_SNAPSHOT: OnceLock<RwLock<LiveUsageSnapshot>> = OnceLock::new();
+
+/// Record a freshly probed Colab Compute Unit balance / hourly burn rate in
+/// process memory and best-effort persist it into `session.json` when a live
+/// managed session exists, so per-call receipts and Settings never stay frozen
+/// on an hours-old boot snapshot.
+pub fn record_live_usage_snapshot(
+    balance_cu: Option<f64>,
+    rate_hourly: Option<f64>,
+    active_assignments: Option<u32>,
+) {
+    let clean_balance = balance_cu.filter(|b| b.is_finite() && *b >= 0.0);
+    let clean_rate = rate_hourly.filter(|r| r.is_finite() && *r > 0.0);
+    if clean_balance.is_none() && clean_rate.is_none() && active_assignments.is_none() {
+        return;
+    }
+    let now = now_unix();
+    {
+        let lock = LIVE_USAGE_SNAPSHOT.get_or_init(|| RwLock::new(LiveUsageSnapshot::default()));
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(bal) = clean_balance {
+            guard.balance_cu = Some(bal);
+        }
+        if let Some(rate) = clean_rate {
+            if active_assignments.is_none_or(|n| n <= 1) {
+                guard.rate_hourly = Some(rate);
+            }
+        }
+        if let Some(active) = active_assignments {
+            guard.active_assignments = Some(active);
+        }
+        guard.updated_unix = now;
+    }
+
+    if let Some(_lock) = CrossProcessLock::try_acquire() {
+        if let Some(mut live) = load_live_colab_state() {
+            let mut dirty = false;
+            if let Some(bal) = clean_balance {
+                if live
+                    .cu_balance_snapshot
+                    .is_none_or(|prev| (prev - bal).abs() > 1e-6)
+                {
+                    live.cu_balance_snapshot = Some(bal);
+                    dirty = true;
+                }
+            }
+            if active_assignments.is_none_or(|n| n <= 1) {
+                if let Some(rate) = clean_rate {
+                    if !live.cu_rate_is_live
+                        || live
+                            .cu_rate_hourly
+                            .is_none_or(|prev| (prev - rate).abs() > 1e-6)
+                    {
+                        live.cu_rate_hourly = Some(rate);
+                        live.cu_rate_is_live = true;
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = save_colab_state(&live);
+            }
+        }
+    }
+}
+
+fn current_live_usage_snapshot() -> LiveUsageSnapshot {
+    LIVE_USAGE_SNAPSHOT
+        .get()
+        .map(|lock| lock.read().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+fn compiled_kernel_proxy_sha256() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(remote_server::KERNEL_PROXY_PY.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn kernel_proxy_script_matches_compiled(state: &ManagedColabState) -> bool {
+    if state.bridge_kind != ColabBridgeKind::KernelProxy {
+        return true;
+    }
+    let expected = compiled_kernel_proxy_sha256();
+    let Some(recorded) = state
+        .proxy_script_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if !recorded.eq_ignore_ascii_case(&expected) {
+        return false;
+    }
+    let Some(state_dir) = super::state_dir() else {
+        return true;
+    };
+    let on_disk = state_dir.join("kernel_proxy.py");
+    let Ok(bytes) = fs::read(&on_disk) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize()).eq_ignore_ascii_case(&expected)
+}
+
+fn colab_sessions_file_lacks_session(
+    config_path: &Path,
+    session_name: &str,
+    endpoint_id: Option<&str>,
+) -> bool {
+    if !config_path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = read_private_file_capped(config_path, 512 * 1024, false) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(root) = val.as_object() else {
+        return false;
+    };
+    let entries = root
+        .get("sessions")
+        .and_then(Value::as_object)
+        .unwrap_or(root);
+    let target_name = session_name.trim();
+    let target_ep = endpoint_id.map(str::trim).filter(|s| !s.is_empty());
+    for (key, entry) in entries {
+        if !target_name.is_empty() && key.trim() == target_name {
+            return false;
+        }
+        if let Some(obj) = entry.as_object() {
+            if !target_name.is_empty()
+                && obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(target_name)
+            {
+                return false;
+            }
+            if let Some(ep) = target_ep {
+                if obj
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(ep)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Read-only liveness check for managed Colab state (never mutates/unlinks files without lock).
 pub fn load_live_colab_state() -> Option<ManagedColabState> {
     let path = session_state_path()?;
@@ -1019,7 +1184,29 @@ pub fn load_live_colab_state() -> Option<ManagedColabState> {
         return None;
     }
     let state = load_colab_state()?;
-    bridge_process_alive(state.bridge_pid, state.bridge_kind).then_some(state)
+    if !bridge_process_alive(state.bridge_pid, state.bridge_kind) {
+        return None;
+    }
+    if !is_prior_state_potentially_live(&state) {
+        return None;
+    }
+    let config_path = if !state.colab_config_path.trim().is_empty() {
+        Some(PathBuf::from(state.colab_config_path.trim()))
+    } else {
+        super::sessions_config_path()
+    };
+    if let Some(cfg_path) = config_path {
+        if !state.colab_session_name.trim().is_empty()
+            && colab_sessions_file_lacks_session(
+                &cfg_path,
+                &state.colab_session_name,
+                state.colab_endpoint_id.as_deref(),
+            )
+        {
+            return None;
+        }
+    }
+    Some(state)
 }
 
 pub fn endpoint_matches_managed(state: &ManagedColabState, endpoint_base: &str) -> bool {
@@ -1119,14 +1306,35 @@ pub fn live_receipt_metadata(endpoint_url: Option<&str>) -> Option<Value> {
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| state.accelerator.accelerator_memory_gb(state.high_mem));
     let system_ram_gb = state.accelerator.system_ram_gb(state.high_mem);
-    let cu_rate_is_live = state.cu_rate_is_live
-        && state
-            .cu_rate_hourly
-            .is_some_and(|r| r.is_finite() && r > 0.0);
-    let cu_rate_per_hour = state
-        .cu_rate_hourly
-        .filter(|r| r.is_finite() && *r > 0.0)
+    let live_usage = current_live_usage_snapshot();
+    let live_usage_single = live_usage.active_assignments.is_none_or(|n| n <= 1);
+    let live_snap_rate = live_usage.rate_hourly.filter(|r| {
+        live_usage_single
+            && live_usage.updated_unix >= state.started_unix
+            && r.is_finite()
+            && *r > 0.0
+    });
+    let cu_rate_is_live = live_snap_rate.is_some()
+        || (state.cu_rate_is_live
+            && state
+                .cu_rate_hourly
+                .is_some_and(|r| r.is_finite() && r > 0.0));
+    let cu_rate_per_hour = live_snap_rate
+        .or_else(|| {
+            state
+                .cu_rate_hourly
+                .filter(|r| r.is_finite() && *r > 0.0)
+        })
         .unwrap_or_else(|| state.accelerator.ref_cu_per_hour(state.high_mem));
+    let cu_balance_snapshot = live_usage
+        .balance_cu
+        .filter(|b| {
+            b.is_finite()
+                && *b >= 0.0
+                && (state.cu_balance_snapshot.is_none()
+                    || live_usage.updated_unix >= state.started_unix)
+        })
+        .or(state.cu_balance_snapshot);
     let uptime_secs =
         now_unix().saturating_sub(state.vm_started_unix.unwrap_or(state.started_unix));
 
@@ -1142,7 +1350,7 @@ pub fn live_receipt_metadata(endpoint_url: Option<&str>) -> Option<Value> {
         "bridge_kind": state.bridge_kind.as_str(),
         "cu_rate_per_hour": cu_rate_per_hour,
         "cu_rate_is_live": cu_rate_is_live,
-        "cu_balance_snapshot": state.cu_balance_snapshot,
+        "cu_balance_snapshot": cu_balance_snapshot,
         "gpu_name": state.remote_gpu_name,
         "requested_accelerator": state.requested_accelerator.map(|a| a.colab_name()),
         "requested_model_id": state.requested_model_id,
@@ -1515,6 +1723,95 @@ fn bridge_process_alive(pid: u32, kind: ColabBridgeKind) -> bool {
     }
 }
 
+fn owner_process_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc != 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        }
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{raw_pid}/stat")) {
+            if let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) {
+                if let Some(state_ch) = after_comm.trim_start().chars().next() {
+                    if matches!(state_ch, 'Z' | 'X' | 'x') {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc != 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        }
+        let pid_str = raw_pid.to_string();
+        let mut state_cmd = Command::new("ps");
+        state_cmd.args(["-p", &pid_str, "-o", "state="]);
+        if let Some(state_out) = run_cmd_with_timeout(&mut state_cmd, Duration::from_secs(5)) {
+            if state_out.status.success() {
+                let st = String::from_utf8_lossy(&state_out.stdout);
+                let st_trimmed = st.trim();
+                if st_trimmed.is_empty() || st_trimmed.starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps_script = format!(
+            "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'ALIVE' }}"
+        );
+        let mut ps_cmd = Command::new("powershell");
+        ps_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &ps_script,
+        ]);
+        if let Some(out) = run_cmd_with_timeout(&mut ps_cmd, Duration::from_secs(5)) {
+            if out.status.success() {
+                return String::from_utf8_lossy(&out.stdout).contains("ALIVE");
+            }
+        }
+        false
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        false
+    }
+}
+
+fn can_own_state(owner_pid: Option<u32>, pid: u32) -> bool {
+    match owner_pid {
+        Some(existing) if existing == pid => true,
+        Some(existing) => !owner_process_alive(existing),
+        None => true,
+    }
+}
+
 fn kill_and_reap_child(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -1741,6 +2038,14 @@ impl CrossProcessLock {
         }
     }
 
+    fn try_acquire() -> Option<Self> {
+        let (_, file) = Self::open_lock_file().ok()??;
+        match crate::platform::try_lock_exclusive(&file) {
+            Ok(true) => Some(Self { file }),
+            _ => None,
+        }
+    }
+
     fn acquire_blocking(timeout: Option<Duration>) -> Result<Option<Self>, String> {
         let Some((lock_path, file)) = Self::open_lock_file()? else {
             return Ok(None);
@@ -1878,6 +2183,7 @@ async fn probe_colab_server_inner(
             return ColabServerStatus {
                 endpoint_base: endpoint_base.trim().to_owned(),
                 healthy: false,
+                busy_but_alive: false,
                 managed: false,
                 active_model: None,
                 served_models: Vec::new(),
@@ -1907,6 +2213,7 @@ async fn probe_colab_server_inner(
         return ColabServerStatus {
             endpoint_base: base,
             healthy: false,
+            busy_but_alive: false,
             managed,
             active_model: saved
                 .as_ref()
@@ -1927,17 +2234,25 @@ async fn probe_colab_server_inner(
     if let Ok(resp) = health_req.send().await {
         health_ok = resp.status().is_success();
         if resp.status().as_u16() == 503 {
+            let body_txt = resp.text().await.unwrap_or_default();
+            let terminated = body_txt.contains("colab_session_terminated")
+                || body_txt.to_ascii_lowercase().contains("terminated remotely");
             return ColabServerStatus {
                 endpoint_base: base,
                 healthy: false,
-                managed,
+                busy_but_alive: false,
+                managed: if terminated { false } else { managed },
                 active_model: saved
                     .as_ref()
-                    .filter(|_| managed)
+                    .filter(|_| managed && !terminated)
                     .map(|s| s.model_id.clone()),
                 served_models: Vec::new(),
-                managed_state: if managed { saved } else { None },
-                detail: "Colab LLM server is loading model weights…".into(),
+                managed_state: if managed && !terminated { saved } else { None },
+                detail: if terminated {
+                    "Remote Colab session was terminated.".into()
+                } else {
+                    "Colab LLM server is loading model weights…".into()
+                },
             };
         }
     }
@@ -1984,22 +2299,16 @@ async fn probe_colab_server_inner(
         _ => false,
     };
 
-    // While both kernel slots stream long completions, `/v1/models` can queue behind
-    // them and time out even though the bridge is healthy. A live managed bridge that
-    // answers `/health` is still serving: never report it unhealthy (which would make
-    // callers tear down and relaunch the remote server mid-inference).
+    // While kernel slots stream long completions, `/v1/models` can queue behind
+    // them and time out even though `/health` responded. Never fabricate
+    // `served_models` from on-disk `session.json` or force `models_ok = true`:
+    // leave `served_models` empty and `healthy = false` with an honest detail.
     let busy_but_alive = models_timed_out
         && health_ok
         && managed
         && saved
             .as_ref()
             .is_some_and(|s| bridge_process_alive(s.bridge_pid, s.bridge_kind));
-    if busy_but_alive {
-        if let Some(s) = saved.as_ref() {
-            served_models.push(s.model_id.clone());
-        }
-    }
-    let models_ok = models_ok || busy_but_alive;
 
     let healthy = !models_unauthorized
         && !managed_key_missing
@@ -2021,9 +2330,7 @@ async fn probe_colab_server_inner(
     } else if invalid_env_key {
         "PERSONAS_COLAB_CLI_API_KEY contains invalid characters.".into()
     } else if healthy {
-        if busy_but_alive {
-            "Running · inference slots busy (model list deferred)".to_owned()
-        } else if let Some(state) = saved.as_ref().filter(|_| managed) {
+        if let Some(state) = saved.as_ref().filter(|_| managed) {
             format!(
                 "Running · {} on {} ({}, {})",
                 state.model_id,
@@ -2036,6 +2343,10 @@ async fn probe_colab_server_inner(
         } else {
             "Running".into()
         }
+    } else if busy_but_alive {
+        "Bridge alive; /v1/models probe timed out while inference busy (unverified)".into()
+    } else if models_timed_out && health_ok {
+        "Endpoint alive; /v1/models probe timed out (unverified)".into()
     } else if models_ok && served_models.is_empty() {
         "Colab server responded to /v1/models with an empty model list.".into()
     } else if managed
@@ -2051,6 +2362,7 @@ async fn probe_colab_server_inner(
     ColabServerStatus {
         endpoint_base: base,
         healthy,
+        busy_but_alive,
         managed,
         active_model,
         served_models,
@@ -2069,6 +2381,7 @@ pub fn probe_colab_server_blocking(endpoint_base: &str) -> ColabServerStatus {
         Err(_) => ColabServerStatus {
             endpoint_base: base,
             healthy: false,
+            busy_but_alive: false,
             managed: false,
             active_model: None,
             served_models: Vec::new(),
@@ -2083,6 +2396,7 @@ pub fn probe_colab_server_blocking(endpoint_base: &str) -> ColabServerStatus {
             .unwrap_or_else(|_| ColabServerStatus {
                 endpoint_base: fallback_base,
                 healthy: false,
+                busy_but_alive: false,
                 managed: false,
                 active_model: None,
                 served_models: Vec::new(),
@@ -2717,18 +3031,123 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                 })
             }
             Err(err) if is_session_already_gone_error(&err) => {
+                // `colab stop -s <name>` can return "not found" if `colab-sessions.json`
+                // was cleared or desynchronized while the remote VM endpoint is STILL active
+                // on Google's backend. Query `list_sessions` and adopt-and-stop `ep` before
+                // claiming `remote_vm_stopped: true`.
+                let mut stopped_active_ep: Option<String> = None;
+                if let Some(ep) = state
+                    .colab_endpoint_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| looks_like_colab_endpoint_id(s))
+                    .map(ToOwned::to_owned)
+                {
+                    let sessions_res = cli_bridge::list_sessions(
+                        bin_override,
+                        state.auth_mode,
+                        Some(&config_path),
+                    );
+                    let active_match = match &sessions_res {
+                        Ok(list) => list
+                            .iter()
+                            .find(|s| s.endpoint.trim() == ep.as_str() && is_entry_status_active(s)),
+                        Err(_) => None,
+                    };
+                    let should_attempt_ep_stop = sessions_res.is_err() || active_match.is_some();
+                    if should_attempt_ep_stop {
+                        let mut ep_stopped = false;
+                        if let Some(entry) = active_match {
+                            if !entry.is_orphan
+                                && !entry.name.trim().is_empty()
+                                && entry.name.trim() != state.colab_session_name
+                            {
+                                match cli_bridge::stop_session(
+                                    bin_override,
+                                    state.auth_mode,
+                                    &config_path,
+                                    entry.name.trim(),
+                                ) {
+                                    Ok(_) => {
+                                        ep_stopped = true;
+                                        stopped_active_ep = Some(ep.clone());
+                                    }
+                                    Err(e) if is_session_already_gone_error(&e) => {
+                                        ep_stopped = true;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        if !ep_stopped {
+                            if let Some(parent) = config_path.parent() {
+                                let _ = ensure_private_state_dir(parent);
+                            }
+                            const ORPHAN_STOP_SESSION: &str = "colab-pending-cleanup";
+                            match cli_bridge::adopt_orphan_session(
+                                bin_override,
+                                state.auth_mode,
+                                &config_path,
+                                ORPHAN_STOP_SESSION,
+                                &ep,
+                                None,
+                            ) {
+                                Ok(_) => match cli_bridge::stop_session(
+                                    bin_override,
+                                    state.auth_mode,
+                                    &config_path,
+                                    ORPHAN_STOP_SESSION,
+                                ) {
+                                    Ok(_) => {
+                                        stopped_active_ep = Some(ep.clone());
+                                    }
+                                    Err(stop_err) if is_session_already_gone_error(&stop_err) => {}
+                                    Err(stop_err) => {
+                                        state.bridge_pid = 0;
+                                        state.status = "stop_failed".into();
+                                        let _ = save_colab_state(&state);
+                                        return Err(format!(
+                                            "Stopped local Colab bridge, but failed terminating still-active remote Colab endpoint '{ep}': {stop_err}"
+                                        ));
+                                    }
+                                },
+                                Err(adopt_err) if is_session_already_gone_error(&adopt_err) => {}
+                                Err(adopt_err) => {
+                                    state.bridge_pid = 0;
+                                    state.status = "stop_failed".into();
+                                    let _ = save_colab_state(&state);
+                                    return Err(format!(
+                                        "Stopped local Colab bridge, but failed adopting still-active remote Colab endpoint '{ep}' to stop it: {adopt_err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 cleanup_staging_siblings(&state.colab_session_name);
                 remove_pending_provision();
                 remove_colab_state();
-                Ok(ColabStopOutcome {
-                    stopped: stopped_bridge,
-                    remote_vm_stopped: true,
-                    message: format!(
-                        "Stopped local Colab bridge{}; remote Colab session '{}' was already stopped or expired.",
-                        if stopped_bridge { "" } else { " (already exited)" },
-                        state.colab_session_name
-                    ),
-                })
+                if let Some(ep) = stopped_active_ep {
+                    Ok(ColabStopOutcome {
+                        stopped: true,
+                        remote_vm_stopped: true,
+                        message: format!(
+                            "Stopped local Colab bridge{} and adopted/terminated still-active remote Colab endpoint '{ep}' (session '{}').",
+                            if stopped_bridge { "" } else { " (already exited)" },
+                            state.colab_session_name
+                        ),
+                    })
+                } else {
+                    Ok(ColabStopOutcome {
+                        stopped: stopped_bridge,
+                        remote_vm_stopped: true,
+                        message: format!(
+                            "Stopped local Colab bridge{}; remote Colab session '{}' was already stopped or expired.",
+                            if stopped_bridge { "" } else { " (already exited)" },
+                            state.colab_session_name
+                        ),
+                    })
+                }
             }
             Err(err) => {
                 state.bridge_pid = 0;
@@ -2775,7 +3194,8 @@ pub fn stop_colab_session(stop_remote_vm: bool) -> Result<String, String> {
 }
 
 /// Update `auto_stop_on_exit` in `session.json` if a managed Colab session
-/// owned by the current process exists, while holding the cross-process lock.
+/// owned by the current process (or unowned / whose recorded owner PID is dead)
+/// exists, adopting ownership when necessary while holding the cross-process lock.
 pub fn update_live_auto_stop_on_exit(auto_stop_on_exit: bool) {
     let Ok(_lock) = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(5))) else {
         return;
@@ -2783,18 +3203,28 @@ pub fn update_live_auto_stop_on_exit(auto_stop_on_exit: bool) {
     let Some(mut state) = load_colab_state() else {
         return;
     };
-    if state.owner_pid != Some(std::process::id()) {
+    let my_pid = std::process::id();
+    if !can_own_state(state.owner_pid, my_pid) {
         return;
+    }
+    let mut dirty = false;
+    if state.owner_pid != Some(my_pid) {
+        state.owner_pid = Some(my_pid);
+        dirty = true;
     }
     if state.auto_stop_on_exit != auto_stop_on_exit {
         state.auto_stop_on_exit = auto_stop_on_exit;
+        dirty = true;
+    }
+    if dirty {
         let _ = save_colab_state(&state);
     }
 }
 
 /// Stop the managed Colab bridge (and remote VM if `auto_stop_on_exit` is `true`)
-/// ONLY when `session.json` records `owner_pid == Some(pid)`, preserving CLI
-/// background sessions owned by another process.
+/// when `session.json` records `owner_pid == Some(pid)`, `owner_pid == None`, or a
+/// dead `owner_pid` (adopting ownership so closing Studio never silently no-ops),
+/// while preserving sessions actively owned by another live process.
 pub fn stop_if_owned_by_pid(pid: u32) -> Result<bool, String> {
     let signalled = if pid == std::process::id() {
         cancel_in_flight_colab_boot()
@@ -2805,7 +3235,7 @@ pub fn stop_if_owned_by_pid(pid: u32) -> Result<bool, String> {
         let Some(state) = load_colab_state() else {
             return Ok(false);
         };
-        if state.owner_pid != Some(pid) {
+        if !can_own_state(state.owner_pid, pid) {
             return Ok(false);
         }
     }
@@ -2815,11 +3245,15 @@ pub fn stop_if_owned_by_pid(pid: u32) -> Result<bool, String> {
         Duration::from_secs(5)
     };
     let _lock = CrossProcessLock::acquire_blocking(Some(timeout))?;
-    let Some(current) = load_colab_state() else {
+    let Some(mut current) = load_colab_state() else {
         return Ok(false);
     };
-    if current.owner_pid != Some(pid) {
+    if !can_own_state(current.owner_pid, pid) {
         return Ok(false);
+    }
+    if current.owner_pid != Some(pid) {
+        current.owner_pid = Some(pid);
+        let _ = save_colab_state(&current);
     }
     let stop_remote_vm = current.auto_stop_on_exit;
     let _ = stop_colab_session_locked(stop_remote_vm)?;
@@ -4739,6 +5173,13 @@ fn read_log_tail_scrubbed(path: &Path, max_lines: usize, secret: &str) -> String
     } else {
         tail.replace(secret, "[REDACTED]")
     };
+    let extra: Vec<&str> = if secret.is_empty() {
+        Vec::new()
+    } else {
+        vec![secret]
+    };
+    let live = crate::secret_hygiene::collect_live_secrets(&extra);
+    let tail = crate::secret_hygiene::redact_text(&tail, &live).text;
     // Strip Python Rich traceback frames / box-drawing so user-facing errors stay readable.
     let clean = super::cli_bridge::sanitize_colab_error_text(&tail);
     if clean.trim().is_empty() {
@@ -4966,10 +5407,14 @@ fn spawn_kernel_proxy(
         .arg("900")
         .arg("--exec-timeout")
         .arg("1860")
+        .arg("--vm-idle-stop-secs")
+        .arg("1800")
         .arg("--colab-bin")
         .arg(colab_bin);
     if let Some(ppid) = parent_pid {
-        cmd.arg("--parent-pid").arg(ppid.to_string());
+        cmd.arg("--parent-pid")
+            .arg(ppid.to_string())
+            .arg("--stop-session-on-parent-exit");
     }
     if !default_model.trim().is_empty() {
         cmd.arg("--default-model").arg(default_model.trim());
@@ -5000,7 +5445,13 @@ async fn check_authenticated_models(
     models_url: &str,
     api_key: &str,
 ) -> ModelsCheckOutcome {
-    match client.get(models_url).bearer_auth(api_key).send().await {
+    match client
+        .get(models_url)
+        .header("X-Colab-Force-Live-Probe", "1")
+        .bearer_auth(api_key)
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(bytes) = resp.bytes().await {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
@@ -5054,53 +5505,19 @@ fn engine_fallback_compatible(
     })
 }
 
-fn fallback_requested_model_matches(
-    state: &ManagedColabState,
-    req_model: &str,
-    norm_model_repo: &str,
-    cmp_repo: Option<&str>,
-    raw_file: Option<&str>,
-    requested_quant: Option<&str>,
-) -> bool {
-    // Fallback model adaptation only re-selects safetensors/preset models (never explicit GGUF files/quants).
-    if raw_file.is_some() || requested_quant.is_some() {
-        return false;
-    }
-    let Some(saved_req_model) = state
-        .requested_model_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    let (norm_saved_repo, _) = normalize_hf_repo_input(saved_req_model);
-    let matches_saved = |candidate: &str| {
-        let c = candidate.trim();
-        !c.is_empty()
-            && (saved_req_model.eq_ignore_ascii_case(c)
-                || (!norm_saved_repo.is_empty() && norm_saved_repo.eq_ignore_ascii_case(c)))
-    };
-
-    if let Some(repo) = cmp_repo {
-        if !matches_saved(repo) {
-            return false;
-        }
-    }
-    if req_model.is_empty() {
-        return cmp_repo.is_some();
-    }
-    if matches_saved(req_model)
-        || (!norm_model_repo.is_empty() && matches_saved(norm_model_repo))
-    {
-        return true;
-    }
-    if let Some(preset) = find_matching_preset(req_model, cmp_repo) {
-        if matches_saved(&preset.model_id) || matches_saved(&preset.hf_repo) {
-            return true;
-        }
-    }
-    false
+fn request_model_is_auto(req: &ColabStartRequest) -> bool {
+    let req_model_trimmed = req.model_id.trim();
+    (req_model_trimmed.is_empty() || req_model_trimmed.eq_ignore_ascii_case("auto"))
+        && req
+            .hf_repo
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        && req
+            .hf_file
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
 }
 
 pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStartRequest) -> bool {
@@ -5219,15 +5636,15 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
         }
     }
 
+    // Only allow fallback accelerator reuse without matching `state.model_id` when
+    // the operator opted into automatic model selection (`"auto"`, no explicit repo/file).
+    // When the operator requested a specific non-empty/non-`"auto"` model, never treat
+    // a different `state.model_id` as matching `req.model_id`.
     if fallback_accel_matches
-        && fallback_requested_model_matches(
-            state,
-            req_model,
-            &norm_model_repo,
-            cmp_repo,
-            raw_file,
-            requested_quant,
-        )
+        && req_model.eq_ignore_ascii_case("auto")
+        && raw_repo.is_none()
+        && raw_file.is_none()
+        && !state.model_id.trim().is_empty()
     {
         return true;
     }
@@ -5508,65 +5925,6 @@ fn candidate_fits_launch(
     }
 }
 
-fn request_uses_reselectable_default_or_tpu_only_preset(
-    req: &ColabStartRequest,
-) -> Option<(ColabPresetModel, bool, bool, bool)> {
-    let req_model = req.model_id.trim();
-    let req_repo = req
-        .hf_repo
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let req_file = req
-        .hf_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if req_file.is_some()
-        || req.engine == ColabServingEngine::LlamaServer
-        || req.engine == ColabServingEngine::Ollama
-        || request_has_ollama_hint(req_model, req_repo, req_file)
-        || super::accelerators::looks_like_gguf_selector(req_model)
-        || req_repo.is_some_and(super::accelerators::looks_like_gguf_selector)
-    {
-        return None;
-    }
-    if req_model.is_empty() && req_repo.is_none() {
-        return None;
-    }
-    let preset = find_matching_preset(req_model, req_repo)?;
-    if let Some(repo) = req_repo {
-        let (norm_repo, _) = normalize_hf_repo_input(repo);
-        if !preset.hf_repo.eq_ignore_ascii_case(&norm_repo) {
-            return None;
-        }
-    }
-    let req_high_mem = req.high_mem && req.accelerator.supports_high_mem();
-    let source_engine = if req.engine == ColabServingEngine::Auto {
-        ColabServingEngine::Auto
-    } else if req.engine.supports_accelerator(req.accelerator) {
-        req.engine
-    } else if req.accelerator.is_tpu() {
-        ColabServingEngine::VllmTpu
-    } else {
-        ColabServingEngine::Vllm
-    };
-    let is_tpu_v5e_default = default_preset_for_accelerator(
-        ColabAccelerator::TpuV5e1,
-        false,
-        ColabServingEngine::VllmTpu,
-    )
-    .is_some_and(|p| p.hf_repo.eq_ignore_ascii_case(&preset.hf_repo));
-    let is_source_default = default_preset_for_accelerator(
-        req.accelerator,
-        req_high_mem,
-        source_engine,
-    )
-    .is_some_and(|p| p.hf_repo.eq_ignore_ascii_case(&preset.hf_repo));
-    let is_tpu_only = preset.supports_tpu && !preset.supports_gpu;
-    Some((preset, is_tpu_v5e_default, is_source_default, is_tpu_only))
-}
-
 fn candidate_fits_launch_for_request(
     req: &ColabStartRequest,
     cand_accel: ColabAccelerator,
@@ -5576,13 +5934,14 @@ fn candidate_fits_launch_for_request(
     if candidate_fits_launch(cand_accel, cand_hm, launch) {
         return true;
     }
-    // When the original request used an auto-selected, accelerator-default, or TPU-only
-    // safetensors preset that `request_for_fallback` cleanly re-resolves for a fallback
-    // GPU or high-end TPU v6e-1 (e.g., TPU v6e-1's FP8 default falling back to A100 40GB/80GB,
-    // or an A100/H100/G4/L4 AWQ/MXFP4 default falling back to TPU v6e-1's FP8 default),
-    // allow that fallback rather than filtering it out.
-    // Never use this path to downgrade a 31 GB TPU v6e-1 default onto 16 GB TPU v5e-1,
-    // and never override an explicitly pinned custom/non-default model.
+    // Only allow re-resolving a different model checkpoint on accelerator fallback
+    // when the operator opted into automatic model selection (empty or `"auto"`,
+    // with no explicit `hf_repo` or `hf_file`). When the operator explicitly
+    // requested a specific model, never substitute a different checkpoint or accept
+    // a fallback accelerator that cannot run that exact model.
+    if !request_model_is_auto(req) {
+        return false;
+    }
     let cand_is_accel = cand_accel.is_gpu() || cand_accel == ColabAccelerator::TpuV6e1;
     if !cand_is_accel || (!cand_accel.is_high_end() && !req.allow_low_tier_fallback) {
         return false;
@@ -5590,45 +5949,12 @@ fn candidate_fits_launch_for_request(
     if !launch.engine.is_vllm_or_sglang() {
         return false;
     }
-    let req_model_trimmed = req.model_id.trim();
-    let req_auto_model = (req_model_trimmed.is_empty()
-        || req_model_trimmed.eq_ignore_ascii_case("auto"))
-        && req
-            .hf_repo
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        && req
-            .hf_file
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty);
-    let can_reselect_for_target = req_auto_model
-        || request_uses_reselectable_default_or_tpu_only_preset(req).is_some_and(
-            |(_, is_tpu_v5e_default, is_source_default, is_tpu_only)| {
-                is_source_default || is_tpu_only || (req.accelerator.is_tpu() && is_tpu_v5e_default)
-            },
-        );
-    if !can_reselect_for_target {
-        return false;
-    }
     let adapted = request_for_fallback(req, cand_accel, cand_hm);
     if cand_accel == ColabAccelerator::T4
         && (adapted.engine == ColabServingEngine::LlamaServer
-            || (adapted.engine == ColabServingEngine::Auto
-                && (req_auto_model
-                    || adapted
-                        .hf_file
-                        .as_deref()
-                        .is_some_and(|f| f.to_ascii_lowercase().ends_with(".gguf")))))
+            || adapted.engine == ColabServingEngine::Auto)
     {
-        let spec = if req_auto_model {
-            default_t4_gguf_spec()
-        } else {
-            find_curated_model(&adapted.model_id)
-                .or_else(|| adapted.hf_repo.as_deref().and_then(find_curated_model))
-        };
-        return spec.is_some_and(|s| {
+        return default_t4_gguf_spec().is_some_and(|s| {
             cand_accel
                 .synthetic_hardware_profile(adapted.high_mem)
                 .estimate_spec(&s)
@@ -5639,29 +5965,7 @@ fn candidate_fits_launch_for_request(
     if !adapted.engine.is_vllm_or_sglang() && adapted.engine != ColabServingEngine::Auto {
         return false;
     }
-    if req_auto_model {
-        return default_preset_for_accelerator(cand_accel, adapted.high_mem, adapted.engine)
-            .is_some();
-    }
-    let adapted_repo = adapted
-        .hf_repo
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let reselected_model = adapted_repo
-        .is_some_and(|r| !r.eq_ignore_ascii_case(launch.hf_repo.trim()))
-        || (!adapted.model_id.trim().is_empty()
-            && !adapted
-                .model_id
-                .trim()
-                .eq_ignore_ascii_case(launch.model_id.trim()));
-    if !reselected_model {
-        return false;
-    }
-    find_matching_preset(&adapted.model_id, adapted_repo).is_some_and(|preset| {
-        super::accelerators::preset_compatible_with_accelerator(&preset, cand_accel)
-            && cand_accel.usable_accelerator_memory_gb(adapted.high_mem) >= preset.min_memory_gb
-    })
+    default_preset_for_accelerator(cand_accel, adapted.high_mem, adapted.engine).is_some()
 }
 
 fn request_for_fallback(
@@ -5692,114 +5996,23 @@ fn request_for_fallback(
         return adapted;
     }
 
+    // Never silently substitute a different model checkpoint when the operator
+    // explicitly requested a specific non-empty/non-`"auto"` `model_id` (or
+    // explicit `hf_repo` / `hf_file`).
+    if !request_model_is_auto(req) {
+        return adapted;
+    }
+
     // Empty/`auto` model falling back onto T4 + Auto switches cleanly to 4-slot
     // LlamaServer + Qwen3.5-9B-GGUF:Q4_K_M instead of 1-slot BF16 vLLM.
-    let req_model_trimmed = req.model_id.trim();
-    let req_is_empty_auto = (req_model_trimmed.is_empty()
-        || req_model_trimmed.eq_ignore_ascii_case("auto"))
-        && req
-            .hf_repo
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        && req
-            .hf_file
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty);
-    if req_is_empty_auto
-        && accel == ColabAccelerator::T4
-        && adapted.engine == ColabServingEngine::Auto
-    {
+    // For other fallback accelerators with an empty/`auto` model, `resolve_colab_launch`
+    // resolves `default_preset_for_accelerator` for the target hardware directly.
+    if accel == ColabAccelerator::T4 && adapted.engine == ColabServingEngine::Auto {
         if let Some(t4_spec) = default_t4_gguf_spec() {
             adapted.engine = ColabServingEngine::LlamaServer;
             adapted.model_id = t4_spec.model_id;
             adapted.hf_repo = Some(t4_spec.hf_repo);
             adapted.hf_file = Some(t4_spec.hf_file);
-        }
-        return adapted;
-    }
-
-    // When falling back across accelerators (especially TPU -> GPU like L4 24GB,
-    // GPU -> TPU v6e-1, or high-end GPU/TPU -> T4 + Auto), upgrade/re-resolve
-    // accelerator-default or TPU-constrained curated presets so a 24 GB+ GPU never
-    // gets stuck serving the 16 GB TPU 4B default (`Qwen3-4B-Instruct-2507`), a TPU-only
-    // preset, or a tight 16 GB BF16/FP8 checkpoint that starves KV cache, and T4 + Auto
-    // gets 4-slot LlamaServer `hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M`.
-    // Explicitly pinned custom HF repos and well-fitting non-default models are preserved.
-    if let Some((preset, is_tpu_v5e_default, is_source_default, is_tpu_only)) =
-        request_uses_reselectable_default_or_tpu_only_preset(req)
-    {
-        let req_high_mem = req.high_mem && req.accelerator.supports_high_mem();
-        let incompatible_on_target =
-            !super::accelerators::preset_compatible_with_accelerator(&preset, accel)
-                || preset.min_memory_gb > accel.usable_accelerator_memory_gb(adapted.high_mem);
-        let tight_from_tpu_on_gpu = req.accelerator.is_tpu()
-            && accel.is_gpu()
-            && !super::accelerators::preset_fits_multi_seq_on_accelerator(
-                &preset,
-                accel,
-                adapted.high_mem,
-            );
-        let tight_source_default_on_target = is_source_default
-            && !super::accelerators::preset_fits_multi_seq_on_accelerator(
-                &preset,
-                accel,
-                adapted.high_mem,
-            );
-        let target_has_more_memory = accel.usable_accelerator_memory_gb(adapted.high_mem)
-            > req.accelerator.usable_accelerator_memory_gb(req_high_mem);
-        let t4_auto_prefers_gguf = accel == ColabAccelerator::T4
-            && adapted.engine == ColabServingEngine::Auto
-            && (is_source_default
-                || is_tpu_v5e_default
-                || is_tpu_only
-                || incompatible_on_target
-                || tight_from_tpu_on_gpu
-                || tight_source_default_on_target);
-        let should_reselect = incompatible_on_target
-            || is_tpu_only
-            || (req.accelerator.is_tpu() && is_tpu_v5e_default)
-            || (req.accelerator.is_tpu() && accel.is_gpu() && is_source_default)
-            || tight_from_tpu_on_gpu
-            || tight_source_default_on_target
-            || (is_source_default && target_has_more_memory)
-            || t4_auto_prefers_gguf;
-
-        if should_reselect {
-            if accel == ColabAccelerator::T4 && adapted.engine == ColabServingEngine::Auto {
-                if let Some(t4_spec) = default_t4_gguf_spec() {
-                    adapted.engine = ColabServingEngine::LlamaServer;
-                    adapted.model_id = t4_spec.model_id;
-                    adapted.hf_repo = Some(t4_spec.hf_repo);
-                    adapted.hf_file = Some(t4_spec.hf_file);
-                }
-            } else if let Some(target_preset) =
-                default_preset_for_accelerator(accel, adapted.high_mem, adapted.engine)
-            {
-                let is_upgrade = target_preset.params_b > preset.params_b
-                    || (target_preset.params_b == preset.params_b
-                        && super::accelerators::preset_kv_headroom_gb(
-                            &target_preset,
-                            accel,
-                            adapted.high_mem,
-                        ) > super::accelerators::preset_kv_headroom_gb(
-                            &preset,
-                            accel,
-                            adapted.high_mem,
-                        ));
-                if !target_preset.hf_repo.eq_ignore_ascii_case(&preset.hf_repo)
-                    && (incompatible_on_target
-                        || is_tpu_only
-                        || tight_from_tpu_on_gpu
-                        || tight_source_default_on_target
-                        || is_upgrade)
-                {
-                    adapted.model_id = target_preset.model_id;
-                    adapted.hf_repo = Some(target_preset.hf_repo);
-                    adapted.hf_file = target_preset.hf_file;
-                }
-            }
         }
     }
 
@@ -6432,6 +6645,132 @@ async fn stop_wave_extra_session(
     .await;
 }
 
+/// Spawn a detached delayed (+20s) orphan sweep after a parallel fallback wave
+/// to adopt-and-stop any losing wave VM that materialized on Google's backend
+/// after its assign worker was cancelled or timed out.
+#[allow(clippy::too_many_arguments)]
+fn spawn_delayed_wave_orphan_sweep(
+    bin_str: String,
+    auth_mode: ColabAuthMode,
+    state_dir: PathBuf,
+    config_path: PathBuf,
+    mut protected_endpoints: std::collections::HashSet<String>,
+    kept_winner_endpoint: Option<String>,
+    preserved_old_vm_name: Option<String>,
+    wave_targets: Vec<(ColabAccelerator, bool)>,
+) {
+    if wave_targets.is_empty() {
+        return;
+    }
+    if let Some(ep) = kept_winner_endpoint {
+        if !ep.trim().is_empty() {
+            protected_endpoints.insert(ep.trim().to_owned());
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("colab-wave-orphan-sweep".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+
+            // Refresh protected endpoints from current on-disk state so we never
+            // terminate a VM adopted or started after this wave completed.
+            if let Some(live) = load_colab_state() {
+                if let Some(ep) = live.colab_endpoint_id.as_deref().map(str::trim) {
+                    if !ep.is_empty() {
+                        protected_endpoints.insert(ep.to_owned());
+                    }
+                }
+            }
+            if let Some(pending) = load_pending_provision() {
+                if let Some(ep) = pending.endpoint.as_deref().map(str::trim) {
+                    if !ep.is_empty() {
+                        protected_endpoints.insert(ep.to_owned());
+                    }
+                }
+            }
+            for local_entry in read_local_colab_session_entries(&config_path) {
+                let ep = local_entry.endpoint.trim();
+                if !ep.is_empty() {
+                    protected_endpoints.insert(ep.to_owned());
+                }
+            }
+
+            let mut sessions_opt: Option<Vec<ColabSessionEntry>> = None;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                if let Ok(list) = cli_bridge::list_sessions(
+                    Some(bin_str.as_str()),
+                    auth_mode,
+                    Some(&config_path),
+                ) {
+                    sessions_opt = Some(list);
+                    break;
+                }
+            }
+            let Some(sessions) = sessions_opt else {
+                return;
+            };
+
+            for entry in sessions {
+                let ep = entry.endpoint.trim();
+                if !looks_like_colab_endpoint_id(ep)
+                    || !is_entry_status_active(&entry)
+                    || !entry.is_orphan
+                    || protected_endpoints.contains(ep)
+                    || preserved_old_vm_name
+                        .as_deref()
+                        .is_some_and(|n| entry.name == n)
+                {
+                    continue;
+                }
+                if !wave_targets
+                    .iter()
+                    .any(|&(a, hm)| session_matches_request(&entry, a, hm, true))
+                {
+                    continue;
+                }
+                let pid = std::process::id();
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let seq = RACE_WAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_cfg =
+                    state_dir.join(format!("colab-race-delayed-{pid}-{ts}-{seq}.json"));
+                struct DelayedTmpCleanup(PathBuf);
+                impl Drop for DelayedTmpCleanup {
+                    fn drop(&mut self) {
+                        remove_temp_config_and_lock(&self.0);
+                    }
+                }
+                let _cleanup = DelayedTmpCleanup(tmp_cfg.clone());
+                if write_file_atomic_private(&tmp_cfg, b"{}").is_err() {
+                    continue;
+                }
+                let stop_sess_name = format!("colab-race-stop-{seq}");
+                if cli_bridge::adopt_orphan_session(
+                    Some(bin_str.as_str()),
+                    auth_mode,
+                    &tmp_cfg,
+                    &stop_sess_name,
+                    ep,
+                    None,
+                )
+                .is_ok()
+                {
+                    let _ = cli_bridge::stop_session(
+                        Some(bin_str.as_str()),
+                        auth_mode,
+                        &tmp_cfg,
+                        &stop_sess_name,
+                    );
+                }
+            }
+        });
+}
+
 enum FallbackWaveOutcome {
     Allocated {
         accelerator: ColabAccelerator,
@@ -7051,16 +7390,36 @@ where
         }
     }
 
-    // Check `cli_bridge::list_sessions` once against `existing_endpoints` to catch any
-    // late-allocated orphan endpoint from a worker that was just cancelled or timed out.
+    // Check `cli_bridge::list_sessions` (retrying on transient errors) against `existing_endpoints`
+    // to catch any late-allocated orphan endpoint from a worker that was just cancelled or timed out.
     let bin_sweep = bin_str.to_owned();
     let cfg_sweep = config_path.to_path_buf();
     let post_sessions = tokio::task::spawn_blocking(move || {
-        cli_bridge::list_sessions(Some(bin_sweep.as_str()), auth_mode, Some(&cfg_sweep))
-            .unwrap_or_default()
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(1500 * attempt as u64));
+            }
+            match cli_bridge::list_sessions(
+                Some(bin_sweep.as_str()),
+                auth_mode,
+                Some(&cfg_sweep),
+            ) {
+                Ok(sessions) => return sessions,
+                Err(_) if attempt < 2 => continue,
+                Err(_) => return Vec::new(),
+            }
+        }
+        Vec::new()
     })
     .await
     .unwrap_or_default();
+
+    let mut delayed_protected = existing_endpoints.clone();
+    if let Some(ep) = preserved_old_vm_endpoint {
+        delayed_protected.insert(ep.to_owned());
+    }
+    let wave_targets: Vec<(ColabAccelerator, bool)> =
+        wave.iter().map(|&(_, a, hm)| (a, hm)).collect();
 
     let mut extra_late_endpoints_to_stop: Vec<String> = Vec::new();
     for entry in &post_sessions {
@@ -7147,6 +7506,16 @@ where
         for h in stop_handles {
             let _ = h.await;
         }
+        spawn_delayed_wave_orphan_sweep(
+            bin_str.to_owned(),
+            auth_mode,
+            state_dir.to_path_buf(),
+            config_path.to_path_buf(),
+            delayed_protected,
+            None,
+            preserved_old_vm_name.map(ToOwned::to_owned),
+            wave_targets,
+        );
         return FallbackWaveOutcome::Cancelled;
     }
 
@@ -7335,10 +7704,32 @@ where
                 )
                 .await;
             }
+            spawn_delayed_wave_orphan_sweep(
+                bin_str.to_owned(),
+                auth_mode,
+                state_dir.to_path_buf(),
+                config_path.to_path_buf(),
+                delayed_protected,
+                None,
+                preserved_old_vm_name.map(ToOwned::to_owned),
+                wave_targets,
+            );
             return FallbackWaveOutcome::Cancelled;
         }
 
         if let Some(kept) = adopted {
+            if wave.len() > 1 || wave_cancel.load(Ordering::Acquire) {
+                spawn_delayed_wave_orphan_sweep(
+                    bin_str.to_owned(),
+                    auth_mode,
+                    state_dir.to_path_buf(),
+                    config_path.to_path_buf(),
+                    delayed_protected,
+                    Some(kept.endpoint.clone()),
+                    preserved_old_vm_name.map(ToOwned::to_owned),
+                    wave_targets,
+                );
+            }
             clear_tpu_capacity_cooldown(kept.accelerator);
             clear_gpu_fallback_cooldown(kept.accelerator, kept.high_mem);
             return FallbackWaveOutcome::Allocated {
@@ -7348,6 +7739,16 @@ where
             };
         }
 
+        spawn_delayed_wave_orphan_sweep(
+            bin_str.to_owned(),
+            auth_mode,
+            state_dir.to_path_buf(),
+            config_path.to_path_buf(),
+            delayed_protected,
+            None,
+            preserved_old_vm_name.map(ToOwned::to_owned),
+            wave_targets,
+        );
         return FallbackWaveOutcome::Unavailable {
             saw_412: false,
             first_412_err: None,
@@ -7383,6 +7784,18 @@ where
         for h in stop_handles {
             let _ = h.await;
         }
+    }
+    if wave.len() > 1 || wave_cancel.load(Ordering::Acquire) {
+        spawn_delayed_wave_orphan_sweep(
+            bin_str.to_owned(),
+            auth_mode,
+            state_dir.to_path_buf(),
+            config_path.to_path_buf(),
+            delayed_protected,
+            None,
+            preserved_old_vm_name.map(ToOwned::to_owned),
+            wave_targets,
+        );
     }
 
     let mut saw_412 = false;
@@ -8196,6 +8609,191 @@ where
     res
 }
 
+async fn restart_local_kernel_proxy_fast<F>(
+    state: &mut ManagedColabState,
+    req: &ColabStartRequest,
+    on_progress: &mut F,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ManagedColabState, String>
+where
+    F: FnMut(ColabProgress),
+{
+    let raw_state_dir =
+        super::state_dir().ok_or("Could not resolve colab-cli state directory.")?;
+    let state_dir = absolutize_path(&raw_state_dir)?;
+    let key_path = server_key_path().ok_or("Could not resolve colab-cli key path.")?;
+    let api_key =
+        load_server_key().ok_or("Managed Colab server key unavailable for proxy reload.")?;
+    let log_path = bridge_log_path().ok_or("Could not resolve colab-cli bridge log path.")?;
+    let config_path = if !state.colab_config_path.trim().is_empty() {
+        absolutize_path(Path::new(state.colab_config_path.trim()))?
+    } else {
+        let raw_cfg = super::sessions_config_path()
+            .ok_or("Could not resolve colab-cli sessions config path.")?;
+        absolutize_path(&raw_cfg)?
+    };
+    let colab_bin_override = (!state.colab_binary.trim().is_empty()
+        && Path::new(state.colab_binary.trim()).exists())
+    .then(|| state.colab_binary.trim().to_owned())
+    .or_else(|| req.colab_binary.clone());
+    let (colab_bin, colab_python) = run_blocking_cancellable(
+        cancel,
+        "locating Colab CLI Python interpreter",
+        move || {
+            let raw_bin = cli_bridge::ensure_colab_binary(colab_bin_override.as_deref())?;
+            let bin = absolutize_path(&raw_bin)?;
+            let raw_py = cli_bridge::find_colab_python(&bin).ok_or_else(|| {
+                format!(
+                    "Could not locate Python interpreter alongside Colab CLI ({}).",
+                    bin.display()
+                )
+            })?;
+            let py = absolutize_path(&raw_py)?;
+            Ok((bin, py))
+        },
+    )
+    .await?;
+
+    let proxy_script = absolutize_path(&remote_server::write_kernel_proxy_script(&state_dir)?)?;
+
+    emit_progress(
+        on_progress,
+        "bridge_proxy",
+        format!(
+            "Updating local Jupyter kernel proxy on 127.0.0.1:{} (keeping Colab VM warm)…",
+            state.port
+        ),
+        Some(0.85),
+        None,
+    );
+
+    let port = state.port;
+    let prior_snapshot = state.clone();
+    let _ = run_blocking_cancellable(
+        cancel,
+        "stopping outdated local Colab kernel proxy",
+        move || Ok(stop_local_bridge_processes(Some(port), Some(&prior_snapshot))),
+    )
+    .await?;
+    wait_for_port_available(port, Some(cancel)).await?;
+
+    let proxy_child = spawn_kernel_proxy(
+        &colab_python,
+        &colab_bin,
+        &proxy_script,
+        state.auth_mode,
+        &config_path,
+        &state.colab_session_name,
+        &key_path,
+        port,
+        state.remote_port,
+        state.parallel_slots.clamp(2, 16),
+        &state.model_id,
+        &log_path,
+        false,
+        true,
+        Some(std::process::id()),
+    )?;
+    let mut child_guard = BridgeChildGuard::new(proxy_child);
+    state.bridge_pid = child_guard.pid();
+    state.proxy_script_sha256 = Some(compiled_kernel_proxy_sha256());
+    state.started_unix = now_unix();
+    state.status = "starting".into();
+    state.bootstrap_stage = Some("Starting bridge".into());
+    if can_own_state(state.owner_pid, std::process::id()) {
+        state.owner_pid = Some(std::process::id());
+        state.auto_stop_on_exit = req.auto_stop_on_exit;
+    }
+    save_colab_state(state)?;
+
+    let probe_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("Failed initializing Colab bridge health client: {e}"))?;
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let models_url = format!("http://127.0.0.1:{port}/v1/models");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut verified = false;
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        check_cancelled(cancel, "verifying updated Colab kernel proxy")?;
+        if let Ok(Some(exit)) = child_guard.try_wait() {
+            return Err(format!(
+                "Updated Colab kernel proxy exited prematurely ({exit})"
+            ));
+        }
+        let health_ok = match probe_client.get(&health_url).send().await {
+            Ok(resp) if resp.status().is_success() => true,
+            Ok(resp)
+                if resp.status().as_u16() == 404 && state.engine == ColabServingEngine::Ollama =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if health_ok {
+            match check_authenticated_models(&probe_client, &models_url, &api_key).await {
+                ModelsCheckOutcome::Ready(served_models) => {
+                    if served_models_match(&served_models, &state.model_id, state.engine) {
+                        verified = true;
+                        break;
+                    }
+                    last_err = format!(
+                        "/v1/models did not list expected model '{}'",
+                        state.model_id
+                    );
+                }
+                ModelsCheckOutcome::Unauthorized(code) => {
+                    return Err(format!("Updated kernel proxy returned HTTP {code}"));
+                }
+                ModelsCheckOutcome::NotReady(err) => {
+                    last_err = err;
+                }
+            }
+        }
+        sleep_cancellable(
+            Duration::from_millis(200),
+            cancel,
+            "verifying updated Colab kernel proxy",
+        )
+        .await?;
+    }
+    if !verified {
+        return Err(if last_err.is_empty() {
+            "Timed out verifying updated Colab kernel proxy".into()
+        } else {
+            last_err
+        });
+    }
+
+    state.status = "running".into();
+    state.bootstrap_stage = None;
+    save_colab_state(state)?;
+
+    if let Some(mut child) = child_guard.disarm() {
+        let _ = std::thread::Builder::new()
+            .name("colab-bridge-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+
+    emit_progress(
+        on_progress,
+        "ready",
+        format!(
+            "Google Colab ready (updated proxy) · {} on {} at {}.",
+            state.model_id,
+            state.accelerator.short_label(state.high_mem),
+            state.endpoint_base
+        ),
+        Some(1.0),
+        None,
+    );
+    Ok(state.clone())
+}
+
 async fn ensure_colab_running_inner<F>(
     req: &ColabStartRequest,
     mut on_progress: F,
@@ -8221,36 +8819,56 @@ where
     // 2. Fast-path reuse if already healthy, managed, and matching requested config.
     let endpoint_base = default_endpoint_base(port);
     let current = probe_colab_server(&endpoint_base).await;
-    if current.healthy && current.managed {
+    if (current.healthy || current.busy_but_alive) && current.managed {
         if let Some(mut state) = current.managed_state {
             if managed_state_matches_request(&state, req) {
-                let mut dirty = false;
-                if state.owner_pid == Some(std::process::id())
-                    && state.auto_stop_on_exit != req.auto_stop_on_exit
+                if state.bridge_kind == ColabBridgeKind::KernelProxy
+                    && !kernel_proxy_script_matches_compiled(&state)
                 {
-                    state.auto_stop_on_exit = req.auto_stop_on_exit;
-                    dirty = true;
+                    if let Ok(restarted) = restart_local_kernel_proxy_fast(
+                        &mut state,
+                        req,
+                        &mut on_progress,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        return Ok(restarted);
+                    }
+                } else {
+                    let mut dirty = false;
+                    let my_pid = std::process::id();
+                    if can_own_state(state.owner_pid, my_pid) {
+                        if state.owner_pid != Some(my_pid) {
+                            state.owner_pid = Some(my_pid);
+                            dirty = true;
+                        }
+                        if state.auto_stop_on_exit != req.auto_stop_on_exit {
+                            state.auto_stop_on_exit = req.auto_stop_on_exit;
+                            dirty = true;
+                        }
+                    }
+                    if state.bootstrap_stage.is_some() {
+                        state.bootstrap_stage = None;
+                        dirty = true;
+                    }
+                    if dirty {
+                        let _ = save_colab_state(&state);
+                    }
+                    emit_progress(
+                        &mut on_progress,
+                        "ready",
+                        format!(
+                            "Google Colab already serving {} on {} at {}.",
+                            state.model_id,
+                            state.accelerator.short_label(state.high_mem),
+                            state.endpoint_base
+                        ),
+                        Some(1.0),
+                        None,
+                    );
+                    return Ok(state);
                 }
-                if state.bootstrap_stage.is_some() {
-                    state.bootstrap_stage = None;
-                    dirty = true;
-                }
-                if dirty {
-                    let _ = save_colab_state(&state);
-                }
-                emit_progress(
-                    &mut on_progress,
-                    "ready",
-                    format!(
-                        "Google Colab already serving {} on {} at {}.",
-                        state.model_id,
-                        state.accelerator.short_label(state.high_mem),
-                        state.endpoint_base
-                    ),
-                    Some(1.0),
-                    None,
-                );
-                return Ok(state);
             }
         }
     }
@@ -8324,6 +8942,13 @@ where
         .as_ref()
         .is_none_or(|p| p.accelerator == req.accelerator && p.high_mem == high_mem);
     let mut cu_balance_snapshot = usage_info.as_ref().map(|u| u.balance_compute_units);
+    if let Some(u) = usage_info.as_ref() {
+        record_live_usage_snapshot(
+            Some(u.balance_compute_units),
+            prior_hw_matches_req.then_some(u.consumption_rate_hourly),
+            Some(u.active_assignments),
+        );
+    }
     let pre_probe_live_cu_rate = usage_info
         .as_ref()
         .filter(|u| u.active_assignments <= 1)
@@ -10242,6 +10867,7 @@ where
             fallback_note: accel_fallback_note.clone(),
             prefix_caching: None,
             kv_cache_dtype: None,
+            proxy_script_sha256: None,
         };
         let _ = save_colab_state(&bootstrapping_state);
         remove_pending_provision();
@@ -10708,6 +11334,12 @@ where
                             && prior_live_cu_rate.is_some_and(|prev| {
                                 fresh_rate.is_some_and(|r| (r - prev).abs() < 0.005)
                             });
+                        record_live_usage_snapshot(
+                            Some(fresh.balance_compute_units),
+                            (!looks_stale_old_rate)
+                                .then_some(fresh.consumption_rate_hourly),
+                            Some(fresh.active_assignments),
+                        );
                         if fresh.active_assignments <= 1 && !looks_stale_old_rate {
                             if let Some(rate) = fresh_rate {
                                 cu_rate_hourly = Some(rate);
@@ -10914,6 +11546,7 @@ where
                 && prior.remote_port == actual_remote_port
                 && (actual_engine != ColabServingEngine::Ollama
                     || prior.bridge_kind == ColabBridgeKind::KernelProxy)
+                && kernel_proxy_script_matches_compiled(prior)
                 && bridge_process_alive(prior.bridge_pid, prior.bridge_kind)
             {
                 let verify_deadline = Instant::now() + Duration::from_secs(12);
@@ -11166,7 +11799,7 @@ where
             &log_path,
             tried_ssh,
             true,
-            req.auto_stop_on_exit.then(std::process::id),
+            Some(std::process::id()),
         )?;
         kernel_proxy_paths = Some((colab_python, proxy_script));
         active_bridge = Some((BridgeChildGuard::new(proxy_child), ColabBridgeKind::KernelProxy, false));
@@ -11280,6 +11913,8 @@ where
         fallback_note,
         prefix_caching,
         kv_cache_dtype,
+        proxy_script_sha256: (bridge_kind == ColabBridgeKind::KernelProxy)
+            .then(compiled_kernel_proxy_sha256),
     };
 
     // Persist starting state immediately so crashes/restarts can always reclaim the bridge PID.
@@ -11330,7 +11965,7 @@ where
                     &log_path,
                     true,
                     true,
-                    req.auto_stop_on_exit.then(std::process::id),
+                    Some(std::process::id()),
                 )
                 .map_err(|e| {
                     format!(
@@ -11524,6 +12159,11 @@ where
             if let Some(fresh) = chosen {
                 let fresh_rate = Some(fresh.consumption_rate_hourly)
                     .filter(|r| r.is_finite() && *r > 0.0);
+                record_live_usage_snapshot(
+                    Some(fresh.balance_compute_units),
+                    fresh_rate,
+                    Some(fresh.active_assignments),
+                );
                 let Ok(_lock) = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(5)))
                 else {
                     return;
@@ -11576,56 +12216,4 @@ where
     );
 
     Ok(state)
-}
-
-/// Re-probe a managed Google Colab loopback endpoint after a transient transport
-/// failure (502/503/504/connection reset/timeout). If the local bridge dropped
-/// while the remote Colab runtime is still alive (or needs re-provisioning),
-/// attempts a bounded, cancellable recovery via `ensure_colab_running` so the
-/// caller's next retry hits a healthy bridge.
-pub(crate) async fn recover_colab_bridge_if_degraded(
-    endpoint_base: &str,
-    cancel: Arc<AtomicBool>,
-) -> bool {
-    if cancel.load(Ordering::Acquire) {
-        return false;
-    }
-    let normalized = match normalize_colab_endpoint_base(endpoint_base) {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-    let status = probe_colab_server_inner(&normalized, true).await;
-    if status.healthy {
-        return true;
-    }
-    if cancel.load(Ordering::Acquire) {
-        return false;
-    }
-    let Some(saved) = load_colab_state().filter(|s| endpoint_matches_managed(s, &normalized))
-    else {
-        return false;
-    };
-    let target_accel = saved.accelerator;
-    let target_high_mem = saved.high_mem;
-    let target_engine = if saved.engine.supports_accelerator(target_accel) {
-        saved.engine
-    } else {
-        ColabServingEngine::Auto
-    };
-    let req = ColabStartRequest {
-        model_id: saved.model_id.clone(),
-        hf_repo: (!saved.hf_repo.trim().is_empty()).then_some(saved.hf_repo.clone()),
-        hf_file: saved.hf_file.clone(),
-        accelerator: target_accel,
-        high_mem: target_high_mem,
-        engine: target_engine,
-        auth_mode: saved.auth_mode,
-        session_name: saved.colab_session_name.clone(),
-        colab_binary: (!saved.colab_binary.trim().is_empty())
-            .then_some(saved.colab_binary.clone()),
-        port: saved.port,
-        auto_stop_on_exit: saved.auto_stop_on_exit,
-        allow_low_tier_fallback: true,
-    };
-    ensure_colab_running(&req, |_| {}, cancel).await.is_ok()
 }

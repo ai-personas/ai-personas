@@ -1,6 +1,6 @@
 # Take the next clerk’s register
 
-[Shift-close CSV](receiving-register.csv) · [Teo’s exact instructions](next-clerk.txt) · [What happened during the outage](../../docs/shift-intake.md)
+[Shift-close CSV](receiving-register.csv) · [Teo’s exact instructions](next-clerk.txt)
 
 The two original submissions are [the relief volunteer’s packet](01-Relief-volunteer-packet.zip) and [the desk lead’s packet](02-Desk-lead-packet.zip). Inside either ZIP, `Dispatch.html` gives Vale’s instructions and links to the files for **that** recipient. The [opening](open.csv) and [intermediate](one-received.csv) CSVs are the exact earlier issued revisions; a missing filename or hash there was not an empty-file receipt.
 

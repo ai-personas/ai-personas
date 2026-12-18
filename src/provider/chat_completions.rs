@@ -56,9 +56,10 @@ pub(super) fn current_messages(
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
     stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
     images: &[ImageInput],
 ) -> Result<Vec<Value>, Failure> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(4);
     let (prefix_offset, changing_text) = if let Some(boundary) = reusable_prefix_bytes {
         if boundary == 0 || boundary >= prompt.len() || !prompt.is_char_boundary(boundary) {
             return Err(Failure::Configuration);
@@ -72,15 +73,32 @@ pub(super) fn current_messages(
         (0, prompt)
     };
     if supports_consecutive_user_messages(model) {
-        if let Some(split) = stable_user_prefix_bytes {
-            if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
-                let rel = split - prefix_offset;
-                let (stable_part, volatile_part) = changing_text.split_at(rel);
-                if !stable_part.is_empty() && !volatile_part.is_empty() {
-                    out.push(user_message(stable_part, &[]));
-                    out.push(user_message(volatile_part, images));
-                    return Ok(out);
+        let boundaries = normalized_user_boundaries(
+            prompt,
+            prefix_offset,
+            stable_user_prefix_bytes,
+            user_checkpoint_boundaries,
+        );
+        if !boundaries.is_empty() {
+            let mut cursor = prefix_offset;
+            let mut chunks: Vec<&str> = Vec::with_capacity(boundaries.len() + 1);
+            for &b in &boundaries {
+                let chunk = &prompt[cursor..b];
+                if !chunk.is_empty() {
+                    chunks.push(chunk);
                 }
+                cursor = b;
+            }
+            let tail = &prompt[cursor..];
+            if !tail.is_empty() {
+                chunks.push(tail);
+            }
+            if let Some((last, head)) = chunks.split_last() {
+                for chunk in head {
+                    out.push(user_message(chunk, &[]));
+                }
+                out.push(user_message(last, images));
+                return Ok(out);
             }
         }
     }
@@ -111,6 +129,7 @@ fn push_message_respecting_alternation(
     messages.push(msg);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn append_turn(
     messages: &mut Vec<Value>,
     profile: &WireProfile,
@@ -118,6 +137,7 @@ pub(super) fn append_turn(
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
     stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
     images: &[ImageInput],
 ) -> Result<(), Failure> {
     let strict_alternation = !supports_consecutive_user_messages(model);
@@ -127,6 +147,7 @@ pub(super) fn append_turn(
         prompt,
         reusable_prefix_bytes,
         stable_user_prefix_bytes,
+        user_checkpoint_boundaries,
         images,
     )?;
     if messages.is_empty() {
@@ -824,21 +845,14 @@ pub(super) fn sanitize_schema_for_gbnf(schema: &Value) -> Value {
 /// while giving local models natural autoregressive generation order.
 fn schema_property_rank(key: &str) -> usize {
     match key {
-        // Tagged enum discriminators always first
+        // Tagged enum discriminators & Decision header always first
         "kind" => 0,
-        // DecisionV4 header & stance
-        "version" => 1,
-        "invocation" => 2,
-        "character_stance" => 3,
-        // CharacterStance fields
-        "leading_drives" => 4,
-        "restrained_axes" => 5,
-        "discretionary_effect" => 6,
+        "version" => 0,
+        "invocation" => 1,
         // Work judgment & Assessment probe fields
         "work" => 10,
         "status" => 11,
         "judgment" => 11,
-        "work_choice" => 12,
         "proposed_action" => 12,
         "open_result" => 13,
         "communication" => 13,
@@ -846,10 +860,8 @@ fn schema_property_rank(key: &str) -> usize {
         "remaining_uncertainty" => 14,
         "independent" => 15,
         "considered_experience" => 16,
-        // Model transition BEFORE operations & maintenance so activate vs preserve
-        // drives whether operations are emitted on Turn 2+ bootstrap and active turns.
-        "next_model" => 19,
-        // Operations BEFORE maintenance so operation IDs exist before being cited
+        // Operations BEFORE maintenance & reply so concrete tool calls are planned
+        // and operation IDs exist before being cited or summarized to the user
         "operations" => 20,
         // Operation & anchor fields: tool FIRST so oneOf Operation branches discriminate
         // on the very first key without GBNF stack fan-out, then id -> input.
@@ -857,32 +869,68 @@ fn schema_property_rank(key: &str) -> usize {
         "decision" => 21,
         "id" => 22,
         "outcome" => 22,
+        "to" => 22,
+        "offer" => 22,
+        "agreement" => 22,
+        "brief" => 22,
+        "subject" => 22,
+        "situation" => 22,
+        "replay_decision" => 22,
         // peer.respond input: accept -> commitment -> reason
         // persona.initialize input: package -> named_parameters
+        // work.propose_agreement: brief -> base -> title -> scope -> terms
+        // work.agreement_position: agreement -> position -> previous -> reason
+        // workspace.edit: path -> expected_sha256 -> old_text -> new_text -> replace_all
+        // result.review: subject -> criterion -> expected_mandate -> verdict -> finding -> evidence
+        // result.deliver: title -> scope -> artifacts -> supported_use -> review_inputs -> reviews -> dispatches -> evidence -> remaining
         "accept" => 23,
         "package" => 23,
         "base" => 23,
+        "position" => 23,
+        "criterion" => 23,
         "commitment" => 24,
         "persona" => 24,
         "question" => 24,
+        "title" => 24,
+        "path" => 24,
+        "expected_mandate" => 24,
+        // Maintenance & development fields right after operations
+        "maintenance" => 25,
         "contract" => 25,
+        "scope" => 25,
+        "expected_sha256" => 25,
+        "verdict" => 25,
         "predecessor" => 26,
+        "terms" => 26,
+        "old_text" => 26,
+        "finding" => 26,
+        "artifacts" => 26,
         "hidden_units" => 27,
+        "previous" => 27,
+        "new_text" => 27,
+        "supported_use" => 27,
         "intent" => 28,
+        "contribution" => 28,
+        "replace_all" => 28,
+        "review_inputs" => 28,
         // NamedEdit fields: selector -> input -> channel -> expected -> value
         "bias" => 29,
+        "reviews" => 29,
+        // Model transition, next context, & continuation before user-facing reply
+        "next_model" => 30,
         "output" => 30,
+        "dispatches" => 30,
         "hidden_unit" => 31,
         "hidden_bias" => 32,
         "input" => 33,
         "channel" => 34,
+        "next_context" => 35,
         "expected" => 35,
         "named_parameters" => 36,
         "parameters" => 37,
-        // Maintenance, trial, behavior plan, & model transition secondary fields
-        "persona_maintenance" => 40,
+        // Continuation & maintenance/model-transition secondary fields
+        "continuation" => 40,
         "plan" => 40,
-        "asset_maintenance" => 41,
         "when" => 41,
         "model" => 42,
         "approach" => 42,
@@ -897,8 +945,7 @@ fn schema_property_rank(key: &str) -> usize {
         "preserve" => 47,
         "alternative_explanation" => 48,
         "protect" => 49,
-        // Context, excerpt, & appraisal
-        "next_context" => 50,
+        // Context, excerpt, & appraisal secondary fields
         "appraisal" => 51,
         "reference" => 51,
         "axis" => 52,
@@ -907,17 +954,16 @@ fn schema_property_rank(key: &str) -> usize {
         "end" => 53,
         "features" => 54,
         "alternatives" => 55,
+        "text" => 55,
         "evaluation" => 56,
         "tools" => 57,
         "references" => 58,
         "working_note" => 59,
-        // Reply -> ReplyTo early (right after `work` => 15, before `operations` => 20)
-        // so live persona drafts stream immediately during tool-heavy turns!
-        "reply" => 17,
-        "reply_to" => 18,
-        "examining" => 62,
-        "behavior" => 63,
-        "continuation" => 65,
+        // User-facing reply & birth note AFTER operations, maintenance, next_model,
+        // next_context, and continuation so models plan concrete actions before writing prose.
+        "reply" => 60,
+        "reply_to" => 61,
+        "note" => 62,
         // Common secondary fields
         "action" => 70,
         "purpose" => 71,
@@ -939,21 +985,12 @@ fn schema_property_rank(key: &str) -> usize {
     }
 }
 
-fn schema_property_rank_legacy60(key: &str) -> usize {
-    match key {
-        "reply" => 60,
-        "reply_to" => 61,
-        other => schema_property_rank(other),
-    }
-}
-
-fn write_json_ordered_with_ranker(
+fn write_json_ordered(
     out: &mut Vec<u8>,
     value: &Value,
     in_schema: bool,
     order_keys: bool,
     allow_schema_cache: bool,
-    rank_fn: fn(&str) -> usize,
 ) -> Result<(), Failure> {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
@@ -969,14 +1006,7 @@ fn write_json_ordered_with_ranker(
                 if idx > 0 {
                     out.push(b',');
                 }
-                write_json_ordered_with_ranker(
-                    out,
-                    item,
-                    in_schema,
-                    false,
-                    allow_schema_cache,
-                    rank_fn,
-                )?;
+                write_json_ordered(out, item, in_schema, false, allow_schema_cache)?;
             }
             out.push(b']');
         }
@@ -985,7 +1015,9 @@ fn write_json_ordered_with_ranker(
             if in_schema && order_keys {
                 let mut entries: Vec<(&String, &Value)> = map.iter().collect();
                 entries.sort_by(|(a, _), (b, _)| {
-                    rank_fn(a).cmp(&rank_fn(b)).then_with(|| a.cmp(b))
+                    schema_property_rank(a)
+                        .cmp(&schema_property_rank(b))
+                        .then_with(|| a.cmp(b))
                 });
                 for (idx, (k, v)) in entries.into_iter().enumerate() {
                     if idx > 0 {
@@ -995,13 +1027,12 @@ fn write_json_ordered_with_ranker(
                     out.push(b':');
                     let child_in_schema = in_schema || k == "schema";
                     let child_order_keys = child_in_schema && k == "properties";
-                    write_json_ordered_with_ranker(
+                    write_json_ordered(
                         out,
                         v,
                         child_in_schema,
                         child_order_keys,
                         allow_schema_cache,
-                        rank_fn,
                     )?;
                 }
             } else {
@@ -1018,13 +1049,12 @@ fn write_json_ordered_with_ranker(
                     } else {
                         let child_in_schema = in_schema || k == "schema";
                         let child_order_keys = child_in_schema && k == "properties";
-                        write_json_ordered_with_ranker(
+                        write_json_ordered(
                             out,
                             v,
                             child_in_schema,
                             child_order_keys,
                             allow_schema_cache,
-                            rank_fn,
                         )?;
                     }
                 }
@@ -1056,14 +1086,7 @@ fn write_cached_ordered_schema(out: &mut Vec<u8>, schema: &Value) -> Result<(), 
             bytes
         } else {
             let mut buf = Vec::with_capacity(40_960);
-            write_json_ordered_with_ranker(
-                &mut buf,
-                &normalized,
-                true,
-                false,
-                false,
-                schema_property_rank,
-            )?;
+            write_json_ordered(&mut buf, &normalized, true, false, false)?;
             let arc: Arc<[u8]> = Arc::from(buf);
             {
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1117,7 +1140,7 @@ fn write_cached_ordered_schema(out: &mut Vec<u8>, schema: &Value) -> Result<(), 
         return Ok(());
     }
     let mut buf = Vec::with_capacity(40_960);
-    write_json_ordered_with_ranker(&mut buf, schema, true, false, false, schema_property_rank)?;
+    write_json_ordered(&mut buf, schema, true, false, false)?;
     out.extend_from_slice(&buf);
     let arc: Arc<[u8]> = Arc::from(buf);
     {
@@ -1245,21 +1268,7 @@ fn approx_chat_body_bytes(body: &Value) -> usize {
 /// `response_format.json_schema.schema` for `llama.cpp`'s GBNF compiler.
 pub(super) fn encode_body(body: &Value) -> Result<Vec<u8>, Failure> {
     let mut out = Vec::with_capacity(approx_chat_body_bytes(body));
-    write_json_ordered_with_ranker(&mut out, body, false, false, true, schema_property_rank)?;
-    Ok(out)
-}
-
-/// Historical rank-60 encoder preserved strictly for immutable `RequestAudit` verification.
-pub(super) fn encode_body_legacy_rank60(body: &Value) -> Result<Vec<u8>, Failure> {
-    let mut out = Vec::with_capacity(approx_chat_body_bytes(body));
-    write_json_ordered_with_ranker(
-        &mut out,
-        body,
-        false,
-        false,
-        false,
-        schema_property_rank_legacy60,
-    )?;
+    write_json_ordered(&mut out, body, false, false, true)?;
     Ok(out)
 }
 
@@ -1276,6 +1285,7 @@ pub(super) fn body(
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
     stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
     images: &[ImageInput],
     input_history: Option<&InputHistory>,
     schema: &Value,
@@ -1291,15 +1301,18 @@ pub(super) fn body(
         .map(|h| h.items(model, profile))
         .transpose()?
         .unwrap_or_default();
-    // Only split into two consecutive `role: "user"` messages for `llama-server`
+    // Only split into consecutive `role: "user"` messages for `llama-server`
     // (`include_llama_cpp_extensions`), where hybrid models (Qwen3.5/MiniCPM5)
-    // checkpoint on message boundaries. Token-level PagedAttention/RadixAttention
-    // servers (vLLM/SGLang/vllm-torchtpu) reuse exact token prefixes without
-    // injecting `<|im_end|><|im_start|>user` mid-JSON.
-    let effective_stable_user_prefix_bytes = if include_llama_cpp_extensions {
-        stable_user_prefix_bytes
+    // create recurrent KV/SSM checkpoints on message boundaries. Token-level
+    // PagedAttention/RadixAttention servers (vLLM/SGLang/vllm-torchtpu) reuse
+    // exact token prefixes without injecting `<|im_end|><|im_start|>user` mid-JSON.
+    let (effective_stable_user_prefix_bytes, effective_user_checkpoint_boundaries): (
+        Option<usize>,
+        &[usize],
+    ) = if include_llama_cpp_extensions {
+        (stable_user_prefix_bytes, user_checkpoint_boundaries)
     } else {
-        None
+        (None, &[])
     };
     append_turn(
         &mut messages,
@@ -1308,6 +1321,7 @@ pub(super) fn body(
         prompt,
         reusable_prefix_bytes,
         effective_stable_user_prefix_bytes,
+        effective_user_checkpoint_boundaries,
         images,
     )?;
 
@@ -1390,7 +1404,7 @@ pub(super) fn retained_decision_matches(items: &Value, expected: &[u8]) -> Optio
 
 /// Extract clean JSON object if a local model wrapped it in `<think>...</think>`
 /// or markdown code fences (defense-in-depth for external OpenAI-compatible servers).
-fn normalize_carrier_json(raw: &str) -> String {
+pub(super) fn normalize_carrier_json(raw: &str) -> String {
     let mut s = raw.trim();
     if s.starts_with('{') && serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()) {
         return s.to_owned();
@@ -1756,6 +1770,43 @@ impl ChatCompletions {
         self.profile_id == AccessMode::ColabCli.profile()
     }
 
+    fn mode(&self) -> AccessMode {
+        if self.is_colab() {
+            AccessMode::ColabCli
+        } else {
+            AccessMode::LocalLlm
+        }
+    }
+
+    fn reported_model_mismatch(&mut self) -> Failure {
+        self.cancellation.clear_live_preview();
+        self.diagnostic = Some(
+            StreamDiagnostic::new("event", Some(self.events), "reported_model_mismatch")
+                .with_field("model"),
+        );
+        Failure::ReportedModelMismatch
+    }
+
+    fn observe_reported_model(&mut self, reported: &str) -> Result<(), Failure> {
+        if !identifier(reported) {
+            return Err(self.reported_model_mismatch());
+        }
+        let drifted = self
+            .reported_model
+            .as_deref()
+            .is_some_and(|prev| prev != reported);
+        if drifted {
+            return Err(self.reported_model_mismatch());
+        }
+        if self.reported_model.is_none() {
+            self.reported_model = Some(reported.to_owned());
+        }
+        if !model_matches_requested(self.mode(), &self.model, reported) {
+            return Err(self.reported_model_mismatch());
+        }
+        Ok(())
+    }
+
     pub(super) fn error_event(&self) -> Option<&[u8]> {
         self.remote_error_event.as_deref()
     }
@@ -1853,6 +1904,17 @@ impl ChatCompletions {
             self.substantive_events = self.substantive_events.saturating_add(bump);
         }
         Ok(())
+    }
+
+    fn record_finish_reason(&mut self, reason: &str) {
+        match self.finish_reason.as_deref() {
+            // Never overwrite a non-"stop" finish_reason (e.g. "length", "content_filter",
+            // or error reasons) with a trailing chunk's "stop".
+            Some(prev) if prev != "stop" => {}
+            _ => {
+                self.finish_reason = Some(reason.to_owned());
+            }
+        }
     }
 
     fn append_content_delta(&mut self, piece: &str) -> Result<(), Failure> {
@@ -2000,10 +2062,8 @@ impl ChatCompletions {
                     self.id = Some(id.into_owned());
                 }
             }
-            if let Some(m) = fast.model.filter(|s| identifier(s)) {
-                if self.reported_model.as_deref() != Some(m.as_ref()) {
-                    self.reported_model = Some(m.into_owned());
-                }
+            if let Some(m) = fast.model.as_deref().filter(|s| !s.is_empty()) {
+                self.observe_reported_model(m)?;
             }
             let [choice] = fast.choices;
             let _ = (choice.index, choice.logprobs, choice.delta.role);
@@ -2016,7 +2076,7 @@ impl ChatCompletions {
             }
             if let Some(reason) = choice.finish_reason.filter(|s| !s.is_empty()) {
                 made_progress = true;
-                self.finish_reason = Some(reason.into_owned());
+                self.record_finish_reason(&reason);
             }
             if made_progress {
                 self.substantive_events = self.substantive_events.saturating_add(1);
@@ -2053,8 +2113,12 @@ impl ChatCompletions {
                 self.id = Some(id.to_owned());
             }
         }
-        if let Some(m) = v["model"].as_str().filter(|s| identifier(s)) {
-            self.reported_model = Some(m.to_owned());
+        if let Some(model_val) = v.get("model").filter(|m| !m.is_null()) {
+            match model_val.as_str() {
+                Some("") => {}
+                Some(m) => self.observe_reported_model(m)?,
+                None => return Err(self.reported_model_mismatch()),
+            }
         }
 
         let mut made_progress = false;
@@ -2097,27 +2161,21 @@ impl ChatCompletions {
                     if let Some(piece) = reasoning_text(msg) {
                         made_progress = true;
                         if self.reasoning.is_empty() {
-                            if piece.len() > sse::MAX_CARRIER_TEXT_BYTES {
-                                return Err(self.limit("event", "reasoning_text_bytes"));
-                            }
-                            self.reasoning.push_str(piece);
+                            self.append_reasoning_delta(piece)?;
                         }
                     }
                     if let Some(piece) = msg["content"].as_str() {
                         if !piece.is_empty() {
                             made_progress = true;
                             if self.content.is_empty() {
-                                if piece.len() > sse::MAX_CARRIER_TEXT_BYTES {
-                                    return Err(self.limit("event", "carrier_text_bytes"));
-                                }
-                                self.content.push_str(piece);
+                                self.append_content_delta(piece)?;
                             }
                         }
                     }
                 }
                 if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
                     made_progress = true;
-                    self.finish_reason = Some(reason.to_owned());
+                    self.record_finish_reason(reason);
                 }
             }
         }
@@ -2191,7 +2249,9 @@ impl ChatCompletions {
 
         match self.finish_reason.as_deref() {
             Some("stop") => {}
-            None if self.saw_done => {}
+            None if self.saw_done => {
+                return Err(self.protocol("stream_eof", "missing_finish_reason"));
+            }
             None => {
                 return Err(self.protocol("stream_eof", "eof_unfinished_or_uncompleted"));
             }
@@ -2244,14 +2304,12 @@ impl ChatCompletions {
         r.event_count = self.events;
         let completed = !failed
             && !self.content.is_empty()
-            && (self.finish_reason.as_deref() == Some("stop")
-                || (self.finish_reason.is_none() && self.saw_done));
+            && self.finish_reason.as_deref() == Some("stop");
         r.response_completed = completed;
         r.reported_terminal_status = match self.finish_reason.as_deref() {
             Some("stop") => Some(ReportedTerminalStatus::Completed),
             Some("length" | "content_filter") => Some(ReportedTerminalStatus::Incomplete),
             Some(_) => Some(ReportedTerminalStatus::Failed),
-            None if completed => Some(ReportedTerminalStatus::Completed),
             None => None,
         };
         r.stream_diagnostic = self.diagnostic.clone();
@@ -2261,9 +2319,11 @@ impl ChatCompletions {
         // `ProviderOutput::bound_to` genuinely verifies the served model ID.
         r.reported_model = self.reported_model.clone();
         let mut usage = self.usage.clone();
+        let mut cached_exceeded_input = false;
         if let (Some(cached), Some(input)) = (usage.cached_input_tokens, usage.input_tokens) {
             if cached > input {
-                usage.cached_input_tokens = Some(input);
+                usage.cached_input_tokens = None;
+                cached_exceeded_input = true;
             }
         }
         if usage.total_tokens.is_none() {
@@ -2271,12 +2331,12 @@ impl ChatCompletions {
                 usage.total_tokens = input.checked_add(output);
             }
         }
-        if self.is_colab() || r.audit.transport_profile == AccessMode::ColabCli.profile() {
-            usage.actual_cost_microusd = None;
-        } else if self.profile_id == AccessMode::LocalLlm.profile()
-            && (completed || usage.input_tokens.is_some() || usage.output_tokens.is_some())
+        if self.is_colab()
+            || r.audit.transport_profile == AccessMode::ColabCli.profile()
+            || self.profile_id == AccessMode::LocalLlm.profile()
+            || r.audit.transport_profile == AccessMode::LocalLlm.profile()
         {
-            usage.actual_cost_microusd = Some(0);
+            usage.actual_cost_microusd = None;
         }
         r.usage = usage;
         let safe_finish_reason = self.finish_reason.as_deref().map(|reason| match reason {
@@ -2296,6 +2356,9 @@ impl ChatCompletions {
             "measured_decode_tok_s": self.measured_tok_s,
             "saw_done": self.saw_done,
         });
+        if cached_exceeded_input {
+            progress["usage_note"] = json!("cached_tokens_exceeded_input_dropped");
+        }
         if let Some(reported) = self
             .reported_model
             .as_deref()

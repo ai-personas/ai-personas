@@ -1,7 +1,7 @@
 //! Data models, compact serde parsers, cache/activity statistics, FNV-1a
 //! fingerprints, and formatting helpers for the Usage panel.
 
-use super::super::{counted, number, s, title};
+use super::super::{counted, number, s};
 use crate::desktop::fmt as desktop_fmt;
 use ai_personas::neural::accounting::normalize_receipt_usage;
 use serde::Deserialize;
@@ -25,17 +25,104 @@ pub(super) struct CacheStamp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CallKind {
-    Decision,
-    Appraisal,
-    Comparison,
+pub(super) enum CallKind {
+    OrdinaryTurn,
+    BirthInit,
+    BlindTwin,
+    LegacyPreDecision,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct Measure {
+    pub(super) sum: u64,
+    pub(super) reported: u64,
+    pub(super) missing: u64,
+}
+
+impl Measure {
+    pub(super) fn observe(&mut self, amount: Option<u64>) {
+        if let Some(n) = amount {
+            self.sum = self.sum.saturating_add(n);
+            self.reported += 1;
+        } else {
+            self.missing += 1;
+        }
+    }
+
+    pub(super) fn status(&self) -> &'static str {
+        if self.reported == 0 {
+            "unknown"
+        } else if self.missing == 0 {
+            "complete"
+        } else {
+            "partial"
+        }
+    }
+
+    pub(super) fn report(&self) -> Value {
+        let status = self.status();
+        json!({
+            "sum": (self.reported > 0).then_some(self.sum),
+            "reported": self.reported,
+            "missing": self.missing,
+            "complete": status == "complete",
+            "status": status,
+        })
+    }
 }
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct KindStats {
     pub(super) count: u64,
-    pub(super) tokens: u64,
-    pub(super) reported_tokens: u64,
+    pub(super) prompt_bytes: Measure,
+    pub(super) request_bytes: Measure,
+    pub(super) schema_bytes: Measure,
+    pub(super) total_tokens: Measure,
+    pub(super) input_tokens: Measure,
+    pub(super) cached_input_tokens: Measure,
+    pub(super) output_tokens: Measure,
+    pub(super) elapsed_ms: Measure,
+    pub(super) cost_microusd: Measure,
+}
+
+impl KindStats {
+    pub(super) fn observe(&mut self, c: &CallData) {
+        self.count += 1;
+        if !c.is_failed_connect {
+            self.prompt_bytes.observe(c.prompt_bytes);
+            self.request_bytes.observe(c.request_bytes);
+            self.schema_bytes.observe(c.schema_bytes);
+        }
+        self.elapsed_ms.observe(c.elapsed_ms);
+        if let Some(u) = &c.usage {
+            self.total_tokens.observe(u.total_tokens);
+            self.input_tokens.observe(u.input_tokens);
+            self.cached_input_tokens.observe(u.cached_input_tokens);
+            self.output_tokens.observe(u.output_tokens);
+            self.cost_microusd.observe(u.actual_cost_microusd);
+        } else {
+            self.total_tokens.observe(None);
+            self.input_tokens.observe(None);
+            self.cached_input_tokens.observe(None);
+            self.output_tokens.observe(None);
+            self.cost_microusd.observe(None);
+        }
+    }
+
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "calls": self.count,
+            "prompt_bytes": self.prompt_bytes.report(),
+            "request_bytes": self.request_bytes.report(),
+            "response_schema_bytes": self.schema_bytes.report(),
+            "total_tokens": self.total_tokens.report(),
+            "input_tokens": self.input_tokens.report(),
+            "cached_input_tokens": self.cached_input_tokens.report(),
+            "output_tokens": self.output_tokens.report(),
+            "elapsed_ms": self.elapsed_ms.report(),
+            "actual_cost_microusd": self.cost_microusd.report(),
+        })
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -50,10 +137,10 @@ pub(super) struct CallBarMix {
 pub(super) struct ActivityStats {
     pub(super) call_count: u64,
     pub(super) loaded_calls: u64,
-    pub(super) decisions: KindStats,
-    pub(super) appraisals: KindStats,
-    pub(super) comparisons: KindStats,
-    pub(super) init_calls: u64,
+    pub(super) ordinary_turns: KindStats,
+    pub(super) birth_init: KindStats,
+    pub(super) blind_twin: KindStats,
+    pub(super) legacy_appraisals: KindStats,
     pub(super) abandoned_count: u64,
     pub(super) gaps: usize,
     pub(super) gap_indices: Vec<usize>,
@@ -88,16 +175,23 @@ pub(super) fn is_abandoned_state(state: &str) -> bool {
     )
 }
 
-fn call_kind_from_data(c: &CallData) -> CallKind {
-    if c.mode == "pre_decision_appraisal" || c.mode == "appraisal" || c.id.starts_with("appr-") {
-        CallKind::Appraisal
-    } else if c.mode == "assessment"
+pub(super) fn call_kind_from_data(c: &CallData) -> CallKind {
+    if c.mode == "initialization" {
+        CallKind::BirthInit
+    } else if c.mode == "blind_twin"
+        || c.mode == "assessment"
         || c.id.starts_with("probe-")
         || c.state.starts_with("probe_")
     {
-        CallKind::Comparison
+        CallKind::BlindTwin
+    } else if c.mode == "legacy_pre_decision_appraisal"
+        || c.mode == "pre_decision_appraisal"
+        || c.mode == "appraisal"
+        || c.id.starts_with("appr-")
+    {
+        CallKind::LegacyPreDecision
     } else {
-        CallKind::Decision
+        CallKind::OrdinaryTurn
     }
 }
 
@@ -120,10 +214,10 @@ fn reporting_gap_from_data(c: &CallData) -> bool {
 impl ActivityStats {
     pub(super) fn from_calls(calls: &[CallData], call_count: u64) -> Self {
         let loaded_calls = calls.len() as u64;
-        let mut decisions = KindStats::default();
-        let mut appraisals = KindStats::default();
-        let mut comparisons = KindStats::default();
-        let mut init_calls = 0_u64;
+        let mut ordinary_turns = KindStats::default();
+        let mut birth_init = KindStats::default();
+        let mut blind_twin = KindStats::default();
+        let mut legacy_appraisals = KindStats::default();
         let mut abandoned_count = 0_u64;
         let mut gap_indices: Vec<usize> = Vec::new();
         let mut max_tokens = 1_u64;
@@ -138,7 +232,6 @@ impl ActivityStats {
                 all_local_non_caching = false;
             }
             let usage = c.usage.as_ref();
-            let total_tok = usage.and_then(|u| u.total_tokens);
             let inp = usage.and_then(|u| u.input_tokens);
             let out = usage.and_then(|u| u.output_tokens);
             let chartable = inp.is_some() && out.is_some();
@@ -173,22 +266,16 @@ impl ActivityStats {
                 any_chartable_all = true;
             }
 
-            if c.mode == "initialization" {
-                init_calls += 1;
-            }
             if c.is_abandoned {
                 abandoned_count += 1;
             }
             let bucket = match call_kind_from_data(c) {
-                CallKind::Decision => &mut decisions,
-                CallKind::Appraisal => &mut appraisals,
-                CallKind::Comparison => &mut comparisons,
+                CallKind::OrdinaryTurn => &mut ordinary_turns,
+                CallKind::BirthInit => &mut birth_init,
+                CallKind::BlindTwin => &mut blind_twin,
+                CallKind::LegacyPreDecision => &mut legacy_appraisals,
             };
-            bucket.count += 1;
-            if let Some(tok) = total_tok {
-                bucket.tokens += tok;
-                bucket.reported_tokens += 1;
-            }
+            bucket.observe(c);
 
             if reporting_gap_from_data(c) {
                 gap_indices.push(idx);
@@ -202,10 +289,10 @@ impl ActivityStats {
         Self {
             call_count,
             loaded_calls,
-            decisions,
-            appraisals,
-            comparisons,
-            init_calls,
+            ordinary_turns,
+            birth_init,
+            blind_twin,
+            legacy_appraisals,
             abandoned_count,
             gaps,
             gap_indices,
@@ -520,6 +607,10 @@ pub(super) struct CompactCommandStreams {
     pub(super) stdout: Option<CompactTextEntry>,
     #[serde(default)]
     pub(super) stderr: Option<CompactTextEntry>,
+    #[serde(default)]
+    pub(super) started: Option<i64>,
+    #[serde(default)]
+    pub(super) finished: Option<i64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -538,6 +629,30 @@ pub(super) struct CompactToolObj {
     pub(super) scanned_text_bytes: Option<u64>,
     #[serde(default)]
     pub(super) scanned_revisions: Option<u64>,
+    #[serde(default)]
+    pub(super) result_count: Option<u64>,
+    #[serde(default)]
+    pub(super) text_bytes: Option<u64>,
+    #[serde(default)]
+    pub(super) text_excerpt: Option<String>,
+    #[serde(default)]
+    pub(super) link_count: Option<u64>,
+    #[serde(default)]
+    pub(super) screenshot_bytes: Option<u64>,
+    #[serde(default)]
+    pub(super) received_bytes: Option<u64>,
+    #[serde(default)]
+    pub(super) final_url: Option<String>,
+    #[serde(default)]
+    pub(super) files_searched: Option<u64>,
+    #[serde(default)]
+    pub(super) match_count: Option<u64>,
+    #[serde(default)]
+    pub(super) total: Option<u64>,
+    #[serde(default)]
+    pub(super) started: Option<i64>,
+    #[serde(default)]
+    pub(super) finished: Option<i64>,
     #[serde(default)]
     pub(super) supplied_excerpts: Vec<CompactTextEntry>,
     #[serde(default)]
@@ -641,6 +756,7 @@ impl CallData {
             "usage": usage,
             "prompt_bytes": self.prompt_bytes,
             "request_bytes": self.request_bytes,
+            "schema_bytes": self.schema_bytes,
             "elapsed_ms": self.elapsed_ms,
             "is_abandoned": self.is_abandoned,
             "http_status": self.http_status,
@@ -663,13 +779,67 @@ fn value_or(v: &Value, fallback: &str) -> String {
 }
 
 pub(super) fn value(v: &Value) -> String {
-    value_or(v, "Unreported")
+    value_or(v, "unknown")
 }
 
 pub(super) fn counted_value(v: &Value, singular: &str, plural: &str) -> String {
     v.as_u64()
         .map(|n| counted(n, singular, plural))
-        .unwrap_or_else(|| format!("Unreported {plural}"))
+        .unwrap_or_else(|| format!("unknown {plural}"))
+}
+
+pub(super) fn format_usd_micro(micro: u64) -> String {
+    let usd = micro as f64 / 1_000_000.0_f64;
+    if usd >= 1.0_f64 {
+        format!("${usd:.2}")
+    } else {
+        format!("${usd:.4}")
+    }
+}
+
+pub(super) fn format_ms(ms: u64) -> String {
+    if ms >= 10_000 {
+        let secs = ms as f64 / 1000.0_f64;
+        format!("{} ms ({secs:.1}s)", number(ms))
+    } else if ms >= 1_000 {
+        let secs = ms as f64 / 1000.0_f64;
+        format!("{} ms ({secs:.2}s)", number(ms))
+    } else {
+        format!("{} ms", number(ms))
+    }
+}
+
+pub(super) fn format_measure(m: &Measure, fmt_sum: impl FnOnce(u64) -> String) -> String {
+    if m.reported == 0 {
+        "unknown".to_owned()
+    } else if m.missing > 0 {
+        format!(
+            "{} + unknown ({} unmeasured)",
+            fmt_sum(m.sum),
+            number(m.missing),
+        )
+    } else {
+        fmt_sum(m.sum)
+    }
+}
+
+pub(super) fn format_measure_json(v: &Value, fmt_sum: impl FnOnce(u64) -> String) -> String {
+    let reported = v["reported"].as_u64().unwrap_or(0);
+    let missing = v["missing"].as_u64().unwrap_or(0);
+    match v["sum"].as_u64() {
+        Some(sum) if reported > 0 => {
+            if missing > 0 {
+                format!(
+                    "{} + unknown ({} unmeasured)",
+                    fmt_sum(sum),
+                    number(missing),
+                )
+            } else {
+                fmt_sum(sum)
+            }
+        }
+        _ => "unknown".to_owned(),
+    }
 }
 
 pub(super) fn reasoning_note(v: &Value) -> Option<String> {
@@ -679,7 +849,7 @@ pub(super) fn reasoning_note(v: &Value) -> Option<String> {
 }
 
 pub(super) fn connection(call: &Value) -> &str {
-    let profile = call["transport_profile"].as_str().unwrap_or("Connection unreported");
+    let profile = call["transport_profile"].as_str().unwrap_or("Connection unknown");
     crate::desktop::providers::transport_label(profile).unwrap_or(profile)
 }
 
@@ -706,29 +876,42 @@ pub(super) fn human_bytes(bytes: u64) -> String {
     desktop_fmt::format_bytes(bytes)
 }
 
-fn call_kind(call: &Value) -> CallKind {
+pub(super) fn call_kind(call: &Value) -> CallKind {
     let mode = s(call, "mode");
     let id = s(call, "id");
-    if mode == "pre_decision_appraisal" || mode == "appraisal" || id.starts_with("appr-") {
-        CallKind::Appraisal
-    } else if mode == "assessment"
+    if mode == "initialization" {
+        CallKind::BirthInit
+    } else if mode == "blind_twin"
+        || mode == "assessment"
         || id.starts_with("probe-")
         || s(call, "state").starts_with("probe_")
     {
-        CallKind::Comparison
+        CallKind::BlindTwin
+    } else if mode == "legacy_pre_decision_appraisal"
+        || mode == "pre_decision_appraisal"
+        || mode == "appraisal"
+        || id.starts_with("appr-")
+    {
+        CallKind::LegacyPreDecision
     } else {
-        CallKind::Decision
+        CallKind::OrdinaryTurn
+    }
+}
+
+pub(super) fn call_kind_pill_label(call: &Value) -> &'static str {
+    match call_kind(call) {
+        CallKind::OrdinaryTurn => "Turn",
+        CallKind::BirthInit => "Init",
+        CallKind::BlindTwin => "Blind Twin",
+        CallKind::LegacyPreDecision => "Legacy",
     }
 }
 
 pub(super) fn call_mode_label(call: &Value) -> String {
-    let mode = s(call, "mode");
-    if !mode.is_empty() {
-        return title(mode);
-    }
     match call_kind(call) {
-        CallKind::Appraisal => "Pre-decision appraisal".into(),
-        CallKind::Comparison => "Behavioral comparison".into(),
-        CallKind::Decision => "Ordinary decision".into(),
+        CallKind::OrdinaryTurn => "Ordinary turn".into(),
+        CallKind::BirthInit => "Birth initialization".into(),
+        CallKind::BlindTwin => "Blind Twin rehearsal".into(),
+        CallKind::LegacyPreDecision => "Legacy pre-decision appraisal".into(),
     }
 }

@@ -223,6 +223,7 @@ impl App {
                 .get("character_stance")
                 .and_then(|st| st.get("discretionary_effect"))
                 .and_then(Value::as_str)
+                .or_else(|| d.get("judgment").and_then(|j| j.get("reason")).and_then(Value::as_str))
                 .map(|raw| {
                     raw.trim()
                         .trim_matches(|c| matches!(c, '"' | '“' | '”'))

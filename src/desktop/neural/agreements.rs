@@ -177,7 +177,7 @@ pub(super) struct Book {
     base_sigils: BTreeMap<String, design::PersonaSigilSpec>,
     participants: Vec<String>,
     participant_count: usize,
-    stance_cache_key: Option<(u64, usize)>,
+    stance_cache_key: Option<(u64, usize, u64)>,
     stances: HashMap<String, StanceCue>,
 }
 
@@ -280,8 +280,15 @@ impl Book {
         });
     }
 
-    fn ensure_stance_cache(&mut self, decisions: &[Value]) {
-        let key = (self.report_serial, decisions.len());
+    fn ensure_stance_cache(
+        &mut self,
+        snapshot_generation: u64,
+        decisions: &[Value],
+        participations: &[Value],
+        evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
+        characters: &BTreeMap<String, data::Character>,
+    ) {
+        let key = (self.report_serial, decisions.len(), snapshot_generation);
         if self.stance_cache_key == Some(key) {
             return;
         }
@@ -306,7 +313,7 @@ impl Book {
             if !pending_keys.remove(inv) {
                 continue;
             }
-            if let Some(cue) = parse_stance_cue(decision) {
+            if let Some(cue) = parse_stance_cue(decision, participations, evaluations, characters) {
                 self.stances.insert(inv.to_owned(), cue);
             }
             if pending_keys.is_empty() {
@@ -726,8 +733,17 @@ impl App {
         self.agreement_book
             .refresh(ui.ctx(), &self.root, self.operator.trim(), self.cursor);
         self.ensure_agreements_snapshot_cache();
-        self.agreement_book
-            .ensure_stance_cache(&self.character_decisions);
+        let participations = self.snapshot.status["participation"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        self.agreement_book.ensure_stance_cache(
+            self.snapshot_generation,
+            &self.character_decisions,
+            participations,
+            &self.snapshot.evaluations,
+            &self.snapshot.characters,
+        );
         let page_action = {
             let active_in_work = collect_active_in_work(
                 &self.runner_observation,
@@ -1373,21 +1389,147 @@ fn clean_stance_effect(raw: &str) -> String {
         .to_owned()
 }
 
-fn parse_stance_cue(decision: &Value) -> Option<StanceCue> {
-    let stance = decision.get("character_stance").and_then(Value::as_object)?;
-    let leading: Vec<String> = stance
-        .get("leading_drives")
+fn extract_inclination_leading_drives(map: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut vals: Vec<(f64, String)> = map
+        .iter()
+        .filter_map(|(axis, v)| {
+            let num = v
+                .as_f64()
+                .or_else(|| v.get("value").and_then(Value::as_f64))?;
+            let clean = clean_stance_axis(axis);
+            (num.is_finite() && !clean.is_empty()).then_some((num, clean))
+        })
+        .collect();
+    vals.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let strong: Vec<String> = vals
+        .iter()
+        .filter(|(v, _)| *v >= 0.25)
+        .take(3)
+        .map(|(_, axis)| axis.clone())
+        .collect();
+    if !strong.is_empty() {
+        return strong;
+    }
+    vals.into_iter()
+        .filter(|(v, _)| *v > 0.0)
+        .take(3)
+        .map(|(_, axis)| axis)
+        .collect()
+}
+
+fn extract_state_leading_drives(state: &Value) -> Vec<String> {
+    let Some(obj) = state.as_object() else {
+        return Vec::new();
+    };
+    let dominant: Vec<String> = obj
+        .get("dominant_poles")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
+        .filter_map(|item| {
+            item.get("axis")
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+        })
         .map(clean_stance_axis)
         .filter(|s| !s.is_empty())
+        .take(3)
         .collect();
-    let effect = stance
-        .get("discretionary_effect")
-        .and_then(Value::as_str)
+    if !dominant.is_empty() {
+        return dominant;
+    }
+    obj.get("inclinations")
+        .and_then(Value::as_object)
+        .map(extract_inclination_leading_drives)
+        .unwrap_or_default()
+}
+
+fn parse_stance_cue(
+    decision: &Value,
+    participations: &[Value],
+    evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
+    characters: &BTreeMap<String, data::Character>,
+) -> Option<StanceCue> {
+    if let Some(stance) = decision.get("character_stance").and_then(Value::as_object) {
+        let leading: Vec<String> = stance
+            .get("leading_drives")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(clean_stance_axis)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let effect = stance
+            .get("discretionary_effect")
+            .and_then(Value::as_str)
+            .map(clean_stance_effect)
+            .unwrap_or_default();
+        if !leading.is_empty() || !effect.is_empty() {
+            let leading_tip = if leading.is_empty() {
+                String::new()
+            } else {
+                format!("\nStance: ↑ {}", leading.join(" · ↑ "))
+            };
+            return Some(StanceCue {
+                leading,
+                leading_tip,
+                effect,
+            });
+        }
+    }
+
+    // DecisionV4 fallback: synthesize a concise stance cue from `character_state`,
+    // inline or cached `evaluations` / baseline `characters`, and `judgment.reason`.
+    let mut leading = decision
+        .get("character_state")
+        .map(extract_state_leading_drives)
+        .unwrap_or_default();
+    if leading.is_empty() {
+        if let Some(outputs) = decision
+            .get("evaluation")
+            .and_then(|ev| ev.get("outputs"))
+            .and_then(Value::as_object)
+        {
+            leading = extract_inclination_leading_drives(outputs);
+        }
+    }
+    if leading.is_empty() {
+        let actor = s(decision, "actor");
+        let work = s(decision, "work");
+        let eval = decision["evaluation"]
+            .as_str()
+            .and_then(|eref| evaluations.get(eref))
+            .or_else(|| {
+                if actor.is_empty() {
+                    return None;
+                }
+                if decision["basis"].as_str() == Some("baseline") {
+                    characters.get(actor).map(|c| &c.baseline)
+                } else {
+                    participations
+                        .iter()
+                        .map(|r| &r["body"])
+                        .find(|b| b["work"] == work && b["persona"] == actor)
+                        .and_then(|b| b["last_evaluation"].as_str())
+                        .and_then(|eref| evaluations.get(eref))
+                        .or_else(|| characters.get(actor).map(|c| &c.baseline))
+                }
+            });
+        if let Some(ev) = eval {
+            leading = widgets::top_drives(ev, 3)
+                .into_iter()
+                .filter(|(_, val)| val.is_finite() && *val > 0.0)
+                .map(|(axis, _)| clean_stance_axis(&axis))
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    let effect = decision["judgment"]["reason"]
+        .as_str()
         .map(clean_stance_effect)
+        .filter(|text| !text.is_empty())
+        .map(|text| excerpt(&text, 160))
         .unwrap_or_default();
     if leading.is_empty() && effect.is_empty() {
         return None;

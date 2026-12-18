@@ -170,13 +170,13 @@ impl Window {
             .shadow(pal.elevated_shadow());
         let scrim_id = egui::Id::new("decision-paths-scrim");
         let win_id = egui::Id::new("decision-paths");
-        let scrim_layer = egui::LayerId::new(egui::Order::Middle, scrim_id);
-        let win_layer = egui::LayerId::new(egui::Order::Middle, win_id);
-        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Middle);
+        let scrim_layer = egui::LayerId::new(egui::Order::Foreground, scrim_id);
+        let win_layer = egui::LayerId::new(egui::Order::Foreground, win_id);
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
         ctx.set_sublayer(scrim_layer, win_layer);
         egui::Window::new("Decision paths")
             .id(win_id)
-            .order(egui::Order::Middle)
+            .order(egui::Order::Foreground)
             .movable(true)
             .title_bar(false)
             .frame(modal_frame)
@@ -611,7 +611,8 @@ impl Window {
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
             && (scrim_resp.clicked()
-                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {
             visible = false;
         }

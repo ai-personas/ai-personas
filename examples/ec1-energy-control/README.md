@@ -29,8 +29,6 @@ The first delivery contained 25 files, including an SVG schematic, board, simula
 
 **A separate human commission**, opened from that exact edition, specified a stock-KiCad-9 project and separate fabrication ZIP. Kit completed it without further input, first issuing a partial edition, then exercising the files from the issued tree and publishing the final edition. The two payloads did not change between those editions; the verification and disposition did. This was not spontaneous repair of the first task.
 
-![The final KiCad workshop edition in Studio, with Kit’s receiving check and the named workshop dispatch.](../../docs/assets/studio-ec1-workshop.jpg)
-
 ### What a separate receiver checked
 
 - Extracted the two original ZIPs in a clean directory. With an empty user configuration, KiCad **9.0.9** reported zero ERC errors/warnings and zero DRC violations, unconnected pads or schematic parity issues. The four-net exported schematic matched all 14 pin assignments of the charge/hold/discharge circuit, including capacitor polarity.
@@ -52,8 +50,6 @@ kicad-cli pcb export drill -o drills EC1.kicad_pcb
 
 Open Kit’s final edition, choose the **Bare-board upload** slip, click `EC1-release/EC1-fabrication.zip`, then **Overlay CAM layers…**. To see where the drill lands, keep `EC1.drl`, `EC1-B_Cu.gbr` and `EC1-Edge_Cuts.gbr` visible. The ten white drill hits sit inside ten bottom copper lands. Studio reports two round hits at Ø1.0 mm and eight at Ø1.1 mm. The plotted extent is **54.050 × 34.050 mm**: it includes the 0.050 mm outline stroke around the **54 × 34 mm** boundary. The `.gbrjob` is not an eighth drawing layer.
 
-![Ellis’s local Studio view of Kit’s issued fabrication ZIP: the ten drill hits, bottom copper and outline are visible; the other four plotted layers are hidden.](../../docs/assets/studio-ec1-cam-overlay.jpg)
-
 **Copy view details** identified the exact issue, ZIP and file revision. The seven member hashes matched the original download. An independent check of the renderer’s masks located all ten drill and land centers within one raster pixel of the source coordinates. On a **disconnected, deliberately altered** input, shifting the drill data 3 mm moved all ten hits off those lands; re-expressing the original drill in inches instead preserved registration. Neither exercise altered Kit’s issue. This was an evaluator-operated inspection on Ellis’s desk, not a new persona decision, supplier check, completed outside request or order.
 
 ### Model and participation evidence
@@ -65,13 +61,11 @@ Both activities were launched and monitored in the Linux native Studio. The sele
 | Research + control | Arden high: 18 accepted, 2 rejected; Kit xhigh: 20 accepted | 927,006 |
 | KiCad receiving commission | Kit xhigh: 14 accepted; no rejection | 361,826 |
 
-[Actual high/xhigh reports in Studio](../../docs/assets/studio-astra-receipts.jpg). Each new persona authored and activated its own model; all **48 accepted post-initialization decisions** used the original parameters at baseline. Arden distinguished a receiving wrapper's successful exit from its child process's substantive result; Kit revised the packaging. Those useful choices are **not** evidence of numerical maturation.
+Each new persona authored and activated its own model; all **48 accepted post-initialization decisions** used the original parameters at baseline. Arden distinguished a receiving wrapper's successful exit from its child process's substantive result; Kit revised the packaging. Those useful choices are **not** evidence of numerical maturation.
 
 ### When two humans choose to help
 
 [Download Arden’s A4 counter receiving card](EC1-receiving-card.pdf). In a **new** Studio task, Rowan declared responsibility for receiving the workshop archive and Ellis volunteered to check the bare-board file in a viewer. Each chose their own scope on the responsibility board. Both declarations reached all five of Arden’s high-effort decisions (102,837 reported tokens). No further task message or outside-step claim was needed.
-
-![Rowan’s workshop handoff and Ellis’s viewer-only contribution on the native responsibility board.](../../docs/assets/studio-ec1-responsibilities.jpg)
 
 The original Studio download is 3,727 bytes, SHA-256 `4a89c1c77eedc33a98f9e9c4aa1c483edb9957b71a00aa210391be606fc363a5`. Opening it independently showed one A4 page with the two recipients, correct ZIP names, sizes and full hashes, and blank check boxes. It is **not an order authorization** or a record of receiving a physical board. These were two desks operated by the evaluator, not two independent usability participants. Card edition: `delivery:delivery-ce3b89c3c073b93b652c7f4f8c5d9d15@1`.
 
@@ -84,8 +78,6 @@ On either desk, return via **Overview → My work** or use **Find… → Task ro
 From the exact counter-card edition a human opened **New brief from edition…** and invited only Kit to review its printed identifiers and supply a GNU checksum file. Kit checked the original ZIP bytes and read both rows from the PDF. A missing PDF utility caused one failed command; Kit then read the text from the page’s drawing commands. In five accepted `xhigh` decisions (100,277 reported tokens), Kit published a **supported** finding about the two filenames, lengths and hashes, issued the manifest and stopped. No further task message arrived. A separate receiver saved the issued manifest from Studio, checked its bytes, ran it on the two original ZIPs, then tried a swapped pair and a one-byte change on copies. Both originals passed; both swapped names failed; the one-byte change failed only the altered file.
 
 Studio returned Kit’s finding to Arden in the activity that issued the card. Arden was not invited to Kit’s activity and **remained stopped** on the card. The return identified the exact review, card edition and original issuing decision. It did not replace the card, accept it, or assign Arden more work.
-
-![Studio opens Kit’s returned finding from the issuing activity; the card, criterion and reporting brief remain distinct.](../../docs/assets/studio-ec1-returned-finding.jpg)
 
 A separate new invitation asked Arden for a short relief-clerk note. It included no attachment, starting edition, digest, review reference or subsequent human message. Arden’s first input had an address for the return, **not the report body**. Arden selected the exact finding and card; the full finding reached the next three decisions. The fourth and last decision issued the note and stopped. All four were accepted `high` decisions (80,331 reported tokens). The original 359-byte Studio download has six ASCII lines, at most 76 columns. It tells the clerk the command, whom to notify on failure, what Kit checked, and that physical receipt was not recorded and no order authorized. Its command worked unchanged. This was deliberate reuse on a **new commission**, not spontaneous resumption or a change to Arden’s numerical character.
 

@@ -293,6 +293,10 @@ fn clamp_backward_clock_deadline(
         Err(poisoned) => poisoned.into_inner(),
     };
     if let Some(&anchored) = guard.get(&key) {
+        if anchored <= current_unix {
+            guard.remove(&key);
+            return anchored;
+        }
         if anchored.saturating_sub(current_unix) > max_wait {
             let tightened = current_unix.saturating_add(max_wait);
             guard.insert(key, tightened);
@@ -303,8 +307,15 @@ fn clamp_backward_clock_deadline(
     if stored_not_before.saturating_sub(current_unix) > max_wait {
         let clamped = current_unix.saturating_add(max_wait);
         if guard.len() >= 1024 {
-            if let Some(oldest_key) = guard.keys().next().cloned() {
-                guard.remove(&oldest_key);
+            guard.retain(|_, &mut deadline| deadline > current_unix);
+            if guard.len() >= 1024 {
+                if let Some(earliest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, &deadline)| deadline)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&earliest_key);
+                }
             }
         }
         guard.insert(key, clamped);
@@ -314,26 +325,60 @@ fn clamp_backward_clock_deadline(
 }
 
 
+fn scheduled_with_seq(db: &Connection, invocation: &str) -> Result<Option<(i64, Value)>> {
+    let row: Option<(i64, String)> = db
+        .query_row(
+            "SELECT seq, digest FROM events WHERE invocation=?1 AND kind='inference_recovery_scheduled' ORDER BY seq DESC LIMIT 1",
+            [invocation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(seq, digest)| Ok((seq, store::object(db, &digest)?)))
+        .transpose()
+}
+
 pub fn scheduled(db: &Connection, invocation: &str) -> Result<Option<Value>> {
-    let digest: Option<String> = db.query_row(
-        "SELECT digest FROM events WHERE invocation=?1 AND kind='inference_recovery_scheduled' ORDER BY seq DESC LIMIT 1",
-        [invocation], |row| row.get(0),
-    ).optional()?;
-    digest.map(|digest| store::object(db, &digest)).transpose()
+    Ok(scheduled_with_seq(db, invocation)?.map(|(_, value)| value))
 }
 
 /// A later invocation supersedes this scheduling observation. It does not erase
 /// the failed attempt, its usage, or the original recovery event.
 pub fn pending(db: &Connection, actor: &str) -> Result<Option<Value>> {
-    let latest: Option<(String, String)> = db.query_row(
-        "SELECT id,state FROM invocations WHERE actor=?1 AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%' AND state NOT GLOB 'probe_*' ORDER BY rowid DESC LIMIT 1",
-        [actor], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
+    pending_for_work(db, None, actor)
+}
+
+/// Like `pending`, also clearing backoff when an operator reset occurred on
+/// `current_work` (in addition to the failed attempt's original work).
+pub(in crate::neural) fn pending_for_work(
+    db: &Connection,
+    current_work: Option<&str>,
+    actor: &str,
+) -> Result<Option<Value>> {
+    let latest: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT id, work, state FROM invocations
+             WHERE actor=?1
+               AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+               AND state NOT GLOB 'probe_*'
+               AND state NOT IN ('abandoned_preparation', 'canceled_response')
+             ORDER BY rowid DESC LIMIT 1",
+            [actor],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
     match latest {
-        Some((invocation, state)) if state == "provider_failed" => {
-            let Some(mut rec) = scheduled(db, &invocation)? else {
+        Some((invocation, failed_work, state)) if state == "provider_failed" => {
+            let Some((seq, mut rec)) = scheduled_with_seq(db, &invocation)? else {
                 return Ok(None);
             };
+            if operator_reset_seq(db, &failed_work, actor)? > seq {
+                return Ok(None);
+            }
+            if let Some(work) = current_work {
+                if work != failed_work && operator_reset_seq(db, work, actor)? > seq {
+                    return Ok(None);
+                }
+            }
             if let (Some(stored_not_before), Some(delay_seconds)) = (
                 rec["not_before_unix"].as_i64(),
                 rec["delay_seconds"].as_i64(),
@@ -356,32 +401,59 @@ pub fn pending(db: &Connection, actor: &str) -> Result<Option<Value>> {
 
 /// Latest event seq representing an operator intervention for `(work, actor)`:
 /// an explicit resume/user message/amendment/acceptance targeting `actor` or `*`
-/// in `work`, or a non-runtime `control_changed` to `running` targeting `actor`
-/// or `*` in `work` (or global `work = ''`).
+/// in `work`, a non-runtime `control_changed` to `running` targeting `actor`
+/// or `*` in `work` (or global `work = ''`), or a newer persona/workspace
+/// provider configuration change.
 pub(in crate::neural) fn operator_reset_seq(
     db: &Connection,
     work: &str,
     actor: &str,
 ) -> Result<i64> {
-    Ok(db.query_row(
-        "SELECT COALESCE(MAX(e.seq), 0)
-         FROM events e
-         JOIN objects o ON o.digest = e.digest
-         WHERE (
-           e.work = ?1
-           AND e.target IN (?2, '*')
-           AND e.kind IN ('explicit_resume', 'user_message', 'requirements_amended', 'user_acceptance')
-         ) OR (
-           e.kind = 'control_changed'
-           AND (e.work = ?1 OR e.work = '')
-           AND e.target IN (?2, '*')
-           AND e.actor != 'runtime'
-           AND json_valid(CAST(o.bytes AS TEXT))
-           AND json_extract(CAST(o.bytes AS TEXT), '$.state') = 'running'
+    let mut stmt = db.prepare_cached(
+        "SELECT COALESCE(MAX(seq), 0) FROM (
+           SELECT COALESCE(MAX(seq), 0) AS seq
+           FROM events
+           WHERE work = ?1
+             AND target = ?2
+             AND kind IN ('explicit_resume', 'user_message', 'requirements_amended', 'user_acceptance')
+           UNION ALL
+           SELECT COALESCE(MAX(seq), 0) AS seq
+           FROM events
+           WHERE work = ?1
+             AND target = '*'
+             AND kind IN ('explicit_resume', 'user_message', 'requirements_amended', 'user_acceptance')
+           UNION ALL
+           SELECT COALESCE(MAX(e.seq), 0) AS seq
+           FROM events e
+           JOIN objects o ON o.digest = e.digest
+           WHERE e.kind = 'control_changed'
+             AND e.work IN (?1, '')
+             AND e.target IN (?2, '*')
+             AND e.actor != 'runtime'
+             AND json_valid(CAST(o.bytes AS TEXT))
+             AND json_extract(CAST(o.bytes AS TEXT), '$.state') = 'running'
+           UNION ALL
+           SELECT COALESCE(MAX(seq), 0) AS seq
+           FROM events
+           WHERE kind = 'configuration_changed'
+             AND work IN (?1, '')
+             AND target IN (?2, '*')
+             AND invocation IS NULL
+           UNION ALL
+           SELECT COALESCE(MAX(seq), 0) AS seq
+           FROM events
+           WHERE kind = 'configuration_change'
+             AND work IN (?1, '')
+             AND target IN (?2, '*')
+             AND invocation IS NULL
+           UNION ALL
+           SELECT COALESCE(MAX(seq), 0) AS seq
+           FROM events
+           WHERE kind = 'workspace_connection_changed'
+             AND invocation IS NULL
          )",
-        params![work, actor],
-        |row| row.get(0),
-    )?)
+    )?;
+    Ok(stmt.query_row(params![work, actor], |row| row.get(0))?)
 }
 
 /// If the latest non-probe invocation for `(work, actor)` was rejected with a
@@ -398,6 +470,7 @@ pub(in crate::neural) fn pending_rejection(
              WHERE work=?1 AND actor=?2
                AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
                AND state NOT GLOB 'probe_*'
+               AND state NOT IN ('abandoned_preparation', 'canceled_response')
              ORDER BY rowid DESC LIMIT 1",
             params![work, actor],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -552,15 +625,44 @@ pub fn schedule(
     if !untouched || receipt.audit.invocation_id != invocation {
         return Err(failure("inference recovery requires a failed attempt with no adopted state or effects"));
     }
-    let previous: Option<String> = db.query_row(
-        "SELECT id FROM invocations WHERE actor=?1 AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%' AND state NOT GLOB 'probe_*' AND rowid<(SELECT rowid FROM invocations WHERE id=?2) ORDER BY rowid DESC LIMIT 1",
-        params![actor, invocation], |row| row.get(0),
-    ).optional()?;
-    let previous = previous.map(|id| scheduled(db, &id)).transpose()?.flatten();
-    let failures = previous.as_ref().map(|value| {
-        value["consecutive_failures"].as_u64()
-            .ok_or_else(|| failure("invalid retained inference recovery count"))
-    }).transpose()?.unwrap_or(0).checked_add(1)
+    let previous: Option<(String, String)> = db
+        .query_row(
+            "SELECT id, work FROM invocations
+             WHERE actor=?1
+               AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+               AND state NOT GLOB 'probe_*'
+               AND state NOT IN ('abandoned_preparation', 'canceled_response')
+               AND rowid<(SELECT rowid FROM invocations WHERE id=?2)
+             ORDER BY rowid DESC LIMIT 1",
+            params![actor, invocation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let previous = match previous {
+        Some((prev_id, prev_work)) => match scheduled_with_seq(db, &prev_id)? {
+            Some((prev_seq, value)) => {
+                if operator_reset_seq(db, &prev_work, actor)? > prev_seq
+                    || (prev_work != work && operator_reset_seq(db, work, actor)? > prev_seq)
+                {
+                    None
+                } else {
+                    Some(value)
+                }
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let failures = previous
+        .as_ref()
+        .map(|value| {
+            value["consecutive_failures"]
+                .as_u64()
+                .ok_or_else(|| failure("invalid retained inference recovery count"))
+        })
+        .transpose()?
+        .unwrap_or(0)
+        .checked_add(1)
         .ok_or_else(|| failure("inference recovery count overflow"))?;
     // Space attempts during sustained outages without hammering storage or
     // providers; the interval saturates at 300s, not the number of attempts.

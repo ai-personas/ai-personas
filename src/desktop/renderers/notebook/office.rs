@@ -222,8 +222,28 @@ impl RenderedView for OfficeRenderedView {
                 }
             }
         }
+        if self.book.is_truncated() {
+            chips.push(MetadataChip::tinted(
+                "Truncated",
+                crate::desktop::renderers::chrome_kit::AMBER_TONE,
+            ));
+        }
+        let skipped = self.book.skipped_chapters();
+        if skipped > 0 {
+            chips.push(MetadataChip::tinted(
+                format!(
+                    "{skipped} {} skipped",
+                    if skipped == 1 { "chapter" } else { "chapters" }
+                ),
+                crate::desktop::renderers::chrome_kit::AMBER_TONE,
+            ));
+        }
         chips.push(MetadataChip::plain("Passive"));
         chips
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        self.book.truncation_notice()
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {

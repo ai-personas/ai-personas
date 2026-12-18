@@ -1,247 +1,74 @@
-use crate::persona_model::{Appraisal, ModelPackage, ParameterPatch};
+use crate::persona_model::{Appraisal, FeatureContract, ModelPackage, ParameterPatch};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
-/// Brief articulation of how active numerical character_state steers discretionary
-/// choices in this decision, authored before work, operations, reply, and continuation.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CharacterStance {
-    /// 1-3 distinct output inclination axis IDs from character_state.inclinations pulling priorities.
-    #[schemars(length(min = 1))]
-    #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
-    pub leading_drives: Vec<String>,
-    /// 0-3 distinct low/restrained inclination axis IDs ([] when none; never repeat leading_drives).
-    #[serde(default)]
-    #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
-    pub restrained_axes: Vec<String>,
-    /// One concise sentence naming how leading_drives and restrained_axes shape this turn's choices.
-    #[schemars(length(min = 1))]
-    pub discretionary_effect: String,
-}
-
-/// Short names belong to one response; persistent handles are resolved by the runtime.
+/// Canonical 5+1 Bench Check Envelope in causal schema order:
+/// `version -> invocation -> work -> operations -> maintenance -> next_model -> next_context -> continuation -> reply -> reply_to`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionV4 {
     /// Must be 4 (ModelPackage uses version 1).
     #[schemars(range(min = 4, max = 4))]
-    pub version: u32,
+    pub version: u8,
     /// Copy the current snapshot's top-level invocation.
     pub invocation: String,
-    /// Required on active-character decisions (null during initialization).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub character_stance: Option<CharacterStance>,
     pub work: WorkJudgment,
-    /// Optional only when decision_continuity.work_choice_on_wait is present; omit or null otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_choice: Option<WorkChoice>,
-    pub persona_maintenance: PersonalMaintenance,
-    /// Optional behavioral takeaway for later turns, independent of numerical maintenance.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub behavior: Option<super::development::practice::Choice>,
-    /// Exact observed experiences considered for character maintenance on active decisions ([] valid).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub considered_experience: Option<Vec<String>>,
-    /// Open development questions being examined in this decision.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub examining: Vec<super::development::Application>,
-    pub asset_maintenance: Maintenance,
-    pub next_model: NextModel,
-    pub next_context: ContextChoice,
-    /// User/requester message, or null when acting without a redundant user message. Does not pause the turn loop by itself.
-    pub reply: Option<String>,
-    /// Exact reply_targets/inbox/read handle for `reply`; MUST be null or omitted when `reply` is null/empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<String>,
+    #[serde(default)]
     pub operations: Vec<Operation>,
+    pub maintenance: MaintenanceSlot,
+    pub next_model: NextModel,
+    pub next_context: NextContext,
     pub continuation: Continuation,
+    /// User/requester message in your own voice (never echo a peer's message), or null when acting without a redundant user message.
+    #[serde(default)]
+    pub reply: Option<String>,
+    /// Exact reply handle for `reply`; null or omitted when `reply` is null/empty.
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
-/// An initial character has no earlier experience or active appraisal. Once
-/// active, publish the same field obligations that adoption actually checks.
-/// Keep the active schema invariant across turns (ignoring `_work_choice_available`
-/// for active decisions; adoption enforces eligibility via `work_choice_on_wait`)
-/// so the developer prefix caches cleanly across Turn 1 and later turns.
-pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> super::Result<Value> {
+/// Canonical prompt/cloud DecisionV4 schema.
+pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
     let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV4))?;
     if let Some(obj) = schema.as_object_mut() {
         obj.remove("$schema");
         obj.remove("title");
     }
-    if let Some(stance_props) = schema
-        .pointer_mut("/$defs/CharacterStance/properties")
-        .and_then(Value::as_object_mut)
-    {
-        if let Some(leading) = stance_props.get_mut("leading_drives").and_then(Value::as_object_mut) {
-            leading.insert("maxItems".into(), json!(4));
-        }
-        if let Some(restrained) = stance_props.get_mut("restrained_axes").and_then(Value::as_object_mut) {
-            restrained.insert("maxItems".into(), json!(6));
-        }
-    }
-    {
-        let required = schema["required"]
-            .as_array_mut()
-            .ok_or_else(|| super::failure("Decision schema is missing its required fields"))?;
-        if !required.iter().any(|item| item.as_str() == Some("reply")) {
-            if let Some(ops_pos) = required
-                .iter()
-                .position(|item| item.as_str() == Some("operations"))
-            {
-                required.insert(ops_pos, json!("reply"));
-            } else {
-                required.push(json!("reply"));
-            }
-        }
-    }
-    if active {
-        let required = schema["required"]
-            .as_array_mut()
-            .ok_or_else(|| super::failure("Decision schema is missing its required fields"))?;
-        if let Some(work_pos) = required.iter().position(|item| item.as_str() == Some("work")) {
-            required.insert(work_pos, json!("character_stance"));
+    if !active {
+        let defs_key = if schema.get("$defs").is_some() {
+            "$defs"
         } else {
-            required.push(json!("character_stance"));
-        }
-        if let Some(asset_pos) = required
-            .iter()
-            .position(|item| item.as_str() == Some("asset_maintenance"))
-        {
-            required.insert(asset_pos, json!("considered_experience"));
-        } else {
-            required.push(json!("considered_experience"));
-        }
-        let (stance_ref, stance_ptr) = if schema
-            .get("$defs")
-            .and_then(|defs| defs.get("CharacterStance"))
-            .is_some()
-        {
-            ("#/$defs/CharacterStance", "/$defs/CharacterStance")
-        } else {
-            ("#/definitions/CharacterStance", "/definitions/CharacterStance")
+            "definitions"
         };
-        schema["properties"]["character_stance"] = json!({
-            "$ref": stance_ref,
-            "description": "Required for every active-character decision: state leading drives, restrained axes, and concrete discretionary effect before work, operations, reply, and continuation."
-        });
-        if let Some(stance_def) = schema
-            .pointer_mut(stance_ptr)
+        if let Some(props) = schema
+            .get_mut(defs_key)
+            .and_then(|d| d.get_mut("NextContext"))
+            .and_then(|c| c.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
-            let stance_required = stance_def
-                .entry("required")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .ok_or_else(|| {
-                    super::failure("CharacterStance schema is missing its required fields")
-                })?;
-            if !stance_required
-                .iter()
-                .any(|item| item.as_str() == Some("restrained_axes"))
-            {
-                stance_required.push(json!("restrained_axes"));
-            }
-            if let Some(restrained) = stance_def
-                .get_mut("properties")
-                .and_then(Value::as_object_mut)
-                .and_then(|props| props.get_mut("restrained_axes"))
-                .and_then(Value::as_object_mut)
-            {
-                restrained.remove("default");
-            }
-        }
-        schema["properties"]["considered_experience"]["type"] = json!("array");
-        if let Some(obj) = schema["properties"]["considered_experience"].as_object_mut() {
-            obj.remove("default");
-        }
-        // Ensure AppraisalChoice::Baseline lists "reason" as required (keeping
-        // #[serde(default)] on the Rust type so historical v<6 records parse).
-        let appraisal_ptr = if schema
-            .get("$defs")
-            .and_then(|defs| defs.get("AppraisalChoice"))
-            .is_some()
-        {
-            "/$defs/AppraisalChoice"
-        } else {
-            "/definitions/AppraisalChoice"
-        };
-        if let Some(appraisal_def) = schema
-            .pointer_mut(appraisal_ptr)
-            .and_then(Value::as_object_mut)
-        {
-            for branch_key in ["oneOf", "anyOf"] {
-                if let Some(variants) = appraisal_def
-                    .get_mut(branch_key)
-                    .and_then(Value::as_array_mut)
-                {
-                    for variant in variants {
-                        if variant_kind_is(variant, "baseline") {
-                            if let Some(v_obj) = variant.as_object_mut() {
-                                ensure_required(v_obj, "reason");
-                                if let Some(reason) = v_obj
-                                    .get_mut("properties")
-                                    .and_then(Value::as_object_mut)
-                                    .and_then(|p| p.get_mut("reason"))
-                                    .and_then(Value::as_object_mut)
-                                {
-                                    reason.remove("default");
-                                }
-                            }
-                        }
+            props.insert(
+                "appraisal".into(),
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind"],
+                    "properties": {
+                        "kind": {"const": "keep"}
                     }
-                }
-            }
+                }),
+            );
         }
-        // persona.evaluate is itself an explicit appraisal choice. It can
-        // replace next_context.appraisal, but never considered_experience.
-        schema["if"] = json!({"properties":{"operations":{"not":{"contains":{
-            "type":"object","properties":{"tool":{"const":"persona.evaluate"}},"required":["tool"]
-        }}}}});
-        schema["then"] = json!({"properties":{"next_context":{
-            "required":["appraisal"],"properties":{"appraisal":{"type":"object"}}
-        }}});
-        // Always include the pursue->ready constraint and allow nullable work_choice on active
-        // decisions so the developer prefix does not mutate between turn 1 and later turns;
-        // adoption enforces eligibility against decision_continuity.work_choice_on_wait.
-        schema["allOf"] = json!([{
-            "if":{"required":["work_choice"],"properties":{"work_choice":{"type":"object","properties":{
-                "independent":{"properties":{"kind":{"const":"pursue"}}}
-            }}}},
-            "then":{"properties":{"continuation":{"properties":{"kind":{"const":"ready"}}}}}
-        }]);
+        prune_unreachable_defs(&mut schema, defs_key);
     }
     Ok(schema)
-}
-
-fn variant_kind_is(variant: &Value, expected: &str) -> bool {
-    let Some(kind) = variant.pointer("/properties/kind") else {
-        return false;
-    };
-    kind.get("const").and_then(Value::as_str) == Some(expected)
-        || kind
-            .get("enum")
-            .and_then(Value::as_array)
-            .is_some_and(|vals| vals.len() == 1 && vals[0].as_str() == Some(expected))
-}
-
-fn ensure_required(obj: &mut serde_json::Map<String, Value>, field: &str) {
-    if let Some(arr) = obj
-        .entry("required")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-    {
-        if !arr.iter().any(|v| v.as_str() == Some(field)) {
-            arr.push(json!(field));
-        }
-    }
 }
 
 fn strip_gbnf_annotations(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            // Unwrap schemars-style single-element `allOf: [{"$ref": "..."}]` before removing `allOf`.
             if !map.contains_key("$ref") {
                 if let Some(ref_val) = map
                     .get("allOf")
@@ -323,111 +150,92 @@ fn collect_def_refs(value: &Value, ref_prefix: &str, out: &mut std::collections:
     }
 }
 
-fn rewrite_tool_schema_refs(value: &mut Value, defs_key: &str, prefix: &str) {
+fn collect_local_ref_names(value: &Value, out: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {
-            if let Some(Value::String(r)) = map.get_mut("$ref") {
+            if let Some(target) = map.get("$ref").and_then(Value::as_str) {
                 for base in ["#/$defs/", "#/definitions/"] {
-                    if let Some(name) = r.strip_prefix(base) {
-                        *r = format!("#/{defs_key}/{prefix}__{name}");
+                    if let Some(name) = target.strip_prefix(base) {
+                        out.insert(name.to_owned());
                         break;
                     }
                 }
             }
-            for child in map.values_mut() {
-                rewrite_tool_schema_refs(child, defs_key, prefix);
+            for (k, v) in map {
+                if k != "$defs" && k != "definitions" {
+                    collect_local_ref_names(v, out);
+                }
             }
         }
         Value::Array(items) => {
             for item in items {
-                rewrite_tool_schema_refs(item, defs_key, prefix);
+                collect_local_ref_names(item, out);
             }
         }
         _ => {}
     }
 }
 
-type CachedToolBranch = (Value, Vec<(String, Value)>);
-
-fn build_one_tool_branch(name: &str, defs_key: &str) -> CachedToolBranch {
-    let mut inp = super::tools::describe_cached_ref(name)
-        .ok()
-        .and_then(|desc| desc.get("inputs").cloned())
-        .unwrap_or_else(|| json!({"type": "object"}));
-    strip_gbnf_annotations(&mut inp);
-    let prefix = format!(
-        "tool_{}",
-        name.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect::<String>()
-    );
-    let mut sub_entries = Vec::new();
-    if let Some(obj) = inp.as_object_mut() {
-        for sub_key in ["$defs", "definitions"] {
-            if let Some(Value::Object(sub_defs)) = obj.remove(sub_key) {
-                for (k, mut v) in sub_defs {
-                    rewrite_tool_schema_refs(&mut v, defs_key, &prefix);
-                    sub_entries.push((format!("{prefix}__{k}"), v));
+fn rewrite_tool_schema_refs_map(
+    value: &mut Value,
+    defs_key: &str,
+    remap: &BTreeMap<String, String>,
+) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get_mut("$ref") {
+                let replacement = ["#/$defs/", "#/definitions/"].into_iter().find_map(|base| {
+                    let name = r.strip_prefix(base)?;
+                    let mapped = remap.get(name)?;
+                    Some(format!("#/{defs_key}/{mapped}"))
+                });
+                if let Some(next_ref) = replacement {
+                    *r = next_ref;
                 }
             }
+            for child in map.values_mut() {
+                rewrite_tool_schema_refs_map(child, defs_key, remap);
+            }
         }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_tool_schema_refs_map(item, defs_key, remap);
+            }
+        }
+        _ => {}
     }
-    rewrite_tool_schema_refs(&mut inp, defs_key, &prefix);
-    let branch = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["tool", "id", "input"],
-        "properties": {
-            "tool": {"const": name},
-            "id": {"type": "string", "minLength": 1},
-            "input": inp
-        }
-    });
-    (branch, sub_entries)
 }
 
-static CACHED_GBNF_TOOL_BRANCHES: std::sync::OnceLock<
-    std::collections::HashMap<&'static str, CachedToolBranch>,
-> = std::sync::OnceLock::new();
-
-fn typed_tool_operation_branches(
-    tools: &[String],
-    defs_key: &str,
-    hoisted_defs: &mut serde_json::Map<String, Value>,
-) -> Vec<Value> {
-    let mut branches = Vec::with_capacity(tools.len());
-    if defs_key == "$defs" {
-        let cache = CACHED_GBNF_TOOL_BRANCHES.get_or_init(|| {
-            let mut m = std::collections::HashMap::with_capacity(super::tools::NAMES.len());
-            for &(n, _) in super::tools::NAMES {
-                m.insert(n, build_one_tool_branch(n, "$defs"));
-            }
-            m
-        });
-        for name in tools {
-            if let Some((branch, defs)) = cache.get(name.as_str()) {
-                for (k, v) in defs {
-                    hoisted_defs.insert(k.clone(), v.clone());
-                }
-                branches.push(branch.clone());
-            } else {
-                let (branch, defs) = build_one_tool_branch(name, defs_key);
-                for (k, v) in defs {
-                    hoisted_defs.insert(k, v);
-                }
-                branches.push(branch);
-            }
-        }
-        return branches;
-    }
-    for name in tools {
-        let (branch, defs) = build_one_tool_branch(name, defs_key);
-        for (k, v) in defs {
-            hoisted_defs.insert(k, v);
-        }
-        branches.push(branch);
-    }
-    branches
+fn is_reserved_top_level_def(name: &str) -> bool {
+    matches!(
+        name,
+        "Handle"
+            | "HandleOrAlias"
+            | "PersonaId"
+            | "Candidate"
+            | "AssetOrAlias"
+            | "Sha256"
+            | "WorkJudgment"
+            | "Operation"
+            | "ContextResource"
+            | "Revisit"
+            | "PersonalMaintenance"
+            | "ArchiveMaintenance"
+            | "MaintenanceSlot"
+            | "NextModel"
+            | "PatchNamedEdit"
+            | "AppraisalReconsideration"
+            | "Appraisal"
+            | "AssessProbe"
+            | "AppraisalChoice"
+            | "NextContext"
+            | "Continuation"
+            | "NamedEdit"
+            | "InitOperation"
+            | "BirthMaintenance"
+            | "BirthNextContext"
+            | "BirthContinuation"
+    )
 }
 
 fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
@@ -451,19 +259,995 @@ fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
     }
 }
 
-fn dedup_strings(items: &[String]) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        if seen.insert(item.as_str()) {
-            out.push(item.clone());
-        }
+fn set_array_items_pattern(obj: &mut Value, field: &str, pattern: &str) {
+    if let Some(items) = obj
+        .get_mut("properties")
+        .and_then(|p| p.get_mut(field))
+        .and_then(|f| f.get_mut("items"))
+    {
+        *items = json!({"type": "string", "pattern": pattern});
     }
-    out
 }
 
-fn named_edit_schema(in_axes: &[&str], out_axes: &[&str]) -> Value {
+fn set_array_items_ref(obj: &mut Value, field: &str, ref_path: &str) {
+    if let Some(items) = obj
+        .get_mut("properties")
+        .and_then(|p| p.get_mut(field))
+        .and_then(|f| f.get_mut("items"))
+    {
+        *items = json!({"$ref": ref_path});
+    }
+}
+
+fn set_array_min_items(obj: &mut Value, field: &str, min_items: usize) {
+    if let Some(prop) = obj
+        .get_mut("properties")
+        .and_then(|p| p.get_mut(field))
+        .and_then(Value::as_object_mut)
+    {
+        prop.insert("minItems".into(), json!(min_items));
+    }
+}
+
+fn set_array_items_min_length(obj: &mut Value, field: &str, min_len: usize) {
+    if let Some(items) = obj
+        .get_mut("properties")
+        .and_then(|p| p.get_mut(field))
+        .and_then(|f| f.get_mut("items"))
+        .and_then(Value::as_object_mut)
+    {
+        items.insert("minLength".into(), json!(min_len));
+    }
+}
+
+fn set_string_min_length(obj: &mut Value, field: &str, min_len: usize) {
+    if let Some(prop) = obj
+        .get_mut("properties")
+        .and_then(|p| p.get_mut(field))
+        .and_then(Value::as_object_mut)
+    {
+        prop.insert("minLength".into(), json!(min_len));
+    }
+}
+
+fn set_string_pattern(obj: &mut Value, field: &str, pattern: &str) {
+    if let Some(prop) = obj.get_mut("properties").and_then(|p| p.get_mut(field)) {
+        *prop = json!({"type": "string", "pattern": pattern});
+    }
+}
+
+fn set_string_ref(obj: &mut Value, field: &str, ref_path: &str) {
+    if let Some(prop) = obj.get_mut("properties").and_then(|p| p.get_mut(field)) {
+        *prop = json!({"$ref": ref_path});
+    }
+}
+
+fn set_string_pattern_with_min_length(
+    obj: &mut Value,
+    field: &str,
+    pattern: &str,
+    min_len: usize,
+) {
+    if let Some(prop) = obj.get_mut("properties").and_then(|p| p.get_mut(field)) {
+        *prop = json!({"type": "string", "minLength": min_len, "pattern": pattern});
+    }
+}
+
+fn set_nullable_string_pattern(obj: &mut Value, field: &str, pattern: &str) {
+    if let Some(prop) = obj.get_mut("properties").and_then(|p| p.get_mut(field)) {
+        *prop = json!({
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "pattern": pattern}
+            ]
+        });
+    }
+}
+
+fn set_nullable_ref(obj: &mut Value, field: &str, ref_path: &str) {
+    if let Some(prop) = obj.get_mut("properties").and_then(|p| p.get_mut(field)) {
+        *prop = json!({
+            "anyOf": [
+                {"type": "null"},
+                {"$ref": ref_path}
+            ]
+        });
+    }
+}
+
+fn ensure_required_field(obj: &mut Value, field: &str) {
+    let Some(map) = obj.as_object_mut() else {
+        return;
+    };
+    let req = map.entry("required").or_insert_with(|| json!([]));
+    if let Some(arr) = req.as_array_mut() {
+        if !arr.iter().any(|v| v.as_str() == Some(field)) {
+            arr.push(Value::String(field.to_owned()));
+        }
+    }
+}
+
+fn set_resource_sources_ref(inp: &mut Value, ref_path: &str) {
+    for defs_key in ["$defs", "definitions"] {
+        if let Some(res_def) = inp.get_mut(defs_key).and_then(|d| d.get_mut("Resource")) {
+            set_array_items_ref(res_def, "sources", ref_path);
+        }
+    }
+    if let Some(res_prop) = inp
+        .get_mut("properties")
+        .and_then(|p| p.get_mut("resource"))
+    {
+        set_array_items_ref(res_prop, "sources", ref_path);
+        if let Some(variants) = res_prop.get_mut("anyOf").and_then(Value::as_array_mut) {
+            for variant in variants {
+                set_array_items_ref(variant, "sources", ref_path);
+            }
+        }
+    }
+}
+
+fn set_pegboard_constraints(inp: &mut Value, defs_key: &str) {
+    let asset_or_alias_ref = format!("#/{defs_key}/AssetOrAlias");
+    for sub_defs_key in ["$defs", "definitions"] {
+        if let Some(peg_def) = inp
+            .get_mut(sub_defs_key)
+            .and_then(|d| d.get_mut("PegboardMeta"))
+        {
+            set_string_min_length(peg_def, "purpose", 1);
+            set_nullable_ref(peg_def, "adapted_from", &asset_or_alias_ref);
+        }
+    }
+    if let Some(peg_prop) = inp
+        .get_mut("properties")
+        .and_then(|p| p.get_mut("pegboard"))
+    {
+        set_string_min_length(peg_prop, "purpose", 1);
+        set_nullable_ref(peg_prop, "adapted_from", &asset_or_alias_ref);
+        if let Some(variants) = peg_prop.get_mut("anyOf").and_then(Value::as_array_mut) {
+            for variant in variants {
+                set_string_min_length(variant, "purpose", 1);
+                set_nullable_ref(variant, "adapted_from", &asset_or_alias_ref);
+            }
+        }
+    }
+}
+
+fn apply_hot_tool_regex_constraints(name: &str, defs_key: &str, inp: &mut Value) {
+    let handle_or_alias_ref = format!("#/{defs_key}/HandleOrAlias");
+    let asset_or_alias_ref = format!("#/{defs_key}/AssetOrAlias");
+    let persona_id_ref = format!("#/{defs_key}/PersonaId");
+    let candidate_ref = format!("#/{defs_key}/Candidate");
+    let sha256_ref = format!("#/{defs_key}/Sha256");
+    match name {
+        "human.request" => {
+            set_array_items_pattern(inp, "deliveries", STATIC_DELIVERY_OR_ALIAS_PATTERN);
+            set_array_items_ref(inp, "artifacts", &asset_or_alias_ref);
+        }
+        "result.deliver" => {
+            set_string_min_length(inp, "title", 1);
+            set_string_min_length(inp, "supported_use", 1);
+            set_array_items_ref(inp, "artifacts", &asset_or_alias_ref);
+            set_array_min_items(inp, "artifacts", 1);
+            set_array_items_ref(inp, "review_inputs", &handle_or_alias_ref);
+            set_array_items_pattern(inp, "reviews", STATIC_PACKAGE_REVIEW_OR_ALIAS_PATTERN);
+            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+        }
+        "result.review" => {
+            if let Some(subject) = inp
+                .get_mut("properties")
+                .and_then(|p| p.get_mut("subject"))
+            {
+                *subject = json!({
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["delivery"],
+                            "properties": {
+                                "delivery": {"type": "string", "pattern": STATIC_DELIVERY_OR_ALIAS_PATTERN}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["artifacts"],
+                            "properties": {
+                                "artifacts": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": {"$ref": &asset_or_alias_ref}
+                                },
+                                "inputs": {
+                                    "type": "array",
+                                    "items": {"$ref": &handle_or_alias_ref}
+                                }
+                            }
+                        }
+                    ]
+                });
+            }
+            set_nullable_string_pattern(inp, "expected_mandate", STATIC_WORK_PATTERN);
+            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+            set_string_min_length(inp, "criterion", 1);
+            set_string_min_length(inp, "finding", 1);
+        }
+        "peer.invite" => {
+            set_string_ref(inp, "persona", &persona_id_ref);
+            set_string_min_length(inp, "contribution", 1);
+        }
+        "peer.respond" => {
+            set_string_min_length(inp, "reason", 1);
+            if let Some(prop) = inp
+                .get_mut("properties")
+                .and_then(|p| p.get_mut("commitment"))
+            {
+                *prop = json!({"type": "string"});
+            }
+            ensure_required_field(inp, "commitment");
+        }
+        "peer.message" => {
+            set_string_pattern_with_min_length(inp, "to", STATIC_MESSAGE_TO_PATTERN, 1);
+            set_string_min_length(inp, "text", 1);
+            set_array_items_ref(inp, "references", &handle_or_alias_ref);
+            set_nullable_string_pattern(inp, "reply_to", STATIC_EXPERIENCE_EVENT_PATTERN);
+        }
+        "work.leave" => {
+            set_string_min_length(inp, "reason", 1);
+            set_array_items_min_length(inp, "additional_remaining", 1);
+        }
+        "work.propose_agreement" => {
+            set_string_pattern(inp, "brief", STATIC_WORK_PATTERN);
+            set_nullable_string_pattern(inp, "base", STATIC_AGREEMENT_OR_ALIAS_PATTERN);
+            set_string_min_length(inp, "title", 1);
+            set_string_min_length(inp, "scope", 1);
+            set_string_min_length(inp, "terms", 1);
+        }
+        "work.agreement_position" => {
+            set_string_pattern(inp, "agreement", STATIC_AGREEMENT_OR_ALIAS_PATTERN);
+            set_nullable_string_pattern(inp, "previous", STATIC_AGREEMENT_POSITION_OR_ALIAS_PATTERN);
+            set_string_min_length(inp, "reason", 1);
+        }
+        "work.handoff" => {
+            for branch_key in ["oneOf", "anyOf"] {
+                if let Some(branches) = inp.get_mut(branch_key).and_then(Value::as_array_mut) {
+                    for branch in branches {
+                        set_string_pattern(branch, "outcome", STATIC_OUTCOME_OR_ALIAS_PATTERN);
+                        set_string_pattern(branch, "offer", STATIC_HANDOFF_PATTERN);
+                        set_string_min_length(branch, "to", 1);
+                        set_string_min_length(branch, "reason", 1);
+                    }
+                }
+            }
+        }
+        "work.commitment" => {
+            set_string_min_length(inp, "commitment", 1);
+            set_string_min_length(inp, "reason", 1);
+        }
+        "work.outcome" => {
+            set_array_items_ref(inp, "artifacts", &asset_or_alias_ref);
+            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+        }
+        "asset.feedback" => {
+            if let Some(prop) = inp.get_mut("properties").and_then(|p| p.get_mut("kind")) {
+                *prop = json!({"type": "string", "enum": ["warning", "note", "resolved"]});
+            }
+            set_string_ref(inp, "reference", &asset_or_alias_ref);
+            set_array_items_ref(inp, "evidence", &handle_or_alias_ref);
+            set_nullable_string_pattern(inp, "reply_to", STATIC_ASSET_FEEDBACK_OR_ALIAS_PATTERN);
+            set_string_min_length(inp, "text", 1);
+        }
+        "asset.save" | "asset.register" => {
+            set_nullable_ref(inp, "base", &asset_or_alias_ref);
+            set_resource_sources_ref(inp, &handle_or_alias_ref);
+            set_pegboard_constraints(inp, defs_key);
+        }
+        "development.update" => {
+            set_nullable_string_pattern(inp, "base", STATIC_DEVELOPMENT_OR_ALIAS_PATTERN);
+            set_string_min_length(inp, "question", 1);
+            set_string_min_length(inp, "interpretation", 1);
+            set_string_min_length(inp, "prediction", 1);
+            set_string_min_length(inp, "alternatives", 1);
+            set_array_items_pattern(inp, "evidence", STATIC_EXPERIENCE_PATTERN);
+            set_array_min_items(inp, "evidence", 1);
+            set_array_items_pattern(inp, "contrary_evidence", STATIC_EXPERIENCE_PATTERN);
+            set_array_items_min_length(inp, "protected_non_goals", 1);
+            for sub_defs_key in ["$defs", "definitions"] {
+                if let Some(cr_def) = inp
+                    .get_mut(sub_defs_key)
+                    .and_then(|d| d.get_mut("CandidateReview"))
+                {
+                    set_string_ref(cr_def, "candidate", &candidate_ref);
+                    set_nullable_string_pattern(cr_def, "assessment", STATIC_ASSESSMENT_PATTERN);
+                    set_string_min_length(cr_def, "reason", 1);
+                    set_string_min_length(cr_def, "scope", 1);
+                }
+                if let Some(fu_def) = inp
+                    .get_mut(sub_defs_key)
+                    .and_then(|d| d.get_mut("FollowUp"))
+                {
+                    set_string_pattern(fu_def, "character_use", STATIC_CHARACTER_USE_PATTERN);
+                    set_string_pattern(fu_def, "outcome", STATIC_EXPERIENCE_PATTERN);
+                    set_string_min_length(fu_def, "observed_behavior", 1);
+                    set_string_min_length(fu_def, "scope", 1);
+                    set_string_min_length(fu_def, "retained_strengths", 1);
+                }
+            }
+        }
+        "development.close" => {
+            set_string_pattern(inp, "base", STATIC_DEVELOPMENT_OR_ALIAS_PATTERN);
+            set_string_min_length(inp, "reason", 1);
+            set_array_items_pattern(inp, "evidence", STATIC_EXPERIENCE_PATTERN);
+        }
+        "workspace.write" | "workspace.edit" => {
+            set_nullable_ref(inp, "expected_sha256", &sha256_ref);
+        }
+        "workspace.find" => {
+            set_string_min_length(inp, "query", 1);
+        }
+        _ => {}
+    }
+}
+
+fn build_custom_hot_tool_input(name: &str, defs_key: &str) -> Option<Value> {
+    match name {
+        "persona.patch" => {
+            let appraisal_ref = format!("#/{defs_key}/Appraisal");
+            let patch_edit_ref = format!("#/{defs_key}/PatchNamedEdit");
+            let sha256_ref = format!("#/{defs_key}/Sha256");
+            let handle_or_alias_ref = format!("#/{defs_key}/HandleOrAlias");
+            Some(json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["development", "patch", "probes"],
+                "properties": {
+                    "development": {"type": "string", "pattern": STATIC_DEVELOPMENT_OR_ALIAS_PATTERN},
+                    "patch": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["expected_model", "edits", "reason", "evidence"],
+                        "properties": {
+                            "expected_model": {"$ref": &sha256_ref},
+                            "hidden_units": {
+                                "anyOf": [
+                                    {"type": "null"},
+                                    {"type": "integer", "minimum": 0, "maximum": 6}
+                                ]
+                            },
+                            "edits": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 32,
+                                "items": {"$ref": &patch_edit_ref}
+                            },
+                            "reason": {"type": "string", "minLength": 1},
+                            "evidence": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 8,
+                                "items": {"$ref": &handle_or_alias_ref}
+                            }
+                        }
+                    },
+                    "probes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {"$ref": &appraisal_ref}
+                    },
+                    "non_goals": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {"type": "string", "minLength": 1}
+                    }
+                }
+            }))
+        }
+        "persona.assess" => {
+            let assess_probe_ref = format!("#/{defs_key}/AssessProbe");
+            Some(json!({
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["candidate", "probes"],
+                        "properties": {
+                            "candidate": {"type": "string", "pattern": STATIC_CANDIDATE_OR_ALIAS_PATTERN},
+                            "probes": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 6,
+                                "items": {"$ref": &assess_probe_ref}
+                            }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["active_model", "probes"],
+                        "properties": {
+                            "active_model": {"type": "string", "pattern": STATIC_ACTIVE_MODEL_PATTERN},
+                            "control": {
+                                "anyOf": [
+                                    {"type": "null"},
+                                    {"type": "string", "enum": ["omit_inclinations", "own_baseline"]}
+                                ]
+                            },
+                            "probes": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 6,
+                                "items": {"$ref": &assess_probe_ref}
+                            }
+                        }
+                    }
+                ]
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn apply_post_rewrite_hot_tool_refs(name: &str, defs_key: &str, inp: &mut Value) {
+    if name == "development.update" {
+        if let Some(revisit) = inp
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("revisit"))
+        {
+            *revisit = json!({
+                "anyOf": [
+                    {"type": "null"},
+                    {"$ref": format!("#/{defs_key}/Revisit")}
+                ]
+            });
+        }
+    }
+}
+
+fn build_one_tool_branch(
+    name: &str,
+    defs_key: &str,
+    hoisted_defs: &mut serde_json::Map<String, Value>,
+) -> Value {
+    if let Some(custom_inp) = build_custom_hot_tool_input(name, defs_key) {
+        return json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "tool", "input"],
+            "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "tool": {"const": name},
+                "input": custom_inp
+            }
+        });
+    }
+    let mut inp = super::tools::describe_cached_ref(name)
+        .ok()
+        .and_then(|desc| desc.get("inputs").cloned())
+        .unwrap_or_else(|| json!({"type": "object"}));
+    strip_gbnf_annotations(&mut inp);
+    apply_hot_tool_regex_constraints(name, defs_key, &mut inp);
+    let prefix = format!(
+        "tool_{}",
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
+    );
+    let mut local_defs: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(obj) = inp.as_object_mut() {
+        for sub_key in ["$defs", "definitions"] {
+            if let Some(Value::Object(sub_defs)) = obj.remove(sub_key) {
+                for (k, v) in sub_defs {
+                    local_defs.insert(k, v);
+                }
+            }
+        }
+    }
+    let mut remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending = local_defs;
+    let mut progress = true;
+    while !pending.is_empty() && progress {
+        progress = false;
+        let ready_keys: Vec<String> = pending
+            .iter()
+            .filter_map(|(k, v)| {
+                let mut deps = BTreeSet::new();
+                collect_local_ref_names(v, &mut deps);
+                let all_resolved = deps
+                    .iter()
+                    .all(|dep| dep == k || !pending.contains_key(dep));
+                all_resolved.then(|| k.clone())
+            })
+            .collect();
+        for k in ready_keys {
+            if let Some(mut v) = pending.remove(&k) {
+                progress = true;
+                rewrite_tool_schema_refs_map(&mut v, defs_key, &remap);
+                let existing_name = hoisted_defs
+                    .iter()
+                    .find_map(|(hk, hv)| (hv == &v).then(|| hk.clone()));
+                let canonical = if let Some(found) = existing_name {
+                    found
+                } else if !hoisted_defs.contains_key(&k) && !is_reserved_top_level_def(&k) {
+                    hoisted_defs.insert(k.clone(), v);
+                    k.clone()
+                } else {
+                    let bytes = serde_json::to_vec(&v).unwrap_or_default();
+                    let hash = crate::store::sha256_bytes(&bytes);
+                    let hashed = format!("{k}_{}", &hash[..8]);
+                    if !hoisted_defs.contains_key(&hashed) {
+                        hoisted_defs.insert(hashed.clone(), v);
+                    }
+                    hashed
+                };
+                remap.insert(k, canonical);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        for k in pending.keys() {
+            remap.insert(k.clone(), format!("{prefix}__{k}"));
+        }
+        for (k, mut v) in pending {
+            rewrite_tool_schema_refs_map(&mut v, defs_key, &remap);
+            let target = remap
+                .get(&k)
+                .cloned()
+                .unwrap_or_else(|| format!("{prefix}__{k}"));
+            hoisted_defs.insert(target, v);
+        }
+    }
+    rewrite_tool_schema_refs_map(&mut inp, defs_key, &remap);
+    apply_post_rewrite_hot_tool_refs(name, defs_key, &mut inp);
     json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "tool", "input"],
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "tool": {"const": name},
+            "input": inp
+        }
+    })
+}
+
+/// Static Unix-second bounds for GBNF/llguidance/xgrammar grammar cacheability.
+const STATIC_UNIX_SECONDS_MIN: i64 = 1_700_000_000;
+const STATIC_UNIX_SECONDS_MAX: i64 = 3_999_999_999;
+
+/// Hot-path active tools receiving full typed schemas inside `ACTIVE_SCHEMA`.
+/// Every other discoverable tool in `tools::NAMES` is accepted via one disjoint
+/// generic fallback branch (`{"id", "tool", "input": object}`).
+const ACTIVE_HOT_TYPED_TOOLS: &[&str] = &[
+    "peer.respond",
+    "peer.message",
+    "peer.invite",
+    "human.request",
+    "work.outcome",
+    "work.propose_agreement",
+    "work.agreement_position",
+    "work.handoff",
+    "work.commitment",
+    "work.leave",
+    "result.review",
+    "result.reviews",
+    "asset.read",
+    "asset.find",
+    "asset.search",
+    "asset.save",
+    "asset.register",
+    "asset.feedback",
+    "workspace.list",
+    "workspace.open",
+    "workspace.find",
+    "workspace.write",
+    "workspace.edit",
+    "command.local",
+    "web.search",
+    "web.browse",
+    "web.fetch",
+    "result.deliver",
+    "persona.read",
+    "development.update",
+    "development.close",
+    "persona.patch",
+    "persona.assess",
+    "tools.search",
+    "tools.describe",
+];
+
+/// Compact social/fellowship typed tool subset for Evening Tea (`ACTIVE_SOCIAL_SCHEMA`),
+/// cutting social room wire schemas from ~48 KB down to ~12–15 KB while still accepting
+/// voluntary use of other active tools via the disjoint generic fallback branch.
+const ACTIVE_SOCIAL_TYPED_TOOLS: &[&str] = &[
+    "peer.message",
+    "peer.invite",
+    "work.leave",
+    "asset.read",
+    "asset.find",
+    "asset.search",
+    "asset.save",
+    "persona.read",
+    "persona.patch",
+    "persona.assess",
+    "development.update",
+    "development.close",
+    "tools.search",
+    "tools.describe",
+];
+
+/// Inspection, messaging, and response tools allowed for active `!accepted`
+/// invitees before committing (`Born != Invited != In the Room != Promised`).
+const UNACCEPTED_ALLOWED_TOOLS: &[&str] = &[
+    "peer.respond",
+    "peer.message",
+    "asset.read",
+    "asset.find",
+    "asset.list",
+    "asset.search",
+    "asset.history",
+    "asset.deliveries",
+    // Note: `asset.feedback_history`, `work.requests`, `work.outcomes`, `human.requests`,
+    // and `result.reviews` are intentionally omitted here because disallowed mutation tools
+    // (`asset.feedback`, `work.request`, `work.outcome`, `human.request`, `result.review`)
+    // are strict prefixes of them, creating GBNF prefix traps during unaccepted turns.
+    // Pre-acceptance inspection already has `tray_2_commission` registers and `asset.read`.
+    "asset.zip_members",
+    "asset.read_zip_text",
+    "asset.compare_zips",
+    "workspace.list",
+    "workspace.open",
+    "workspace.find",
+    "tools.search",
+    "tools.describe",
+    "persona.read",
+    "persona.revision_uses",
+    "persona.paths",
+    "persona.replay_input",
+    "history.search",
+    "experience.search",
+    "experience.images",
+    "development.search",
+    "relationship.contacts",
+    "relationship.history",
+    "work.briefs",
+    "work.sources",
+    "work.agreements",
+    "work.deliveries",
+    "result.prior_checks",
+    "result.after_issue",
+];
+
+/// Whether `name` is permitted before a persona has accepted its work invitation
+/// (`Born != Invited != In the Room != Promised`).
+pub(super) fn is_unaccepted_allowed_tool(name: &str) -> bool {
+    UNACCEPTED_ALLOWED_TOOLS.contains(&name)
+}
+
+/// Lean 4-tool subset for accepted context recovery turns (`RECOVERY_ACCEPTED_SCHEMA`).
+pub(super) const RECOVERY_ACCEPTED_TYPED_TOOLS: &[&str] = &[
+    "asset.read",
+    "asset.find",
+    "workspace.list",
+    "workspace.open",
+];
+
+/// Lean 3-tool subset for unaccepted context recovery turns (`RECOVERY_UNACCEPTED_SCHEMA`).
+/// Includes `peer.respond` and omits workspace tools disallowed before acceptance.
+pub(super) const RECOVERY_UNACCEPTED_TYPED_TOOLS: &[&str] = &[
+    "peer.respond",
+    "asset.read",
+    "asset.find",
+];
+
+/// Minimal selector for the static `OnceLock` wire schemas used by local LLMs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalLlmSchemaContext {
+    pub active: bool,
+    pub accepted: bool,
+    pub has_birth_candidate: bool,
+    pub context_recovery: bool,
+}
+
+static BIRTH_INIT_SCHEMA: OnceLock<Value> = OnceLock::new();
+static BIRTH_ADOPT_SCHEMA: OnceLock<Value> = OnceLock::new();
+static ACTIVE_UNACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
+static ACTIVE_ACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
+static ACTIVE_SOCIAL_SCHEMA: OnceLock<Value> = OnceLock::new();
+static RECOVERY_UNACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
+static RECOVERY_ACCEPTED_SCHEMA: OnceLock<Value> = OnceLock::new();
+
+/// Return one of the 100%-static `OnceLock`-cached DecisionV4 wire schemas for
+/// `AccessMode::LocalLlm` / `AccessMode::ColabCli`, routing accepted Evening Tea
+/// social rooms to the compact `ACTIVE_SOCIAL_SCHEMA`.
+pub fn local_llm_decision_schema_for_mode(
+    ctx: &LocalLlmSchemaContext,
+    is_social: bool,
+) -> Value {
+    if ctx.active && !ctx.context_recovery && ctx.accepted && is_social {
+        return ACTIVE_SOCIAL_SCHEMA
+            .get_or_init(|| build_active_schema_with_typed_tools(true, ACTIVE_SOCIAL_TYPED_TOOLS))
+            .clone();
+    }
+    local_llm_decision_schema(ctx)
+}
+
+/// Return one of 6 100%-static `OnceLock`-cached DecisionV4 wire schemas for
+/// `AccessMode::LocalLlm`:
+/// - `birth_init_schema` (`!ctx.active && !ctx.has_birth_candidate`)
+/// - `birth_adopt_schema` (`!ctx.active && ctx.has_birth_candidate`)
+/// - `recovery_accepted_schema` (`ctx.active && ctx.context_recovery && ctx.accepted`)
+/// - `recovery_unaccepted_schema` (`ctx.active && ctx.context_recovery && !ctx.accepted`)
+/// - `active_unaccepted_schema` (`ctx.active && !ctx.accepted`)
+/// - `active_accepted_schema` (`ctx.active && ctx.accepted`, omits `peer.respond`)
+///
+/// Zero per-turn dynamic enums and zero per-turn `invocation` constants so
+/// llama.cpp / vLLM / SGLang compile each grammar once with 100% cache hits.
+pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext) -> Value {
+    if !ctx.active {
+        if ctx.has_birth_candidate {
+            BIRTH_ADOPT_SCHEMA
+                .get_or_init(|| build_birth_schema(true))
+                .clone()
+        } else {
+            BIRTH_INIT_SCHEMA
+                .get_or_init(|| build_birth_schema(false))
+                .clone()
+        }
+    } else if ctx.context_recovery {
+        if ctx.accepted {
+            RECOVERY_ACCEPTED_SCHEMA
+                .get_or_init(|| build_recovery_schema(true))
+                .clone()
+        } else {
+            RECOVERY_UNACCEPTED_SCHEMA
+                .get_or_init(|| build_recovery_schema(false))
+                .clone()
+        }
+    } else if ctx.accepted {
+        ACTIVE_ACCEPTED_SCHEMA
+            .get_or_init(|| build_active_schema(true))
+            .clone()
+    } else {
+        ACTIVE_UNACCEPTED_SCHEMA
+            .get_or_init(|| build_active_schema(false))
+            .clone()
+    }
+}
+
+/// Static regex for retained exact handles (`object:<64hex>` or `<valid_kind>:<id>@<rev>`).
+/// 100% static so GBNF/llguidance caches once while physically preventing prose sentences
+/// or invented handle kinds (like `initial_seed:solis@1`) on 4B–14B local/Colab models.
+const STATIC_HANDLE_PATTERN: &str = r"^(object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|question_use|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption|job):[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_HANDLE_OR_ALIAS_PATTERN: &str = r"^(\$[A-Za-z0-9_-]+|object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|question_use|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption|job):[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_CANDIDATE_PATTERN: &str = r"^candidate:candidate-[0-9a-f]{12}@[0-9]+$";
+const STATIC_CANDIDATE_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|candidate:candidate-[0-9a-f]{12}@[0-9]+)$";
+const STATIC_DELIVERY_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|delivery:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_ASSET_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|asset:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_PACKAGE_REVIEW_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|package_review:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_WORK_PATTERN: &str = r"^work:[A-Za-z0-9_./-]+@[0-9]+$";
+const STATIC_AGREEMENT_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|agreement:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_AGREEMENT_POSITION_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|agreement_position:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_OUTCOME_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|outcome:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_HANDOFF_PATTERN: &str = r"^handoff:[A-Za-z0-9_./-]+@[0-9]+$";
+const STATIC_ASSET_FEEDBACK_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|asset_feedback:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_DEVELOPMENT_OR_ALIAS_PATTERN: &str =
+    r"^(\$[A-Za-z0-9_-]+|development:[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_EXPERIENCE_PATTERN: &str = r"^experience:[A-Za-z0-9_./-]+@[0-9]+$";
+const STATIC_EXPERIENCE_EVENT_PATTERN: &str = r"^experience:event-[0-9]+@1$";
+const STATIC_PARTICIPATION_PATTERN: &str = r"^participation:[A-Za-z0-9_./-]+@[0-9]+$";
+const STATIC_ASSESSMENT_PATTERN: &str = r"^assessment:[A-Za-z0-9_./-]+@[0-9]+$";
+const STATIC_CHARACTER_USE_PATTERN: &str = r"^character_use:[A-Za-z0-9_./-]+@[0-9]+$";
+const STATIC_ACTIVE_MODEL_PATTERN: &str = r"^(object:)?[0-9a-f]{64}$";
+const STATIC_PERSONA_ID_PATTERN: &str = r"^[a-z0-9][a-z0-9_-]*$";
+const STATIC_MESSAGE_TO_PATTERN: &str = r"^[^*\s][^\s]*$";
+const STATIC_SHA256_PATTERN: &str = r"^[0-9a-f]{64}$";
+
+fn insert_common_pattern_defs(defs: &mut serde_json::Map<String, Value>) {
+    defs.insert(
+        "Handle".into(),
+        json!({"type": "string", "pattern": STATIC_HANDLE_PATTERN}),
+    );
+    defs.insert(
+        "HandleOrAlias".into(),
+        json!({"type": "string", "pattern": STATIC_HANDLE_OR_ALIAS_PATTERN}),
+    );
+    defs.insert(
+        "PersonaId".into(),
+        json!({"type": "string", "minLength": 1, "pattern": STATIC_PERSONA_ID_PATTERN}),
+    );
+    defs.insert(
+        "Candidate".into(),
+        json!({"type": "string", "pattern": STATIC_CANDIDATE_PATTERN}),
+    );
+    defs.insert(
+        "AssetOrAlias".into(),
+        json!({"type": "string", "pattern": STATIC_ASSET_OR_ALIAS_PATTERN}),
+    );
+    defs.insert(
+        "Sha256".into(),
+        json!({"type": "string", "pattern": STATIC_SHA256_PATTERN}),
+    );
+}
+
+fn static_handle_schema() -> Value {
+    json!({"$ref": "#/$defs/Handle"})
+}
+
+fn static_handle_or_alias_schema() -> Value {
+    json!({"$ref": "#/$defs/HandleOrAlias"})
+}
+
+fn static_persona_id_schema() -> Value {
+    json!({"$ref": "#/$defs/PersonaId"})
+}
+
+fn static_candidate_schema() -> Value {
+    json!({"$ref": "#/$defs/Candidate"})
+}
+
+fn static_sha256_schema() -> Value {
+    json!({"$ref": "#/$defs/Sha256"})
+}
+
+fn static_work_judgment_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "reason", "evidence", "remaining"],
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": [
+                    "ongoing",
+                    "blocked",
+                    "partial",
+                    "individual_sufficient",
+                    "shared_sufficient"
+                ]
+            },
+            "reason": {"type": "string", "minLength": 1},
+            "evidence": {
+                "type": "array",
+                "maxItems": 16,
+                "items": static_handle_schema()
+            },
+            "remaining": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {"type": "string"}
+            }
+        }
+    })
+}
+
+fn static_context_resource_schema() -> Value {
+    json!({
+        "oneOf": [
+            static_handle_or_alias_schema(),
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["reference", "considered"],
+                "properties": {
+                    "reference": {
+                        "oneOf": [
+                            {"const": "this_decision"},
+                            static_handle_or_alias_schema()
+                        ]
+                    },
+                    "considered": static_handle_schema()
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["reference", "start", "end"],
+                "properties": {
+                    "reference": static_handle_or_alias_schema(),
+                    "start": {"type": "integer", "minimum": 0},
+                    "end": {"type": "integer", "minimum": 0}
+                }
+            }
+        ]
+    })
+}
+
+fn static_unix_opt_schema() -> Value {
+    json!({
+        "anyOf": [
+            {"type": "null"},
+            {
+                "type": "integer",
+                "minimum": STATIC_UNIX_SECONDS_MIN,
+                "maximum": STATIC_UNIX_SECONDS_MAX
+            }
+        ]
+    })
+}
+
+fn static_continuation_schema(include_peer_waits: bool) -> Value {
+    let mut wait_props = json!({
+        "kind": {"const": "wait"},
+        "reason": {"type": "string", "minLength": 1},
+        "wake_at_unix": static_unix_opt_schema(),
+        "on_events": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {"type": "string", "minLength": 1}
+        }
+    });
+    if include_peer_waits {
+        if let Some(obj) = wait_props.as_object_mut() {
+            obj.insert(
+                "on_peer_settled".into(),
+                json!({
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {"type": "string", "pattern": STATIC_PARTICIPATION_PATTERN}
+                }),
+            );
+            obj.insert(
+                "on_peer_publication".into(),
+                json!({
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["peer", "kind"],
+                        "properties": {
+                            "peer": {"type": "string", "minLength": 1},
+                            "kind": {"type": "string", "enum": ["delivery", "package_review"]}
+                        }
+                    }
+                }),
+            );
+        }
+    }
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "purpose"],
+                "properties": {
+                    "kind": {"const": "ready"},
+                    "purpose": {"type": "string", "minLength": 1}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "reason", "wake_at_unix"],
+                "properties": wait_props
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "reason"],
+                "properties": {
+                    "kind": {"const": "stop"},
+                    "reason": {"type": "string", "minLength": 1}
+                }
+            }
+        ]
+    })
+}
+
+fn static_named_edit_schema(
+    in_axes: &[&str],
+    out_axes: &[&str],
+    require_expected: bool,
+) -> Value {
+    let mut schema = json!({
         "oneOf": [
             {
                 "type": "object",
@@ -471,7 +1255,6 @@ fn named_edit_schema(in_axes: &[&str], out_axes: &[&str]) -> Value {
                 "required": ["bias", "value"],
                 "properties": {
                     "bias": {"type": "string", "enum": out_axes},
-                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
                     "value": {"type": "number"}
                 }
             },
@@ -483,7 +1266,6 @@ fn named_edit_schema(in_axes: &[&str], out_axes: &[&str]) -> Value {
                     "output": {"type": "string", "enum": out_axes},
                     "input": {"type": "string", "enum": in_axes},
                     "channel": {"type": "string", "enum": ["value", "known"]},
-                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
                     "value": {"type": "number"}
                 }
             },
@@ -492,10 +1274,9 @@ fn named_edit_schema(in_axes: &[&str], out_axes: &[&str]) -> Value {
                 "additionalProperties": false,
                 "required": ["hidden_unit", "input", "value"],
                 "properties": {
-                    "hidden_unit": {"type": "integer", "minimum": 0},
+                    "hidden_unit": {"type": "integer", "minimum": 0, "maximum": 5},
                     "input": {"type": "string", "enum": in_axes},
                     "channel": {"type": "string", "enum": ["value", "known"]},
-                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
                     "value": {"type": "number"}
                 }
             },
@@ -504,8 +1285,7 @@ fn named_edit_schema(in_axes: &[&str], out_axes: &[&str]) -> Value {
                 "additionalProperties": false,
                 "required": ["hidden_bias", "value"],
                 "properties": {
-                    "hidden_bias": {"type": "integer", "minimum": 0},
-                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                    "hidden_bias": {"type": "integer", "minimum": 0, "maximum": 5},
                     "value": {"type": "number"}
                 }
             },
@@ -515,1781 +1295,812 @@ fn named_edit_schema(in_axes: &[&str], out_axes: &[&str]) -> Value {
                 "required": ["output", "hidden_unit", "value"],
                 "properties": {
                     "output": {"type": "string", "enum": out_axes},
-                    "hidden_unit": {"type": "integer", "minimum": 0},
-                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                    "hidden_unit": {"type": "integer", "minimum": 0, "maximum": 5},
                     "value": {"type": "number"}
                 }
             }
         ]
-    })
+    });
+    if require_expected {
+        if let Some(branches) = schema.get_mut("oneOf").and_then(Value::as_array_mut) {
+            for branch in branches {
+                if let Some(props) = branch.get_mut("properties").and_then(Value::as_object_mut) {
+                    props.insert("expected".into(), json!({"type": "number"}));
+                }
+                ensure_required_field(branch, "expected");
+            }
+        }
+    }
+    schema
 }
 
-fn practice_action_schema() -> Value {
+fn static_no_change_slot_schema() -> Value {
     json!({
-        "oneOf": [
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind"],
-                "properties": {
-                    "kind": {"const": "reply"}
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind", "id"],
-                "properties": {
-                    "kind": {"const": "operation"},
-                    "id": {"type": "string", "minLength": 1}
-                }
-            }
-        ]
-    })
-}
-
-pub struct LocalLlmSchemaContext<'a> {
-    pub active: bool,
-    pub accepted: bool,
-    pub context_recovery: bool,
-    pub invocation: &'a str,
-    pub actor: &'a str,
-    pub work_id: &'a str,
-    pub active_model: Option<&'a str>,
-    pub now_unix: i64,
-    pub contract_digest: &'a str,
-    pub available_tools: &'a [String],
-    pub evidence_refs: &'a [String],
-    pub readable_refs: &'a [String],
-    pub exp_refs: &'a [String],
-    pub observed_call_refs: &'a [String],
-    pub observed_event_refs: &'a [String],
-    pub observed_dev_refs: &'a [String],
-    pub examinable_dev_refs: &'a [String],
-    pub action_outcome_refs: &'a [String],
-    pub work_choice_basis_refs: &'a [String],
-    pub candidate_refs: &'a [String],
-    pub activatable_candidates: &'a [String],
-    pub rollback_ancestors: &'a [String],
-    pub reply_targets: &'a [String],
-    pub work_choice_available: bool,
-    pub can_reuse_evaluation: bool,
-    pub last_eval_ref: Option<&'a str>,
-    pub has_persona_maint_tools: bool,
-    pub legal_leading_axes: &'a [String],
-    pub legal_restrained_axes: &'a [String],
-    pub eligible_settled_refs: &'a [String],
-    pub eligible_pub_peers: &'a [String],
-    pub open_human_request_refs: &'a [String],
-}
-
-/// Build a compact, GBNF-clean DecisionV4 wire schema for `AccessMode::LocalLlm`
-/// only (never used for cloud providers). Strips non-structural annotations,
-/// replaces boolean `Operation.input: true` with `{"type": "object"}`, pins
-/// `version` and `invocation`, constrains handles/tools/axes to exact supplied
-/// snapshot enums (preventing regex loops and invalid-reference rejections on
-/// small open-weight models), prunes unreachable `$defs`, and enforces
-/// `next_context.appraisal` + `AppraisalChoice::Baseline.reason` on active turns.
-static CACHED_STRIPPED_DECISION_SCHEMAS: std::sync::OnceLock<Option<(Value, Value)>> =
-    std::sync::OnceLock::new();
-
-/// Static Unix-second bounds for GBNF/llguidance/xgrammar cacheability.
-/// Produces a compact 2-branch 10-digit regex (`1[7-9][0-9]{8}|[2-3][0-9]{9}`)
-/// that blocks millisecond hallucinations without mutating per wall-clock second;
-/// Rust adoption (`operations.rs`) enforces exact `now()` bounds.
-const STATIC_UNIX_SECONDS_MIN: i64 = 1_700_000_000;
-const STATIC_UNIX_SECONDS_MAX: i64 = 3_999_999_999;
-
-/// Primary hot-path active tools that always receive full typed input schemas
-/// inside `Operation` `oneOf` when present in `ctx.available_tools`.
-const PRIMARY_TYPED_OPERATION_TOOLS: &[&str] = &[
-    "asset.import",
-    "asset.read",
-    "asset.register",
-    "command.local",
-    "peer.message",
-    "result.deliver",
-    "tools.describe",
-    "web.browse",
-    "web.fetch",
-    "web.search",
-    "workspace.edit",
-    "workspace.list",
-    "workspace.open",
-    "workspace.write",
-];
-
-/// Background sticky and open-development tools auto-populated into
-/// `snapshot.tool_names`. When `available_tools` exceeds the hot-path budget,
-/// these collapse into one compact enum-validated `Operation` branch (full typed
-/// input validation still runs at adoption via `tools::validate`), cutting
-/// `Operation` `oneOf` from 30-40+ branches down to ~10-15 while keeping any
-/// explicitly requested specialized tool (outside this set) fully typed.
-const BACKGROUND_STICKY_TOOLS: &[&str] = &[
-    "asset.list",
-    "asset.organize",
-    "asset.save",
-    "asset.search",
-    "development.close",
-    "development.update",
-    "experience.search",
-    "image.read",
-    "peer.invite",
-    "persona.assess",
-    "persona.paths",
-    "persona.read",
-    "persona.replay_input",
-    "persona.revision_uses",
-    "result.review",
-    "tools.search",
-    "work.agreement_position",
-    "work.agreements",
-    "work.handoff",
-    "work.outcome",
-    "work.propose_agreement",
-    "workspace.bundle",
-    "workspace.find",
-];
-
-/// Lean hot-path typed tool subset during `context_recovery`.
-const RECOVERY_TYPED_OPERATION_TOOLS: &[&str] = &[
-    "asset.read",
-    "asset.register",
-    "command.local",
-    "peer.message",
-    "result.deliver",
-    "tools.describe",
-    "workspace.list",
-    "workspace.open",
-    "workspace.write",
-];
-
-#[derive(Clone, PartialEq, Eq)]
-struct LocalLlmSchemaTemplateKey {
-    active: bool,
-    accepted: bool,
-    context_recovery: bool,
-    actor: String,
-    work_id: String,
-    active_model: Option<String>,
-    contract_digest: String,
-    available_tools: Vec<String>,
-    evidence_refs: Vec<String>,
-    readable_refs: Vec<String>,
-    exp_refs: Vec<String>,
-    observed_call_refs: Vec<String>,
-    observed_event_refs: Vec<String>,
-    observed_dev_refs: Vec<String>,
-    examinable_dev_refs: Vec<String>,
-    action_outcome_refs: Vec<String>,
-    work_choice_basis_refs: Vec<String>,
-    candidate_refs: Vec<String>,
-    activatable_candidates: Vec<String>,
-    rollback_ancestors: Vec<String>,
-    reply_targets: Vec<String>,
-    work_choice_available: bool,
-    can_reuse_evaluation: bool,
-    has_persona_maint_tools: bool,
-    legal_leading_axes: Vec<String>,
-    legal_restrained_axes: Vec<String>,
-    eligible_settled_refs: Vec<String>,
-    eligible_pub_peers: Vec<String>,
-    open_human_request_refs: Vec<String>,
-}
-
-impl LocalLlmSchemaTemplateKey {
-    fn from_ctx(ctx: &LocalLlmSchemaContext<'_>) -> Self {
-        Self {
-            active: ctx.active,
-            accepted: ctx.accepted,
-            context_recovery: ctx.context_recovery,
-            // `actor` and `contract_digest` only appear in the bootstrap schema;
-            // normalize them on active turns so sibling personas share template hits.
-            actor: if ctx.active {
-                String::new()
-            } else {
-                ctx.actor.to_owned()
-            },
-            work_id: ctx.work_id.to_owned(),
-            active_model: ctx.active.then(|| ctx.active_model.map(str::to_owned)).flatten(),
-            contract_digest: if ctx.active {
-                String::new()
-            } else {
-                ctx.contract_digest.to_owned()
-            },
-            available_tools: ctx.available_tools.to_vec(),
-            evidence_refs: ctx.evidence_refs.to_vec(),
-            readable_refs: ctx.readable_refs.to_vec(),
-            exp_refs: ctx.exp_refs.to_vec(),
-            observed_call_refs: ctx.observed_call_refs.to_vec(),
-            observed_event_refs: ctx.observed_event_refs.to_vec(),
-            observed_dev_refs: ctx.observed_dev_refs.to_vec(),
-            examinable_dev_refs: ctx.examinable_dev_refs.to_vec(),
-            action_outcome_refs: ctx.action_outcome_refs.to_vec(),
-            work_choice_basis_refs: ctx.work_choice_basis_refs.to_vec(),
-            candidate_refs: ctx.candidate_refs.to_vec(),
-            activatable_candidates: ctx.activatable_candidates.to_vec(),
-            rollback_ancestors: ctx.rollback_ancestors.to_vec(),
-            reply_targets: ctx.reply_targets.to_vec(),
-            work_choice_available: ctx.work_choice_available,
-            can_reuse_evaluation: ctx.can_reuse_evaluation,
-            has_persona_maint_tools: ctx.has_persona_maint_tools,
-            legal_leading_axes: ctx.legal_leading_axes.to_vec(),
-            legal_restrained_axes: ctx.legal_restrained_axes.to_vec(),
-            eligible_settled_refs: ctx.eligible_settled_refs.to_vec(),
-            eligible_pub_peers: ctx.eligible_pub_peers.to_vec(),
-            open_human_request_refs: ctx.open_human_request_refs.to_vec(),
-        }
-    }
-
-    fn matches_ctx(&self, ctx: &LocalLlmSchemaContext<'_>) -> bool {
-        self.active == ctx.active
-            && self.accepted == ctx.accepted
-            && self.context_recovery == ctx.context_recovery
-            && self.work_choice_available == ctx.work_choice_available
-            && self.can_reuse_evaluation == ctx.can_reuse_evaluation
-            && self.has_persona_maint_tools == ctx.has_persona_maint_tools
-            && (ctx.active || self.actor == ctx.actor)
-            && self.work_id == ctx.work_id
-            && (if ctx.active {
-                self.active_model.as_deref() == ctx.active_model
-            } else {
-                self.active_model.is_none()
-            })
-            && (ctx.active || self.contract_digest == ctx.contract_digest)
-            && self.available_tools == ctx.available_tools
-            && self.evidence_refs == ctx.evidence_refs
-            && self.readable_refs == ctx.readable_refs
-            && self.exp_refs == ctx.exp_refs
-            && self.observed_call_refs == ctx.observed_call_refs
-            && self.observed_event_refs == ctx.observed_event_refs
-            && self.observed_dev_refs == ctx.observed_dev_refs
-            && self.examinable_dev_refs == ctx.examinable_dev_refs
-            && self.action_outcome_refs == ctx.action_outcome_refs
-            && self.work_choice_basis_refs == ctx.work_choice_basis_refs
-            && self.candidate_refs == ctx.candidate_refs
-            && self.activatable_candidates == ctx.activatable_candidates
-            && self.rollback_ancestors == ctx.rollback_ancestors
-            && self.reply_targets == ctx.reply_targets
-            && self.legal_leading_axes == ctx.legal_leading_axes
-            && self.legal_restrained_axes == ctx.legal_restrained_axes
-            && self.eligible_settled_refs == ctx.eligible_settled_refs
-            && self.eligible_pub_peers == ctx.eligible_pub_peers
-            && self.open_human_request_refs == ctx.open_human_request_refs
-    }
-}
-
-fn patch_schema_invocation(schema: &mut Value, invocation: &str) {
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        props.insert("invocation".into(), json!({"const": invocation}));
-    }
-    if let Some(branches) = schema.get_mut("oneOf").and_then(Value::as_array_mut) {
-        for branch in branches {
-            if let Some(props) = branch.get_mut("properties").and_then(Value::as_object_mut) {
-                props.insert("invocation".into(), json!({"const": invocation}));
-            }
-        }
-    }
-}
-
-fn cached_typed_tool_operation_branches(
-    filtered_tools: &[String],
-    defs_key: &str,
-) -> (Vec<Value>, serde_json::Map<String, Value>) {
-    const CAP: usize = 32;
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::VecDeque<(
-                Vec<String>,
-                String,
-                Vec<Value>,
-                serde_json::Map<String, Value>,
-            )>,
-        >,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE
-        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(CAP)));
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard
-            .iter()
-            .rposition(|(tools, dk, _, _)| dk == defs_key && tools.as_slice() == filtered_tools)
-        {
-            let branches = guard[pos].2.clone();
-            let defs = guard[pos].3.clone();
-            if pos + 1 < guard.len() {
-                if let Some(entry) = guard.remove(pos) {
-                    guard.push_back(entry);
-                }
-            }
-            return (branches, defs);
-        }
-    }
-    let mut hoisted = serde_json::Map::new();
-    let branches = typed_tool_operation_branches(filtered_tools, defs_key, &mut hoisted);
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= CAP {
-            guard.pop_front();
-        }
-        guard.push_back((
-            filtered_tools.to_vec(),
-            defs_key.to_owned(),
-            branches.clone(),
-            hoisted.clone(),
-        ));
-    }
-    (branches, hoisted)
-}
-
-pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
-    const TEMPLATE_CAP: usize = 32;
-    static TEMPLATE_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<(LocalLlmSchemaTemplateKey, Value)>>,
-    > = std::sync::OnceLock::new();
-    let tcache = TEMPLATE_CACHE.get_or_init(|| {
-        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(TEMPLATE_CAP))
-    });
-    {
-        let mut guard = tcache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().rposition(|(k, _)| k.matches_ctx(ctx)) {
-            let mut out = guard[pos].1.clone();
-            if pos + 1 < guard.len() {
-                if let Some(entry) = guard.remove(pos) {
-                    guard.push_back(entry);
-                }
-            }
-            drop(guard);
-            patch_schema_invocation(&mut out, ctx.invocation);
-            return out;
-        }
-    }
-    let built = build_local_llm_decision_schema_uncached(ctx);
-    {
-        let mut guard = tcache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= TEMPLATE_CAP {
-            guard.pop_front();
-        }
-        guard.push_back((LocalLlmSchemaTemplateKey::from_ctx(ctx), built.clone()));
-    }
-    built
-}
-
-fn build_local_llm_decision_schema_uncached(ctx: &LocalLlmSchemaContext<'_>) -> Value {
-    let cached_pair = CACHED_STRIPPED_DECISION_SCHEMAS.get_or_init(|| {
-        let mut inactive = decision_schema(false, false).ok()?;
-        strip_gbnf_annotations(&mut inactive);
-        let mut active = decision_schema(true, false).ok()?;
-        strip_gbnf_annotations(&mut active);
-        Some((inactive, active))
-    });
-    let Some((inactive_tpl, active_tpl)) = cached_pair.as_ref() else {
-        return crate::provider::json_object_schema();
-    };
-    let mut schema = if ctx.active {
-        active_tpl.clone()
-    } else {
-        inactive_tpl.clone()
-    };
-    let defs_key = if schema.get("$defs").is_some() {
-        "$defs"
-    } else {
-        "definitions"
-    };
-
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        props.insert("version".into(), json!({"const": 4}));
-        props.insert("invocation".into(), json!({"const": ctx.invocation}));
-    }
-
-    let contract = crate::persona_model::FeatureContract::standard_ref();
-    let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
-    let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
-
-    let evidence_refs: Vec<String> = {
-        let filtered: Vec<String> = if ctx.active {
-            // Pre-decision appraisal probe handles (`experience:appr-*`) are not readable
-            // experiences in decision scope; keep only real event/call/record handles.
-            ctx.evidence_refs
-                .iter()
-                .filter(|r| !r.starts_with("experience:appr-"))
-                .cloned()
-                .collect()
-        } else {
-            // Bootstrap tool_result events are not exposed through experience::read;
-            // defensively exclude experience:* on bootstrap turns.
-            ctx.evidence_refs
-                .iter()
-                .filter(|r| !r.starts_with("experience:"))
-                .cloned()
-                .collect()
-        };
-        dedup_strings(&filtered)
-    };
-    let readable_refs = dedup_strings(ctx.readable_refs);
-    let exp_refs = dedup_strings(ctx.exp_refs);
-    let observed_call_refs = dedup_strings(ctx.observed_call_refs);
-    let observed_event_refs = dedup_strings(ctx.observed_event_refs);
-    let observed_dev_refs = dedup_strings(ctx.observed_dev_refs);
-    let examinable_dev_refs = dedup_strings(ctx.examinable_dev_refs);
-    let action_outcome_refs = dedup_strings(ctx.action_outcome_refs);
-    let work_choice_basis_refs = dedup_strings(ctx.work_choice_basis_refs);
-    let candidate_refs = dedup_strings(ctx.candidate_refs);
-    let activatable_candidates = dedup_strings(ctx.activatable_candidates);
-    let rollback_ancestors = dedup_strings(ctx.rollback_ancestors);
-    let reply_targets = dedup_strings(ctx.reply_targets);
-    let legal_leading_axes = dedup_strings(ctx.legal_leading_axes);
-    let legal_restrained_axes = dedup_strings(ctx.legal_restrained_axes);
-    let eligible_settled_refs = dedup_strings(ctx.eligible_settled_refs);
-    let eligible_pub_peers = dedup_strings(ctx.eligible_pub_peers);
-
-    if let Some(work_props) = schema
-        .get_mut(defs_key)
-        .and_then(|d| d.get_mut("WorkJudgment"))
-        .and_then(|w| w.get_mut("properties"))
-        .and_then(Value::as_object_mut)
-    {
-        work_props.insert("reason".into(), json!({"type": "string", "minLength": 1}));
-        if evidence_refs.is_empty() {
-            work_props.insert("evidence".into(), json!({"type": "array", "maxItems": 0}));
-        } else {
-            work_props.insert(
-                "evidence".into(),
-                json!({
-                    "type": "array",
-                    "maxItems": 6,
-                    "items": {"type": "string", "enum": evidence_refs}
-                }),
-            );
-        }
-        work_props.insert(
-            "remaining".into(),
-            json!({"type": "array", "maxItems": 6, "items": {"type": "string"}}),
-        );
-    }
-
-    if let Some(feat_props) = schema
-        .get_mut(defs_key)
-        .and_then(|d| d.get_mut("FeatureValue"))
-        .and_then(|f| f.get_mut("properties"))
-        .and_then(Value::as_object_mut)
-    {
-        feat_props.insert(
-            "value".into(),
-            json!({"type": "number", "minimum": -1.0, "maximum": 1.0}),
-        );
-        if evidence_refs.is_empty() {
-            feat_props.insert("evidence".into(), json!({"type": "array", "maxItems": 0}));
-        } else {
-            feat_props.insert(
-                "evidence".into(),
-                json!({
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 4,
-                    "items": {"type": "string", "enum": evidence_refs}
-                }),
-            );
-        }
-        feat_props.insert(
-            "interpretation".into(),
-            json!({"type": "string", "minLength": 1}),
-        );
-    }
-
-    if let Some(appr_props) = schema
-        .get_mut(defs_key)
-        .and_then(|d| d.get_mut("Appraisal"))
-        .and_then(|a| a.get_mut("properties"))
-        .and_then(Value::as_object_mut)
-    {
-        // Compact map schema instead of an 18-key optional property chain
-        // (avoids 2^18 prefix-optionality GBNF/llguidance blowup); Rust
-        // adoption (`Appraisal::validate`) strictly validates axis IDs.
-        appr_props.insert(
-            "features".into(),
-            json!({
-                "type": "object",
-                "additionalProperties": {"$ref": format!("#/{defs_key}/FeatureValue")}
-            }),
-        );
-    }
-
-    if let Some(rec_props) = schema
-        .get_mut(defs_key)
-        .and_then(|d| d.get_mut("AppraisalReconsideration"))
-        .and_then(|r| r.get_mut("properties"))
-        .and_then(Value::as_object_mut)
-    {
-        rec_props.insert("condition".into(), json!({"type": "string", "minLength": 1}));
-        rec_props.insert(
-            "event_kind".into(),
-            json!({"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}),
-        );
-    }
-
-    let excluded_active_tool = |t: &str| {
-        t == "persona.evaluate"
-            || t == "persona.initialize"
-            || (ctx.accepted && t == "peer.respond")
-            || (ctx.context_recovery
-                && (t.starts_with("persona.") || t.starts_with("development.")))
-            || (!ctx.has_persona_maint_tools && t == "persona.patch")
-    };
-    let is_known_tool = |t: &str| super::tools::NAMES.iter().any(|(n, _)| *n == t);
-
-    let mut hoisted_tool_defs = serde_json::Map::new();
-    let typed_active_ops = if ctx.active && ctx.accepted {
-        let filtered_tools: Vec<String> = dedup_strings(
-            &ctx.available_tools
-                .iter()
-                .filter(|t| is_known_tool(t.as_str()) && !excluded_active_tool(t.as_str()))
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        if !filtered_tools.is_empty() {
-            let (typed_tools, secondary_tools): (Vec<String>, Vec<String>) =
-                if ctx.context_recovery {
-                    filtered_tools.into_iter().partition(|t| {
-                        RECOVERY_TYPED_OPERATION_TOOLS.contains(&t.as_str())
-                    })
-                } else if filtered_tools.len() <= 14 {
-                    (filtered_tools, Vec::new())
-                } else {
-                    filtered_tools.into_iter().partition(|t| {
-                        PRIMARY_TYPED_OPERATION_TOOLS.contains(&t.as_str())
-                            || !BACKGROUND_STICKY_TOOLS.contains(&t.as_str())
-                    })
-                };
-            let (mut branches, cached_defs) = if typed_tools.is_empty() {
-                (Vec::new(), serde_json::Map::new())
-            } else {
-                cached_typed_tool_operation_branches(&typed_tools, defs_key)
-            };
-            hoisted_tool_defs = cached_defs;
-            if !secondary_tools.is_empty() {
-                let tool_constraint = if secondary_tools.len() == 1 {
-                    json!({"const": secondary_tools[0]})
-                } else {
-                    json!({"type": "string", "enum": secondary_tools})
-                };
-                branches.push(json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["tool", "id", "input"],
-                    "properties": {
-                        "tool": tool_constraint,
-                        "id": {"type": "string", "minLength": 1},
-                        "input": {"type": "object"}
-                    }
-                }));
-            }
-            (!branches.is_empty()).then_some(branches)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if let Some(defs_map) = schema.get_mut(defs_key).and_then(Value::as_object_mut) {
-        for (k, v) in hoisted_tool_defs {
-            defs_map.insert(k, v);
-        }
-        if let Some(op_def) = defs_map.get_mut("Operation") {
-            if ctx.active && !ctx.accepted {
-                // Before accepting an invitation, operations.rs rejects ordinary work tools
-                // (web.search, workspace.write, command.local, etc.). Present peer.respond
-                // (accept: true or false) directly so small local models respond to their
-                // invitation cleanly on Turn 1 instead of looping on asset.search/tools.search.
-                *op_def = json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["tool", "id", "input"],
-                    "properties": {
-                        "tool": {"const": "peer.respond"},
-                        "id": {"type": "string", "minLength": 1},
-                        "input": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["accept", "commitment", "reason"],
-                            "properties": {
-                                "accept": {"type": "boolean"},
-                                "commitment": {"type": "string", "minLength": 1},
-                                "reason": {"type": "string", "minLength": 1}
-                            }
-                        }
-                    }
-                });
-            } else if let Some(branches) = typed_active_ops {
-                // Generically derive strict typed tool input schemas from `tools::describe`
-                // for every active tool so any local LLM is grammar-constrained to valid fields.
-                *op_def = if branches.len() == 1 {
-                    branches.into_iter().next().unwrap()
-                } else {
-                    json!({"oneOf": branches})
-                };
-            } else if let Some(op_props) = op_def
-                .get_mut("properties")
-                .and_then(Value::as_object_mut)
-            {
-                op_props.insert("id".into(), json!({"type": "string", "minLength": 1}));
-                op_props.insert("input".into(), json!({"type": "object"}));
-                if ctx.active {
-                    op_props.insert("tool".into(), json!({"type": "string", "minLength": 1}));
-                }
-            }
-        }
-    }
-
-    let no_change_schema = json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind", "reason"],
+        "required": ["kind"],
         "properties": {
             "kind": {"const": "no_change"},
-            "reason": {"type": "string", "minLength": 1}
+            "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
         }
-    });
-    let preserve_model_schema = json!({
+    })
+}
+
+fn static_preserve_model_schema() -> Value {
+    json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["kind"],
         "properties": {
             "kind": {"const": "preserve"}
         }
-    });
+    })
+}
 
-    // Separate asset_maintenance inline from persona_maintenance so changes to one
-    // never clobber the other.
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        if !ctx.active || !ctx.accepted {
-            props.insert("asset_maintenance".into(), no_change_schema.clone());
-        } else {
-            props.insert(
-                "asset_maintenance".into(),
-                json!({
-                    "oneOf": [
-                        no_change_schema.clone(),
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["kind", "reason"],
-                            "properties": {
-                                "kind": {"const": "defer"},
-                                "reason": {"type": "string", "minLength": 1}
-                            }
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["kind", "operations", "reason"],
-                            "properties": {
-                                "kind": {"const": "change"},
-                                "operations": {
-                                    "type": "array",
-                                    "minItems": 1,
-                                    "maxItems": 6,
-                                    "items": {"type": "string", "minLength": 1}
-                                },
-                                "reason": {"type": "string", "minLength": 1}
-                            }
-                        }
-                    ]
-                }),
-            );
-        }
-    }
+fn build_birth_schema(has_birth_candidate: bool) -> Value {
+    let contract = FeatureContract::standard_ref();
+    let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
+    let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
+    let contract_digest = FeatureContract::standard_digest();
 
-    if !ctx.active {
-        let is_bootstrap_ref = |r: &String| {
-            r.starts_with("persona:")
-                || r.starts_with("candidate:")
-                || r.starts_with("object:")
-        };
-        let mut init_refs: Vec<String> = evidence_refs
-            .iter()
-            .filter(|r| is_bootstrap_ref(r))
-            .cloned()
-            .collect();
-        if init_refs.is_empty() {
-            init_refs = readable_refs
-                .iter()
-                .filter(|r| is_bootstrap_ref(r))
-                .cloned()
-                .collect();
-        }
-        let bootstrap_context_refs: Vec<String> = {
-            let from_readable: Vec<String> = readable_refs
-                .iter()
-                .filter(|r| is_bootstrap_ref(r))
-                .cloned()
-                .collect();
-            if from_readable.is_empty() {
-                init_refs.clone()
-            } else {
-                from_readable
-            }
-        };
-        let has_candidate = !candidate_refs.is_empty();
-
-        // Remove active-only optional fields on bootstrap so the GBNF grammar
-        // stays small (~3-4 KB) and fast to compile.
-        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-            for field in [
-                "character_stance",
-                "work_choice",
-                "behavior",
-                "considered_experience",
-                "examining",
-                "reply_to",
-            ] {
-                props.remove(field);
-            }
-            if !has_candidate {
-                // Turn 1 of bootstrap: no candidate exists yet, so persona.initialize is required.
-                props.insert(
-                    "operations".into(),
-                    json!({
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 1,
-                        "items": {"$ref": format!("#/{defs_key}/Operation")}
-                    }),
-                );
-                props.insert("next_model".into(), preserve_model_schema.clone());
-                props.insert(
-                    "persona_maintenance".into(),
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["kind", "operations", "reason"],
-                        "properties": {
-                            "kind": {"const": "change"},
-                            "operations": {
-                                "type": "array",
-                                "minItems": 1,
-                                "maxItems": 1,
-                                "items": {"const": "init-character"}
-                            },
-                            "reason": {"type": "string", "minLength": 1}
-                        }
-                    }),
-                );
-            } else {
-                // Turn 2+ of bootstrap: candidate exists; allow operation-free activation or refinement.
-                props.insert(
-                    "operations".into(),
-                    json!({
-                        "type": "array",
-                        "minItems": 0,
-                        "maxItems": 1,
-                        "items": {"$ref": format!("#/{defs_key}/Operation")}
-                    }),
-                );
-                props.insert(
-                    "persona_maintenance".into(),
-                    json!({"$ref": format!("#/{defs_key}/Maintenance")}),
-                );
-            }
-        }
-        if let Some(ctx_choice) = schema
-            .get_mut(defs_key)
-            .and_then(|d| d.get_mut("ContextChoice"))
-            .and_then(Value::as_object_mut)
-        {
-            if let Some(props) = ctx_choice.get_mut("properties").and_then(Value::as_object_mut) {
-                props.remove("appraisal");
-                props.insert(
-                    "tools".into(),
-                    json!({
-                        "type": "array",
-                        "maxItems": 4,
-                        "items": {"type": "string", "enum": ["persona.initialize", "persona.read", "tools.search", "tools.describe", "asset.read"]}
-                    }),
-                );
-                if bootstrap_context_refs.is_empty() {
-                    props.insert("references".into(), json!({"type": "array", "maxItems": 0}));
-                } else {
-                    props.insert(
-                        "references".into(),
-                        json!({
-                            "type": "array",
-                            "maxItems": bootstrap_context_refs.len().min(4),
-                            "items": {"type": "string", "enum": bootstrap_context_refs}
-                        }),
-                    );
-                }
-            }
-            if let Some(req) = ctx_choice.get_mut("required").and_then(Value::as_array_mut) {
-                req.retain(|v| v.as_str() != Some("appraisal"));
-            }
-        }
-        if let Some(cont) = schema
-            .get_mut(defs_key)
-            .and_then(|d| d.get_mut("Continuation"))
-            .and_then(Value::as_object_mut)
-        {
-            for branch_key in ["oneOf", "anyOf"] {
-                if let Some(variants) = cont.get_mut(branch_key).and_then(Value::as_array_mut) {
-                    for variant in variants.iter_mut() {
-                        let is_ready = variant_kind_is(variant, "ready");
-                        let is_wait = variant_kind_is(variant, "wait");
-                        let is_stop = variant_kind_is(variant, "stop");
-                        if let Some(props) = variant
-                            .get_mut("properties")
-                            .and_then(Value::as_object_mut)
-                        {
-                            if is_ready {
-                                props.insert(
-                                    "purpose".into(),
-                                    json!({"type": "string", "minLength": 1}),
-                                );
-                            } else if is_stop {
-                                props.insert(
-                                    "reason".into(),
-                                    json!({"type": "string", "minLength": 1}),
-                                );
-                            } else if is_wait {
-                                props.insert(
-                                    "reason".into(),
-                                    json!({"type": "string", "minLength": 1}),
-                                );
-                                props.insert(
-                                    "wake_at_unix".into(),
-                                    json!({
-                                        "anyOf": [
-                                            {"type": "null"},
-                                            {
-                                                "type": "integer",
-                                                "minimum": STATIC_UNIX_SECONDS_MIN,
-                                                "maximum": STATIC_UNIX_SECONDS_MAX
-                                            }
-                                        ]
-                                    }),
-                                );
-                                props.remove("on_peer_settled");
-                                props.remove("on_peer_publication");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(op_def) = schema
-            .get_mut(defs_key)
-            .and_then(Value::as_object_mut)
-            .and_then(|d| d.get_mut("Operation"))
-        {
-            let persona_schema = if ctx.actor.is_empty() {
-                json!({"type": "string", "minLength": 1})
-            } else {
-                json!({"const": ctx.actor})
-            };
-            let contract_schema = if ctx.contract_digest.is_empty() {
-                json!({"type": "string", "minLength": 1})
-            } else {
-                json!({"const": ctx.contract_digest})
-            };
-            let bias_s = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["bias", "value"],
-                "properties": {
-                    "bias": {"type": "string", "enum": out_axes},
-                    "value": {"type": "number"}
-                }
-            });
-            let direct_s = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["output", "input", "value"],
-                "properties": {
-                    "output": {"type": "string", "enum": out_axes},
-                    "input": {"type": "string", "enum": in_axes},
-                    "value": {"type": "number"}
-                }
-            });
-            let h_in_s = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["hidden_unit", "input", "value"],
-                "properties": {
-                    "hidden_unit": {"const": 0},
-                    "input": {"type": "string", "enum": in_axes},
-                    "value": {"type": "number"}
-                }
-            });
-            let h_bias_s = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["hidden_bias", "value"],
-                "properties": {
-                    "hidden_bias": {"const": 0},
-                    "value": {"type": "number"}
-                }
-            });
-            let h_out_s = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["output", "hidden_unit", "value"],
-                "properties": {
-                    "output": {"type": "string", "enum": out_axes},
-                    "hidden_unit": {"const": 0},
-                    "value": {"type": "number"}
-                }
-            });
-            let pkg_evidence = if init_refs.is_empty() {
-                json!({"type": "array", "maxItems": 0})
-            } else {
-                json!({
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": init_refs.len().min(2),
-                    "items": {"type": "string", "enum": init_refs}
-                })
-            };
-            let init_op = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id", "tool", "input"],
-                "properties": {
-                    "id": {"const": "init-character"},
-                    "tool": {"const": "persona.initialize"},
-                    "input": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["package", "named_parameters"],
-                        "properties": {
-                            "package": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": [
-                                    "version",
-                                    "persona",
-                                    "contract",
-                                    "predecessor",
-                                    "hidden_units",
-                                    "intent",
-                                    "evidence"
-                                ],
-                                "properties": {
-                                    "version": {"const": 1},
-                                    "persona": persona_schema,
-                                    "contract": contract_schema,
-                                    "predecessor": {"type": "null"},
-                                    "hidden_units": {"const": 1},
-                                    "intent": {"type": "string", "minLength": 1},
-                                    "evidence": pkg_evidence
-                                }
-                            },
-                            "named_parameters": {
-                                "type": "array",
-                                "prefixItems": [
-                                    bias_s, bias_s, bias_s, bias_s, bias_s, bias_s,
-                                    direct_s, direct_s, direct_s, direct_s,
-                                    h_in_s, h_in_s, h_bias_s, h_out_s, h_out_s
-                                ],
-                                "minItems": 15,
-                                "maxItems": 15
-                            }
-                        }
-                    }
-                }
-            });
-            *op_def = init_op;
-        }
-    } else {
-        // Active-model turn constraints for small/medium local LLMs.
-        let all_tool_names: Vec<&str> = super::tools::NAMES
-            .iter()
-            .map(|(n, _)| *n)
-            .filter(|n| !excluded_active_tool(n))
-            .collect();
-        let can_activate = ctx.accepted
-            && !ctx.context_recovery
-            && !activatable_candidates.is_empty()
-            && ctx.active_model.is_some();
-        let can_rollback = ctx.accepted
-            && !ctx.context_recovery
-            && !rollback_ancestors.is_empty()
-            && !exp_refs.is_empty()
-            && ctx.active_model.is_some();
-        let can_switch_model = can_activate || can_rollback;
-        let can_trial = ctx.accepted
-            && !ctx.context_recovery
-            && !observed_call_refs.is_empty()
-            && ctx.active_model.is_some();
-        let has_behavior_outcomes = ctx.accepted && !ctx.context_recovery && !action_outcome_refs.is_empty();
-        let has_examining = !ctx.context_recovery && !examinable_dev_refs.is_empty();
-
-        // Register helper defs used by Trial, behavior, and examining (pruned if unused).
-        if let Some(defs) = schema.get_mut(defs_key).and_then(Value::as_object_mut) {
-            if can_trial {
-                defs.insert("NamedEdit".into(), named_edit_schema(&in_axes, &out_axes));
-            }
-            if has_behavior_outcomes || has_examining {
-                defs.insert("PracticeAction".into(), practice_action_schema());
-            }
-            if has_behavior_outcomes {
-                let plan_base = if observed_dev_refs.is_empty() {
-                    json!({"type": "null"})
-                } else {
-                    json!({"anyOf": [{"type": "null"}, {"type": "string", "enum": observed_dev_refs}]})
-                };
-                defs.insert(
-                    "BehaviorPlan".into(),
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["outcome", "when", "approach", "alternative", "watch_for"],
-                        "properties": {
-                            "outcome": {"type": "string", "enum": action_outcome_refs},
-                            "when": {"type": "string", "minLength": 1},
-                            "approach": {"type": "string", "minLength": 1},
-                            "alternative": {"type": "string", "minLength": 1},
-                            "watch_for": {"type": "string", "minLength": 1},
-                            "preserve": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
-                            "base": plan_base
-                        }
-                    }),
-                );
-            }
-        }
-
-        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-            // work_choice
-            if !ctx.work_choice_available || work_choice_basis_refs.is_empty() {
-                props.remove("work_choice");
-            } else {
-                props.insert(
-                    "work_choice".into(),
-                    json!({
-                        "anyOf": [
-                            {"type": "null"},
-                            {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["open_result", "basis", "independent"],
-                                "properties": {
-                                    "open_result": {"type": "string", "minLength": 1},
-                                    "basis": {"type": "string", "enum": work_choice_basis_refs},
-                                    "independent": {
-                                        "oneOf": [
-                                            {
-                                                "type": "object",
-                                                "additionalProperties": false,
-                                                "required": ["kind", "action"],
-                                                "properties": {
-                                                    "kind": {"const": "pursue"},
-                                                    "action": {"type": "string", "minLength": 1}
-                                                }
-                                            },
-                                            {
-                                                "type": "object",
-                                                "additionalProperties": false,
-                                                "required": ["kind", "action", "reason"],
-                                                "properties": {
-                                                    "kind": {"const": "defer"},
-                                                    "action": {"type": "string", "minLength": 1},
-                                                    "reason": {"type": "string", "minLength": 1}
-                                                }
-                                            },
-                                            {
-                                                "type": "object",
-                                                "additionalProperties": false,
-                                                "required": ["kind", "reason"],
-                                                "properties": {
-                                                    "kind": {"const": "none_identified"},
-                                                    "reason": {"type": "string", "minLength": 1}
-                                                }
-                                            }
-                                        ]
-                                    }
-                                }
-                            }
-                        ]
-                    }),
-                );
-            }
-
-            // behavior
-            if ctx.context_recovery || !ctx.accepted {
-                props.remove("behavior");
-            } else {
-                let mut behavior_any = vec![
-                    json!({"type": "null"}),
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["kind", "reason"],
-                        "properties": {
-                            "kind": {"const": "local"},
-                            "reason": {"type": "string", "minLength": 1}
-                        }
-                    }),
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["kind", "reason"],
-                        "properties": {
-                            "kind": {"const": "undecided"},
-                            "reason": {"type": "string", "minLength": 1}
-                        }
-                    }),
-                ];
-                if has_behavior_outcomes {
-                    behavior_any.push(json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["kind", "plan"],
-                        "properties": {
-                            "kind": {"const": "next_time"},
-                            "plan": {"$ref": format!("#/{defs_key}/BehaviorPlan")}
-                        }
-                    }));
-                    behavior_any.push(json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["kind", "plan", "action"],
-                        "properties": {
-                            "kind": {"const": "practice"},
-                            "plan": {"$ref": format!("#/{defs_key}/BehaviorPlan")},
-                            "action": {"$ref": format!("#/{defs_key}/PracticeAction")}
-                        }
-                    }));
-                }
-                props.insert("behavior".into(), json!({"anyOf": behavior_any}));
-            }
-
-            // examining
-            if !has_examining {
-                props.remove("examining");
-            } else {
-                props.insert(
-                    "examining".into(),
-                    json!({
-                        "type": "array",
-                        "maxItems": examinable_dev_refs.len().min(4),
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["question", "watch_for"],
-                            "properties": {
-                                "question": {"type": "string", "enum": examinable_dev_refs},
-                                "watch_for": {"type": "string", "minLength": 1},
-                                "action": {
-                                    "anyOf": [
-                                        {"type": "null"},
-                                        {"$ref": format!("#/{defs_key}/PracticeAction")}
-                                    ]
-                                }
-                            }
-                        }
-                    }),
-                );
-            }
-
-            // next_model
-            if !can_switch_model {
-                props.insert("next_model".into(), preserve_model_schema.clone());
-            } else {
-                let mut model_variants = vec![preserve_model_schema.clone()];
-                if let Some(active_model) = ctx.active_model {
-                    if can_activate {
-                        model_variants.push(json!({
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["kind", "candidate", "expected_model", "follow_up", "reason"],
-                            "properties": {
-                                "kind": {"const": "activate"},
-                                "candidate": {"type": "string", "enum": activatable_candidates},
-                                "current_development": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
-                                "follow_up": {"type": "string", "minLength": 1},
-                                "expected_model": {"const": active_model},
-                                "reason": {"type": "string", "minLength": 1}
-                            }
-                        }));
-                    }
-                    if can_rollback {
-                        model_variants.push(json!({
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["kind", "model", "expected_model", "reason", "evidence"],
-                            "properties": {
-                                "kind": {"const": "rollback"},
-                                "model": {"type": "string", "enum": rollback_ancestors},
-                                "expected_model": {"const": active_model},
-                                "reason": {"type": "string", "minLength": 1},
-                                "evidence": {
-                                    "type": "array",
-                                    "minItems": 1,
-                                    "maxItems": 4,
-                                    "items": {"type": "string", "enum": exp_refs}
-                                }
-                            }
-                        }));
-                    }
-                }
-                if model_variants.len() == 1 {
-                    props.insert("next_model".into(), model_variants.remove(0));
-                } else {
-                    props.insert("next_model".into(), json!({"oneOf": model_variants}));
-                }
-            }
-
-            // persona_maintenance
-            if !ctx.accepted {
-                props.insert("persona_maintenance".into(), no_change_schema.clone());
-            } else {
-                let revisit_work = if ctx.work_id.is_empty() {
-                    json!({"type": "null"})
-                } else {
-                    json!({"anyOf": [{"type": "null"}, {"const": ctx.work_id}]})
-                };
-                let defer_base = if observed_dev_refs.is_empty() {
-                    json!({"type": "null"})
-                } else {
-                    json!({"anyOf": [{"type": "null"}, {"type": "string", "enum": observed_dev_refs}]})
-                };
-                let mut persona_variants = vec![
-                    no_change_schema.clone(),
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["kind", "reason", "revisit"],
-                        "properties": {
-                            "kind": {"const": "defer"},
-                            "reason": {"type": "string", "minLength": 1},
-                            "revisit": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["condition"],
-                                "properties": {
-                                    "condition": {"type": "string", "minLength": 1},
-                                    "at_unix": {"anyOf": [{"type": "null"}, {"type": "integer"}]},
-                                    "event_kind": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
-                                    "work": revisit_work
-                                }
-                            },
-                            "question": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
-                            "base": defer_base.clone()
-                        }
-                    }),
-                ];
-                if ctx.has_persona_maint_tools || can_switch_model {
-                    let ops_schema = if !ctx.has_persona_maint_tools {
-                        json!({"type": "array", "maxItems": 0})
-                    } else if !can_switch_model {
-                        json!({
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 6,
-                            "items": {"type": "string", "minLength": 1}
-                        })
-                    } else {
-                        json!({
-                            "type": "array",
-                            "maxItems": 6,
-                            "items": {"type": "string", "minLength": 1}
-                        })
-                    };
-                    persona_variants.push(json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["kind", "operations", "reason"],
-                        "properties": {
-                            "kind": {"const": "change"},
-                            "operations": ops_schema,
-                            "reason": {"type": "string", "minLength": 1}
-                        }
-                    }));
-                }
-                if can_trial {
-                    if let Some(active_model) = ctx.active_model {
-                        let trial_outcome = if observed_event_refs.is_empty() {
-                            json!({"type": "null"})
-                        } else {
-                            json!({"anyOf": [{"type": "null"}, {"type": "string", "enum": observed_event_refs}]})
-                        };
-                        let probe_appraisal_schema = if evidence_refs.is_empty() {
-                            json!({"type": "null"})
-                        } else if ctx.can_reuse_evaluation {
-                            // Phase-1 appraisal is already supplied; avoid pulling the
-                            // Appraisal/FeatureValue subtree into the Phase-2 grammar just
-                            // for Trial's optional probe_appraisal (validated at adoption).
-                            json!({"anyOf": [{"type": "null"}, {"type": "object"}]})
-                        } else {
-                            json!({"anyOf": [{"type": "null"}, {"$ref": format!("#/{defs_key}/Appraisal")}]})
-                        };
-                        persona_variants.push(json!({
+    let mut defs = serde_json::Map::new();
+    insert_common_pattern_defs(&mut defs);
+    defs.insert("WorkJudgment".into(), static_work_judgment_schema());
+    defs.insert(
+        "NamedEdit".into(),
+        static_named_edit_schema(&in_axes, &out_axes, false),
+    );
+    defs.insert(
+        "InitOperation".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "tool", "input"],
+            "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "tool": {"const": "persona.initialize"},
+                "input": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["package", "named_parameters"],
+                    "properties": {
+                        "package": {
                             "type": "object",
                             "additionalProperties": false,
                             "required": [
-                                "kind",
-                                "decision",
-                                "outcome",
-                                "question",
-                                "reason",
-                                "prediction",
-                                "preserve",
-                                "alternative_explanation",
-                                "expected_model",
-                                "edits"
+                                "version",
+                                "persona",
+                                "contract",
+                                "predecessor",
+                                "hidden_units",
+                                "intent",
+                                "evidence"
                             ],
                             "properties": {
-                                "kind": {"const": "trial"},
-                                "decision": {"type": "string", "enum": observed_call_refs},
-                                "outcome": trial_outcome,
-                                "question": {"type": "string", "minLength": 1},
-                                "reason": {"type": "string", "minLength": 1},
-                                "prediction": {"type": "string", "minLength": 1},
-                                "preserve": {"type": "string", "minLength": 1},
-                                "alternative_explanation": {"type": "string", "minLength": 1},
-                                "expected_model": {"const": active_model},
-                                "hidden_units": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]},
-                                "edits": {
-                                    "type": "array",
-                                    "minItems": 1,
-                                    "maxItems": 12,
-                                    "items": {"$ref": format!("#/{defs_key}/NamedEdit")}
-                                },
-                                "protect": {
-                                    "anyOf": [
-                                        {"type": "null"},
-                                        {
-                                            "type": "object",
-                                            "additionalProperties": false,
-                                            "required": ["decision", "inclinations"],
-                                            "properties": {
-                                                "decision": {"type": "string", "enum": observed_call_refs},
-                                                "inclinations": {
-                                                    "type": "array",
-                                                    "minItems": 1,
-                                                    "maxItems": 12,
-                                                    "items": {"type": "string", "enum": out_axes}
-                                                }
-                                            }
-                                        }
-                                    ]
-                                },
-                                "assess": {"type": "boolean"},
-                                "probe_appraisal": probe_appraisal_schema,
-                                "base": defer_base,
-                                "extra_decisions": {
+                                "version": {"const": 1},
+                                "persona": static_persona_id_schema(),
+                                "contract": {"const": contract_digest},
+                                "predecessor": {"type": "null"},
+                                "hidden_units": {"type": "integer", "minimum": 0, "maximum": 6},
+                                "intent": {"type": "string", "minLength": 1},
+                                "evidence": {
                                     "type": "array",
                                     "maxItems": 4,
-                                    "items": {"type": "string", "enum": observed_call_refs}
+                                    "items": static_handle_schema()
                                 }
                             }
-                        }));
-                    }
-                }
-                props.insert(
-                    "persona_maintenance".into(),
-                    json!({"oneOf": persona_variants}),
-                );
-            }
-
-            // reply_to
-            if reply_targets.is_empty() {
-                props.remove("reply_to");
-            } else {
-                props.insert(
-                    "reply_to".into(),
-                    json!({
-                        "anyOf": [
-                            {"type": "null"},
-                            {"type": "string", "enum": reply_targets}
-                        ]
-                    }),
-                );
-            }
-
-            // operations
-            if !ctx.accepted {
-                // On the first active turn while the invitation is pending, require a single
-                // peer.respond (accept: true or false) so the persona cleanly accepts/declines
-                // and immediately unlocks web/workspace/collaboration tools on the next turn.
-                props.insert(
-                    "operations".into(),
-                    json!({
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 1,
-                        "items": {"$ref": format!("#/{defs_key}/Operation")}
-                    }),
-                );
-            } else {
-                props.insert(
-                    "operations".into(),
-                    json!({
-                        "type": "array",
-                        "maxItems": 6,
-                        "items": {"$ref": format!("#/{defs_key}/Operation")}
-                    }),
-                );
-            }
-
-            // considered_experience
-            if exp_refs.is_empty() {
-                props.insert(
-                    "considered_experience".into(),
-                    json!({"type": "array", "maxItems": 0}),
-                );
-            } else {
-                props.insert(
-                    "considered_experience".into(),
-                    json!({
-                        "type": "array",
-                        "maxItems": 6,
-                        "items": {"type": "string", "enum": exp_refs}
-                    }),
-                );
-            }
-        }
-
-        // CharacterStance
-        if let Some(stance_props) = schema
-            .get_mut(defs_key)
-            .and_then(|d| d.get_mut("CharacterStance"))
-            .and_then(|s| s.get_mut("properties"))
-            .and_then(Value::as_object_mut)
-        {
-            let (leading_enum, leading_max) = if legal_leading_axes.is_empty() {
-                (json!(out_axes), out_axes.len().min(3))
-            } else {
-                (json!(legal_leading_axes), legal_leading_axes.len().min(3))
-            };
-            stance_props.insert(
-                "leading_drives".into(),
-                json!({
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": leading_max,
-                    "items": {"type": "string", "enum": leading_enum}
-                }),
-            );
-            if legal_restrained_axes.is_empty() {
-                stance_props.insert(
-                    "restrained_axes".into(),
-                    json!({"type": "array", "maxItems": 0}),
-                );
-            } else {
-                stance_props.insert(
-                    "restrained_axes".into(),
-                    json!({
-                        "type": "array",
-                        "maxItems": legal_restrained_axes.len().min(3),
-                        "items": {"type": "string", "enum": legal_restrained_axes}
-                    }),
-                );
-            }
-            stance_props.insert(
-                "discretionary_effect".into(),
-                json!({"type": "string", "minLength": 1}),
-            );
-        }
-
-        // ContextChoice
-        if let Some(ctx_choice) = schema
-            .get_mut(defs_key)
-            .and_then(|d| d.get_mut("ContextChoice"))
-            .and_then(Value::as_object_mut)
-        {
-            if let Some(props) = ctx_choice.get_mut("properties").and_then(Value::as_object_mut) {
-                props.insert(
-                    "appraisal".into(),
-                    json!({"$ref": format!("#/{defs_key}/AppraisalChoice")}),
-                );
-                props.insert(
-                    "tools".into(),
-                    json!({
-                        "type": "array",
-                        "maxItems": 8,
-                        "items": {"type": "string", "enum": all_tool_names}
-                    }),
-                );
-                if readable_refs.is_empty() {
-                    props.insert("references".into(), json!({"type": "array", "maxItems": 0}));
-                } else {
-                    props.insert(
-                        "references".into(),
-                        json!({
+                        },
+                        "named_parameters": {
                             "type": "array",
-                            "maxItems": readable_refs.len().min(8),
-                            "items": {"type": "string", "enum": readable_refs}
-                        }),
-                    );
-                }
-            }
-            ensure_required(ctx_choice, "appraisal");
-        }
-
-        // AppraisalChoice: when Phase-1 already supplied a reusable contextual evaluation
-        // (or on pre-acceptance Turn 1), omit inline `evaluate` so `Appraisal`, `FeatureValue`,
-        // and `AppraisalReconsideration` are pruned cleanly from `$defs`.
-        if let Some(appr) = schema
-            .get_mut(defs_key)
-            .and_then(|d| d.get_mut("AppraisalChoice"))
-        {
-            let allow_inline_evaluate =
-                ctx.accepted && !ctx.can_reuse_evaluation && !evidence_refs.is_empty();
-            let mut collapsed: Option<Value> = None;
-            if let Some(appr_obj) = appr.as_object_mut() {
-                for branch_key in ["oneOf", "anyOf"] {
-                    if let Some(variants) =
-                        appr_obj.get_mut(branch_key).and_then(Value::as_array_mut)
-                    {
-                        variants.retain(|v| {
-                            !variant_kind_is(v, "before_action")
-                                && (ctx.can_reuse_evaluation || !variant_kind_is(v, "reuse"))
-                                && (allow_inline_evaluate || !variant_kind_is(v, "evaluate"))
-                        });
-                        for variant in variants.iter_mut() {
-                            let is_baseline = variant_kind_is(variant, "baseline");
-                            let is_evaluate = variant_kind_is(variant, "evaluate");
-                            let is_reuse = variant_kind_is(variant, "reuse");
-                            if let Some(v_obj) = variant.as_object_mut() {
-                                if is_baseline || is_evaluate || is_reuse {
-                                    ensure_required(v_obj, "reason");
-                                    if let Some(props) = v_obj
-                                        .get_mut("properties")
-                                        .and_then(Value::as_object_mut)
-                                    {
-                                        props.insert(
-                                            "reason".into(),
-                                            json!({"type": "string", "minLength": 1}),
-                                        );
-                                        if is_reuse {
-                                            props.insert(
-                                                "evaluation".into(),
-                                                json!({"type": "null"}),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if variants.len() == 1 {
-                            collapsed = variants.pop();
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "items": {"$ref": "#/$defs/NamedEdit"}
                         }
                     }
                 }
             }
-            if let Some(single) = collapsed {
-                *appr = single;
-            }
-        }
-
-        // Continuation
-        if let Some(cont) = schema
-            .get_mut(defs_key)
-            .and_then(|d| d.get_mut("Continuation"))
-            .and_then(Value::as_object_mut)
-        {
-            let mut wait_event_tokens: Vec<String> = [
-                "user_message",
-                "peer_message",
-                "delivery",
-                "result_delivery",
-                "delivery_check",
-                "package_review",
-                "result_review",
-                "request_return",
-                "request_status",
-                "human_request_progress",
-                "asset_feedback",
-                "agreement_proposed",
-                "agreement_response",
-                "handoff_offered",
-                "handoff_resolved",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-            for r in ctx.open_human_request_refs {
-                if !wait_event_tokens.contains(r) {
-                    wait_event_tokens.push(r.clone());
-                }
-            }
-            for branch_key in ["oneOf", "anyOf"] {
-                if let Some(variants) = cont.get_mut(branch_key).and_then(Value::as_array_mut) {
-                    for variant in variants.iter_mut() {
-                        let is_ready = variant_kind_is(variant, "ready");
-                        let is_wait = variant_kind_is(variant, "wait");
-                        let is_stop = variant_kind_is(variant, "stop");
-                        if let Some(props) = variant
-                            .get_mut("properties")
-                            .and_then(Value::as_object_mut)
-                        {
-                            if is_ready {
-                                props.insert(
-                                    "purpose".into(),
-                                    json!({"type": "string", "minLength": 1}),
-                                );
-                            } else if is_stop {
-                                props.insert(
-                                    "reason".into(),
-                                    json!({"type": "string", "minLength": 1}),
-                                );
-                            } else if is_wait {
-                                props.insert(
-                                    "reason".into(),
-                                    json!({"type": "string", "minLength": 1}),
-                                );
-                                props.insert(
-                                    "wake_at_unix".into(),
-                                    json!({
-                                        "anyOf": [
-                                            {"type": "null"},
-                                            {
-                                                "type": "integer",
-                                                "minimum": STATIC_UNIX_SECONDS_MIN,
-                                                "maximum": STATIC_UNIX_SECONDS_MAX
-                                            }
-                                        ]
-                                    }),
-                                );
-                                props.insert(
-                                    "on_events".into(),
-                                    json!({
-                                        "type": "array",
-                                        "maxItems": 4,
-                                        "items": {"type": "string", "enum": wait_event_tokens}
-                                    }),
-                                );
-                                if eligible_settled_refs.is_empty() {
-                                    props.remove("on_peer_settled");
-                                } else {
-                                    props.insert(
-                                        "on_peer_settled".into(),
-                                        json!({
-                                            "type": "array",
-                                            "maxItems": eligible_settled_refs.len().min(6),
-                                            "items": {"type": "string", "enum": eligible_settled_refs}
-                                        }),
-                                    );
-                                }
-                                if eligible_pub_peers.is_empty() {
-                                    props.remove("on_peer_publication");
-                                } else {
-                                    props.insert(
-                                        "on_peer_publication".into(),
-                                        json!({
-                                            "type": "array",
-                                            "maxItems": (eligible_pub_peers.len() * 2).min(6),
-                                            "items": {
-                                                "type": "object",
-                                                "additionalProperties": false,
-                                                "required": ["kind", "peer"],
-                                                "properties": {
-                                                    "peer": {"type": "string", "enum": eligible_pub_peers},
-                                                    "kind": {"type": "string", "enum": ["delivery", "package_review"]}
-                                                }
-                                            }
-                                        }),
-                                    );
-                                }
-                            }
-                        }
+        }),
+    );
+    defs.insert(
+        "BirthMaintenance".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "character", "archive"],
+            "properties": {
+                "kind": {"const": "detailed"},
+                "character": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "reason"],
+                    "properties": {
+                        "kind": {"const": "change"},
+                        "considered_experience": {
+                            "type": "array",
+                            "maxItems": 4,
+                            "items": static_handle_schema()
+                        },
+                        "reason": {"type": "string", "minLength": 1}
                     }
-                }
+                },
+                "archive": static_no_change_slot_schema()
             }
+        }),
+    );
+    defs.insert(
+        "BirthNextContext".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["appraisal", "references", "tools", "working_note"],
+            "properties": {
+                "appraisal": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind"],
+                    "properties": {
+                        "kind": {"const": "keep"}
+                    }
+                },
+                "references": {
+                    "type": "array",
+                    "maxItems": 0
+                },
+                "tools": {
+                    "type": "array",
+                    "maxItems": 0
+                },
+                "working_note": {"type": "string"},
+                "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+            }
+        }),
+    );
+    defs.insert(
+        "BirthContinuation".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "purpose"],
+            "properties": {
+                "kind": {"const": "ready"},
+                "purpose": {"type": "string", "minLength": 1}
+            }
+        }),
+    );
+
+    let init_branch = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version",
+            "invocation",
+            "work",
+            "operations",
+            "maintenance",
+            "next_model",
+            "next_context",
+            "continuation",
+            "reply"
+        ],
+        "properties": {
+            "version": {"const": 4},
+            "invocation": {"type": "string", "minLength": 1},
+            "work": {"$ref": "#/$defs/WorkJudgment"},
+            "operations": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1,
+                "items": {"$ref": "#/$defs/InitOperation"}
+            },
+            "maintenance": {"$ref": "#/$defs/BirthMaintenance"},
+            "next_model": static_preserve_model_schema(),
+            "next_context": {"$ref": "#/$defs/BirthNextContext"},
+            "continuation": {"$ref": "#/$defs/BirthContinuation"},
+            "reply": {"type": "null"},
+            "reply_to": {"type": "null"}
+        }
+    });
+
+    let adoption_branch = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version",
+            "invocation",
+            "work",
+            "operations",
+            "maintenance",
+            "next_model",
+            "next_context",
+            "continuation",
+            "reply"
+        ],
+        "properties": {
+            "version": {"const": 4},
+            "invocation": {"type": "string", "minLength": 1},
+            "work": {"$ref": "#/$defs/WorkJudgment"},
+            "operations": {"type": "array", "maxItems": 0},
+            "maintenance": {"$ref": "#/$defs/BirthMaintenance"},
+            "next_model": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "candidate", "expected_model", "reason"],
+                "properties": {
+                    "kind": {"const": "activate"},
+                    "candidate": static_candidate_schema(),
+                    "current_development": {"type": "null"},
+                    "follow_up": {"type": "null"},
+                    "expected_model": {"type": "null"},
+                    "reason": {"type": "string", "minLength": 1}
+                }
+            },
+            "next_context": {"$ref": "#/$defs/BirthNextContext"},
+            "continuation": {"$ref": "#/$defs/BirthContinuation"},
+            "reply": {"type": "null"},
+            "reply_to": {"type": "null"}
+        }
+    });
+
+    let mut schema = if has_birth_candidate {
+        json!({
+            "oneOf": [adoption_branch, init_branch],
+            "$defs": Value::Object(defs)
+        })
+    } else {
+        let mut root = init_branch;
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert("$defs".into(), Value::Object(defs));
+        }
+        root
+    };
+    prune_unreachable_defs(&mut schema, "$defs");
+    schema
+}
+
+fn build_active_schema(accepted: bool) -> Value {
+    build_active_schema_with_typed_tools(accepted, ACTIVE_HOT_TYPED_TOOLS)
+}
+
+fn build_active_schema_with_typed_tools(accepted: bool, typed_pool: &[&str]) -> Value {
+    let mut defs = serde_json::Map::new();
+    insert_common_pattern_defs(&mut defs);
+
+    // Hot typed branches + 1 disjoint generic fallback branch.
+    // When `accepted == true`, omit `peer.respond` completely so active participants
+    // never re-answer their invitation. When `accepted == false`, restrict operations
+    // to the unaccepted-allowed inspection/messaging/respond subset (with `peer.respond`
+    // offered cleanly as a typed branch and `minItems: 0` so invitees can inspect scope,
+    // ask a side question, or run an operation-free `appraisal: refresh` before deciding).
+    let mut op_branches = Vec::with_capacity(typed_pool.len() + 1);
+    let mut typed_tools: Vec<&str> = Vec::with_capacity(typed_pool.len());
+    for &tool in typed_pool {
+        let include = if accepted {
+            tool != "peer.respond"
+        } else {
+            UNACCEPTED_ALLOWED_TOOLS.contains(&tool)
+        };
+        if include {
+            typed_tools.push(tool);
+            op_branches.push(build_one_tool_branch(tool, "$defs", &mut defs));
         }
     }
+    let other_tools: Vec<&str> = if accepted {
+        super::tools::NAMES
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| {
+                *n != "persona.initialize"
+                    && *n != "peer.respond"
+                    && !typed_tools.contains(n)
+            })
+            .collect()
+    } else {
+        UNACCEPTED_ALLOWED_TOOLS
+            .iter()
+            .copied()
+            .filter(|n| !typed_tools.contains(n))
+            .collect()
+    };
+    if !other_tools.is_empty() {
+        op_branches.push(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "tool", "input"],
+            "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "tool": {"type": "string", "enum": other_tools},
+                "input": {"type": "object"}
+            }
+        }));
+    }
 
-    // On bootstrap Turn 2+ (a candidate already exists), split the root into the exact
-    // two legal combinations so small local models never mix activation with operations
-    // or wrong persona_maintenance:
-    //   Branch A: operation-free activation (operations:[], next_model:activate, persona_maintenance:{change,[]})
-    //   Branch B: refined initialization (operations:[init-character], next_model:preserve, persona_maintenance:{change,["init-character"]})
-    if !ctx.active && !candidate_refs.is_empty() {
-        let mut activate_branch = schema.clone();
-        let mut refine_branch = schema.clone();
-        if let Some(obj) = activate_branch.as_object_mut() {
-            obj.remove(defs_key);
-        }
-        if let Some(obj) = refine_branch.as_object_mut() {
-            obj.remove(defs_key);
-        }
-        if let Some(props) = activate_branch.get_mut("properties").and_then(Value::as_object_mut) {
-            props.insert("operations".into(), json!({"type": "array", "maxItems": 0}));
-            props.insert(
-                "next_model".into(),
-                json!({
+    let selectable_tools: Vec<&str> = if accepted {
+        super::tools::NAMES
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| *n != "persona.initialize" && *n != "peer.respond")
+            .collect()
+    } else {
+        UNACCEPTED_ALLOWED_TOOLS.to_vec()
+    };
+
+    defs.insert("WorkJudgment".into(), static_work_judgment_schema());
+    defs.insert("Operation".into(), json!({"oneOf": op_branches}));
+    defs.insert("ContextResource".into(), static_context_resource_schema());
+
+    defs.insert(
+        "Revisit".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["condition"],
+            "properties": {
+                "condition": {"type": "string", "minLength": 1},
+                "at_unix": static_unix_opt_schema(),
+                "event_kind": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                "on_events": {
+                    "type": "array",
+                    "maxItems": 12,
+                    "items": {"type": "string", "minLength": 1}
+                },
+                "work": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+            }
+        }),
+    );
+
+    defs.insert(
+        "PersonalMaintenance".into(),
+        json!({
+            "oneOf": [
+                static_no_change_slot_schema(),
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "question", "revisit"],
+                    "properties": {
+                        "kind": {"const": "defer"},
+                        "question": {"type": "string", "minLength": 1},
+                        "base": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                        "revisit": {"$ref": "#/$defs/Revisit"},
+                        "considered_experience": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "items": static_handle_schema()
+                        },
+                        "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "reason"],
+                    "properties": {
+                        "kind": {"const": "change"},
+                        "considered_experience": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "items": static_handle_schema()
+                        },
+                        "reason": {"type": "string", "minLength": 1}
+                    }
+                }
+            ]
+        }),
+    );
+
+    let mut archive_branches = vec![
+        static_no_change_slot_schema(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "reason"],
+            "properties": {
+                "kind": {"const": "defer"},
+                "reason": {"type": "string", "minLength": 1}
+            }
+        }),
+    ];
+    if accepted {
+        archive_branches.push(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "reason"],
+            "properties": {
+                "kind": {"const": "change"},
+                "reason": {"type": "string", "minLength": 1}
+            }
+        }));
+    }
+    defs.insert(
+        "ArchiveMaintenance".into(),
+        json!({"oneOf": archive_branches}),
+    );
+
+    defs.insert(
+        "MaintenanceSlot".into(),
+        json!({
+            "oneOf": [
+                static_no_change_slot_schema(),
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "character", "archive"],
+                    "properties": {
+                        "kind": {"const": "detailed"},
+                        "character": {"$ref": "#/$defs/PersonalMaintenance"},
+                        "archive": {"$ref": "#/$defs/ArchiveMaintenance"}
+                    }
+                }
+            ]
+        }),
+    );
+
+    defs.insert(
+        "NextModel".into(),
+        json!({
+            "oneOf": [
+                static_preserve_model_schema(),
+                {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["kind", "candidate", "expected_model", "reason"],
                     "properties": {
                         "kind": {"const": "activate"},
-                        "candidate": {"type": "string", "enum": candidate_refs},
-                        "expected_model": {"type": "null"},
+                        "candidate": static_candidate_schema(),
+                        "current_development": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                        "follow_up": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                        "expected_model": static_sha256_schema(),
                         "reason": {"type": "string", "minLength": 1}
                     }
-                }),
-            );
-            props.insert(
-                "persona_maintenance".into(),
-                json!({
+                },
+                {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["kind", "operations", "reason"],
+                    "required": ["kind", "model", "expected_model", "reason", "evidence"],
                     "properties": {
-                        "kind": {"const": "change"},
-                        "operations": {"type": "array", "maxItems": 0},
-                        "reason": {"type": "string", "minLength": 1}
-                    }
-                }),
-            );
-        }
-        if let Some(props) = refine_branch.get_mut("properties").and_then(Value::as_object_mut) {
-            props.insert(
-                "operations".into(),
-                json!({
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 1,
-                    "items": {"$ref": format!("#/{defs_key}/Operation")}
-                }),
-            );
-            props.insert("next_model".into(), preserve_model_schema);
-            props.insert(
-                "persona_maintenance".into(),
-                json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["kind", "operations", "reason"],
-                    "properties": {
-                        "kind": {"const": "change"},
-                        "operations": {
+                        "kind": {"const": "rollback"},
+                        "model": {"type": "string", "minLength": 1},
+                        "expected_model": {"type": "string", "minLength": 1},
+                        "reason": {"type": "string", "minLength": 1},
+                        "evidence": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 1,
-                            "items": {"const": "init-character"}
+                            "maxItems": 6,
+                            "items": static_handle_schema()
+                        }
+                    }
+                }
+            ]
+        }),
+    );
+
+    let contract = FeatureContract::standard_ref();
+    let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
+    let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
+
+    defs.insert(
+        "PatchNamedEdit".into(),
+        static_named_edit_schema(&in_axes, &out_axes, true),
+    );
+
+    defs.insert(
+        "AppraisalReconsideration".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["condition"],
+            "properties": {
+                "condition": {"type": "string", "minLength": 1},
+                "at_unix": static_unix_opt_schema(),
+                "event_kind": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+            }
+        }),
+    );
+
+    defs.insert(
+        "Appraisal".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["features"],
+            "properties": {
+                "features": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 18,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["axis", "value", "evidence", "interpretation"],
+                        "properties": {
+                            "axis": {"type": "string", "enum": &in_axes},
+                            "value": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+                            "evidence": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 8,
+                                "items": static_handle_schema()
+                            },
+                            "interpretation": {"type": "string", "minLength": 1}
+                        }
+                    }
+                },
+                "reconsideration": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"$ref": "#/$defs/AppraisalReconsideration"}
+                    ]
+                }
+            }
+        }),
+    );
+
+    defs.insert(
+        "AssessProbe".into(),
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["situation", "appraisal"],
+                    "properties": {
+                        "situation": {"type": "string", "minLength": 1},
+                        "appraisal": {"$ref": "#/$defs/Appraisal"},
+                        "references": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "items": static_handle_or_alias_schema()
                         },
+                        "include_no_character": {"type": "boolean"},
+                        "probe_role": {
+                            "anyOf": [
+                                {"type": "null"},
+                                {"type": "string", "enum": ["target_case", "counterexample_non_goal"]}
+                            ]
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["replay_decision"],
+                    "properties": {
+                        "replay_decision": {"type": "string", "pattern": STATIC_EXPERIENCE_PATTERN},
+                        "reappraisal": {
+                            "anyOf": [
+                                {"type": "null"},
+                                {"$ref": "#/$defs/Appraisal"}
+                            ]
+                        },
+                        "references": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "items": static_handle_or_alias_schema()
+                        },
+                        "include_no_character": {"type": "boolean"},
+                        "probe_role": {
+                            "anyOf": [
+                                {"type": "null"},
+                                {"type": "string", "enum": ["target_case", "counterexample_non_goal"]}
+                            ]
+                        }
+                    }
+                }
+            ]
+        }),
+    );
+
+    defs.insert(
+        "AppraisalChoice".into(),
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind"],
+                    "properties": {
+                        "kind": {"const": "keep"}
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "reason"],
+                    "properties": {
+                        "kind": {"const": "baseline"},
                         "reason": {"type": "string", "minLength": 1}
                     }
-                }),
-            );
-        }
-        let defs = schema.get(defs_key).cloned().unwrap_or_else(|| json!({}));
-        let mut combined = if candidate_refs.len() >= 2 {
-            // Persona has already authored and refined at least two candidates;
-            // guide it to activate its preferred candidate cleanly.
-            activate_branch
-        } else {
-            json!({
-                "oneOf": [activate_branch, refine_branch]
-            })
-        };
-        if let Some(obj) = combined.as_object_mut() {
-            obj.insert(defs_key.to_owned(), defs);
-        }
-        schema = combined;
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "appraisal", "reason"],
+                    "properties": {
+                        "kind": {"const": "evaluate"},
+                        "appraisal": {"$ref": "#/$defs/Appraisal"},
+                        "reason": {"type": "string", "minLength": 1}
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "appraisal", "reason"],
+                    "properties": {
+                        "kind": {"const": "refresh"},
+                        "appraisal": {"$ref": "#/$defs/Appraisal"},
+                        "reason": {"type": "string", "minLength": 1}
+                    }
+                }
+            ]
+        }),
+    );
+
+    defs.insert(
+        "NextContext".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["appraisal", "references", "tools", "working_note"],
+            "properties": {
+                "appraisal": {"$ref": "#/$defs/AppraisalChoice"},
+                "references": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"$ref": "#/$defs/ContextResource"}
+                },
+                "tools": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"type": "string", "enum": selectable_tools}
+                },
+                "working_note": {"type": "string"},
+                "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+            }
+        }),
+    );
+
+    defs.insert("Continuation".into(), static_continuation_schema(true));
+
+    let operations_schema = json!({
+        "type": "array",
+        "minItems": 0,
+        "maxItems": 12,
+        "items": {"$ref": "#/$defs/Operation"}
+    });
+
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version",
+            "invocation",
+            "work",
+            "operations",
+            "maintenance",
+            "next_model",
+            "next_context",
+            "continuation",
+            "reply"
+        ],
+        "properties": {
+            "version": {"const": 4},
+            "invocation": {"type": "string", "minLength": 1},
+            "work": {"$ref": "#/$defs/WorkJudgment"},
+            "operations": operations_schema,
+            "maintenance": {"$ref": "#/$defs/MaintenanceSlot"},
+            "next_model": {"$ref": "#/$defs/NextModel"},
+            "next_context": {"$ref": "#/$defs/NextContext"},
+            "continuation": {"$ref": "#/$defs/Continuation"},
+            "reply": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+            "reply_to": {"anyOf": [{"type": "null"}, {"type": "string", "pattern": "^experience:event-[0-9]+@1$"}]}
+        },
+        "$defs": Value::Object(defs)
+    });
+    prune_unreachable_defs(&mut schema, "$defs");
+    schema
+}
+
+fn build_recovery_schema(accepted: bool) -> Value {
+    let mut defs = serde_json::Map::new();
+    insert_common_pattern_defs(&mut defs);
+    let typed_tools = if accepted {
+        RECOVERY_ACCEPTED_TYPED_TOOLS
+    } else {
+        RECOVERY_UNACCEPTED_TYPED_TOOLS
+    };
+    let mut op_branches = Vec::with_capacity(typed_tools.len());
+    for &tool in typed_tools {
+        op_branches.push(build_one_tool_branch(tool, "$defs", &mut defs));
     }
 
-    prune_unreachable_defs(&mut schema, defs_key);
+    let selectable_tools: Vec<&str> = if accepted {
+        super::tools::NAMES
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| *n != "persona.initialize" && *n != "peer.respond")
+            .collect()
+    } else {
+        UNACCEPTED_ALLOWED_TOOLS.to_vec()
+    };
+
+    defs.insert("WorkJudgment".into(), static_work_judgment_schema());
+    defs.insert("Operation".into(), json!({"oneOf": op_branches}));
+    defs.insert("ContextResource".into(), static_context_resource_schema());
+    defs.insert("Continuation".into(), static_continuation_schema(false));
+
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version",
+            "invocation",
+            "work",
+            "operations",
+            "maintenance",
+            "next_model",
+            "next_context",
+            "continuation",
+            "reply"
+        ],
+        "properties": {
+            "version": {"const": 4},
+            "invocation": {"type": "string", "minLength": 1},
+            "work": {"$ref": "#/$defs/WorkJudgment"},
+            "operations": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 4,
+                "items": {"$ref": "#/$defs/Operation"}
+            },
+            "maintenance": static_no_change_slot_schema(),
+            "next_model": static_preserve_model_schema(),
+            "next_context": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["appraisal", "references", "tools", "working_note"],
+                "properties": {
+                    "appraisal": {
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["kind"],
+                                "properties": {
+                                    "kind": {"const": "keep"}
+                                }
+                            },
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["kind", "reason"],
+                                "properties": {
+                                    "kind": {"const": "baseline"},
+                                    "reason": {"type": "string", "minLength": 1}
+                                }
+                            }
+                        ]
+                    },
+                    "references": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {"$ref": "#/$defs/ContextResource"}
+                    },
+                    "tools": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {"type": "string", "enum": selectable_tools}
+                    },
+                    "working_note": {"type": "string"},
+                    "reason": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}
+                }
+            },
+            "continuation": {"$ref": "#/$defs/Continuation"},
+            "reply": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+            "reply_to": {"anyOf": [{"type": "null"}, {"type": "string", "pattern": "^experience:event-[0-9]+@1$"}]}
+        },
+        "$defs": Value::Object(defs)
+    });
+    prune_unreachable_defs(&mut schema, "$defs");
     schema
 }
 
@@ -2317,28 +2128,6 @@ pub struct WorkJudgment {
     /// Actual outstanding work items.
     pub remaining: Vec<String>,
 }
-/// Disposition of independent work when work_choice_on_wait is present.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkChoice {
-    /// Open or resolved part of original_need.
-    pub open_result: String,
-    /// Exact colon-delimited handle supplied as an observation in this input.
-    pub basis: String,
-    /// Choice about independent work on that result.
-    pub independent: IndependentWork,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum IndependentWork {
-    /// Independent next step to take (stay ready).
-    Pursue { action: String },
-    /// Specific avenue deferred for now.
-    Defer { action: String, reason: String },
-    /// No worthwhile independent step identified now.
-    NoneIdentified { reason: String },
-}
 
 /// Progress judgment against the current brief.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -2351,36 +2140,101 @@ pub enum Judgment {
     SharedSufficient,
 }
 
+/// Combined character + archive maintenance slot (`no_change` fast-path or `detailed`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Maintenance {
+pub enum MaintenanceSlot {
     NoChange {
-        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
-    Change {
-        /// Local operation IDs from this response ([] for operation-free next_model activation/rollback).
-        operations: Vec<String>,
-        reason: String,
-    },
-    Defer {
-        reason: String,
-        /// Condition under which to reconsider a character deferral.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revisit: Option<super::development::Revisit>,
-        /// Behavioral question in your own words.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        question: Option<String>,
-        /// Exact development:id@revision when revisiting an existing question.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        base: Option<String>,
+    Detailed {
+        character: PersonalMaintenance,
+        archive: ArchiveMaintenance,
     },
 }
-/// Ordinary maintenance or a personal trial hypothesis.
+
+impl MaintenanceSlot {
+    pub fn is_no_change(&self) -> bool {
+        match self {
+            Self::NoChange { .. } => true,
+            Self::Detailed { character, archive } => {
+                matches!(character, PersonalMaintenance::NoChange { .. })
+                    && matches!(archive, ArchiveMaintenance::NoChange { .. })
+            }
+        }
+    }
+
+    pub fn character(&self) -> PersonalMaintenance {
+        match self {
+            Self::NoChange { reason } => PersonalMaintenance::NoChange {
+                reason: reason.clone(),
+            },
+            Self::Detailed { character, .. } => character.clone(),
+        }
+    }
+
+    pub fn archive(&self) -> ArchiveMaintenance {
+        match self {
+            Self::NoChange { reason } => ArchiveMaintenance::NoChange {
+                reason: reason.clone(),
+            },
+            Self::Detailed { archive, .. } => archive.clone(),
+        }
+    }
+
+    pub fn considered_experience(&self) -> &[String] {
+        match self {
+            Self::Detailed {
+                character:
+                    PersonalMaintenance::Defer {
+                        considered_experience,
+                        ..
+                    }
+                    | PersonalMaintenance::Change {
+                        considered_experience,
+                        ..
+                    },
+                ..
+            } => considered_experience.as_slice(),
+            _ => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArchiveMaintenance {
+    NoChange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Defer { reason: String },
+    Change { reason: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalMaintenance {
-    Ordinary(Maintenance),
-    Trial(Box<super::development::trial::Disposition>),
+    NoChange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Defer {
+        question: String,
+        #[serde(default)]
+        base: Option<String>,
+        revisit: super::development::Revisit,
+        #[serde(default)]
+        considered_experience: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Change {
+        #[serde(default)]
+        considered_experience: Vec<String>,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -2396,7 +2250,7 @@ pub enum NextModel {
         /// What to observe after adopting a developmental revision.
         #[serde(default)]
         follow_up: Option<String>,
-        /// Null on initial activation, or exact current identity.active_model digest when replacing.
+        /// Null on initial activation, or exact current active model digest when replacing.
         expected_model: Option<String>,
         reason: String,
     },
@@ -2407,12 +2261,13 @@ pub enum NextModel {
         evidence: Vec<String>,
     },
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ContextChoice {
-    /// Active-character appraisal posture: baseline, evaluate, before_action, or reuse.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub appraisal: Option<AppraisalChoice>,
+pub struct NextContext {
+    /// Active-character appraisal posture: keep, baseline, evaluate, or refresh.
+    #[serde(default)]
+    pub appraisal: AppraisalChoice,
     /// Complete resource selection for the next decision ([] clears).
     pub references: Vec<ContextResource>,
     /// Complete selection of extra tool schemas for the next decision.
@@ -2424,39 +2279,25 @@ pub struct ContextChoice {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppraisalChoice {
-    /// Use baseline (all-unknown) situational inputs for the next decision.
-    Baseline { #[serde(default)] #[schemars(required)] reason: String },
-    Evaluate { appraisal: Appraisal, reason: String },
-    /// Pause with no operations/reply to receive inclinations before deciding.
-    BeforeAction {
-        appraisal: Appraisal,
-        #[serde(default)]
-        alternatives: Vec<Alternative>,
+    /// Keep existing valid contextual weather if any, or stay on baseline.
+    #[default]
+    Keep,
+    /// Reset to baseline (all-unknown) situational inputs for the next decision.
+    Baseline { reason: String },
+    /// Score situational weather for subsequent decisions while acting now.
+    Evaluate {
+        appraisal: crate::persona_model::Appraisal,
         reason: String,
     },
-    /// Reuse the supplied current contextual evaluation (omit evaluation or set null).
-    Reuse {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        evaluation: Option<String>,
+    /// Two-turn breaking-news weather refresh: operation-free, reply-free ready turn
+    /// returning deterministic compass needles before acting.
+    Refresh {
+        appraisal: crate::persona_model::Appraisal,
         reason: String,
     },
-}
-
-/// Plain text uses the common situation. A conditional appraisal has its own
-/// evidence and unknowns; it neither replaces current affect nor scores success.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum Alternative {
-    Plain(String),
-    Scoped { action: String, appraisal: Appraisal },
-}
-impl Alternative {
-    pub fn action(&self) -> &str {
-        match self { Self::Plain(text) | Self::Scoped { action: text, .. } => text }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2466,8 +2307,6 @@ pub struct AppraisalUse {
     pub work_version: String,
     pub decision: String,
     pub reason: String,
-    /// Mutable editions behind route-only forecasts at a pause. They must still
-    /// match for the fresh comparison; ordinary reuse selects the common appraisal alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_dependencies: Vec<String>,
 }
@@ -2486,12 +2325,16 @@ pub enum ContextResource {
         end: usize,
     },
 }
+
 impl ContextResource {
     pub fn reference(&self) -> &str {
         match self {
-            Self::Full(reference) | Self::Considered { reference, .. } | Self::Excerpt { reference, .. } => reference,
+            Self::Full(reference)
+            | Self::Considered { reference, .. }
+            | Self::Excerpt { reference, .. } => reference,
         }
     }
+
     pub fn range(&self) -> (Option<usize>, Option<usize>) {
         match self {
             Self::Full(_) | Self::Considered { .. } => (None, None),
@@ -2519,8 +2362,12 @@ impl PublicationKind {
     /// The room notice, not the addressed copy, full edition, or its files.
     pub(super) fn notice(self, reference: &str, record: &Value) -> Value {
         match self {
-            Self::Delivery => json!({"reference":reference,"title":record["title"],"scope":record["scope"]}),
-            Self::PackageReview => json!({"reference":reference,"criterion":record["criterion"],"verdict":record["verdict"]}),
+            Self::Delivery => {
+                json!({"reference":reference,"title":record["title"],"scope":record["scope"]})
+            }
+            Self::PackageReview => {
+                json!({"reference":reference,"criterion":record["criterion"],"verdict":record["verdict"]})
+            }
         }
     }
 
@@ -2536,12 +2383,11 @@ impl PublicationKind {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Continuation {
     /// Immediately run your next autonomous turn; never use when waiting for a human reply.
-    Ready {
-        purpose: String,
-    },
-    /// Pause until a chosen event, peer trigger, or future Unix-second wake_at_unix.
+    Ready { purpose: String },
+    /// Pause until a chosen event, peer trigger, or optional future Unix-second timer.
     Wait {
         reason: String,
+        /// Set to null when waiting for user/peer events (NEVER copy now_unix or a past timestamp; only set a future Unix timestamp strictly > now_unix if you intentionally want a timed reminder).
         wake_at_unix: Option<i64>,
         /// Event kinds or open human_request handles that wake this wait (empty = any arrival).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2554,9 +2400,7 @@ pub enum Continuation {
         on_peer_publication: Vec<PeerPublication>,
     },
     /// Conclude participation when no further contribution is warranted now.
-    Stop {
-        reason: String,
-    },
+    Stop { reason: String },
 }
 
 /// Operation inputs are validated strictly at adoption.
@@ -2577,6 +2421,7 @@ pub struct InitializeModel {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_parameters: Vec<crate::persona_model::Edit>,
 }
+
 impl InitializeModel {
     /// Resolve any readable `named_parameters` alongside raw `package.parameters`
     /// into one canonical, validated `ModelPackage`.
@@ -2600,7 +2445,15 @@ impl InitializeModel {
                 }
                 let key = (resolved.tensor, resolved.row, resolved.column);
                 if !seen.insert(key) {
-                    return Err(format!("duplicate parameter coordinate {key:?} in persona.initialize"));
+                    let coord = describe_parameter_coordinate(
+                        contract,
+                        resolved.tensor,
+                        resolved.row,
+                        resolved.column,
+                    );
+                    return Err(format!(
+                        "duplicate {coord} in persona.initialize — each coordinate may appear at most once"
+                    ));
                 }
                 package.parameters.push(crate::persona_model::Parameter {
                     tensor: resolved.tensor,
@@ -2617,6 +2470,42 @@ impl InitializeModel {
         Ok(package)
     }
 }
+
+fn describe_parameter_coordinate(
+    contract: &crate::persona_model::FeatureContract,
+    tensor: crate::persona_model::Tensor,
+    row: usize,
+    column: usize,
+) -> String {
+    use crate::persona_model::Tensor;
+    let out_name = |idx: usize| -> String {
+        contract
+            .outputs
+            .get(idx)
+            .map(|a| format!("\"{}\"", a.id))
+            .unwrap_or_else(|| format!("#{idx}"))
+    };
+    let in_name = |col: usize| -> String {
+        let axis = contract
+            .inputs
+            .get(col / 2)
+            .map(|a| format!("\"{}\"", a.id))
+            .unwrap_or_else(|| format!("#{}", col / 2));
+        if col % 2 == 1 {
+            format!("{axis} (known)")
+        } else {
+            axis
+        }
+    };
+    match tensor {
+        Tensor::Bias => format!("bias {}", out_name(row)),
+        Tensor::Direct => format!("direct {} <- {}", out_name(row), in_name(column)),
+        Tensor::Hidden => format!("hidden_unit {row} <- {}", in_name(column)),
+        Tensor::HiddenBias => format!("hidden_bias {row}"),
+        Tensor::Output => format!("output {} <- hidden_unit {column}", out_name(row)),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchModel {
@@ -2625,11 +2514,21 @@ pub struct PatchModel {
     pub development: Option<String>,
     pub patch: ParameterPatch,
     pub probes: Vec<Appraisal>,
+    /// Protected non-goals / counterexample commitments that this parameter revision must not degrade (Ch. IV).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_goals: Vec<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EvaluateModel {
-    pub appraisal: Appraisal,
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersonaOrigin {
+    #[default]
+    FreshSeed,
+    ImportedProse { source: String },
+    ImportedCompass {
+        package_digest: String,
+        source: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2638,11 +2537,14 @@ pub struct Persona {
     pub label: String,
     pub seed: String,
     pub seed_author: String,
+    #[serde(default)]
+    pub origin: PersonaOrigin,
     pub model: Option<String>,
     pub epoch: u64,
     pub lifecycle: String,
     pub provider: crate::provider::DirectSettings,
 }
+
 /// Scheduling authority from an operator, not a new choice by the persona.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingResume {
@@ -2675,6 +2577,7 @@ pub struct Participation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appraisal_use: Option<AppraisalUse>,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Work {
     pub id: String,
@@ -2704,7 +2607,9 @@ impl ActivityKind {
     pub(super) fn founding_invitation(self) -> &'static str {
         match self {
             Self::Task => "Choose whether and how to contribute to this need",
-            Self::Social => "An open social invitation. Choose whether to join, what to discuss and when to leave",
+            Self::Social => {
+                "An open social fellowship room (commitment is optional; no formal task obligation required). Choose whether to join, what to discuss, and when to leave"
+            }
         }
     }
 }

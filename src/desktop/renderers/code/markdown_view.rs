@@ -655,9 +655,28 @@ impl RenderedView for MarkdownDocView {
         chips
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        if self.truncated {
+            Some(
+                "Showing first 8 MiB of Markdown document — trailing sections and search matches are omitted."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
+
+        if self.truncated
+            && !crate::desktop::renderers::shell::shell_truncation_banner_active(ui.ctx())
+        {
+            if let Some(msg) = self.truncation_notice() {
+                crate::desktop::renderers::chrome_kit::amber_notice_banner(ui, &msg);
+            }
+        }
 
         let avail_w = ui.available_width().max(180.0_f32);
         let avail_h = ui.available_height().max(120.0_f32);

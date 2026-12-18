@@ -13,7 +13,7 @@ fn resumable_count(app: &App, work: &str) -> usize {
         .filter(|r| {
             let body = &r["body"];
             if body["work"] != work
-                || body["declined"] != false
+                || body["declined"] == true
                 || !body["departure"].is_null()
                 || !body["closed_by_activity"].is_null()
                 || !body["pending_resume"].is_null()
@@ -88,6 +88,8 @@ fn resolve_initial_work(app: &App) -> String {
 struct LoadedMember {
     persona: String,
     handle: String,
+    is_stopped: bool,
+    selected: bool,
     state: &'static str,
     tone: Color32,
     reason: String,
@@ -100,7 +102,6 @@ struct LoadedPlan {
     waiting_badge: Option<String>,
     stopped_badge: Option<String>,
     other_note: Option<String>,
-    confirm_label: String,
 }
 
 impl LoadedPlan {
@@ -111,11 +112,11 @@ impl LoadedPlan {
             .into_iter()
             .map(|member| {
                 let handle = member.participation.handle();
-                let (state, tone, reason) = match member.continuation {
-                    Continuation::Wait { reason, .. } => ("WAITING", TEAL, reason),
+                let (is_stopped, state, tone, reason) = match member.continuation {
+                    Continuation::Wait { reason, .. } => (false, "WAITING", TEAL, reason),
                     Continuation::Stop { reason } => {
                         stopped += 1;
-                        ("STOPPED", theme::ACCENT, reason)
+                        (true, "STOPPED", theme::ACCENT, reason)
                     }
                     Continuation::Ready { .. } => {
                         unreachable!("ready participants are not resumable")
@@ -126,6 +127,10 @@ impl LoadedPlan {
                 LoadedMember {
                     persona: member.persona,
                     handle,
+                    is_stopped,
+                    // Default-check Waiting personas; leave cleanly asleep Stopped personas
+                    // unchecked unless explicitly opted in by the operator.
+                    selected: !is_stopped,
                     state,
                     tone,
                     reason,
@@ -150,11 +155,6 @@ impl LoadedPlan {
                     )
                 )
             }),
-            confirm_label: if count > 0 {
-                format!("Resume {}", counted(count as u64, "persona", "personas"))
-            } else {
-                String::new()
-            },
         }
     }
 }
@@ -194,6 +194,7 @@ impl Form {
         };
         let short_title = excerpt(&title, 120);
         let needs_inspect = !work.is_empty();
+        let paused_scopes = app.paused_controls_for_target(&work, None);
         Self {
             root: app.root.clone(),
             work,
@@ -205,7 +206,7 @@ impl Form {
             rx: None,
             reason: String::new(),
             focused_once: false,
-            start_runner_now: true,
+            start_runner_now: paused_scopes.is_empty(),
         }
     }
 
@@ -217,6 +218,7 @@ impl Form {
         self.work = work;
         self.title = app.work_name(&self.work);
         self.short_title = excerpt(&self.title, 120);
+        self.start_runner_now = app.paused_controls_for_target(&self.work, None).is_empty();
         self.generation = self.generation.wrapping_add(1);
         self.plan = PlanState::Loading;
         self.needs_inspect = false;
@@ -461,7 +463,7 @@ impl Form {
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "Each persona listed will be woken for a fresh decision and can continue, wait, or stop again.",
+                    "Waiting personas are checked by default. Cleanly stopped personas stay unchecked unless you opt them in.",
                 )
                 .size(12.5_f32)
                 .color(p.muted),
@@ -469,57 +471,120 @@ impl Form {
             .wrap(),
         );
         ui.add_space(6.0_f32);
-        for (idx, member) in plan.members.iter().enumerate() {
-            if idx > 0 {
-                ui.add_space(4.0_f32);
-                design::divider_h(ui);
-                ui.add_space(4.0_f32);
+        let work_id = self.work.clone();
+        let waiting_indices: Vec<usize> = plan
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (!m.is_stopped).then_some(i))
+            .collect();
+        let stopped_indices: Vec<usize> = plan
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.is_stopped.then_some(i))
+            .collect();
+        let render_group = |ui: &mut Ui,
+                            heading_label: &str,
+                            indices: &[usize],
+                            members: &mut [LoadedMember]| {
+            if indices.is_empty() {
+                return;
             }
-            let label = app.label(&member.persona);
-            let hue = persona_color(&member.persona);
-            let reason_full = member.reason.as_str();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0_f32;
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::Vec2::splat(24.0_f32),
-                    egui::Sense::hover(),
-                );
-                app.paint_persona_sigil(
-                    ui,
-                    rect,
-                    &member.persona,
-                    Some(self.work.as_str()),
-                );
-                ui.label(design::semibold(label, 13.5_f32).color(p.ink_on(hue, p.panel)))
-                    .on_hover_text(&member.handle);
-                let state_resp = ui
-                    .scope(|ui| {
-                        modal_pill(ui, member.state, member.tone);
-                    })
-                    .response;
-                if !reason_full.trim().is_empty() {
-                    state_resp.on_hover_ui(|ui| {
-                        ui.set_max_width(340.0_f32);
-                        document::markdown(ui, reason_full);
-                    });
-                }
-                if let Some(short) = &member.reason_excerpt {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(short)
-                                .size(12.5_f32)
-                                .color(p.muted),
-                        )
-                        .wrap(),
-                    )
-                    .on_hover_ui(|ui| {
-                        ui.set_max_width(340.0_f32);
-                        document::markdown(ui, reason_full);
-                    });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                design::quiet_section_label(ui, heading_label);
+                if indices.len() > 1 {
+                    let all_sel = indices.iter().all(|&i| members[i].selected);
+                    let toggle_lbl = if all_sel { "Uncheck all" } else { "Check all" };
+                    if theme::ghost_btn(ui, toggle_lbl).clicked() {
+                        for &i in indices {
+                            members[i].selected = !all_sel;
+                        }
+                    }
                 }
             });
+            ui.add_space(3.0_f32);
+            for (pos, &idx) in indices.iter().enumerate() {
+                if pos > 0 {
+                    ui.add_space(4.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(4.0_f32);
+                }
+                let member = &mut members[idx];
+                let label = app.label(&member.persona);
+                let hue = persona_color(&member.persona);
+                let reason_full = member.reason.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                    ui.checkbox(&mut member.selected, "");
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::splat(24.0_f32),
+                        egui::Sense::hover(),
+                    );
+                    app.paint_persona_sigil(
+                        ui,
+                        rect,
+                        &member.persona,
+                        Some(work_id.as_str()),
+                    );
+                    ui.label(design::semibold(label, 13.5_f32).color(p.ink_on(hue, p.panel)))
+                        .on_hover_text(&member.handle);
+                    let state_resp = ui
+                        .scope(|ui| {
+                            modal_pill(ui, member.state, member.tone);
+                        })
+                        .response;
+                    if !reason_full.trim().is_empty() {
+                        state_resp.on_hover_ui(|ui| {
+                            ui.set_max_width(340.0_f32);
+                            document::markdown(ui, &reason_full);
+                        });
+                    }
+                    if let Some(short) = &member.reason_excerpt {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(short)
+                                    .size(12.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        )
+                        .on_hover_ui(|ui| {
+                            ui.set_max_width(340.0_f32);
+                            document::markdown(ui, &reason_full);
+                        });
+                    }
+                });
+            }
+        };
+        if let PlanState::Loaded(Ok(plan_mut)) = &mut self.plan {
+            render_group(
+                ui,
+                "Waiting (checked by default)",
+                &waiting_indices,
+                &mut plan_mut.members,
+            );
+            if !waiting_indices.is_empty() && !stopped_indices.is_empty() {
+                ui.add_space(8.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+            }
+            render_group(
+                ui,
+                "Stopped (cleanly asleep — opt in to wake)",
+                &stopped_indices,
+                &mut plan_mut.members,
+            );
         }
-        if let Some(note) = &plan.other_note {
+        let (selected_count, other_note) = match &self.plan {
+            PlanState::Loaded(Ok(plan)) => (
+                plan.members.iter().filter(|m| m.selected).count(),
+                plan.other_note.clone(),
+            ),
+            _ => (0, None),
+        };
+        if let Some(note) = &other_note {
             ui.add_space(6.0_f32);
             ui.label(
                 RichText::new(note)
@@ -528,17 +593,23 @@ impl Form {
             );
         }
 
-        let confirm = plan.confirm_label.clone();
+        let confirm = if selected_count > 0 {
+            format!("Resume {}", counted(selected_count as u64, "persona", "personas"))
+        } else {
+            "Select personas to resume".to_owned()
+        };
+        let has_reason = !self.reason.trim().is_empty();
+        let can_submit = selected_count > 0 && has_reason;
         ui.add_space(10.0_f32);
         design::divider_h(ui);
         ui.add_space(8.0_f32);
-        let dir_label = form_label(ui, "Direction or follow-up for waking personas");
-        let shortcut_submit = consume_submit_shortcut(ui, app, true);
+        let dir_label = form_label(ui, "Direction or reason for waking personas (required)");
+        let shortcut_submit = consume_submit_shortcut(ui, app, can_submit);
         let reason_resp = ui
             .add(
                 egui::TextEdit::multiline(&mut self.reason)
                     .hint_text(
-                        "Ask a question, redirect the approach, or push for deeper exploration...",
+                        "Explain what changed or what direction you want the waking personas to consider…",
                     )
                     .desired_rows(3)
                     .desired_width(f32::INFINITY),
@@ -547,6 +618,14 @@ impl Form {
         if !self.focused_once {
             self.focused_once = true;
             reason_resp.request_focus();
+        }
+        if !has_reason {
+            ui.add_space(2.0_f32);
+            ui.label(
+                RichText::new("Enter a direction or reason before waking selected personas.")
+                    .size(11.5_f32)
+                    .color(p.muted),
+            );
         }
         ui.add_space(6.0_f32);
         ui.checkbox(
@@ -583,28 +662,38 @@ impl Form {
         );
         BodyState {
             confirm_label: Some(confirm),
-            can_submit: true,
+            can_submit,
             shortcut_submit,
         }
     }
 
-    pub(super) fn build_command(&self) -> Option<Command> {
+    pub(super) fn build_commands(&self) -> Vec<Command> {
         let PlanState::Loaded(Ok(plan)) = &self.plan else {
-            return None;
+            return Vec::new();
         };
-        if plan.members.is_empty() {
-            return None;
-        }
         let trimmed = self.reason.trim();
-        let reason = if trimmed.is_empty() {
-            "Operator resumed the team to continue work.".to_owned()
-        } else {
-            trimmed.to_owned()
-        };
-        Some(Command::ResumeAll {
-            work: self.work.clone(),
-            reason,
-            expected: plan.fingerprint.clone(),
-        })
+        if trimmed.is_empty() || plan.members.is_empty() {
+            return Vec::new();
+        }
+        let selected: Vec<&LoadedMember> = plan.members.iter().filter(|m| m.selected).collect();
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        if selected.len() == plan.members.len() {
+            return vec![Command::ResumeAll {
+                work: self.work.clone(),
+                reason: trimmed.to_owned(),
+                expected: plan.fingerprint.clone(),
+            }];
+        }
+        selected
+            .into_iter()
+            .map(|m| Command::Resume {
+                work: self.work.clone(),
+                persona: m.persona.clone(),
+                reason: trimmed.to_owned(),
+                expected: m.handle.clone(),
+            })
+            .collect()
     }
 }

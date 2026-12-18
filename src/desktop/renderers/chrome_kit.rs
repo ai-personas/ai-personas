@@ -114,3 +114,58 @@ pub fn compact_seg_button(ui: &mut Ui, label: &str, active: bool, p: Palette) ->
     }
     ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
+
+/// Warm honey amber tint for truncation, partial-parse, and display-cap chips and badges.
+pub const AMBER_TONE: Color32 = Color32::from_rgb(232, 178, 94);
+
+/// Slim always-visible amber honesty banner for truncation, partial parses, and display caps.
+pub fn amber_notice_banner(ui: &mut Ui, message: &str) {
+    let dark = ui.visuals().dark_mode;
+    let p = theme::palette(ui);
+    let fill = p
+        .amber
+        .gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 });
+    let surface = p.panel.blend(fill);
+    let ink = p.ink_on(p.amber, surface);
+    let resp = egui::Frame::new()
+        .fill(surface)
+        .stroke(Stroke::NONE)
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.0_f32));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let badge_fill = p
+                    .amber
+                    .gamma_multiply(if dark { 0.28_f32 } else { 0.22_f32 });
+                let badge_surface = surface.blend(badge_fill);
+                egui::Frame::new()
+                    .fill(badge_surface)
+                    .stroke(Stroke::new(0.75_f32, p.amber.gamma_multiply(0.50_f32)))
+                    .corner_radius(3)
+                    .inner_margin(egui::Margin::symmetric(4, 0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                design::mono_bold("!", 10.5_f32)
+                                    .color(p.ink_on(p.amber, badge_surface)),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                ui.add(
+                    egui::Label::new(design::medium(message, 11.5_f32).color(ink)).truncate(),
+                )
+                .on_hover_text(message);
+            });
+        })
+        .response;
+    let r = resp.rect;
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.left(), r.bottom() - 0.5_f32),
+            egui::pos2(r.right(), r.bottom() - 0.5_f32),
+        ],
+        Stroke::new(0.85_f32, p.amber.gamma_multiply(0.42_f32)),
+    );
+}

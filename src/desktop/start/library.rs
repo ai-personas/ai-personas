@@ -176,6 +176,8 @@ impl App {
                                         {
                                             self.open_path = true;
                                             self.open_path_focus = true;
+                                            self.show_global_tracker = false;
+                                            self.restore_desk = None;
                                             ui.close();
                                         }
                                         if ui
@@ -197,7 +199,10 @@ impl App {
                                                 .clicked()
                                         {
                                             self.show_global_tracker = true;
+                                            self.restore_desk = None;
+                                            self.open_path = false;
                                             self.llm_tracker.force_refresh();
+                                            ctx.request_repaint();
                                             ui.close();
                                         }
                                         if ui
@@ -241,8 +246,11 @@ impl App {
                             ) {
                                 self.show_global_tracker = !self.show_global_tracker;
                                 if self.show_global_tracker {
+                                    self.restore_desk = None;
+                                    self.open_path = false;
                                     self.llm_tracker.force_refresh();
                                 }
+                                ctx.request_repaint();
                             }
                             if ui
                                 .add(top_bar_action("File viewer", p, dark))
@@ -278,6 +286,8 @@ impl App {
                                 {
                                     self.open_path = true;
                                     self.open_path_focus = true;
+                                    self.show_global_tracker = false;
+                                    self.restore_desk = None;
                                     ui.close();
                                 }
                             });
@@ -293,8 +303,11 @@ impl App {
                         {
                             self.show_global_tracker = !self.show_global_tracker;
                             if self.show_global_tracker {
+                                self.restore_desk = None;
+                                self.open_path = false;
                                 self.llm_tracker.force_refresh();
                             }
+                            ctx.request_repaint();
                         }
                     });
                 });
@@ -308,18 +321,15 @@ impl App {
             Stroke::new(1.0_f32, p.hairline),
         );
         if start_create_bar {
-            self.create_mode = true;
-            self.expanded_persona = None;
-            self.show_folder_settings = false;
-            self.error = None;
-            self.refresh_default_paths();
-            self.ensure_codex_probed(ctx);
+            self.begin_new_workspace(ctx);
         }
         if pick_folder_bar {
             self.choose_workspace(ctx);
         }
         if open_restore_bar {
             self.error = None;
+            self.show_global_tracker = false;
+            self.open_path = false;
             self.restore_desk = Some(restore::Form::default());
         }
         if self.create_mode {
@@ -357,8 +367,12 @@ impl App {
                         });
                     });
             });
-        self.show_restore_desk(ctx);
-        if self.show_global_tracker {
+        if self.restore_desk.is_some() {
+            self.show_global_tracker = false;
+            self.open_path = false;
+            self.show_restore_desk(ctx);
+        } else if self.show_global_tracker {
+            self.open_path = false;
             let mut open = true;
             let mut open_ws: Option<PathBuf> = None;
             let scrim_id = egui::Id::new("global-llm-tracker-scrim");
@@ -470,8 +484,7 @@ impl App {
                 self.show_global_tracker = false;
                 self.open(ctx, ws);
             }
-        }
-        if self.open_path {
+        } else if self.open_path {
             let mut open = true;
             let mut submit_path = false;
             let scrim_id = egui::Id::new("open-path-scrim");
@@ -510,9 +523,7 @@ impl App {
                     if design::sheet_header_bar(
                         ui,
                         "Open workspace by path",
-                        Some(
-                            "Enter the folder path of a saved persona workspace or session journal.",
-                        ),
+                        Some("Enter the folder path of a saved persona workspace."),
                         true,
                     ) {
                         open = false;
@@ -573,7 +584,7 @@ impl App {
             if submit_path {
                 self.open(
                     ctx,
-                    journal::expand(&PathBuf::from(self.existing_root.trim())),
+                    helpers::expand(&PathBuf::from(self.existing_root.trim())),
                 );
                 self.open_path = false;
             } else {
@@ -690,6 +701,8 @@ impl App {
                                     {
                                         self.open_path = true;
                                         self.open_path_focus = true;
+                                        self.show_global_tracker = false;
+                                        self.restore_desk = None;
                                         ui.close();
                                     }
                                     if ui
@@ -709,16 +722,13 @@ impl App {
                 }
             });
             if start_create {
-                self.create_mode = true;
-                self.expanded_persona = None;
-                self.show_folder_settings = false;
-                self.error = None;
-                self.refresh_default_paths();
-                self.ensure_codex_probed(ctx);
+                self.begin_new_workspace(ctx);
             } else if pick_folder {
                 self.choose_workspace(ctx);
             } else if open_restore {
                 self.error = None;
+                self.show_global_tracker = false;
+                self.open_path = false;
                 self.restore_desk = Some(restore::Form::default());
             }
             return;
@@ -853,6 +863,8 @@ impl App {
                         ui.add_enabled_ui(!busy, |ui| {
                             let chip_fill = p.wash(latest_hue);
                             let chip_ink = p.ink_on(latest_hue, chip_fill);
+                            let chip_muted = p.ink_on(p.muted, chip_fill);
+                            let chip_title_col = p.ink_on(p.text, chip_fill);
                             let chip_border = p.border_for(latest_hue);
                             let max_w = ui.available_width().max(120.0_f32);
                             let prefix_g = egui::WidgetText::from(
@@ -867,7 +879,7 @@ impl App {
                                 egui::TextStyle::Body,
                             );
                             let sep_g = egui::WidgetText::from(
-                                RichText::new("·").size(11.5_f32).color(p.muted),
+                                RichText::new("·").size(11.5_f32).color(chip_muted),
                             )
                             .into_galley(
                                 ui,
@@ -877,7 +889,7 @@ impl App {
                             );
                             let meta_text = format!("· {latest_recency}  ↗");
                             let meta_g = egui::WidgetText::from(
-                                RichText::new(&meta_text).size(11.5_f32).color(p.muted),
+                                RichText::new(&meta_text).size(11.5_f32),
                             )
                             .into_galley(
                                 ui,
@@ -885,25 +897,18 @@ impl App {
                                 f32::INFINITY,
                                 egui::TextStyle::Body,
                             );
-                            let title_max = (max_w
-                                - prefix_g.size().x
-                                - sep_g.size().x
-                                - meta_g.size().x
-                                - 44.0_f32)
-                                .max(48.0_f32);
+                            // Exact horizontal padding: left 10 + three 6px gaps + right 10 = 38px.
+                            let fixed_chrome_w =
+                                prefix_g.size().x + sep_g.size().x + meta_g.size().x + 38.0_f32;
+                            let title_max = (max_w - fixed_chrome_w).max(24.0_f32);
                             let title_g = fit_inline_slug_galley(
                                 ui,
                                 latest_title,
                                 title_max,
                                 12.5_f32,
-                                p.text,
+                                chip_title_col,
                             );
-                            let chip_w = (prefix_g.size().x
-                                + sep_g.size().x
-                                + title_g.size().x
-                                + meta_g.size().x
-                                + 42.0_f32)
-                                .min(max_w);
+                            let chip_w = (fixed_chrome_w + title_g.size().x).min(max_w);
                             let chip_h = 26.0_f32;
                             let (crect, cresp) = ui
                                 .allocate_exact_size(egui::vec2(chip_w, chip_h), Sense::click());
@@ -916,21 +921,27 @@ impl App {
                             } else {
                                 chip_fill
                             };
+                            let hover_ink = p.ink_on(latest_hue, bg);
                             ui.painter().rect(
                                 crect,
                                 7.0_f32,
                                 bg,
                                 Stroke::new(
                                     if hovered { 1.2_f32 } else { 0.9_f32 },
-                                    if hovered { chip_ink } else { chip_border },
+                                    if hovered { hover_ink } else { chip_border },
                                 ),
                                 egui::StrokeKind::Inside,
+                            );
+                            let chip_clip = ui.painter().with_clip_rect(
+                                ui.painter()
+                                    .clip_rect()
+                                    .intersect(crect.shrink2(egui::vec2(2.0_f32, 0.0_f32))),
                             );
                             let mut cx = crect.left() + 10.0_f32;
                             let cy = crect.center().y;
                             let pw = prefix_g.size().x;
                             let ph = prefix_g.size().y;
-                            ui.painter().galley(
+                            chip_clip.galley(
                                 Pos2::new(cx, cy - ph * 0.5_f32),
                                 prefix_g,
                                 chip_ink,
@@ -938,19 +949,25 @@ impl App {
                             cx += pw + 6.0_f32;
                             let sw = sep_g.size().x;
                             let sh = sep_g.size().y;
-                            ui.painter()
-                                .galley(Pos2::new(cx, cy - sh * 0.5_f32), sep_g, p.muted);
+                            chip_clip.galley(
+                                Pos2::new(cx, cy - sh * 0.5_f32),
+                                sep_g,
+                                chip_muted,
+                            );
                             cx += sw + 6.0_f32;
                             let tw = title_g.size().x;
                             let th = title_g.size().y;
-                            ui.painter()
-                                .galley(Pos2::new(cx, cy - th * 0.5_f32), title_g, p.text);
+                            chip_clip.galley(
+                                Pos2::new(cx, cy - th * 0.5_f32),
+                                title_g,
+                                chip_title_col,
+                            );
                             cx += tw + 6.0_f32;
                             let mh = meta_g.size().y;
-                            ui.painter().galley(
+                            chip_clip.galley(
                                 Pos2::new(cx, cy - mh * 0.5_f32),
                                 meta_g,
-                                if hovered { chip_ink } else { p.muted },
+                                if hovered { hover_ink } else { chip_muted },
                             );
                             cresp.widget_info(|| {
                                 egui::WidgetInfo::labeled(
@@ -1015,7 +1032,7 @@ impl App {
             self.library_hovered_studio = Some(0);
         }
 
-        // Data-proportional top spectrum bar reflecting the spotlighted studio's accepted-turn share.
+        // Equal-width peer spectrum bar in stable alphabetical roster order.
         let hr = hero_resp.rect;
         if hr.width() > 36.0_f32 {
             let spotlight = &self.saved[spotlight_idx];
@@ -1368,6 +1385,7 @@ impl App {
             let saved = &self.saved;
             let cursor = self.library_cursor;
             let is_busy = self.busy;
+            let library_gen = self.library_gen;
 
             // Clip-rect virtualized grid: offscreen rows allocate ZERO `ui.columns` and ZERO widgets.
             ui.scope(|ui| {
@@ -1395,8 +1413,14 @@ impl App {
                                     let entry = &saved[saved_idx];
                                     cell.spacing_mut().item_spacing.x = gap;
                                     cell.add_enabled_ui(!is_busy, |ui| {
-                                        let action =
-                                            workspace_tile(ui, entry, saved_idx, TILE_H, is_cursor);
+                                        let action = workspace_tile(
+                                            ui,
+                                            entry,
+                                            saved_idx,
+                                            TILE_H,
+                                            is_cursor,
+                                            library_gen,
+                                        );
                                         if action.hovered {
                                             hovered_card = Some(saved_idx);
                                         }
@@ -1486,7 +1510,11 @@ impl App {
                     (eb.open_human_requests > 0)
                         .cmp(&(ea.open_human_requests > 0))
                         .then_with(|| eb.open_human_requests.cmp(&ea.open_human_requests))
-                        .then_with(|| eb.paused_controls.cmp(&ea.paused_controls))
+                        .then_with(|| {
+                            (eb.canceled_controls + eb.paused_controls)
+                                .cmp(&(ea.canceled_controls + ea.paused_controls))
+                        })
+                        .then_with(|| eb.canceled_controls.cmp(&ea.canceled_controls))
                         .then_with(|| a.cmp(&b))
                 });
             }
@@ -1903,15 +1931,15 @@ fn paint_spectrum_bar(
     if rect.width() <= 4.0_f32 || rect.height() <= 0.0_f32 {
         return;
     }
-    let active_segs: Vec<(Color32, u64)> = segments
+    let has_activity = segments.iter().any(|&(_, turns)| turns > 0);
+    let shown_segs: Vec<Color32> = segments
         .iter()
-        .copied()
-        .filter(|&(_, turns)| turns > 0)
         .take(5)
+        .map(|&(hue, _)| hue)
         .collect();
 
-    // For 0-turn studios, paint a single calm hairline instead of fake equal rainbow bars.
-    if active_segs.is_empty() {
+    // For 0-turn studios, paint a single calm hairline instead of bright bands.
+    if !has_activity || shown_segs.is_empty() {
         let calm_h = 1.5_f32.min(rect.height());
         let calm_rect = Rect::from_min_max(
             rect.min,
@@ -1939,7 +1967,7 @@ fn paint_spectrum_bar(
         }
     };
 
-    let count = active_segs.len();
+    let count = shown_segs.len();
     if count == 1 {
         painter.rect_filled(
             rect,
@@ -1949,65 +1977,26 @@ fn paint_spectrum_bar(
                 sw: 2,
                 se: 2,
             },
-            tone(active_segs[0].0),
+            tone(shown_segs[0]),
         );
         return;
     }
 
-    // Proportional turn-share widths with exact 6% minimum floor (floor-preserving normalization).
-    const MIN_SHARE: f32 = 0.06_f32;
-    let total_turns = active_segs.iter().map(|(_, t)| *t).sum::<u64>().max(1) as f32;
-    let mut weights: Vec<f32> = active_segs
-        .iter()
-        .map(|(_, t)| *t as f32 / total_turns)
-        .collect();
-    let mut pinned = vec![false; count];
-    loop {
-        let mut pinned_sum = 0.0_f32;
-        let mut free_sum = 0.0_f32;
-        for i in 0..count {
-            if pinned[i] {
-                pinned_sum += MIN_SHARE;
-            } else {
-                free_sum += weights[i];
-            }
-        }
-        let scale = if free_sum > 0.0_f32 {
-            (1.0_f32 - pinned_sum).max(0.0_f32) / free_sum
-        } else {
-            0.0_f32
-        };
-        let mut newly_pinned = false;
-        for i in 0..count {
-            if !pinned[i] && weights[i] * scale < MIN_SHARE {
-                pinned[i] = true;
-                weights[i] = MIN_SHARE;
-                newly_pinned = true;
-            }
-        }
-        if !newly_pinned {
-            for i in 0..count {
-                if !pinned[i] {
-                    weights[i] *= scale;
-                }
-            }
-            break;
-        }
-    }
-
+    // Equal-width bands for all shown studio peers in stable alphabetical roster order.
     let gap = if rect.width() > 90.0_f32 {
         2.0_f32
     } else {
         1.0_f32
     };
     let usable_w = (rect.width() - gap * (count - 1) as f32).max(1.0_f32);
+    let seg_w = usable_w / count as f32;
     let mut cursor_x = rect.left();
-    for (idx, (&(hue, _), &share)) in active_segs.iter().zip(weights.iter()).enumerate() {
+    for (idx, &hue) in shown_segs.iter().enumerate() {
         let left = cursor_x;
         let right = if idx + 1 == count {
             rect.right()
         } else {
-            (left + usable_w * share).min(rect.right())
+            (left + seg_w).min(rect.right())
         };
         if right > left {
             let seg_rect =
@@ -2025,9 +2014,9 @@ fn paint_spectrum_bar(
 }
 
 /// Live Interactive Studio Spotlight inside the framed Hero Optical Plinth.
-/// Renders ONLY the spotlighted studio's real personas sized/ordered by real accepted turn share
-/// (equal if 0 turns), real persona names + epoch (`e2` when > 1), subtle connecting arcs ONLY
-/// when real inter-persona interaction edges exist, hoverable crystals, and click-to-open plinth.
+/// Renders ONLY the spotlighted studio's real personas at uniform visual scale in stable
+/// alphabetical roster order, real persona names + epoch (`e2` when > 1), subtle connecting arcs
+/// ONLY when real inter-persona interaction edges exist, hoverable crystals, and click-to-open plinth.
 fn paint_studio_spotlight(
     ui: &mut Ui,
     size: Vec2,
@@ -2049,10 +2038,11 @@ fn paint_studio_spotlight(
     let extra_people = studio.people.len().saturating_sub(shown);
     let total_turns: u64 = studio.people.iter().map(|person| person.accepted_turns).sum();
 
-    // Compute clean orbital node positions & turn-share crystal diameters.
+    // Compute clean orbital node positions & uniform peer crystal diameters.
     let top_bar_h = 24.0_f32;
     let label_band_h = 22.0_f32;
-    let usable_w = (rect.width() - 20.0_f32).max(40.0_f32);
+    let extra_reserve = if extra_people > 0 { 32.0_f32 } else { 0.0_f32 };
+    let usable_w = (rect.width() - 20.0_f32 - extra_reserve).max(40.0_f32);
     let slot_w = if shown > 0 {
         usable_w / shown as f32
     } else {
@@ -2080,15 +2070,8 @@ fn paint_studio_spotlight(
             0.0_f32
         };
         let cy = crystal_mid_y + lift;
-        let raw_d = if total_turns > 0 {
-            let share = (person.accepted_turns as f32 / total_turns as f32).clamp(0.0_f32, 1.0_f32);
-            26.0_f32 + 18.0_f32 * share.sqrt()
-        } else if shown <= 2 {
-            38.0_f32
-        } else {
-            33.0_f32
-        };
-        let max_slot_d = (slot_w - 10.0_f32).clamp(22.0_f32, 44.0_f32);
+        let raw_d = if shown <= 2 { 38.0_f32 } else { 34.0_f32 };
+        let max_slot_d = (slot_w - 10.0_f32).clamp(22.0_f32, 40.0_f32);
         let diameter = (raw_d * h_scale).clamp(22.0_f32, max_slot_d);
         let slot_rect = Rect::from_min_max(
             Pos2::new(
@@ -2131,11 +2114,6 @@ fn paint_studio_spotlight(
         let p_turns = node.person.accepted_turns;
         let p_epoch = node.person.epoch;
         let p_col = node.color;
-        let share_pct = if total_turns > 0 {
-            Some(((p_turns as f64 / total_turns as f64) * 100.0).round() as u64)
-        } else {
-            None
-        };
         let partner_summary: Vec<String> = studio
             .interaction_edges
             .iter()
@@ -2171,12 +2149,13 @@ fn paint_studio_spotlight(
                     );
                 }
             });
-            let turns_line = match share_pct {
-                Some(pct) => format!(
-                    "{p_turns} accepted {} ({pct}% share)",
+            let turns_line = if p_turns > 0 {
+                format!(
+                    "{p_turns} accepted {}",
                     if p_turns == 1 { "turn" } else { "turns" }
-                ),
-                None => "0 accepted turns".to_owned(),
+                )
+            } else {
+                "0 accepted turns".to_owned()
             };
             ui.label(RichText::new(turns_line).size(12.0_f32).color(tp.text));
             let epoch_line = if p_epoch > 0 {
@@ -2220,7 +2199,7 @@ fn paint_studio_spotlight(
     let painter = ui.painter().with_clip_rect(clip);
     let corner = egui::CornerRadius::same(8);
 
-    // 1. Recessed optical plinth + soft ambient glow from the studio's real lead persona(s).
+    // 1. Recessed optical plinth + soft ambient glow from the studio's personas.
     let well_bg = if dark {
         p.plinth.lerp_to_gamma(Color32::from_rgb(18, 22, 27), 0.50_f32)
     } else {
@@ -2228,16 +2207,17 @@ fn paint_studio_spotlight(
     };
     painter.rect_filled(rect, corner, well_bg);
 
+    let glow_tint = |hue: Color32| if dark { hue } else { p.ink(hue) };
     let base_r = rect.height().min(rect.width() * 0.48_f32);
     if let Some(first) = nodes.first() {
-        let lead = first.color;
+        let lead = glow_tint(first.color);
         let glow_c = Pos2::new(
             rect.left() + rect.width() * 0.28_f32,
             rect.top() + rect.height() * 0.52_f32,
         );
         for (factor, alpha_dark, alpha_light) in [
-            (1.15_f32, 0.036_f32, 0.022_f32),
-            (0.68_f32, 0.062_f32, 0.038_f32),
+            (1.15_f32, 0.036_f32, 0.026_f32),
+            (0.68_f32, 0.062_f32, 0.044_f32),
         ] {
             let a = if dark { alpha_dark } else { alpha_light };
             painter.circle_filled(glow_c, base_r * factor, lead.gamma_multiply(a));
@@ -2247,12 +2227,13 @@ fn paint_studio_spotlight(
                 rect.left() + rect.width() * 0.74_f32,
                 rect.top() + rect.height() * 0.56_f32,
             );
+            let second_tint = glow_tint(second.color);
             for (factor, alpha_dark, alpha_light) in [
-                (1.05_f32, 0.032_f32, 0.020_f32),
-                (0.62_f32, 0.054_f32, 0.034_f32),
+                (1.05_f32, 0.032_f32, 0.022_f32),
+                (0.62_f32, 0.054_f32, 0.038_f32),
             ] {
                 let a = if dark { alpha_dark } else { alpha_light };
-                painter.circle_filled(glow_c2, base_r * factor, second.color.gamma_multiply(a));
+                painter.circle_filled(glow_c2, base_r * factor, second_tint.gamma_multiply(a));
             }
         }
     }
@@ -2262,6 +2243,8 @@ fn paint_studio_spotlight(
 
     // 3. Crisp top spotlight caption showing which studio is live-spotlighted + hover `Open ↗`.
     let lead_col = nodes.first().map(|n| n.color).unwrap_or(p.accent);
+    let well_text = p.ink_on(p.text, well_bg);
+    let well_muted = p.ink_on(p.muted, well_bg);
     let right_caption_text = if plinth_hovered {
         "Open ↗".to_owned()
     } else if total_turns > 0 {
@@ -2273,9 +2256,9 @@ fn paint_studio_spotlight(
         format_relative_recency(studio.last_activity.or(studio.opened), studio.editable)
     };
     let right_caption_col = if plinth_hovered {
-        p.ink(lead_col)
+        p.ink_on(lead_col, well_bg)
     } else {
-        p.muted
+        well_muted
     };
     let right_g = egui::WidgetText::from(if plinth_hovered {
         design::semibold(right_caption_text.as_str(), 11.0_f32).color(right_caption_col)
@@ -2302,12 +2285,17 @@ fn paint_studio_spotlight(
         right_caption_col,
     );
 
-    let title_max_w = (rect.width() - right_w - 30.0_f32).max(40.0_f32);
-    let title_g = fit_inline_slug_galley(ui, studio_title, title_max_w, 12.0_f32, p.text);
-    painter.galley(
+    let title_right_limit = (rect.right() - 10.0_f32 - right_w - 8.0_f32).max(rect.left() + 14.0_f32);
+    let title_max_w = (title_right_limit - (rect.left() + 10.0_f32)).max(24.0_f32);
+    let title_g = fit_inline_slug_galley(ui, studio_title, title_max_w, 12.0_f32, well_text);
+    let title_clip = painter.with_clip_rect(clip.intersect(Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0_f32, rect.top()),
+        Pos2::new(title_right_limit, rect.top() + top_bar_h),
+    )));
+    title_clip.galley(
         Pos2::new(rect.left() + 10.0_f32, header_cy - title_g.size().y * 0.5_f32),
         title_g,
-        p.text,
+        well_text,
     );
 
     // 4. Real persona crystals + subtle connecting arcs ONLY for real inter-persona edges.
@@ -2320,13 +2308,13 @@ fn paint_studio_spotlight(
         let empty_g = painter.layout_no_wrap(
             empty_label.to_owned(),
             FontId::proportional(12.0_f32),
-            p.muted,
+            well_muted,
         );
         let ts = empty_g.size();
         painter.galley(
             Pos2::new(rect.center().x - ts.x * 0.5_f32, crystal_mid_y - ts.y * 0.5_f32),
             empty_g,
-            p.muted,
+            well_muted,
         );
     } else {
         // Draw subtle connecting arcs ONLY when real inter-persona interaction edges exist.
@@ -2386,28 +2374,25 @@ fn paint_studio_spotlight(
             let is_hov = hovered_node == Some(i);
             let glow_r = node.diameter * if is_hov { 0.80_f32 } else { 0.66_f32 };
             let glow_a = if is_hov {
-                if dark { 0.24_f32 } else { 0.14_f32 }
+                if dark { 0.24_f32 } else { 0.16_f32 }
             } else if dark {
                 0.13_f32
             } else {
-                0.075_f32
+                0.085_f32
             };
-            painter.circle_filled(node.pos, glow_r, node.color.gamma_multiply(glow_a));
+            painter.circle_filled(node.pos, glow_r, glow_tint(node.color).gamma_multiply(glow_a));
             let sigil_rect = Rect::from_center_size(node.pos, Vec2::splat(node.diameter));
-            let spec = seeded_crystal_spec(
-                &node.person.id,
-                &node.person.label,
-                node.person.epoch,
-            );
+            let mut spec = design::PersonaSigilSpec::seeded(&node.person.id);
+            spec.epoch = node.person.epoch;
             design::persona_sigil(ui, sigil_rect, &node.person.label, node.color, &spec);
 
             let label_max_w = (slot_w - 6.0_f32).max(28.0_f32);
             let mut label_job = egui::text::LayoutJob::default();
             label_job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
             let name_col = if is_hov {
-                p.ink(node.color)
+                p.ink_on(node.color, well_bg)
             } else {
-                p.text
+                well_text
             };
             label_job.append(
                 node.person.label.as_str(),
@@ -2431,7 +2416,11 @@ fn paint_studio_spotlight(
                     0.0_f32,
                     egui::TextFormat {
                         font_id: FontId::monospace(10.0_f32),
-                        color: if is_hov { p.ink(node.color) } else { p.muted },
+                        color: if is_hov {
+                            p.ink_on(node.color, well_bg)
+                        } else {
+                            well_muted
+                        },
                         ..Default::default()
                     },
                 );
@@ -2441,20 +2430,40 @@ fn paint_studio_spotlight(
             let lh = lg.size().y;
             let label_y = (node.pos.y + node.diameter * 0.5_f32 + 4.0_f32)
                 .min(rect.bottom() - lh - 4.0_f32);
-            painter.galley(Pos2::new(node.pos.x - lw * 0.5_f32, label_y), lg, name_col);
+            let min_lx = rect.left() + 6.0_f32;
+            let max_lx = (rect.right() - extra_reserve - lw - 6.0_f32).max(min_lx);
+            let label_x = (node.pos.x - lw * 0.5_f32).clamp(min_lx, max_lx);
+            painter.galley(Pos2::new(label_x, label_y), lg, name_col);
         }
 
         if extra_people > 0 {
+            let more_col = p.ink_on(p.muted, p.header);
             let more_g = painter.layout_no_wrap(
                 format!("+{extra_people}"),
-                FontId::monospace(10.0_f32),
-                p.muted,
+                FontId::monospace(10.5_f32),
+                more_col,
             );
             let ms = more_g.size();
+            let badge_w = (ms.x + 10.0_f32).max(24.0_f32);
+            let badge_h = 20.0_f32;
+            let badge_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - 8.0_f32 - badge_w * 0.5_f32, crystal_mid_y),
+                egui::vec2(badge_w, badge_h),
+            );
+            painter.rect(
+                badge_rect,
+                10.0_f32,
+                p.header,
+                Stroke::new(0.8_f32, p.border),
+                egui::StrokeKind::Inside,
+            );
             painter.galley(
-                Pos2::new(rect.right() - ms.x - 8.0_f32, rect.bottom() - ms.y - 5.0_f32),
+                Pos2::new(
+                    badge_rect.center().x - ms.x * 0.5_f32,
+                    badge_rect.center().y - ms.y * 0.5_f32,
+                ),
                 more_g,
-                p.muted,
+                more_col,
             );
         }
     }
@@ -2475,6 +2484,588 @@ fn paint_studio_spotlight(
     clicked_any
 }
 
+#[derive(Clone, Default)]
+struct WorkspacePauseDetail {
+    active_personas: usize,
+    paused_personas: usize,
+    canceled_personas: usize,
+    paused_works: usize,
+    canceled_works: usize,
+    paused_controls: usize,
+    canceled_controls: usize,
+    global_state: Option<String>,
+    admission_state: Option<String>,
+    workspace_paused: bool,
+    workspace_canceled: bool,
+    paused_names: Vec<String>,
+    canceled_names: Vec<String>,
+    primary_paused_reason: Option<String>,
+    primary_canceled_reason: Option<String>,
+    resolved_from_db: bool,
+}
+
+impl WorkspacePauseDetail {
+    fn fallback(paused_controls: usize, canceled_controls: usize) -> Self {
+        Self {
+            paused_controls,
+            canceled_controls,
+            workspace_paused: paused_controls > 0 && canceled_controls == 0,
+            workspace_canceled: canceled_controls > 0,
+            resolved_from_db: false,
+            ..Self::default()
+        }
+    }
+
+    fn canceled_pill_text(&self) -> Option<String> {
+        if self.resolved_from_db {
+            if self.canceled_personas > 0 {
+                Some(format!("{} canceled", self.canceled_personas))
+            } else if self.workspace_canceled || self.canceled_works > 0 {
+                Some("Canceled".to_owned())
+            } else {
+                None
+            }
+        } else if self.canceled_controls > 0 {
+            Some("Canceled".to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn paused_pill_text(&self) -> Option<String> {
+        if self.resolved_from_db {
+            if self.paused_personas > 0 {
+                Some(format!("{} paused", self.paused_personas))
+            } else if self.workspace_paused || self.paused_works > 0 {
+                Some("Paused".to_owned())
+            } else {
+                None
+            }
+        } else if self.paused_controls > 0 {
+            Some("Paused".to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn paused_tooltip(&self) -> (String, String) {
+        if !self.resolved_from_db {
+            return (
+                "Studio paused".to_owned(),
+                "Scheduling is paused — open this studio to resume when ready.".to_owned(),
+            );
+        }
+        let p_word = |n: usize| if n == 1 { "persona" } else { "personas" };
+        let w_word = |n: usize| if n == 1 { "work" } else { "works" };
+        let title = if self.paused_personas > 0
+            && self.active_personas > 0
+            && self.paused_personas == self.active_personas
+        {
+            if self.global_state.as_deref() == Some("paused") {
+                format!(
+                    "All {} {} paused · Workspace paused",
+                    self.paused_personas,
+                    p_word(self.paused_personas)
+                )
+            } else if self.admission_state.as_deref() == Some("paused") {
+                format!(
+                    "All {} {} paused · Draining",
+                    self.paused_personas,
+                    p_word(self.paused_personas)
+                )
+            } else {
+                format!(
+                    "All {} {} paused",
+                    self.paused_personas,
+                    p_word(self.paused_personas)
+                )
+            }
+        } else if self.paused_personas > 0 {
+            if !self.paused_names.is_empty() && self.paused_names.len() <= 2 {
+                format!(
+                    "{} of {} {} paused ({})",
+                    self.paused_personas,
+                    self.active_personas,
+                    p_word(self.active_personas),
+                    self.paused_names.join(", ")
+                )
+            } else if self.paused_works > 0
+                && self.global_state.is_none()
+                && self.admission_state.is_none()
+            {
+                format!(
+                    "{} of {} {} paused ({} {} paused)",
+                    self.paused_personas,
+                    self.active_personas,
+                    p_word(self.active_personas),
+                    self.paused_works,
+                    w_word(self.paused_works)
+                )
+            } else {
+                format!(
+                    "{} of {} {} paused",
+                    self.paused_personas,
+                    self.active_personas,
+                    p_word(self.active_personas)
+                )
+            }
+        } else if self.admission_state.as_deref() == Some("paused") {
+            "Draining · New calls paused".to_owned()
+        } else {
+            "Workspace paused".to_owned()
+        };
+        let detail = if let Some(reason) = self.primary_paused_reason.as_deref() {
+            format!(
+                "{}\nOpen this studio to resume when ready.",
+                clip_reason(reason, 140)
+            )
+        } else {
+            "Scheduling is paused — open this studio to resume when ready.".to_owned()
+        };
+        (title, detail)
+    }
+
+    fn canceled_tooltip(&self) -> (String, String) {
+        if !self.resolved_from_db {
+            return (
+                "Studio canceled".to_owned(),
+                "Run was canceled — open this studio to inspect or resume when ready.".to_owned(),
+            );
+        }
+        let p_word = |n: usize| if n == 1 { "persona" } else { "personas" };
+        let w_word = |n: usize| if n == 1 { "work" } else { "works" };
+        let title = if self.canceled_personas > 0
+            && self.active_personas > 0
+            && self.canceled_personas == self.active_personas
+        {
+            if self.global_state.as_deref() == Some("canceled") {
+                format!(
+                    "All {} {} canceled · Workspace canceled",
+                    self.canceled_personas,
+                    p_word(self.canceled_personas)
+                )
+            } else {
+                format!(
+                    "All {} {} canceled",
+                    self.canceled_personas,
+                    p_word(self.canceled_personas)
+                )
+            }
+        } else if self.canceled_personas > 0 {
+            if !self.canceled_names.is_empty() && self.canceled_names.len() <= 2 {
+                format!(
+                    "{} of {} {} canceled ({})",
+                    self.canceled_personas,
+                    self.active_personas,
+                    p_word(self.active_personas),
+                    self.canceled_names.join(", ")
+                )
+            } else if self.canceled_works > 0
+                && self.global_state.is_none()
+                && self.admission_state.is_none()
+            {
+                format!(
+                    "{} of {} {} canceled ({} {} canceled)",
+                    self.canceled_personas,
+                    self.active_personas,
+                    p_word(self.active_personas),
+                    self.canceled_works,
+                    w_word(self.canceled_works)
+                )
+            } else {
+                format!(
+                    "{} of {} {} canceled",
+                    self.canceled_personas,
+                    self.active_personas,
+                    p_word(self.active_personas)
+                )
+            }
+        } else {
+            "Workspace canceled".to_owned()
+        };
+        let detail = if let Some(reason) = self.primary_canceled_reason.as_deref() {
+            format!(
+                "{}\nOpen this studio to inspect or resume when ready.",
+                clip_reason(reason, 140)
+            )
+        } else {
+            "Run was canceled — open this studio to inspect or resume when ready.".to_owned()
+        };
+        (title, detail)
+    }
+}
+
+fn clip_reason(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn query_workspace_pause_detail(root: &Path) -> rusqlite::Result<WorkspacePauseDetail> {
+    let db_path = root.join("neural.sqlite");
+    let database = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    database.busy_timeout(std::time::Duration::from_millis(40))?;
+    database.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
+
+    let mut paused_controls = 0usize;
+    let mut canceled_controls = 0usize;
+    let mut global_control: Option<(String, String)> = None;
+    let mut admission_control: Option<(String, String)> = None;
+    let mut work_controls: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut persona_controls: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = database.prepare(
+            "SELECT scope, state, COALESCE(reason, '')
+             FROM controls
+             WHERE state IN ('paused', 'canceled') AND scope NOT LIKE 'job:%'
+             ORDER BY scope",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (scope, state, reason_raw) = row?;
+            let reason = reason_raw.trim().to_owned();
+            if state == "canceled" {
+                canceled_controls += 1;
+            } else {
+                paused_controls += 1;
+            }
+            if scope == "global" {
+                global_control = Some((state, reason));
+            } else if scope == "admission" {
+                admission_control = Some((state, reason));
+            } else if let Some(wid) = scope.strip_prefix("work:") {
+                if !wid.is_empty() {
+                    work_controls.insert(wid.to_owned(), (state, reason));
+                }
+            } else if let Some(pid) = scope.strip_prefix("persona:") {
+                if !pid.is_empty() {
+                    persona_controls.insert(pid.to_owned(), (state, reason));
+                }
+            }
+        }
+    }
+
+    let mut personas: Vec<(String, String, bool)> = Vec::new();
+    {
+        let mut stmt = database.prepare(
+            "SELECT h.id,
+                    COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
+                    CASE
+                        WHEN COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.lifecycle'),'') = 'retired'
+                          OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.retired'), 0) = 1
+                        THEN 1 ELSE 0
+                    END
+             FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='persona'
+             ORDER BY 2 COLLATE NOCASE, h.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        for row in rows {
+            personas.push(row?);
+        }
+    }
+
+    let mut open_works: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = database.prepare(
+            "SELECT h.id
+             FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='work'
+               AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.phase'),'open') != 'dissolved'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let wid = row?;
+            if !wid.is_empty() {
+                open_works.insert(wid);
+            }
+        }
+    }
+
+    let mut has_open_part: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut persona_active_works: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut work_active_members: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if !open_works.is_empty() {
+        let mut stmt = database.prepare(
+            "SELECT o.bytes
+             FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='participation'",
+        )?;
+        let rows = stmt.query_map([], |row| match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                Ok(b.to_vec())
+            }
+            _ => Ok(Vec::new()),
+        })?;
+        for row in rows {
+            let bytes = row?;
+            let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let pid = body["persona"].as_str().unwrap_or("");
+            let wid = body["work"].as_str().unwrap_or("");
+            if pid.is_empty() || wid.is_empty() || !open_works.contains(wid) {
+                continue;
+            }
+            has_open_part.insert(pid.to_owned());
+            let closed = body["closed_by_activity"].is_string()
+                || body["closed_by_activity"].is_object();
+            let departed = body["departure"].is_string() || body["departure"].is_object();
+            let declined = body["declined"] == true;
+            if closed || departed || declined {
+                continue;
+            }
+            let stopped = matches!(
+                body["continuation"]["kind"].as_str(),
+                Some("stop" | "stopped")
+            ) && body["pending_resume"].is_null();
+            if stopped {
+                continue;
+            }
+            let p_works = persona_active_works.entry(pid.to_owned()).or_default();
+            if !p_works.iter().any(|w| w == wid) {
+                p_works.push(wid.to_owned());
+            }
+            let w_members = work_active_members.entry(wid.to_owned()).or_default();
+            if !w_members.iter().any(|p| p == pid) {
+                w_members.push(pid.to_owned());
+            }
+        }
+    }
+
+    fn pick_better_hold<'a>(
+        current: Option<(u8, u8, &'a str, &'a str)>,
+        scope_rank: u8,
+        state: &'a str,
+        reason: &'a str,
+    ) -> Option<(u8, u8, &'a str, &'a str)> {
+        let severity_rank = if state == "canceled" { 0 } else { 1 };
+        let candidate = (severity_rank, scope_rank, state, reason);
+        match current {
+            None => Some(candidate),
+            Some(prev) if (candidate.0, candidate.1) < (prev.0, prev.1) => Some(candidate),
+            Some(prev) => Some(prev),
+        }
+    }
+
+    let mut active_personas = 0usize;
+    let mut paused_personas = 0usize;
+    let mut canceled_personas = 0usize;
+    let mut paused_names: Vec<String> = Vec::new();
+    let mut canceled_names: Vec<String> = Vec::new();
+    let mut persona_state: std::collections::HashMap<String, &'static str> =
+        std::collections::HashMap::new();
+    let mut primary_paused_reason: Option<String> = global_control
+        .as_ref()
+        .filter(|(st, r)| st == "paused" && !r.is_empty())
+        .map(|(_, r)| r.clone())
+        .or_else(|| {
+            admission_control
+                .as_ref()
+                .filter(|(st, r)| st == "paused" && !r.is_empty())
+                .map(|(_, r)| r.clone())
+        });
+    let mut primary_canceled_reason: Option<String> = global_control
+        .as_ref()
+        .filter(|(st, r)| st == "canceled" && !r.is_empty())
+        .map(|(_, r)| r.clone())
+        .or_else(|| {
+            admission_control
+                .as_ref()
+                .filter(|(st, r)| st == "canceled" && !r.is_empty())
+                .map(|(_, r)| r.clone())
+        });
+
+    for (pid, label, retired) in &personas {
+        if *retired {
+            continue;
+        }
+        active_personas += 1;
+        let active_works = persona_active_works
+            .get(pid.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if has_open_part.contains(pid.as_str()) && active_works.is_empty() {
+            continue;
+        }
+        let mut best: Option<(u8, u8, &str, &str)> = None;
+        if let Some((state, reason)) = persona_controls.get(pid.as_str()) {
+            best = pick_better_hold(best, 0, state.as_str(), reason.as_str());
+        }
+        for wid in active_works {
+            if let Some((state, reason)) = work_controls.get(wid.as_str()) {
+                best = pick_better_hold(best, 1, state.as_str(), reason.as_str());
+            }
+        }
+        if let Some((state, reason)) = global_control.as_ref() {
+            best = pick_better_hold(best, 2, state.as_str(), reason.as_str());
+        }
+        if let Some((state, reason)) = admission_control.as_ref() {
+            best = pick_better_hold(best, 3, state.as_str(), reason.as_str());
+        }
+        if let Some((_, _, state, reason)) = best {
+            if state == "canceled" {
+                canceled_personas += 1;
+                canceled_names.push(label.clone());
+                persona_state.insert(pid.clone(), "canceled");
+                if primary_canceled_reason.is_none() && !reason.is_empty() {
+                    primary_canceled_reason = Some(reason.to_owned());
+                }
+            } else {
+                paused_personas += 1;
+                paused_names.push(label.clone());
+                persona_state.insert(pid.clone(), "paused");
+                if primary_paused_reason.is_none() && !reason.is_empty() {
+                    primary_paused_reason = Some(reason.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut paused_works = 0usize;
+    let mut canceled_works = 0usize;
+    for wid in &open_works {
+        let mut best: Option<(u8, u8, &str, &str)> = None;
+        if let Some((state, reason)) = work_controls.get(wid.as_str()) {
+            best = pick_better_hold(best, 1, state.as_str(), reason.as_str());
+        }
+        if let Some((state, reason)) = global_control.as_ref() {
+            best = pick_better_hold(best, 2, state.as_str(), reason.as_str());
+        }
+        if let Some((state, reason)) = admission_control.as_ref() {
+            best = pick_better_hold(best, 3, state.as_str(), reason.as_str());
+        }
+        let work_hold = if let Some((_, _, state, _)) = best {
+            Some(state)
+        } else if let Some(members) = work_active_members.get(wid.as_str()).filter(|m| !m.is_empty())
+        {
+            let mut all_held = true;
+            let mut any_paused = false;
+            let mut any_canceled = false;
+            for member in members {
+                match persona_state.get(member.as_str()).copied() {
+                    Some("paused") => any_paused = true,
+                    Some("canceled") => any_canceled = true,
+                    _ => {
+                        all_held = false;
+                        break;
+                    }
+                }
+            }
+            if all_held && any_paused {
+                Some("paused")
+            } else if all_held && any_canceled {
+                Some("canceled")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(state) = work_hold {
+            if state == "canceled" {
+                canceled_works += 1;
+            } else {
+                paused_works += 1;
+            }
+        }
+    }
+
+    let global_state = global_control.map(|(st, _)| st);
+    let admission_state = admission_control.map(|(st, _)| st);
+    let workspace_canceled = global_state.as_deref() == Some("canceled")
+        || admission_state.as_deref() == Some("canceled")
+        || (active_personas > 0 && canceled_personas == active_personas);
+    let workspace_paused = !workspace_canceled
+        && (global_state.as_deref() == Some("paused")
+            || admission_state.as_deref() == Some("paused")
+            || (active_personas > 0
+                && paused_personas + canceled_personas == active_personas
+                && paused_personas > 0));
+
+    Ok(WorkspacePauseDetail {
+        active_personas,
+        paused_personas,
+        canceled_personas,
+        paused_works,
+        canceled_works,
+        paused_controls,
+        canceled_controls,
+        global_state,
+        admission_state,
+        workspace_paused,
+        workspace_canceled,
+        paused_names,
+        canceled_names,
+        primary_paused_reason,
+        primary_canceled_reason,
+        resolved_from_db: true,
+    })
+}
+
+fn resolve_workspace_pause_detail(
+    entry: &SavedWorkspace,
+    library_gen: u64,
+) -> WorkspacePauseDetail {
+    if entry.paused_controls == 0 && entry.canceled_controls == 0 {
+        return WorkspacePauseDetail::default();
+    }
+    if !entry.editable {
+        return WorkspacePauseDetail::fallback(entry.paused_controls, entry.canceled_controls);
+    }
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(PathBuf, u64, usize, usize), WorkspacePauseDetail>,
+        >,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (
+        entry.path.clone(),
+        library_gen,
+        entry.paused_controls,
+        entry.canceled_controls,
+    );
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let resolved = query_workspace_pause_detail(&entry.path).unwrap_or_else(|_| {
+        WorkspacePauseDetail::fallback(entry.paused_controls, entry.canceled_controls)
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.retain(|k, _| k.1 == library_gen);
+        }
+        guard.insert(key, resolved.clone());
+    }
+    resolved
+}
+
 #[derive(Default)]
 struct TileAction {
     open: bool,
@@ -2488,6 +3079,7 @@ fn workspace_tile(
     saved_idx: usize,
     tile_h: f32,
     is_cursor: bool,
+    library_gen: u64,
 ) -> TileAction {
     let root = &entry.path;
     let name = entry.display_title.as_str();
@@ -2515,7 +3107,7 @@ fn workspace_tile(
         )
     });
 
-    // Data-proportional spectrum segments (already ordered by accepted turns descending).
+    // Equal-width peer spectrum segments in stable alphabetical roster order.
     let persona_segments: Vec<(Color32, u64)> = entry
         .people
         .iter()
@@ -2523,9 +3115,9 @@ fn workspace_tile(
         .map(|person| (neural::persona_color(&person.id), person.accepted_turns))
         .collect();
 
-    // Lead contributor drives the subtle accent when personas exist.
-    let accent = if let Some(&(lead_hue, _)) = persona_segments.first() {
-        lead_hue
+    // First alphabetical studio peer hue anchors the subtle card accent when personas exist.
+    let accent = if let Some(&(peer_hue, _)) = persona_segments.first() {
+        peer_hue
     } else {
         let fallback_accents = [p.accent, p.green, p.blue, p.purple];
         let hash = name
@@ -2534,6 +3126,7 @@ fn workspace_tile(
         fallback_accents[hash % fallback_accents.len()]
     };
     let accent_ink = p.ink(accent);
+    let surface_hue = if dark { accent } else { accent_ink };
     let pointer_on_card = response.hovered() || response.contains_pointer();
     let active = pointer_on_card || response.has_focus() || is_cursor;
     let pressed = response.is_pointer_button_down_on();
@@ -2567,14 +3160,14 @@ fn workspace_tile(
 
     let fill = if pressed {
         p.panel
-            .lerp_to_gamma(accent, if dark { 0.10_f32 } else { 0.06_f32 })
+            .lerp_to_gamma(surface_hue, if dark { 0.10_f32 } else { 0.06_f32 })
     } else if active {
         if dark {
             p.panel
                 .lerp_to_gamma(p.hover, 0.55_f32)
                 .lerp_to_gamma(accent, 0.04_f32)
         } else {
-            p.panel.lerp_to_gamma(accent, 0.028_f32)
+            p.panel.lerp_to_gamma(accent_ink, 0.032_f32)
         }
     } else {
         p.panel
@@ -2607,7 +3200,7 @@ fn workspace_tile(
                 Pos2::new(r.right() - 1.0_f32, r.top() + 1.0_f32 + h),
             );
             let tint =
-                fill.lerp_to_gamma(accent, (if dark { dark_t } else { light_t }) * boost);
+                fill.lerp_to_gamma(surface_hue, (if dark { dark_t } else { light_t }) * boost);
             painter.rect_filled(
                 band_rect,
                 egui::CornerRadius {
@@ -2664,7 +3257,7 @@ fn workspace_tile(
     if active {
         let open_fill = p
             .panel
-            .lerp_to_gamma(accent, if dark { 0.22_f32 } else { 0.13_f32 });
+            .lerp_to_gamma(surface_hue, if dark { 0.22_f32 } else { 0.11_f32 });
         let open_ink = p.ink_on(accent, open_fill);
         let open_g = egui::WidgetText::from(design::semibold("Open ↗", 11.0_f32).color(open_ink))
             .into_galley(
@@ -2700,52 +3293,19 @@ fn workspace_tile(
         right_edge = open_rect.left() - 6.0_f32;
     }
 
+    // Resolve per-persona & workspace-level pause/cancel counts (never show `1 paused` when
+    // global pause holds all personas).
+    let pause_detail = resolve_workspace_pause_detail(entry, library_gen);
+    let canceled_text = pause_detail.canceled_pill_text();
+    let paused_text = pause_detail.paused_pill_text();
+
     // Track pill rects so each badge gets a crisp dedicated hover tooltip without blocking clicks.
+    let mut canceled_pill_rect: Option<Rect> = None;
     let mut paused_pill_rect: Option<Rect> = None;
     let mut awaiting_pill_rect: Option<Rect> = None;
 
-    // Muted `• N paused` pill when controls are paused.
-    if entry.paused_controls > 0 && right_edge > inner_left + 110.0_f32 {
-        let paused_text = format!("{} paused", entry.paused_controls);
-        let paused_g = egui::WidgetText::from(
-            RichText::new(&paused_text)
-                .monospace()
-                .size(10.5_f32)
-                .color(p.muted),
-        )
-        .into_galley(
-            ui_ref,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Body,
-        );
-        let pill_w = (paused_g.size().x + 18.0_f32).ceil();
-        if right_edge - pill_w > inner_left + 84.0_f32 {
-            let pill_rect = Rect::from_center_size(
-                Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
-                egui::vec2(pill_w, 19.0_f32),
-            );
-            painter.rect(
-                pill_rect,
-                9.5_f32,
-                p.header,
-                Stroke::new(0.8_f32, p.border),
-                egui::StrokeKind::Inside,
-            );
-            let dot_c = Pos2::new(pill_rect.left() + 7.5_f32, pill_rect.center().y);
-            painter.circle_filled(dot_c, 2.1_f32, p.muted);
-            let gh = paused_g.size().y;
-            painter.galley(
-                Pos2::new(pill_rect.left() + 13.0_f32, pill_rect.center().y - gh * 0.5_f32),
-                paused_g,
-                p.muted,
-            );
-            paused_pill_rect = Some(pill_rect);
-            right_edge = pill_rect.left() - 6.0_f32;
-        }
-    }
-
-    // Amber `• N awaiting you` pill when open human requests require operator reply.
+    // Place highest-priority `• N awaiting you` first (right-to-left) so hover `Open ↗` or
+    // paused badges never crowd out open human requests.
     if entry.open_human_requests > 0 && right_edge > inner_left + 92.0_f32 {
         let attn_text = format!("{} awaiting you", entry.open_human_requests);
         let attn_fill = p.wash(p.amber);
@@ -2759,7 +3319,7 @@ fn workspace_tile(
             f32::INFINITY,
             egui::TextStyle::Body,
         );
-        let pill_w = (attn_g.size().x + 18.0_f32).ceil();
+        let pill_w = (attn_g.size().x + 21.0_f32).ceil();
         if right_edge - pill_w > inner_left + 68.0_f32 {
             let pill_rect = Rect::from_center_size(
                 Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
@@ -2772,17 +3332,108 @@ fn workspace_tile(
                 Stroke::new(0.85_f32, p.border_for(p.amber)),
                 egui::StrokeKind::Inside,
             );
-            let dot_c = Pos2::new(pill_rect.left() + 7.5_f32, pill_rect.center().y);
+            let dot_c = Pos2::new(pill_rect.left() + 8.0_f32, pill_rect.center().y);
             painter.circle_filled(dot_c, 3.4_f32, attn_ink.gamma_multiply(0.24_f32));
             painter.circle_filled(dot_c, 2.1_f32, attn_ink);
             let gh = attn_g.size().y;
             painter.galley(
-                Pos2::new(pill_rect.left() + 13.0_f32, pill_rect.center().y - gh * 0.5_f32),
+                Pos2::new(pill_rect.left() + 13.5_f32, pill_rect.center().y - gh * 0.5_f32),
                 attn_g,
                 attn_ink,
             );
             awaiting_pill_rect = Some(pill_rect);
             right_edge = pill_rect.left() - 6.0_f32;
+        }
+    }
+
+    // Distinct coral `• N canceled` / `• Canceled` pill matching affected personas.
+    if let Some(ref label) = canceled_text {
+        if right_edge > inner_left + 104.0_f32 {
+            let canceled_fill = p.wash(p.coral);
+            let canceled_ink = p.ink_on(p.coral, canceled_fill);
+            let canceled_g = egui::WidgetText::from(
+                RichText::new(label.as_str())
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(canceled_ink),
+            )
+            .into_galley(
+                ui_ref,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+            let pill_w = (canceled_g.size().x + 21.0_f32).ceil();
+            if right_edge - pill_w > inner_left + 78.0_f32 {
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
+                    egui::vec2(pill_w, 19.0_f32),
+                );
+                painter.rect(
+                    pill_rect,
+                    9.5_f32,
+                    canceled_fill,
+                    Stroke::new(0.85_f32, p.border_for(p.coral)),
+                    egui::StrokeKind::Inside,
+                );
+                let dot_c = Pos2::new(pill_rect.left() + 8.0_f32, pill_rect.center().y);
+                painter.circle_filled(dot_c, 2.1_f32, canceled_ink);
+                let gh = canceled_g.size().y;
+                painter.galley(
+                    Pos2::new(pill_rect.left() + 13.5_f32, pill_rect.center().y - gh * 0.5_f32),
+                    canceled_g,
+                    canceled_ink,
+                );
+                canceled_pill_rect = Some(pill_rect);
+                right_edge = pill_rect.left() - 6.0_f32;
+            }
+        }
+    }
+
+    // Muted `• N paused` / `• Paused` pill matching affected personas (consistent with Stage & Pulse).
+    if let Some(ref label) = paused_text {
+        if right_edge > inner_left + 104.0_f32 {
+            let paused_fill = p.header;
+            let paused_ink = p.ink_on(p.muted, paused_fill);
+            let paused_border = p
+                .border
+                .lerp_to_gamma(p.muted, if dark { 0.16_f32 } else { 0.28_f32 });
+            let paused_g = egui::WidgetText::from(
+                RichText::new(label.as_str())
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(paused_ink),
+            )
+            .into_galley(
+                ui_ref,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+            let pill_w = (paused_g.size().x + 21.0_f32).ceil();
+            if right_edge - pill_w > inner_left + 78.0_f32 {
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
+                    egui::vec2(pill_w, 19.0_f32),
+                );
+                painter.rect(
+                    pill_rect,
+                    9.5_f32,
+                    paused_fill,
+                    Stroke::new(0.85_f32, paused_border),
+                    egui::StrokeKind::Inside,
+                );
+                let dot_c = Pos2::new(pill_rect.left() + 8.0_f32, pill_rect.center().y);
+                painter.circle_filled(dot_c, 2.1_f32, paused_ink);
+                let gh = paused_g.size().y;
+                painter.galley(
+                    Pos2::new(pill_rect.left() + 13.5_f32, pill_rect.center().y - gh * 0.5_f32),
+                    paused_g,
+                    paused_ink,
+                );
+                paused_pill_rect = Some(pill_rect);
+                right_edge = pill_rect.left() - 6.0_f32;
+            }
         }
     }
 
@@ -2797,7 +3448,7 @@ fn workspace_tile(
         // Show `Archive` badge only for read-only archives (never repeat `[📁] Studio` on editable studios).
         let badge_fill = p
             .panel
-            .lerp_to_gamma(accent, if dark { 0.18_f32 } else { 0.10_f32 });
+            .lerp_to_gamma(surface_hue, if dark { 0.18_f32 } else { 0.09_f32 });
         let badge_ink = p.ink_on(accent, badge_fill);
         let badge_g = egui::WidgetText::from(
             design::semibold("Archive", 10.5_f32).color(badge_ink),
@@ -2844,7 +3495,11 @@ fn workspace_tile(
         RichText::new(recency_line.as_str()).size(11.5_f32).color(p.muted),
         meta_w,
     );
-    painter.galley(
+    let row1_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
+        Pos2::new(meta_x, r.top() + 4.0_f32),
+        Pos2::new(right_edge.max(meta_x), r.top() + 36.0_f32),
+    )));
+    row1_clip.galley(
         Pos2::new(meta_x, row1_cy - recency_g.size().y * 0.5_f32),
         recency_g,
         p.muted,
@@ -2856,11 +3511,11 @@ fn workspace_tile(
     let title_y = r.top() + 38.0_f32;
     let title_galley = fit_title_label(ui_ref, name, inner_w, 21.5_f32, p.text);
     let title_h = title_galley.size().y;
-    let title_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
-        Pos2::new(inner_left, title_y - 2.0_f32),
-        Pos2::new(inner_right, (title_y + title_h + 4.0_f32).min(divider_y)),
+    let body_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
+        Pos2::new(inner_left, r.top() + 34.0_f32),
+        Pos2::new(inner_right, divider_y),
     )));
-    title_clip.galley(Pos2::new(inner_left, title_y), title_galley, p.text);
+    body_clip.galley(Pos2::new(inner_left, title_y), title_galley, p.text);
     let mut content_bottom = title_y + title_h;
 
     // Row 3: Suppress path when parent is the default `editable-workspaces` folder; show custom paths only.
@@ -2874,7 +3529,7 @@ fn workspace_tile(
         if !path_hint.is_empty() {
             let path_galley = fit_path_label(ui_ref, &path_hint, inner_w, 11.5_f32, p.muted);
             content_bottom = path_y + path_galley.size().y;
-            painter.galley(Pos2::new(inner_left, path_y), path_galley, p.muted);
+            body_clip.galley(Pos2::new(inner_left, path_y), path_galley, p.muted);
         }
     }
 
@@ -2887,7 +3542,7 @@ fn workspace_tile(
                 inner_w,
             );
             content_bottom = brief_y + brief_galley.size().y;
-            painter.galley(Pos2::new(inner_left, brief_y), brief_galley, p.muted);
+            body_clip.galley(Pos2::new(inner_left, brief_y), brief_galley, p.muted);
         }
     }
 
@@ -2962,7 +3617,7 @@ fn workspace_tile(
         append_metric(&mut row4_job, 0, "Read-only archive", accent, true);
     }
     let row4_galley = painter.layout_job(row4_job);
-    painter.galley(
+    body_clip.galley(
         Pos2::new(inner_left, telemetry_cy - row4_galley.size().y * 0.5_f32),
         row4_galley,
         p.muted,
@@ -3013,9 +3668,10 @@ fn workspace_tile(
                 break;
             }
             let color = neural::persona_color(&person.id);
+            let chip_tint = if dark { color } else { p.ink(color) };
             let chip_fill = p
                 .panel
-                .lerp_to_gamma(color, if dark { 0.17_f32 } else { 0.10_f32 });
+                .lerp_to_gamma(chip_tint, if dark { 0.17_f32 } else { 0.085_f32 });
             let chip_ink = p.ink_on(color, chip_fill);
             let max_text_w = if remaining_after == 0 {
                 (avail_for_chip - 36.0_f32).max(1.0_f32)
@@ -3054,7 +3710,8 @@ fn workspace_tile(
                 Pos2::new(chip_rect.left() + 13.0_f32, chip_cy),
                 Vec2::splat(crystal_d),
             );
-            let spec = seeded_crystal_spec(&person.id, &person.label, person.epoch);
+            let mut spec = design::PersonaSigilSpec::seeded(&person.id);
+            spec.epoch = person.epoch;
             design::persona_sigil(ui_ref, mark, &person.label, color, &spec);
             let label_h = label_galley.size().y;
             let chip_clip = painter.with_clip_rect(
@@ -3073,8 +3730,9 @@ fn workspace_tile(
         let hidden = total.saturating_sub(shown);
         if hidden > 0 && max_right - x >= 26.0_f32 {
             let more_text = format!("+{hidden}");
+            let more_ink = p.ink_on(p.muted, p.header);
             let more_galley = galley(
-                design::mono_bold(more_text.as_str(), 11.5_f32).color(p.muted),
+                design::mono_bold(more_text.as_str(), 11.5_f32).color(more_ink),
                 (max_right - x - 10.0_f32).max(1.0_f32),
             );
             let more_w = (more_galley.size().x + 14.0_f32).min(max_right - x);
@@ -3097,7 +3755,7 @@ fn workspace_tile(
                     more_rect.center().y - mh * 0.5_f32,
                 ),
                 more_galley,
-                p.muted,
+                more_ink,
             );
         }
     }
@@ -3108,7 +3766,7 @@ fn workspace_tile(
         hovered: pointer_on_card,
     };
 
-    // Dedicated crisp hover tooltips for `• N awaiting you` and `• N paused` badges.
+    // Dedicated crisp hover tooltips for `• N awaiting you`, `• N canceled`, and `• N paused` badges.
     if let Some(pill_rect) = awaiting_pill_rect {
         let count = entry.open_human_requests;
         let badge_resp = ui
@@ -3144,8 +3802,33 @@ fn workspace_tile(
             action.open = true;
         }
     }
+    if let Some(pill_rect) = canceled_pill_rect {
+        let (tip_title, tip_body) = pause_detail.canceled_tooltip();
+        let badge_resp = ui
+            .interact(
+                pill_rect,
+                ui.id().with(("tile-canceled-badge", saved_idx)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(move |ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(290.0_f32);
+                ui.label(design::semibold(&tip_title, 12.5_f32).color(tp.ink(tp.coral)));
+                ui.add(
+                    egui::Label::new(RichText::new(&tip_body).size(11.5_f32).color(tp.muted))
+                        .wrap(),
+                );
+            });
+        if badge_resp.hovered() {
+            action.hovered = true;
+        }
+        if badge_resp.clicked() {
+            action.open = true;
+        }
+    }
     if let Some(pill_rect) = paused_pill_rect {
-        let count = entry.paused_controls;
+        let (tip_title, tip_body) = pause_detail.paused_tooltip();
         let badge_resp = ui
             .interact(
                 pill_rect,
@@ -3155,21 +3838,11 @@ fn workspace_tile(
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_ui(move |ui| {
                 let tp = theme::palette(ui);
-                ui.set_max_width(280.0_f32);
-                ui.label(
-                    design::semibold(
-                        format!(
-                            "{count} paused studio {}",
-                            if count == 1 { "control" } else { "controls" }
-                        ),
-                        12.5_f32,
-                    )
-                    .color(tp.text),
-                );
-                ui.label(
-                    RichText::new("Run is paused — open this studio to resume when ready.")
-                        .size(11.5_f32)
-                        .color(tp.muted),
+                ui.set_max_width(290.0_f32);
+                ui.label(design::semibold(&tip_title, 12.5_f32).color(tp.text));
+                ui.add(
+                    egui::Label::new(RichText::new(&tip_body).size(11.5_f32).color(tp.muted))
+                        .wrap(),
                 );
             });
         if badge_resp.hovered() {
@@ -3232,8 +3905,11 @@ fn workspace_tile(
                 if entry.open_human_requests > 0 {
                     status_parts.push(format!("{} awaiting you", entry.open_human_requests));
                 }
-                if entry.paused_controls > 0 {
-                    status_parts.push(format!("{} paused", entry.paused_controls));
+                if let Some(ref label) = canceled_text {
+                    status_parts.push(label.clone());
+                }
+                if let Some(ref label) = paused_text {
+                    status_parts.push(label.clone());
                 }
                 let status_suffix = if status_parts.is_empty() {
                     String::new()

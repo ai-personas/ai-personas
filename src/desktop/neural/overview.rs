@@ -1067,11 +1067,11 @@ impl App {
                         ui.add(egui::Label::new(self.runner_status_text()).wrap());
                         self.finish_run_button(ui);
                     } else if ui
-                        .add_enabled(!ended && self.can_start_run(), theme::primary("Run activity"))
-                        .on_hover_text("Run this activity and its requests. Keep listening for the events each persona chose while Studio is open.")
+                        .add_enabled(!ended && self.can_start_run(), theme::primary("Run workspace"))
+                        .on_hover_text("Run eligible turns across this workspace and keep listening for live updates while Studio is open.")
                         .clicked()
                     {
-                        self.follow_activity(ui.ctx());
+                        self.start_follow(ui.ctx(), None);
                     }
                     if self.has_resumable_participants() && self.resume_all_button(ui) {
                         self.review_resume_all();

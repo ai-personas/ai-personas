@@ -621,14 +621,23 @@ fn separator(ui: &mut egui::Ui, p: theme::Palette) {
 }
 
 fn paused_label(view: &View, need: &Need) -> String {
+    let verb = if need.title.ends_with("canceled") {
+        "canceled"
+    } else {
+        "paused"
+    };
     if need.reference == "global" {
-        "All scheduling paused".to_owned()
+        format!("All scheduling {verb}")
     } else if need.reference == "admission" {
-        "New calls paused".to_owned()
+        if verb == "canceled" {
+            "New calls canceled".to_owned()
+        } else {
+            "Draining (new calls paused)".to_owned()
+        }
     } else if let Some(id) = need.persona.as_deref().filter(|id| !id.is_empty()) {
-        format!("{} paused", view.model.label(id))
+        format!("{} {verb}", view.model.label(id))
     } else if let Some(w) = need.work.as_deref().filter(|w| !w.is_empty()) {
-        format!("{} paused", clip(view.model.work_title(w), 36))
+        format!("{} {verb}", clip(view.model.work_title(w), 36))
     } else {
         capitalize(&clip(&need.title, 44))
     }
@@ -665,6 +674,17 @@ fn prepare_item<'a>(
                 Focus::None
             },
         ),
+        NeedKind::UncertainEffect => (
+            CORAL,
+            "Inspect →",
+            if let Some(id) = need.persona.as_deref().filter(|id| !id.is_empty()) {
+                Focus::Persona(id.to_owned())
+            } else if let Some(w) = need.work.as_deref().filter(|w| !w.is_empty()) {
+                Focus::Work(w.to_owned())
+            } else {
+                Focus::None
+            },
+        ),
         NeedKind::RejectionLoop { seq, .. } => (
             CORAL,
             if seq.is_some() { "Inspect →" } else { "Focus →" },
@@ -673,6 +693,11 @@ fn prepare_item<'a>(
                 .filter(|id| !id.is_empty())
                 .map(|id| Focus::Persona(id.to_owned()))
                 .unwrap_or(Focus::None),
+        ),
+        NeedKind::UnownedOutcome => (
+            p.amber,
+            "Assign →",
+            Focus::Outcome(need.reference.clone()),
         ),
         NeedKind::Review => (TEAL_REVIEW, "Review →", Focus::Delivery(need.reference.clone())),
     };
@@ -685,10 +710,15 @@ fn prepare_item<'a>(
     let title_cap = if compact { 22 } else { 44 };
     let text = match need.kind {
         NeedKind::Paused => paused_label(view, need),
+        NeedKind::UncertainEffect => match who {
+            Some(who) => format!("{who} · uncertain · {}", clip(&need.title, title_cap)),
+            None => format!("Uncertain · {}", clip(&need.title, title_cap)),
+        },
         NeedKind::RejectionLoop { count, .. } => match who {
             Some(who) => format!("{who} · {count} rejected"),
             None => clip(&need.title, title_cap),
         },
+        NeedKind::UnownedOutcome => format!("Unowned · {}", clip(&need.title, title_cap)),
         NeedKind::Request => match who {
             Some(who) => format!("{who} asks · {}", clip(&need.title, title_cap)),
             None => clip(&need.title, title_cap + 4),
@@ -810,7 +840,10 @@ fn paint_prepared_item(
                 }
             }
         }
-        NeedKind::Request | NeedKind::Review => {
+        NeedKind::Request
+        | NeedKind::Review
+        | NeedKind::UncertainEffect
+        | NeedKind::UnownedOutcome => {
             if click != CompoundPillClick::None && target != Focus::None {
                 *focus = target;
             }

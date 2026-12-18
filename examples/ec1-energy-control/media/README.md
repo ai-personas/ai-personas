@@ -25,8 +25,6 @@ A human opened a new activity in native Studio and invited only Arden. The sole 
 
 Arden selected the sheet, followed the R2 address, and chose to look up the later review. It staged the two exact issued asset revisions as opaque files. When Arden chose the command that generated the checker, its input still did not contain the R2 hash: the command computed both lengths and SHA-256 sums from the files. The subsequent decision received both the measurement and Lumen’s full finding on R2. Arden issued the card and checker together, tried the documented command on the issued slip, and stopped. A citation pointed the way; **Noor’s instructions**, not the mere fact of citation, identify R2 as the kit for new logs.
 
-![Arden’s two-file issue in Studio, with its receiving check, clerk instructions and recipient save action.](../../../docs/assets/studio-ec1-media-receiving.jpg)
-
 There were six new accepted ordinary decisions. All six frozen inputs and final decision bytes matched their direct Codex OAuth completion records. Both the configured and reported settings were `gpt-6.2-astra`, `high`: 136,374 input and 8,090 output tokens. The 153 inherited calls were not new work. Arden preserved its epoch-1 model; this successful use of a prior edition is not evidence of a beneficial parameter change.
 
 ## What worked on receipt

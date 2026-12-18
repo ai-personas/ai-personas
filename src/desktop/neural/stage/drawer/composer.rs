@@ -139,9 +139,9 @@ fn composer_recipient_chip(
     );
     let has_sigil = persona_id.is_some();
     let sigil_w = if has_sigil { 14.0_f32 } else { 0.0_f32 };
-    let sigil_gap = if has_sigil { 5.0_f32 } else { 0.0_f32 };
-    let pad_l = if has_sigil { 5.0_f32 } else { 9.0_f32 };
-    let pad_r = 9.0_f32;
+    let sigil_gap = if has_sigil { 4.0_f32 } else { 0.0_f32 };
+    let pad_l = if has_sigil { 5.0_f32 } else { 8.0_f32 };
+    let pad_r = 8.0_f32;
     let w = pad_l + sigil_w + sigil_gap + galley.size().x.ceil() + pad_r;
     let h = 22.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
@@ -182,6 +182,87 @@ fn composer_recipient_chip(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// True when an open work has at least one non-retired colleague in the studio
+/// who is not yet a member or pending invitee of `work_node`.
+pub(super) fn work_has_invitable(view: &View, work_node: &WorkNode) -> bool {
+    work_node.is_open()
+        && view.model.personas.iter().any(|person| {
+            person.state != NowState::Retired
+                && !work_node.members.iter().any(|m| m == &person.id)
+                && !work_node.invited_members.iter().any(|m| m == &person.id)
+        })
+}
+
+/// Compact `+ Invite` pill sized for section headers and right-aligned composer
+/// status rows so it never wraps onto a wasted orphan chip row.
+pub(super) fn composer_invite_pill(
+    ui: &mut Ui,
+    enabled: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let is_enabled = enabled && ui.is_enabled();
+    let (fill, border_col, ink) = if is_enabled {
+        let f = dual_wash(p, dark, p.accent);
+        (f, dual_border(p, dark, p.accent), p.ink_on(p.accent, f))
+    } else {
+        (
+            if dark { p.field } else { p.header },
+            p.border,
+            p.muted_subtle(),
+        )
+    };
+    let rt = design::semibold("+ Invite", 10.5_f32).color(ink);
+    let galley = egui::WidgetText::from(rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad_x = 7.5_f32;
+    let w = pad_x * 2.0_f32 + galley.size().x.ceil();
+    let h = 19.0_f32;
+    let sense = if is_enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = is_enabled && (resp.hovered() || resp.has_focus());
+        let draw_fill = if hovered {
+            fill.lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.08_f32 })
+        } else {
+            fill
+        };
+        let draw_border = if hovered {
+            Stroke::new(1.0_f32, p.ink(p.accent))
+        } else {
+            Stroke::new(0.85_f32, border_col)
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(9),
+            draw_fill,
+            draw_border,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pos2(
+                rect.left() + pad_x,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
+    if is_enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 /// Shared inline team / room composer framed in an accented `editorial_card`
 /// with tactile persona-sigil recipient chips, recessed `p.field` input well,
 /// crisp `13.5pt` text input, sculpted keycap hint, and Cmd/Ctrl+Enter send.
@@ -193,108 +274,254 @@ pub(super) fn room_composer(
     work_node: &WorkNode,
     actions: &mut Actions,
 ) {
+    room_composer_ex(ui, view, state, context_key, work_node, true, actions);
+}
+
+/// Extended room composer allowing callers that already place `+ Invite` in
+/// their section header (`overview.rs`) to omit the duplicate inline pill.
+pub(super) fn room_composer_ex(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    context_key: &str,
+    work_node: &WorkNode,
+    show_inline_invite: bool,
+    actions: &mut Actions,
+) {
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
+    let multi_peer = work_node.members.len() > 1;
 
     if state.msg_work != context_key {
         state.msg_work = context_key.to_owned();
-        state.msg_target = "*".to_owned();
-        state.msg_draft.clear();
+        state.msg_target = work_node.members.first().cloned().unwrap_or_default();
     }
-    if state.msg_target != "*"
-        && !work_node.members.iter().any(|m| m == &state.msg_target)
-    {
-        state.msg_target = "*".to_owned();
+    let target_valid = if state.msg_target == "*" {
+        multi_peer
+    } else {
+        !state.msg_target.is_empty() && work_node.members.iter().any(|m| m == &state.msg_target)
+    };
+    if !target_valid {
+        state.msg_target = work_node.members.first().cloned().unwrap_or_default();
     }
 
-    let recipient_tone = if state.msg_target == "*" {
+    let has_invitable = work_has_invitable(view, work_node);
+
+    let card_tone = if state.msg_target.is_empty() || state.msg_target == "*" {
         p.accent
     } else {
         view.color(&state.msg_target)
     };
 
-    let edit_id = ui.make_persistent_id(("drawer-composer", context_key));
-    let has_focus = ui.memory(|m| m.has_focus(edit_id));
-    let send_shortcut =
-        egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
-    let shortcut_pressed = has_focus && ui.input_mut(|i| i.consume_shortcut(&send_shortcut));
-
-    let multi_peer = work_node.members.len() > 1;
-    let hint = if state.msg_target == "*" {
-        let clipped = clip(&work_node.title, 34);
-        if clipped.ends_with('…') || clipped.ends_with("...") {
-            format!("Message everyone on {clipped}")
-        } else {
-            format!("Message everyone on {clipped}…")
-        }
-    } else if multi_peer {
-        format!(
-            "Addressed to {} · visible to peers in this work…",
-            view.model.label(&state.msg_target)
-        )
-    } else {
-        format!("Message {}…", view.model.label(&state.msg_target))
-    };
-
-    let can_send = !view.busy && !state.msg_draft.trim().is_empty();
-    let mut trigger_send = shortcut_pressed && can_send;
-
-    editorial_card(ui, Some(recipient_tone), |ui| {
-        // Recipient pills: Everyone + work members with 14px Astrolabe micro-sigils
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
-            ui.label(design::caption("to", p.muted));
-            let all_selected = state.msg_target == "*";
-            if composer_recipient_chip(
-                ui,
-                view,
-                None,
-                "Everyone",
-                p.accent,
-                all_selected,
-                p,
-                dark,
-            )
-            .on_hover_text("Address everyone (*) in this work")
-            .clicked()
-            {
-                state.msg_target = "*".to_owned();
-            }
-            for m in &work_node.members {
-                let sel = state.msg_target == *m;
-                let member_label = view.model.label(m);
-                let chip_tip = if multi_peer {
-                    format!("Addressed to {member_label} · visible to peers in this work")
+    editorial_card(ui, Some(card_tone), |ui| {
+        // Recipient pills: work members with 14px Astrolabe micro-sigils (plus Everyone
+        // fan-out chip when >1 member). Rendered BEFORE computing `draft_key`,
+        // `edit_id`, `hint`, `can_send`, and `shortcut_pressed` so clicking a
+        // recipient chip switches drafts cleanly on the exact same frame without
+        // a 1-frame stale `draft_key`.
+        if work_node.members.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+                ui.label(design::caption("to", p.muted));
+                let empty_msg = if work_node.invited_members.is_empty() {
+                    "No active colleagues yet"
                 } else {
-                    format!("Address {member_label}")
+                    "Waiting on invited colleagues"
                 };
-                if composer_recipient_chip(
-                    ui,
-                    view,
-                    Some(m.as_str()),
-                    member_label,
-                    view.color(m),
-                    sel,
-                    p,
-                    dark,
-                )
-                .on_hover_text(chip_tip)
-                .clicked()
+                ui.label(RichText::new(empty_msg).size(11.0_f32).color(p.muted));
+                if has_invitable
+                    && compact_action_button(ui, "Invite colleagues…", p.accent, !view.busy)
+                        .on_hover_text("Invite colleagues from the studio into this room")
+                        .clicked()
                 {
-                    state.msg_target = m.clone();
+                    actions.push(Action::InviteToWork {
+                        work: Some(work_node.id.clone()),
+                        persona: None,
+                    });
                 }
-            }
-        });
-        if state.msg_target != "*" && multi_peer {
+            });
+        } else if !multi_peer && show_inline_invite && has_invitable {
+            egui::Sides::new()
+                .height(22.0_f32)
+                .shrink_left()
+                .spacing(6.0_f32)
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        ui.label(design::caption("to", p.muted));
+                        if let Some(m) = work_node.members.first() {
+                            let sel = state.msg_target == *m;
+                            let member_label = view.model.label(m);
+                            if composer_recipient_chip(
+                                ui,
+                                view,
+                                Some(m.as_str()),
+                                member_label,
+                                view.color(m),
+                                sel,
+                                p,
+                                dark,
+                            )
+                            .on_hover_text(format!("Address {member_label}"))
+                            .clicked()
+                            {
+                                state.msg_target = m.clone();
+                            }
+                        }
+                    },
+                    |ui| {
+                        if composer_invite_pill(ui, !view.busy, p, dark)
+                            .on_hover_text(
+                                "Invite another colleague from the studio into this room",
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::InviteToWork {
+                                work: Some(work_node.id.clone()),
+                                persona: None,
+                            });
+                        }
+                    },
+                );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.5_f32, 4.0_f32);
+                ui.label(design::caption("to", p.muted));
+                if multi_peer {
+                    let all_sel = state.msg_target == "*";
+                    let all_tip = format!(
+                        "Broadcast to everyone ({} colleagues in this room)",
+                        work_node.members.len()
+                    );
+                    if composer_recipient_chip(
+                        ui,
+                        view,
+                        None,
+                        "Everyone",
+                        p.accent,
+                        all_sel,
+                        p,
+                        dark,
+                    )
+                    .on_hover_text(all_tip)
+                    .clicked()
+                    {
+                        state.msg_target = "*".to_owned();
+                    }
+                }
+                for m in &work_node.members {
+                    let sel = state.msg_target == *m;
+                    let member_label = view.model.label(m);
+                    let chip_tip = if multi_peer {
+                        format!("Addressed to {member_label}")
+                    } else {
+                        format!("Address {member_label}")
+                    };
+                    if composer_recipient_chip(
+                        ui,
+                        view,
+                        Some(m.as_str()),
+                        member_label,
+                        view.color(m),
+                        sel,
+                        p,
+                        dark,
+                    )
+                    .on_hover_text(chip_tip)
+                    .clicked()
+                    {
+                        state.msg_target = m.clone();
+                    }
+                }
+            });
+        }
+
+        let is_broadcast = state.msg_target == "*";
+        let draft_key = (
+            if state.msg_target.is_empty() {
+                "*".to_owned()
+            } else {
+                state.msg_target.clone()
+            },
+            work_node.id.clone(),
+        );
+        if state.msg_drafts.len() > 32 {
+            state
+                .msg_drafts
+                .retain(|k, v| k == &draft_key || !v.trim().is_empty());
+        }
+
+        let recipient_tone = if state.msg_target.is_empty() || is_broadcast {
+            p.accent
+        } else {
+            view.color(&state.msg_target)
+        };
+
+        let edit_id = ui.make_persistent_id(("drawer-composer", context_key, &state.msg_target));
+        let has_focus = ui.memory(|m| m.has_focus(edit_id));
+        let send_shortcut =
+            egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
+        let shortcut_pressed = has_focus && ui.input_mut(|i| i.consume_shortcut(&send_shortcut));
+
+        let hint = if state.msg_target.is_empty() {
+            "No active colleagues in this work yet…".to_owned()
+        } else if is_broadcast {
+            format!("Message everyone ({})…", work_node.members.len())
+        } else if multi_peer {
+            format!("Addressed to {}…", view.model.label(&state.msg_target))
+        } else {
+            format!("Message {}…", view.model.label(&state.msg_target))
+        };
+
+        let draft_non_empty = state
+            .msg_drafts
+            .get(&draft_key)
+            .is_some_and(|d| !d.trim().is_empty());
+        let can_send = !view.busy && !state.msg_target.is_empty() && draft_non_empty;
+        let mut trigger_send = shortcut_pressed && can_send;
+        if !state.msg_target.is_empty() && multi_peer {
             ui.add_space(3.0_f32);
-            ui.label(
-                RichText::new(format!(
-                    "Addressed to {} · visible to peers in this work",
-                    view.model.label(&state.msg_target)
-                ))
-                .size(10.5_f32)
-                .color(p.muted),
-            );
+            let addr_line = if is_broadcast {
+                format!(
+                    "Broadcast to everyone ({} colleagues)",
+                    work_node.members.len()
+                )
+            } else {
+                format!("Addressed to {}", view.model.label(&state.msg_target))
+            };
+            if show_inline_invite && has_invitable {
+                egui::Sides::new()
+                    .height(20.0_f32)
+                    .shrink_left()
+                    .spacing(6.0_f32)
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(addr_line).size(10.5_f32).color(p.muted),
+                                )
+                                .truncate(),
+                            );
+                        },
+                        |ui| {
+                            if composer_invite_pill(ui, !view.busy, p, dark)
+                                .on_hover_text(
+                                    "Invite another colleague from the studio into this room",
+                                )
+                                .clicked()
+                            {
+                                actions.push(Action::InviteToWork {
+                                    work: Some(work_node.id.clone()),
+                                    persona: None,
+                                });
+                            }
+                        },
+                    );
+            } else {
+                ui.label(RichText::new(addr_line).size(10.5_f32).color(p.muted));
+            }
             ui.add_space(5.0_f32);
         } else {
             ui.add_space(7.0_f32);
@@ -316,8 +543,9 @@ pub(super) fn room_composer(
                     ui.style_mut()
                         .text_styles
                         .insert(egui::TextStyle::Body, FontId::proportional(13.5_f32));
+                    let draft = state.msg_drafts.entry(draft_key.clone()).or_default();
                     ui.add(
-                        egui::TextEdit::multiline(&mut state.msg_draft)
+                        egui::TextEdit::multiline(draft)
                             .id(edit_id)
                             .frame(false)
                             .font(FontId::proportional(13.5_f32))
@@ -350,11 +578,16 @@ pub(super) fn room_composer(
                     );
                     ui.label(RichText::new("send").size(10.5_f32).color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send_tip = if state.msg_target == "*" {
-                            "Send to everyone (*) in this work".to_owned()
+                        let send_tip = if state.msg_target.is_empty() {
+                            "No active colleagues in this work yet".to_owned()
+                        } else if is_broadcast {
+                            format!(
+                                "Send to all {} colleagues in this room",
+                                work_node.members.len()
+                            )
                         } else if multi_peer {
                             format!(
-                                "Send addressed to {} · visible to peers in this work",
+                                "Send addressed to {}",
                                 view.model.label(&state.msg_target)
                             )
                         } else {
@@ -381,55 +614,28 @@ pub(super) fn room_composer(
             );
         }
 
-        if trigger_send {
-            let text = state.msg_draft.trim().to_owned();
-            let recipient = state.msg_target.clone();
-            actions.push(Action::SendMessage {
-                work: work_node.id.clone(),
-                persona: recipient,
-                text,
-            });
-            state.msg_draft.clear();
+        if trigger_send && !state.msg_target.is_empty() {
+            let text = state
+                .msg_drafts
+                .get(&draft_key)
+                .map(|d| d.trim().to_owned())
+                .unwrap_or_default();
+            if !text.is_empty() {
+                actions.push(Action::SendMessage {
+                    work: work_node.id.clone(),
+                    persona: draft_key.0.clone(),
+                    text,
+                });
+                state.msg_drafts.remove(&draft_key);
+            }
         }
 
-        if state.msg_target == "*" {
-            let stopped: Vec<&str> = work_node
-                .members
-                .iter()
-                .map(String::as_str)
-                .filter(|m| {
-                    view.model
-                        .persona(m)
-                        .is_some_and(|pr| pr.state == NowState::Stopped)
-                })
-                .collect();
-            if !stopped.is_empty() {
-                let message = if stopped.len() == 1 {
-                    format!(
-                        "{} is stopped · messages alone won't wake a stopped persona",
-                        view.model.label(stopped[0])
-                    )
-                } else {
-                    format!(
-                        "{} stopped · messages alone don't wake stopped personas",
-                        stopped.len()
-                    )
-                };
-                paint_stopped_recipient_notice(
-                    ui,
-                    &message,
-                    |ui| {
-                        ui.label("Review waiting or stopped personas and request fresh decisions");
-                    },
-                    !view.busy,
-                    || Action::ResumeWork(work_node.id.clone()),
-                    actions,
-                );
-            }
-        } else if view
-            .model
-            .persona(&state.msg_target)
-            .is_some_and(|pr| pr.state == NowState::Stopped)
+        if !state.msg_target.is_empty()
+            && !is_broadcast
+            && view
+                .model
+                .persona_in_work(&state.msg_target, &work_node.id)
+                .is_some_and(|pr| pr.state == NowState::Stopped)
         {
             let recipient_label = view.model.label(&state.msg_target);
             let message = format!(
@@ -468,23 +674,25 @@ pub(super) fn direct_inline_composer(
     persona_state: NowState,
     actions: &mut Actions,
 ) {
-    let ctx_key = format!("persona:{persona_id}@{work_id}");
-    if state.msg_work != ctx_key {
-        state.msg_work = ctx_key;
-        state.msg_target = persona_id.to_owned();
-        state.msg_draft.clear();
+    let draft_key = (persona_id.to_owned(), work_id.to_owned());
+    if state.msg_drafts.len() > 32 {
+        state.msg_drafts.retain(|k, v| k == &draft_key || !v.trim().is_empty());
     }
     let multi_peer = view
         .model
         .work(work_id)
         .is_some_and(|w| w.members.len() > 1);
     editorial_card(ui, None, |ui| {
-        let can_send = !view.busy && !state.msg_draft.trim().is_empty();
+        let can_send = !view.busy
+            && state
+                .msg_drafts
+                .get(&draft_key)
+                .is_some_and(|d| !d.trim().is_empty());
         let mut trigger_send = false;
         let row_h = ui.spacing().interact_size.y.max(28.0_f32);
         let row = vec2(ui.available_width(), row_h);
         let send_tip = if multi_peer {
-            format!("Addressed to {persona_label} · visible to peers in this work")
+            format!("Addressed to {persona_label}")
         } else {
             format!("Send to {persona_label}")
         };
@@ -515,9 +723,10 @@ pub(super) fn direct_inline_composer(
                             .text_styles
                             .insert(egui::TextStyle::Body, FontId::proportional(13.5_f32));
                         let hint = format!("Message {persona_label}…");
+                        let draft = state.msg_drafts.entry(draft_key.clone()).or_default();
                         let mut resp = ui.add(
-                            egui::TextEdit::singleline(&mut state.msg_draft)
-                                .id(ui.make_persistent_id(("persona-dm", persona_id)))
+                            egui::TextEdit::singleline(draft)
+                                .id(ui.make_persistent_id(("persona-dm", persona_id, work_id)))
                                 .font(FontId::proportional(13.5_f32))
                                 .hint_text(RichText::new(hint).size(13.5_f32))
                                 .margin(egui::Margin::symmetric(8, 5))
@@ -539,21 +748,25 @@ pub(super) fn direct_inline_composer(
         if multi_peer {
             ui.add_space(3.0_f32);
             ui.label(
-                RichText::new(format!(
-                    "Addressed to {persona_label} · visible to peers in this work"
-                ))
-                .size(10.5_f32)
-                .color(theme::palette(ui).muted),
+                RichText::new(format!("Addressed to {persona_label}"))
+                    .size(10.5_f32)
+                    .color(theme::palette(ui).muted),
             );
         }
         if trigger_send {
-            let text = state.msg_draft.trim().to_owned();
-            actions.push(Action::SendMessage {
-                work: work_id.to_owned(),
-                persona: persona_id.to_owned(),
-                text,
-            });
-            state.msg_draft.clear();
+            let text = state
+                .msg_drafts
+                .get(&draft_key)
+                .map(|d| d.trim().to_owned())
+                .unwrap_or_default();
+            if !text.is_empty() {
+                actions.push(Action::SendMessage {
+                    work: work_id.to_owned(),
+                    persona: persona_id.to_owned(),
+                    text,
+                });
+                state.msg_drafts.remove(&draft_key);
+            }
         }
         if persona_state == NowState::Stopped {
             let message = format!(
@@ -741,6 +954,49 @@ fn paint_agreement_consensus_bar(
     resp.on_hover_ui(on_hover);
 }
 
+fn paint_agreement_position_chip(
+    ui: &mut Ui,
+    text: &str,
+    tone: Color32,
+    tooltip: &str,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let fill = dual_wash(p, dark, tone);
+    let border = dual_border(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let rich = design::semibold(text, 10.5_f32).color(ink);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let size = vec2(
+        (galley.size().x + 10.0_f32).ceil(),
+        (galley.size().y + 3.0_f32).ceil().max(17.0_f32),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(8),
+            fill,
+            Stroke::new(0.75_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pos2(
+                rect.left() + 5.0_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
+    resp.on_hover_text(tooltip);
+}
+
 pub(super) fn paint_team_agreements_section(
     ui: &mut Ui,
     view: &View,
@@ -900,6 +1156,35 @@ pub(super) fn paint_team_agreements_section(
                 p,
                 dark,
             );
+            if !ag.member_positions.is_empty() {
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+                    for (pid, pos) in &ag.member_positions {
+                        let full_name = view.model.label(pid);
+                        let short_name = clip(full_name, 14);
+                        let pos_trimmed = pos.trim();
+                        let (glyph, tone, pos_label) =
+                            if pos_trimmed.eq_ignore_ascii_case("endorse") {
+                                ("✓", theme::GREEN, "Endorsed")
+                            } else if pos_trimmed.eq_ignore_ascii_case("dissent") {
+                                ("!", CORAL, "Dissented")
+                            } else if pos_trimmed.eq_ignore_ascii_case("withdraw") {
+                                ("·", p.muted, "Withdrew")
+                            } else {
+                                ("·", p.muted, pos_trimmed)
+                            };
+                        paint_agreement_position_chip(
+                            ui,
+                            &format!("{glyph} {short_name}"),
+                            tone,
+                            &format!("{full_name} · {pos_label}"),
+                            p,
+                            dark,
+                        );
+                    }
+                });
+            }
         }
 
         if !withdrawn_items.is_empty() {

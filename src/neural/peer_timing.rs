@@ -1,7 +1,7 @@
 //! Posting order is not reading order. A reciprocal message may have reached
 //! the inbox after a decision's input was frozen but before its send committed.
 use super::{failure, store, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -86,37 +86,6 @@ pub(super) fn before_send(
     }))
 }
 
-/// Room-wide broadcasts from third-party peers visible to both `sender` and `reader`
-/// that committed between `sender`'s input boundary and `sent`. Never leaks direct
-/// messages addressed privately to `sender`.
-fn other_room_broadcasts_before_send(
-    db: &Connection,
-    work: &str,
-    sender: &str,
-    reader: &str,
-    input_through: i64,
-    sent: i64,
-) -> Result<Window> {
-    let mut q = db.prepare(
-        "SELECT e.seq FROM events e WHERE e.work=?1 AND e.target='*'
-        AND e.actor<>?2 AND e.actor<>?3
-        AND e.seq>?4 AND e.seq<?5
-        AND e.kind IN ('message','agreement_proposed','agreement_response','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left','delivery','package_review')
-        AND e.invocation IS NOT NULL
-        AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
-        ORDER BY e.seq",
-    )?;
-    let arrivals = q
-        .query_map(params![work, sender, reader, input_through, sent], |r| {
-            r.get(0)
-        })?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    Ok(Window {
-        input_through,
-        arrivals,
-    })
-}
-
 #[derive(Clone, Deserialize)]
 struct InputBoundary {
     actor: String,
@@ -157,7 +126,8 @@ fn cached_boundary(db: &Connection, digest: &str) -> Result<InputBoundary> {
             return Ok(boundary);
         }
     }
-    let boundary: InputBoundary = store::object(db, digest)?;
+    let raw = store::bytes_arc(db, digest)?;
+    let boundary: InputBoundary = serde_json::from_slice(&raw)?;
     let mut guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     if !guard.entries.contains_key(digest) {
         while guard.order.len() >= BOUNDARY_CACHE_CAPACITY {
@@ -182,7 +152,7 @@ pub(super) fn annotate_incoming(
     let kind = event["kind"].as_str().unwrap_or("");
     let target = event["target"].as_str().unwrap_or("");
     let same_work_event = match kind {
-        "message" => target == reader || target == "*",
+        "message" => target == reader,
         "handoff_offered" => target == reader,
         "agreement_proposed"
         | "agreement_response"
@@ -208,9 +178,16 @@ pub(super) fn annotate_incoming(
     // Own the sender identity so `event` can be annotated below while it is still used.
     let (call, sender) = (call.to_owned(), sender.to_owned());
     let (call, sender) = (call.as_str(), sender.as_str());
-    let (source, response, receipt): (String, Option<String>, Option<String>) = db.query_row(
-        "SELECT snapshot,response,receipt FROM invocations WHERE id=?1 AND actor=?2 AND work=?3 AND state='accepted'",
-        params![call,sender,work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let Some((source, response, receipt)): Option<(String, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT snapshot,response,receipt FROM invocations WHERE id=?1 AND actor=?2 AND work=?3 AND state='accepted'",
+            params![call, sender, work],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
     let boundary = cached_boundary(db, &source)?;
     if boundary.actor != sender || boundary.work != work || boundary.invocation != call {
         return Err(failure("Peer message does not identify its sender’s input"));
@@ -243,11 +220,6 @@ pub(super) fn annotate_incoming(
     .and_then(|w| w.cue())
     {
         event["your_messages_after_sender_input"] = cue;
-    }
-    if let Some(cue) =
-        other_room_broadcasts_before_send(db, work, sender, reader, input_through, sent)?.cue()
-    {
-        event["other_peers_after_sender_input"] = cue;
     }
     Ok(())
 }

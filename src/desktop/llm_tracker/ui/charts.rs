@@ -3,8 +3,9 @@
 use super::{
     compact_tokens,
     fmt::{
-        badge, billing_color, cache_color, clip_str, layout_truncated, legend_dot, legend_line,
-        persona_hue, persona_key, plural, show_instrument_card, HERO_CARD_INNER_MIN_H,
+        badge, billing_color, cache_color, clip_str, fmt_billed_usd, fmt_market_equiv_usd,
+        fmt_tokens_with_unknown, layout_truncated, legend_dot, legend_line, persona_hue,
+        persona_key, plural, show_instrument_card, HERO_CARD_INNER_MIN_H,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_short,
 };
@@ -1080,46 +1081,59 @@ pub(super) fn show_sankey_flow_ribbon_card(
                 String::new()
             }
         };
+        let fmt_flow_actual = |node: &FlowNode| -> String {
+            if node.unreported_cost_calls == 0 && node.actual_usd <= 1e-9 {
+                match node.billing_mode {
+                    Some(BillingMode::ColabCompute) => "Colab CU".to_owned(),
+                    Some(BillingMode::LocalSelfHosted) => "Local ($0 API)".to_owned(),
+                    Some(BillingMode::FreeApi) => "$0 Free".to_owned(),
+                    Some(BillingMode::SubscriptionOAuth) => "OAuth plan".to_owned(),
+                    _ => fmt_billed_usd(node.actual_usd, node.unreported_cost_calls),
+                }
+            } else {
+                fmt_billed_usd(node.actual_usd, node.unreported_cost_calls)
+            }
+        };
         let story = if let Some(ai) = hovered_acct {
             let a = &flow.accounts[ai];
             format!(
-                "ACCOUNT: {} ({})  ·  Used {}  ·  {} {}  ·  {} tok{}  ·  Actual {} / Market ~{}  ·  Click to filter",
+                "ACCOUNT: {} ({})  ·  Used {}  ·  {} {}  ·  {} tok{}  ·  Actual {} / Market {}  ·  Click to filter",
                 a.title,
                 a.subtitle,
                 a.span_label,
                 fmt_int(a.calls),
                 plural(a.calls, "call", "calls"),
-                compact_tokens(a.tokens),
+                fmt_tokens_with_unknown(a.tokens, a.unreported_token_calls),
                 fmt_cache_share(a),
-                fmt_usd(a.actual_usd),
-                fmt_usd(a.market_usd)
+                fmt_flow_actual(a),
+                fmt_market_equiv_usd(a.market_usd, a.tokens, a.unreported_token_calls),
             )
         } else if let Some(mi) = hovered_mod {
             let m = &flow.models[mi];
             format!(
-                "MODEL: {} ({})  ·  Used {}  ·  {} {}  ·  {} tok{}  ·  Actual {} / Market ~{}",
+                "MODEL: {} ({})  ·  Used {}  ·  {} {}  ·  {} tok{}  ·  Actual {} / Market {}",
                 m.title,
                 m.subtitle,
                 m.span_label,
                 fmt_int(m.calls),
                 plural(m.calls, "call", "calls"),
-                compact_tokens(m.tokens),
+                fmt_tokens_with_unknown(m.tokens, m.unreported_token_calls),
                 fmt_cache_share(m),
-                fmt_usd(m.actual_usd),
-                fmt_usd(m.market_usd)
+                fmt_flow_actual(m),
+                fmt_market_equiv_usd(m.market_usd, m.tokens, m.unreported_token_calls),
             )
         } else if let Some(pi) = hovered_purp {
             let t = &flow.purposes[pi];
             format!(
-                "PURPOSE: \"{}\" ({})  ·  When: {}  ·  {} {}  ·  {} tok{}  ·  Market ~{}  ·  Click to open task scope",
+                "PURPOSE: \"{}\" ({})  ·  When: {}  ·  {} {}  ·  {} tok{}  ·  Market {}  ·  Click to open task scope",
                 clip_str(&t.title, 48),
                 t.subtitle,
                 t.span_label,
                 fmt_int(t.calls),
                 plural(t.calls, "call", "calls"),
-                compact_tokens(t.tokens),
+                fmt_tokens_with_unknown(t.tokens, t.unreported_token_calls),
                 fmt_cache_share(t),
-                fmt_usd(t.market_usd)
+                fmt_market_equiv_usd(t.market_usd, t.tokens, t.unreported_token_calls),
             )
         } else if let Some((is_am, li)) = hovered_link {
             let (from_t, to_t, l) = if is_am {
@@ -1477,9 +1491,9 @@ fn paint_flow_node(
 
     // Measure `right_stat` width BEFORE painting `span_label` so they never collide!
     let right_stat = format!(
-        "{} · ~{}",
-        compact_tokens(node.tokens),
-        fmt_usd_short(node.market_usd)
+        "{} · {}",
+        fmt_tokens_with_unknown(node.tokens, node.unreported_token_calls),
+        fmt_market_equiv_usd(node.market_usd, node.tokens, node.unreported_token_calls),
     );
     let right_font = FontId::monospace(11.0);
     let right_col = p.ink_on(tone, fill);
@@ -1585,8 +1599,8 @@ pub(super) fn show_persona_constellation_card(
 
         let pad_l = 60.0_f32;
         let pad_r = 16.0_f32;
-        let pad_t = 24.0_f32;
-        let pad_b = 36.0_f32;
+        let pad_t = 22.0_f32;
+        let pad_b = 52.0_f32;
         let inner = Rect::from_min_max(
             pos2(rect.left() + pad_l, rect.top() + pad_t),
             pos2(
@@ -1662,6 +1676,10 @@ pub(super) fn show_persona_constellation_card(
                 );
             }
             if frac == 0.0 || frac == 0.5 || frac == 1.0 {
+                ui.painter().line_segment(
+                    [pos2(x, inner.bottom()), pos2(x, inner.bottom() + 3.0)],
+                    Stroke::new(0.8_f32, p.border.gamma_multiply(0.75)),
+                );
                 let align = if frac == 0.0 {
                     Align2::LEFT_CENTER
                 } else if frac == 1.0 {
@@ -1670,7 +1688,7 @@ pub(super) fn show_persona_constellation_card(
                     Align2::CENTER_CENTER
                 };
                 ui.painter().text(
-                    pos2(x, inner.bottom() + 9.0),
+                    pos2(x, inner.bottom() + 11.0),
                     align,
                     format!("{:.0}%", frac * 100.0),
                     FontId::monospace(11.0),
@@ -1694,7 +1712,7 @@ pub(super) fn show_persona_constellation_card(
             );
         }
         ui.painter().text(
-            pos2(inner.center().x, inner.bottom() + 24.0),
+            pos2(inner.center().x, inner.bottom() + 27.0),
             Align2::CENTER_CENTER,
             "CACHE HIT %",
             FontId::monospace(11.0),
@@ -1862,20 +1880,46 @@ pub(super) fn show_persona_constellation_card(
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_ui(|ui| {
+                    let net_cache_str = if (per.metrics.unreported_token_calls > 0
+                        || per.metrics.unreported_cost_calls > 0)
+                        && per.metrics.cache_reported_calls == 0
+                    {
+                        "unknown".to_owned()
+                    } else if per.metrics.cache_reported_calls == 0 {
+                        "—".to_owned()
+                    } else if per.metrics.unreported_token_calls > 0 {
+                        format!(
+                            "{} (+{} unknown)",
+                            fmt_usd(per.metrics.net_cache_savings_usd),
+                            per.metrics.unreported_token_calls,
+                        )
+                    } else {
+                        fmt_usd(per.metrics.net_cache_savings_usd)
+                    };
                     ui.label(format!(
-                        "{} ({})\nModel: {} · Account: {}\nCalls: {} · Tokens: {}\nCache hit: {} · Cost/call: ~{}\nTotal market equiv: ~{} · Net cache: {}\n\nClick to filter Calls tab to this persona",
+                        "{} ({})\nModel: {} · Account: {}\nCalls: {} · Tokens: {}\nCache hit: {} · Cost/call: {}\nTotal market equiv: {} · Net cache: {net_cache_str}\n\nClick to filter Calls tab to this persona",
                         per.actor_label,
                         per.workspace_name,
                         per.primary_model,
                         per.account_display,
                         fmt_int(per.metrics.calls),
-                        compact_tokens(per.metrics.total_tokens),
+                        fmt_tokens_with_unknown(
+                            per.metrics.total_tokens,
+                            per.metrics.unreported_token_calls,
+                        ),
                         cache_opt
                             .map(|v| format!("{:.1}%", v * 100.0))
                             .unwrap_or_else(|| "Not reported".to_owned()),
-                        fmt_usd(cpc),
-                        fmt_usd(per.metrics.market_equiv_usd),
-                        fmt_usd(per.metrics.net_cache_savings_usd),
+                        fmt_market_equiv_usd(
+                            cpc,
+                            per.metrics.total_tokens,
+                            per.metrics.unreported_token_calls,
+                        ),
+                        fmt_market_equiv_usd(
+                            per.metrics.market_equiv_usd,
+                            per.metrics.total_tokens,
+                            per.metrics.unreported_token_calls,
+                        ),
                     ));
                 });
             if resp.clicked() {
@@ -2028,7 +2072,7 @@ pub(super) fn show_latency_histogram_card(
 
         let pad_l = 28.0_f32;
         let pad_r = 12.0_f32;
-        let pad_bot = 24.0_f32;
+        let pad_bot = 26.0_f32;
         let usable_w = (rect.width() - pad_l - pad_r).max(20.0);
 
         // Piecewise logarithmic x-scale matching the 6 clean log-spaced buckets
@@ -2369,7 +2413,7 @@ pub(super) fn show_latency_histogram_card(
                 let lx = (cx - w * 0.5).clamp(rect.left() + pad_l, max_lx);
                 if lx >= last_right_x + 4.0 {
                     ui.painter().galley(
-                        pos2(lx, rect.bottom() - 9.0 - g.size().y * 0.5),
+                        pos2(lx, rect.bottom() - 12.0 - g.size().y * 0.5),
                         g,
                         axis_ink,
                     );
@@ -2381,21 +2425,21 @@ pub(super) fn show_latency_histogram_card(
                 .round()
                 .max(0.0) as u64;
             ui.painter().text(
-                pos2(rect.left() + pad_l, rect.bottom() - 9.0),
+                pos2(rect.left() + pad_l, rect.bottom() - 12.0),
                 Align2::LEFT_CENTER,
                 "0ms",
                 axis_font.clone(),
                 axis_ink,
             );
             ui.painter().text(
-                pos2(rect.left() + pad_l + usable_w * 0.5, rect.bottom() - 9.0),
+                pos2(rect.left() + pad_l + usable_w * 0.5, rect.bottom() - 12.0),
                 Align2::CENTER_CENTER,
                 fmt_duration_ms(mid_ms),
                 axis_font.clone(),
                 axis_ink,
             );
             ui.painter().text(
-                pos2(rect.right() - pad_r, rect.bottom() - 9.0),
+                pos2(rect.right() - pad_r, rect.bottom() - 12.0),
                 Align2::RIGHT_CENTER,
                 fmt_duration_ms(hist.max_ms),
                 axis_font,
@@ -2662,9 +2706,16 @@ pub(super) fn show_daily_and_timeline_card(
                                     );
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} · ~{}",
-                                            compact_tokens(d.tokens),
-                                            fmt_usd_short(d.market_usd)
+                                            "{} · {}",
+                                            fmt_tokens_with_unknown(
+                                                d.tokens,
+                                                d.unreported_token_calls,
+                                            ),
+                                            fmt_market_equiv_usd(
+                                                d.market_usd,
+                                                d.tokens,
+                                                d.unreported_token_calls,
+                                            ),
                                         ))
                                         .monospace()
                                         .size(11.0)
@@ -2748,7 +2799,7 @@ pub(super) fn show_daily_and_timeline_card(
                                     ));
                                 }
                                 ui.label(format!(
-                                    "{} ({})\nAccounts: {}\nPrimary purpose: {} ({} {})\nCalls: {} · Tokens: {} ({} cached)\nActual billed: {} · Market API equiv: ~{}{day_err_notes}\n\nClick to filter Observatory to this day",
+                                    "{} ({})\nAccounts: {}\nPrimary purpose: {} ({} {})\nCalls: {} · Tokens: {} ({} cached)\nActual billed: {} · Market API equiv: {}{day_err_notes}\n\nClick to filter Observatory to this day",
                                     d.day_label,
                                     fmt_span(d.first_unix, d.last_unix),
                                     d.accounts.join(", "),
@@ -2756,10 +2807,14 @@ pub(super) fn show_daily_and_timeline_card(
                                     d.purposes_count,
                                     plural(d.purposes_count as u64, "task", "tasks"),
                                     fmt_int(d.calls),
-                                    fmt_int(d.tokens),
+                                    fmt_tokens_with_unknown(d.tokens, d.unreported_token_calls),
                                     fmt_int(d.cached_tokens),
-                                    fmt_usd(d.actual_usd),
-                                    fmt_usd(d.market_usd),
+                                    fmt_billed_usd(d.actual_usd, d.unreported_cost_calls),
+                                    fmt_market_equiv_usd(
+                                        d.market_usd,
+                                        d.tokens,
+                                        d.unreported_token_calls,
+                                    ),
                                 ));
                             });
                         if resp.clicked() {
@@ -2879,7 +2934,7 @@ pub(super) fn show_daily_and_timeline_card(
         let mut last_drawn_right_x = f32::NEG_INFINITY;
         let draw_tick = |painter: &egui::Painter, x: f32, g: std::sync::Arc<egui::Galley>| {
             painter.galley(
-                pos2(x, rect.bottom() - 10.0 - g.size().y * 0.5),
+                pos2(x, rect.bottom() - 12.0 - g.size().y * 0.5),
                 g,
                 axis_ink,
             );
@@ -3000,17 +3055,17 @@ pub(super) fn show_daily_and_timeline_card(
                     ));
                 }
                 slot_resp.on_hover_text(format!(
-                    "When: {}\nAccounts: {}\nPurposes: {}\nCalls: {}  ·  Total: {} tok\nFresh in: {} · Cached in: {} ({cache_pct_str})\nOutput: {}\nActual billed: {} · Market API equiv: ~{}{err_notes}",
+                    "When: {}\nAccounts: {}\nPurposes: {}\nCalls: {}  ·  Total: {} tok\nFresh in: {} · Cached in: {} ({cache_pct_str})\nOutput: {}\nActual billed: {} · Market API equiv: {}{err_notes}",
                     pt.span_label,
                     pt.accounts_summary,
                     pt.purposes_summary,
                     pt.calls,
-                    fmt_int(total_pt),
+                    fmt_tokens_with_unknown(total_pt, pt.unreported_token_calls),
                     fmt_int(pt.input_fresh),
                     fmt_int(pt.input_cached),
                     fmt_int(pt.output_tokens),
-                    fmt_usd(pt.actual_usd),
-                    fmt_usd(pt.market_usd),
+                    fmt_billed_usd(pt.actual_usd, pt.unreported_cost_calls),
+                    fmt_market_equiv_usd(pt.market_usd, total_pt, pt.unreported_token_calls),
                 ));
             }
         }

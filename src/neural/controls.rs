@@ -79,6 +79,7 @@ pub fn for_activity(db: &Connection, work: &str, scope: &str) -> Result<Option<V
         if let Some(reference)=control["record"].as_str() {
             let origin:Option<String>=db.query_row(
                 "SELECT e.work FROM events e JOIN objects o ON o.digest=e.digest WHERE e.kind='explicit_resume'
+                 AND json_valid(CAST(o.bytes AS TEXT))
                  AND json_extract(CAST(o.bytes AS TEXT),'$.control')=?1 ORDER BY e.seq LIMIT 1",
                 [reference], |row|row.get(0)).optional()?;
             if origin.as_deref().is_some_and(|origin|origin!=work) {
@@ -131,6 +132,115 @@ fn recipients(db: &Connection, scope: &str) -> Result<Vec<(String, String)>> {
     }
 }
 
+fn supersede_pending_outbox_for_cancel(
+    db: &Connection,
+    scope: &str,
+    control_ref: &str,
+    reason: &str,
+) -> Result<()> {
+    let rows: Vec<(String, String, String, String, String)> = if scope == "global" {
+        let mut stmt = db.prepare(
+            "SELECT id, work, actor, invocation, operation FROM outbox
+             WHERE state = 'pending'
+             ORDER BY rowid",
+        )?;
+        let collected = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    } else if let Some(work_id) = scope.strip_prefix("work:") {
+        let mut stmt = db.prepare(
+            "SELECT id, work, actor, invocation, operation FROM outbox
+             WHERE work = ?1 AND state = 'pending'
+             ORDER BY rowid",
+        )?;
+        let collected = stmt
+            .query_map([work_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    } else if let Some(actor_id) = scope.strip_prefix("persona:") {
+        let mut stmt = db.prepare(
+            "SELECT id, work, actor, invocation, operation FROM outbox
+             WHERE actor = ?1 AND state = 'pending'
+             ORDER BY rowid",
+        )?;
+        let collected = stmt
+            .query_map([actor_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    } else {
+        return Ok(());
+    };
+    let cancel_reason = if reason.trim().is_empty() {
+        "Canceled by execution control before dispatch."
+    } else {
+        reason
+    };
+    for (outbox_id, outbox_work, outbox_actor, outbox_invocation, op_digest) in rows {
+        let op: super::protocol::Operation = store::object(db, &op_digest)?;
+        let receipt = store::put(
+            db,
+            &json!({
+                "dispatched": false,
+                "success": false,
+                "canceled": true,
+                "automatic_retry": false,
+                "control": control_ref,
+                "scope": scope,
+                "reason": cancel_reason,
+            }),
+        )?;
+        let changed = db.execute(
+            "UPDATE outbox SET state = 'superseded', result = ?2 WHERE id = ?1 AND state = 'pending'",
+            params![outbox_id, receipt],
+        )?;
+        if changed == 1 {
+            store::clear_outbox_claims_for(db, &outbox_id)?;
+            store::event(
+                db,
+                &outbox_work,
+                &outbox_actor,
+                &outbox_actor,
+                "tool_result",
+                &json!({
+                    "operation": op.id,
+                    "tool": op.tool,
+                    "effect": outbox_id,
+                    "result": format!("object:{receipt}"),
+                    "context": "complete",
+                    "canceled_by_control": control_ref,
+                }),
+                Some(&outbox_invocation),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Call within the same transaction as the action causing the control change.
 /// Record the observed previous row without asserting who originally wrote it.
 pub fn change(
@@ -175,6 +285,17 @@ pub fn change(
             &event,
             invocation,
         )?;
+    }
+    if state == "canceled" {
+        supersede_pending_outbox_for_cancel(db, scope, &reference.handle(), reason)?;
+    }
+    if let Some(root) = db
+        .path()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| std::path::Path::new(p).parent())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        super::runner::notify_control_change(root);
     }
     Ok(reference)
 }

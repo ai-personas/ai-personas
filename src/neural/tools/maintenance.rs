@@ -4,69 +4,40 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub(in crate::neural) enum Channel {
+    #[serde(rename = "maintenance.character")]
     PersonaMaintenance,
+    #[serde(rename = "maintenance.archive")]
     AssetMaintenance,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum OperationId {
-    Required,
-    Optional,
-}
-
-fn rule(tool: &str) -> Option<(Channel, OperationId)> {
+fn channel_for(tool: &str) -> Option<Channel> {
     use Channel::{AssetMaintenance, PersonaMaintenance};
-    use OperationId::{Optional, Required};
     Some(match tool {
-        "persona.initialize" | "persona.patch" => (PersonaMaintenance, Required),
-        "persona.evaluate" | "persona.assess" | "development.update" | "development.close" => {
-            (PersonaMaintenance, Optional)
-        }
-        "relationship.record"
-        | "relationship.retire"
-        | "asset.save"
+        "persona.initialize"
+        | "persona.patch"
+        | "persona.assess"
+        | "development.update"
+        | "development.close" => PersonaMaintenance,
+        "asset.save"
+        | "asset.register"
         | "asset.import"
         | "asset.organize"
-        | "asset.register"
-        | "geometry.install"
-        | "command.install" => (AssetMaintenance, Required),
-        "result.review"
         | "asset.feedback"
-        | "web.fetch"
-        | "web.search"
-        | "web.browse"
-        | "image.read"
-        | "image.render_svg"
-        | "document.print_html"
-        | "document.render_pdf"
-        | "command.run"
-        | "command.local"
-        | "geometry.render"
-        | "geometry.inspect_stl"
-        | "geometry.profile_stl"
-        | "work.outcome"
-        | "result.deliver"
-        | "human.issue_packet"
-        | "workspace.write"
-        | "workspace.edit"
-        | "workspace.bundle" => (AssetMaintenance, Optional),
+        | "relationship.record"
+        | "relationship.retire"
+        | "geometry.install"
+        | "command.install" => AssetMaintenance,
         _ => return None,
     })
 }
 
 impl Channel {
     pub(in crate::neural) fn required(self, tool: &str) -> bool {
-        rule(tool) == Some((self, OperationId::Required))
-    }
-
-    pub(in crate::neural) fn applicable(self, tool: &str) -> bool {
-        rule(tool).is_some_and(|(channel, _)| channel == self)
+        channel_for(tool) == Some(self)
     }
 }
 
 pub(super) fn descriptor(tool: &str) -> Option<Value> {
-    rule(tool).map(|(field, operation_id)| json!({"field":field,"operation_id":operation_id}))
+    channel_for(tool).map(|slot| json!({"slot": slot, "kind": "change"}))
 }

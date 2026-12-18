@@ -100,13 +100,6 @@ impl Projection {
             .is_some_and(|item| item.parser.current().is_some())
     }
 
-    pub(super) fn unbind_item(&mut self) {
-        if self.item.take().is_some() || self.dirty {
-            self.dirty = false;
-            self.observer.publish(None);
-        }
-    }
-
     pub(super) fn unbind_item_buffered(&mut self) {
         if self.item.take().is_some() {
             self.dirty = true;
@@ -147,11 +140,6 @@ impl Projection {
         self.dirty = false;
         let current = self.item.as_ref().and_then(|item| item.parser.current());
         self.observer.publish(current);
-    }
-
-    pub(super) fn observe_item(&mut self, index: usize, text: &str, complete: bool) {
-        self.observe_item_buffered(index, text, complete);
-        self.flush();
     }
 
     pub(super) fn terminal(&mut self, text: &str) {

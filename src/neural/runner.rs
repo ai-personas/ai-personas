@@ -13,7 +13,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -59,6 +59,8 @@ pub struct Config {
     pub local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colab_cli: Option<crate::colab_cli::WorkspaceColabConfig>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_local_proxy_env: bool,
 }
 
 impl Config {
@@ -480,9 +482,19 @@ fn extract_fallback_diagnostic(text: &str) -> Option<String> {
         .map(|s| clip_reason(&s, 220))
 }
 
-pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
+fn sanitize_user_facing_error_with_live(
+    raw: &str,
+    live: &crate::secret_hygiene::LiveSecretSet,
+) -> String {
     let de_ansi = strip_ansi_sequences(raw);
-    let text = de_ansi.trim();
+    let trimmed = de_ansi.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Redact before any Rich/traceback extraction or clipping so secrets spanning
+    // truncation boundaries can never leak partially.
+    let redacted = crate::secret_hygiene::redact_text(trimmed, live).text;
+    let text = redacted.trim();
     if text.is_empty() {
         return String::new();
     }
@@ -519,6 +531,29 @@ pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
     clip_reason(&result, 420)
 }
 
+pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
+    let live = crate::secret_hygiene::collect_live_secrets(&[]);
+    sanitize_user_facing_error_with_live(raw, &live)
+}
+
+pub(super) fn sanitize_user_facing_error_for_db(
+    db: &rusqlite::Connection,
+    raw: &str,
+) -> String {
+    let live = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    sanitize_user_facing_error_with_live(raw, &live)
+}
+
+fn canonical_state_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn snapshot_work_reference(data: &Value) -> Option<&str> {
+    data["work"]["reference"]
+        .as_str()
+        .or_else(|| data["commission"]["work"]["reference"].as_str())
+}
+
 const CONSTRAINED_GPU_HEAVY_PROMPT_BYTES: usize = 64_000;
 const ENDPOINT_HEALTH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const CONTROL_STOP_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -528,6 +563,7 @@ struct LocalLlmDispatchGate {
     heavy_dispatch: tokio::sync::Mutex<()>,
     semaphore: tokio::sync::Semaphore,
     configured_permits: std::sync::Mutex<usize>,
+    startup: tokio::sync::Mutex<()>,
     lifecycle: tokio::sync::RwLock<()>,
 }
 
@@ -541,53 +577,6 @@ impl LocalLlmDispatchGuard {
     fn release_heavy(&mut self) {
         self.heavy = None;
     }
-}
-
-enum CarriedDispatchGuard {
-    LocalLlm {
-        endpoint: Option<String>,
-        model: String,
-        guard: LocalLlmDispatchGuard,
-    },
-    ColabCli {
-        endpoint: Option<String>,
-        model: String,
-        guard: ColabCliDispatchGuard,
-    },
-}
-
-#[derive(Default)]
-struct PhaseGuardHandoff {
-    slot: std::sync::Mutex<Option<CarriedDispatchGuard>>,
-}
-
-tokio::task_local! {
-    static PHASE_GUARD_HANDOFF: PhaseGuardHandoff;
-}
-
-fn in_phase_guard_handoff_scope() -> bool {
-    PHASE_GUARD_HANDOFF.try_with(|_| ()).is_ok()
-}
-
-fn stash_carried_dispatch_guard(guard: CarriedDispatchGuard) {
-    let _ = PHASE_GUARD_HANDOFF.try_with(|handoff| {
-        let mut slot = handoff.slot.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(guard);
-    });
-}
-
-fn take_carried_dispatch_guard() -> Option<CarriedDispatchGuard> {
-    PHASE_GUARD_HANDOFF
-        .try_with(|handoff| {
-            let mut slot = handoff.slot.lock().unwrap_or_else(|e| e.into_inner());
-            slot.take()
-        })
-        .ok()
-        .flatten()
-}
-
-fn clear_carried_dispatch_guard() {
-    drop(take_carried_dispatch_guard());
 }
 
 static LOCAL_LLM_DISPATCH_GATE: std::sync::OnceLock<LocalLlmDispatchGate> =
@@ -719,6 +708,7 @@ impl LocalLlmDispatchGate {
                 heavy_dispatch: tokio::sync::Mutex::new(()),
                 semaphore: tokio::sync::Semaphore::new(permits),
                 configured_permits: std::sync::Mutex::new(permits),
+                startup: tokio::sync::Mutex::new(()),
                 lifecycle: tokio::sync::RwLock::new(()),
             }
         })
@@ -834,7 +824,7 @@ static WORKSPACE_CONTROL_CACHES: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 fn workspace_control_cache(root: &Path) -> Arc<WorkspaceControlCache> {
-    let key = root.to_path_buf();
+    let key = canonical_state_root(root);
     let map = WORKSPACE_CONTROL_CACHES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -896,6 +886,11 @@ fn invalidate_workspace_control_cache(root: &Path) {
     let cache = workspace_control_cache(root);
     let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
+}
+
+pub(super) fn notify_control_change(root: &Path) {
+    invalidate_workspace_control_cache(root);
+    notify_workspace_wakeup(root);
 }
 
 async fn control_stopped_async(root: &Path, work: &str, actor: &str) -> bool {
@@ -970,11 +965,9 @@ async fn acquire_local_llm_guard(
     is_background_assessment: bool,
 ) -> Result<LocalLlmDispatchGuard> {
     if control_stopped_async(root, work, actor).await {
-        clear_carried_dispatch_guard();
         return Err(failure("control stopped before provider dispatch"));
     }
-    let endpoint_for_gate = resolve_local_endpoint_for_gate(cfg, settings);
-    let endpoint_for_init = endpoint_for_gate.clone();
+    let endpoint_for_init = resolve_local_endpoint_for_gate(cfg, settings);
     let (gate, needs_heavy_pacing) = tokio::task::spawn_blocking(move || {
         let ep = endpoint_for_init.as_deref();
         let gate = LocalLlmDispatchGate::global(ep);
@@ -985,50 +978,6 @@ async fn acquire_local_llm_guard(
     })
     .await
     .map_err(|e| failure(format!("local LLM semaphore init failed: {e}")))?;
-
-    // Fast-path Phase-1 appraisal -> Phase-2 decision handoff: reuse the already-held
-    // dispatch guard when endpoint & model match so Phase-2 never re-queues at the back.
-    if let Some(CarriedDispatchGuard::LocalLlm {
-        endpoint,
-        model,
-        mut guard,
-    }) = take_carried_dispatch_guard()
-    {
-        if endpoint == endpoint_for_gate && model == settings.model {
-            let heavy_ok = if needs_heavy_pacing {
-                if let Ok(hg) = gate.heavy_dispatch.try_lock() {
-                    guard.heavy = Some(hg);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if heavy_ok {
-                let needs_start = {
-                    let probe_fut = local_llm_needs_start(cfg, settings);
-                    tokio::pin!(probe_fut);
-                    loop {
-                        tokio::select! {
-                            res = &mut probe_fut => break res?,
-                            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                                if control_stopped_async(root, work, actor).await {
-                                    return Err(failure("control stopped before provider dispatch"));
-                                }
-                            }
-                        }
-                    }
-                };
-                if !needs_start {
-                    return Ok(guard);
-                }
-            }
-        }
-        // Endpoint/model changed, heavy mutex contended, or server needs restart:
-        // drop the carried guard (releasing lifecycle read lock) and acquire normally.
-        drop(guard);
-    }
 
     if is_background_assessment && gate.semaphore.available_permits() == 0 {
         // Yield briefly before acquiring locks so live persona decisions enter the queue ahead of shadow assessments.
@@ -1102,9 +1051,49 @@ async fn acquire_local_llm_guard(
         });
     }
 
+    // Serialize cold-start/model-switch attempts behind `startup` so concurrent
+    // callers never queue on `lifecycle.write()` and serialize 60-150s inference
+    // turns behind a downgraded write lock.
+    drop(read_guard);
+    let startup_fut = gate.startup.lock();
+    tokio::pin!(startup_fut);
+    let startup_guard = loop {
+        tokio::select! {
+            g = &mut startup_fut => break g,
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                if control_stopped_async(root, work, actor).await {
+                    return Err(failure("control stopped before provider dispatch"));
+                }
+            }
+        }
+    };
+
+    let still_needs_start = {
+        let probe_fut = local_llm_needs_start(cfg, settings);
+        tokio::pin!(probe_fut);
+        loop {
+            tokio::select! {
+                res = &mut probe_fut => break res?,
+                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                    if control_stopped_async(root, work, actor).await {
+                        return Err(failure("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        }
+    };
+    if !still_needs_start {
+        let read_guard = gate.lifecycle.read().await;
+        drop(startup_guard);
+        return Ok(LocalLlmDispatchGuard {
+            _lifecycle: read_guard,
+            _permit: permit,
+            heavy: heavy_guard,
+        });
+    }
+
     // Drain all in-flight local streams via the exclusive lifecycle lock before
     // starting or switching llama-server so concurrent personas are never killed mid-stream.
-    drop(read_guard);
     let write_fut = gate.lifecycle.write();
     tokio::pin!(write_fut);
     let write_guard = loop {
@@ -1127,8 +1116,14 @@ async fn acquire_local_llm_guard(
     })
     .await;
 
+    // Drop write_guard before re-acquiring read_guard while still holding
+    // startup_guard (so no other writer can queue on lifecycle), then release startup_guard.
+    drop(write_guard);
+    let read_guard = gate.lifecycle.read().await;
+    drop(startup_guard);
+
     Ok(LocalLlmDispatchGuard {
-        _lifecycle: write_guard.downgrade(),
+        _lifecycle: read_guard,
         _permit: permit,
         heavy: heavy_guard,
     })
@@ -1237,7 +1232,7 @@ async fn ensure_local_llm_ready(
                 "event": "local_llm_setup",
                 "actor": actor,
                 "phase": p.phase,
-                "message": p.message,
+                "message": sanitize_user_facing_error(&p.message),
             });
             if let Some(inv) = invocation {
                 payload["invocation"] = json!(inv);
@@ -1257,6 +1252,7 @@ struct ColabCliDispatchGate {
     heavy_dispatch: tokio::sync::Mutex<()>,
     semaphore: tokio::sync::Semaphore,
     configured_permits: std::sync::Mutex<usize>,
+    startup: tokio::sync::Mutex<()>,
     lifecycle: tokio::sync::RwLock<()>,
 }
 
@@ -1396,6 +1392,7 @@ impl ColabCliDispatchGate {
                 heavy_dispatch: tokio::sync::Mutex::new(()),
                 semaphore: tokio::sync::Semaphore::new(permits),
                 configured_permits: std::sync::Mutex::new(permits),
+                startup: tokio::sync::Mutex::new(()),
                 lifecycle: tokio::sync::RwLock::new(()),
             }
         })
@@ -1628,7 +1625,7 @@ async fn colab_cli_needs_start(
         return Ok(false);
     }
     let status = crate::colab_cli::runtime::probe_colab_server(&base).await;
-    let needs = !status.healthy
+    let needs = !(status.healthy || status.busy_but_alive)
         || status
             .managed_state
             .as_ref()
@@ -2046,7 +2043,7 @@ fn schedule_colab_pre_dispatch_recovery(
             .unwrap_or(60)
             .saturating_add(1)
     };
-    let scheduled_meta = store.transaction(|db| {
+    let scheduled_meta = retry_busy_transaction(store, |db| {
         if crate::process_control::signal().is_some()
             || store::stopped(db, work, actor)?.is_some()
         {
@@ -2066,41 +2063,55 @@ fn schedule_colab_pre_dispatch_recovery(
             return Ok(None);
         }
 
-        let previous_inv: Option<String> = db
+        let previous_inv: Option<(String, String)> = db
             .query_row(
-                "SELECT id FROM invocations
+                "SELECT id, work FROM invocations
                  WHERE actor=?1
                    AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
                    AND state NOT GLOB 'probe_*'
+                   AND state NOT IN ('abandoned_preparation', 'canceled_response')
                    AND rowid < (SELECT rowid FROM invocations WHERE id=?2)
                  ORDER BY rowid DESC LIMIT 1",
                 params![actor, call_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let previous_recovery: Option<(i64, Value)> = match previous_inv {
-            Some(prev_id) => db
-                .query_row(
-                    "SELECT seq, digest FROM events
-                     WHERE invocation=?1 AND kind='inference_recovery_scheduled'
-                     ORDER BY seq DESC LIMIT 1",
-                    [&prev_id],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?
-                .map(|(seq, digest)| {
-                    Ok::<_, super::Error>((seq, store::object::<Value>(db, &digest)?))
-                })
-                .transpose()?,
-            None => None,
-        };
-        let operator_reset = recovery::operator_reset_seq(db, work, actor)?;
-        let (prev_consecutive, prev_pre_dispatch) = match previous_recovery {
-            Some((seq, value)) if seq > operator_reset => (
-                value["consecutive_failures"].as_u64().unwrap_or(0),
-                value["pre_dispatch_failures"].as_u64().unwrap_or(0),
-            ),
-            _ => (0, 0),
+        let (prev_consecutive, prev_pre_dispatch) = match previous_inv {
+            Some((prev_id, prev_work)) => {
+                let previous_recovery: Option<(i64, Value)> = db
+                    .query_row(
+                        "SELECT seq, digest FROM events
+                         WHERE invocation=?1 AND kind='inference_recovery_scheduled'
+                         ORDER BY seq DESC LIMIT 1",
+                        [&prev_id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+                    .map(|(seq, digest)| {
+                        Ok::<_, super::Error>((seq, store::object::<Value>(db, &digest)?))
+                    })
+                    .transpose()?;
+                match previous_recovery {
+                    Some((seq, value)) => {
+                        let reset_prev = recovery::operator_reset_seq(db, &prev_work, actor)?;
+                        let reset_cur = if prev_work == work {
+                            reset_prev
+                        } else {
+                            recovery::operator_reset_seq(db, work, actor)?
+                        };
+                        if seq > reset_prev.max(reset_cur) {
+                            (
+                                value["consecutive_failures"].as_u64().unwrap_or(0),
+                                value["pre_dispatch_failures"].as_u64().unwrap_or(0),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    None => (0, 0),
+                }
+            }
+            None => (0, 0),
         };
         let pre_dispatch_failures = prev_pre_dispatch.saturating_add(1);
         if pre_dispatch_failures > MAX_COLAB_PRE_DISPATCH_RETRIES {
@@ -2211,24 +2222,13 @@ async fn acquire_colab_cli_guard(
     is_background_assessment: bool,
 ) -> std::result::Result<ColabCliDispatchGuard, ColabSetupFailure> {
     if control_stopped_async(root, work, actor).await {
-        clear_carried_dispatch_guard();
         return Err(ColabSetupFailure::plain(
             "control stopped before provider dispatch",
         ));
     }
     let colab_target = resolve_colab_target(cfg, settings)?;
-    let colab_endpoint_key = colab_target
-        .as_ref()
-        .map(|(base, _)| base.clone())
-        .or_else(|| {
-            settings
-                .endpoint_url
-                .as_deref()
-                .and_then(|u| crate::colab_cli::normalize_colab_endpoint_base(u).ok())
-        });
     if let Some((base, req)) = colab_target.as_ref() {
         if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
-            clear_carried_dispatch_guard();
             emit_colab_cooldown_event(actor, invocation, remaining);
             return Err(ColabSetupFailure {
                 raw_error: cached_error,
@@ -2248,52 +2248,6 @@ async fn acquire_colab_cli_guard(
     .map_err(|e| {
         ColabSetupFailure::plain(format!("Google Colab CLI semaphore init failed: {e}"))
     })?;
-
-    // Fast-path Phase-1 appraisal -> Phase-2 decision handoff: keep the dispatch guard
-    // across consecutive phases for the same persona without re-queueing at the back.
-    if let Some(CarriedDispatchGuard::ColabCli {
-        endpoint,
-        model,
-        mut guard,
-    }) = take_carried_dispatch_guard()
-    {
-        if endpoint == colab_endpoint_key && model == settings.model {
-            let heavy_ok = if needs_heavy_pacing {
-                if let Ok(hg) = gate.heavy_dispatch.try_lock() {
-                    guard.heavy = Some(hg);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if heavy_ok {
-                let needs_start = {
-                    let probe_fut = colab_cli_needs_start(cfg, settings);
-                    tokio::pin!(probe_fut);
-                    loop {
-                        tokio::select! {
-                            res = &mut probe_fut => {
-                                break res.map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
-                            }
-                            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                                if control_stopped_async(root, work, actor).await {
-                                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
-                                }
-                            }
-                        }
-                    }
-                };
-                if !needs_start {
-                    clear_colab_setup_failure();
-                    return Ok(guard);
-                }
-            }
-        }
-        // Release carried guard (including lifecycle read lock) before falling back to normal acquire.
-        drop(guard);
-    }
 
     if is_background_assessment && gate.semaphore.available_permits() == 0 {
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -2400,10 +2354,62 @@ async fn acquire_colab_cli_guard(
         });
     }
 
+    // Serialize cold-start/recovery behind `startup` so concurrent personas
+    // never queue on `lifecycle.write()` and serialize 60-150s inference turns
+    // behind a downgraded write guard.
+    drop(read_guard);
+    let startup_fut = gate.startup.lock();
+    tokio::pin!(startup_fut);
+    let startup_guard = loop {
+        tokio::select! {
+            g = &mut startup_fut => break g,
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                if control_stopped_async(root, work, actor).await {
+                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                }
+            }
+        }
+    };
+    if let Some((base, req)) = colab_target.as_ref() {
+        if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
+            emit_colab_cooldown_event(actor, invocation, remaining);
+            return Err(ColabSetupFailure {
+                raw_error: cached_error,
+                cooldown_remaining: remaining,
+            });
+        }
+    }
+
+    let still_needs_start = {
+        let probe_fut = colab_cli_needs_start(cfg, settings);
+        tokio::pin!(probe_fut);
+        loop {
+            tokio::select! {
+                res = &mut probe_fut => {
+                    break res.map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
+                }
+                _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                    if control_stopped_async(root, work, actor).await {
+                        return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        }
+    };
+    if !still_needs_start {
+        clear_colab_setup_failure();
+        let read_guard = gate.lifecycle.read().await;
+        drop(startup_guard);
+        return Ok(ColabCliDispatchGuard {
+            _lifecycle: read_guard,
+            _permit: permit,
+            heavy: heavy_guard,
+        });
+    }
+
     // Drain all in-flight Colab streams via the exclusive lifecycle lock before
     // starting or switching the remote Colab runtime/bridge so concurrent personas
     // are never killed mid-stream (singleflight recovery gate).
-    drop(read_guard);
     let write_fut = gate.lifecycle.write();
     tokio::pin!(write_fut);
     let write_guard = loop {
@@ -2419,6 +2425,7 @@ async fn acquire_colab_cli_guard(
 
     invalidate_endpoint_probed_healthy("colab:");
     ensure_colab_cli_ready(root, work, actor, invocation, cfg, settings).await?;
+    clear_colab_setup_failure();
 
     let colab_cfg_after = cfg.colab_cli.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -2426,8 +2433,14 @@ async fn acquire_colab_cli_guard(
     })
     .await;
 
+    // Drop write_guard and acquire read_guard while still holding startup_guard
+    // so no other writer can queue on lifecycle, then release startup_guard.
+    drop(write_guard);
+    let read_guard = gate.lifecycle.read().await;
+    drop(startup_guard);
+
     Ok(ColabCliDispatchGuard {
-        _lifecycle: write_guard.downgrade(),
+        _lifecycle: read_guard,
         _permit: permit,
         heavy: heavy_guard,
     })
@@ -2939,16 +2952,74 @@ fn poll_control_stopped(db: &rusqlite::Connection, work: &str, actor: &str) -> C
     }
 }
 
+fn sqlite_busy_backoff_duration(attempt: usize, min_ms: u64, max_ms: u64) -> std::time::Duration {
+    static JITTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = JITTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos()))
+        .unwrap_or(0);
+    let mut mix = nanos
+        ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (attempt as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    mix ^= mix >> 30;
+    mix = mix.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mix ^= mix >> 27;
+    let hi = max_ms.max(min_ms);
+    let cap = min_ms
+        .saturating_mul((attempt as u64).saturating_add(1))
+        .min(hi);
+    let span = cap.saturating_sub(min_ms).saturating_add(1);
+    std::time::Duration::from_millis(min_ms.saturating_add(mix % span))
+}
+
+fn retry_busy_store<T>(
+    store: &mut Store,
+    mut f: impl FnMut(&mut Store) -> Result<T>,
+) -> Result<T> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match f(store) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
+                std::thread::sleep(sqlite_busy_backoff_duration(attempt, 40, 250));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("MAX_ATTEMPTS >= 1")
+}
+
+async fn retry_busy_store_async<T>(
+    store: &mut Store,
+    mut f: impl FnMut(&mut Store) -> Result<T>,
+) -> Result<T> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let err = match f(store) {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS {
+            drop(err);
+            tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
+            continue;
+        }
+        return Err(err);
+    }
+    unreachable!("MAX_ATTEMPTS >= 1")
+}
+
 fn retry_busy_transaction<T>(
     store: &mut Store,
     mut f: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
-    const MAX_ATTEMPTS: usize = 3;
+    const MAX_ATTEMPTS: usize = 8;
     for attempt in 1..=MAX_ATTEMPTS {
         match store.transaction(|db| f(db)) {
             Ok(value) => return Ok(value),
             Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(sqlite_busy_backoff_duration(attempt, 40, 250));
             }
             Err(err) => return Err(err),
         }
@@ -2960,15 +3031,18 @@ async fn retry_busy_transaction_async<T>(
     store: &mut Store,
     mut f: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
-    const MAX_ATTEMPTS: usize = 3;
+    const MAX_ATTEMPTS: usize = 8;
     for attempt in 1..=MAX_ATTEMPTS {
-        match store.transaction(|db| f(db)) {
+        let err = match store.transaction(|db| f(db)) {
             Ok(value) => return Ok(value),
-            Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Err(err) => return Err(err),
+            Err(err) => err,
+        };
+        if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS {
+            drop(err);
+            tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
+            continue;
         }
+        return Err(err);
     }
     unreachable!("MAX_ATTEMPTS >= 1")
 }
@@ -2977,7 +3051,7 @@ async fn retry_busy_transaction_once_async<T>(
     store: &mut Store,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
-    const MAX_ATTEMPTS: usize = 3;
+    const MAX_ATTEMPTS: usize = 8;
     let mut f = Some(f);
     for attempt in 1..=MAX_ATTEMPTS {
         let boxed: super::Error = match store
@@ -2992,7 +3066,8 @@ async fn retry_busy_transaction_once_async<T>(
             Err(err) => err.into(),
         };
         if is_transient_sqlite_busy(&boxed) && attempt < MAX_ATTEMPTS {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(boxed);
+            tokio::time::sleep(sqlite_busy_backoff_duration(attempt, 40, 250)).await;
             continue;
         }
         return Err(boxed);
@@ -3006,18 +3081,29 @@ fn retry_invocation_cleanup(
     target_state: &'static str,
     sql: &str,
 ) -> Result<()> {
-    const MAX_ATTEMPTS: usize = 3;
+    const MAX_ATTEMPTS: usize = 8;
     let mut last_err = None;
+    let mut attempts = 0;
     for attempt in 1..=MAX_ATTEMPTS {
+        attempts = attempt;
         match store.transaction(|db| {
             db.execute(sql, params![call_id, now()])?;
             Ok(())
         }) {
             Ok(()) => return Ok(()),
             Err(err) => {
+                let busy = is_transient_sqlite_busy(&err);
+                let should_retry = attempt < MAX_ATTEMPTS && (busy || attempt < 3);
                 last_err = Some(err);
-                if attempt < MAX_ATTEMPTS {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                if should_retry {
+                    let delay = if busy {
+                        sqlite_busy_backoff_duration(attempt, 40, 250)
+                    } else {
+                        std::time::Duration::from_millis(50)
+                    };
+                    std::thread::sleep(delay);
+                } else {
+                    break;
                 }
             }
         }
@@ -3027,8 +3113,8 @@ fn retry_invocation_cleanup(
         "event": "invocation_cleanup_failed",
         "invocation": call_id,
         "target_state": target_state,
-        "attempts": MAX_ATTEMPTS,
-        "error": err.to_string(),
+        "attempts": attempts,
+        "error": sanitize_user_facing_error(&err.to_string()),
     }));
     Err(err)
 }
@@ -3039,18 +3125,29 @@ async fn retry_invocation_cleanup_async(
     target_state: &'static str,
     sql: &str,
 ) -> Result<()> {
-    const MAX_ATTEMPTS: usize = 3;
+    const MAX_ATTEMPTS: usize = 8;
     let mut last_err = None;
+    let mut attempts = 0;
     for attempt in 1..=MAX_ATTEMPTS {
+        attempts = attempt;
         match store.transaction(|db| {
             db.execute(sql, params![call_id, now()])?;
             Ok(())
         }) {
             Ok(()) => return Ok(()),
             Err(err) => {
+                let busy = is_transient_sqlite_busy(&err);
+                let should_retry = attempt < MAX_ATTEMPTS && (busy || attempt < 3);
                 last_err = Some(err);
-                if attempt < MAX_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if should_retry {
+                    let delay = if busy {
+                        sqlite_busy_backoff_duration(attempt, 40, 250)
+                    } else {
+                        std::time::Duration::from_millis(50)
+                    };
+                    tokio::time::sleep(delay).await;
+                } else {
+                    break;
                 }
             }
         }
@@ -3060,8 +3157,8 @@ async fn retry_invocation_cleanup_async(
         "event": "invocation_cleanup_failed",
         "invocation": call_id,
         "target_state": target_state,
-        "attempts": MAX_ATTEMPTS,
-        "error": err.to_string(),
+        "attempts": attempts,
+        "error": sanitize_user_facing_error(&err.to_string()),
     }));
     Err(err)
 }
@@ -3115,55 +3212,6 @@ async fn cleanup_stopped_invocation_async(
     res
 }
 
-fn cleanup_stale_appraisal_probes_tx(
-    db: &rusqlite::Transaction<'_>,
-    work: &str,
-    actor: &str,
-    after_rowid: i64,
-) -> Result<Vec<String>> {
-    let mut stmt = db.prepare(
-        "SELECT id FROM invocations
-         WHERE work=?1 AND actor=?2 AND id LIKE 'appr-%' AND rowid>?3
-           AND state IN ('probe_prepared','probe_dispatched')",
-    )?;
-    let ids: Vec<String> = stmt
-        .query_map(params![work, actor, after_rowid], |r| r.get(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    drop(stmt);
-    if !ids.is_empty() {
-        db.execute(
-            "UPDATE invocations
-             SET state = CASE state
-                 WHEN 'probe_prepared' THEN 'abandoned_preparation'
-                 ELSE 'interrupted'
-             END,
-             updated = ?4
-             WHERE work=?1 AND actor=?2 AND id LIKE 'appr-%' AND rowid>?3
-               AND state IN ('probe_prepared','probe_dispatched')",
-            params![work, actor, after_rowid, now()],
-        )?;
-    }
-    Ok(ids)
-}
-
-async fn cleanup_stale_appraisal_probes_async(
-    store: &mut Store,
-    root: &Path,
-    work: &str,
-    actor: &str,
-    after_rowid: i64,
-) {
-    let cleaned: Result<Vec<String>> = retry_busy_transaction_async(store, |db| {
-        cleanup_stale_appraisal_probes_tx(db, work, actor, after_rowid)
-    })
-    .await;
-    if let Ok(ids) = cleaned {
-        for id in ids {
-            super::live::remove(root, &id);
-        }
-    }
-}
-
 fn cancel_responded_invocation(store: &mut Store, call_id: &str) -> Result<()> {
     retry_invocation_cleanup(
         store,
@@ -3183,31 +3231,73 @@ async fn cancel_responded_invocation_async(store: &mut Store, call_id: &str) -> 
     .await
 }
 
+fn cleanup_worker_invocations_tx(
+    db: &rusqlite::Transaction<'_>,
+    work: &str,
+    actor: &str,
+    pause_on_uncertain: bool,
+) -> Result<Vec<String>> {
+    // Exclude 'responded' invocations: a completed provider response is never
+    // downgraded to 'interrupted' or erased; it remains intact for adoption or
+    // explicit cancellation/rejection against its exact authority.
+    let mut stmt = db.prepare(
+        "SELECT id, state FROM invocations
+         WHERE actor=?1 AND work=?2
+           AND state IN ('prepared','dispatched','probe_prepared','probe_dispatched')",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params![actor, work], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut calls = Vec::with_capacity(rows.len());
+    let ts = now();
+    for (call, state) in rows {
+        let uncertain = state.ends_with("dispatched");
+        let next_state = if uncertain {
+            "uncertain"
+        } else {
+            "abandoned_preparation"
+        };
+        let changed = db.execute(
+            "UPDATE invocations SET state=?2, updated=?3 WHERE id=?1 AND state=?4",
+            params![call, next_state, ts, state],
+        )?;
+        if changed == 1 {
+            store::event(
+                db,
+                work,
+                "runtime",
+                actor,
+                "recovered_invocation",
+                &json!({
+                    "invocation": call,
+                    "prior_state": state,
+                    "remote_result_unknown": uncertain,
+                    "automatic_retry": false,
+                }),
+                Some(&call),
+            )?;
+            if uncertain && pause_on_uncertain {
+                pause(
+                    db,
+                    actor,
+                    "Interrupted provider dispatch requires explicit review/resume; remote effects or charges may remain",
+                    Some(&call),
+                )?;
+            }
+            calls.push(call);
+        }
+    }
+    Ok(calls)
+}
+
 fn cleanup_worker_leftovers_tx(
     db: &rusqlite::Transaction<'_>,
     work: &str,
     actor: &str,
 ) -> Result<Vec<String>> {
-    let mut stmt = db.prepare(
-        "SELECT id FROM invocations
-         WHERE actor=?1 AND work=?2
-           AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
-    )?;
-    let calls: Vec<String> = stmt
-        .query_map(params![actor, work], |r| r.get(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    drop(stmt);
-    if !calls.is_empty() {
-        db.execute(
-            "UPDATE invocations
-             SET state=CASE WHEN state IN ('prepared','probe_prepared') THEN 'abandoned_preparation' ELSE 'interrupted' END,
-                 updated=?2
-             WHERE actor=?1 AND work=?3
-               AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
-            params![actor, now(), work],
-        )?;
-    }
-    reconcile_dispatched_outbox(db, Some(work), Some(actor), false)?;
+    let calls = cleanup_worker_invocations_tx(db, work, actor, true)?;
+    reconcile_dispatched_outbox(db, Some(work), Some(actor), true)?;
     Ok(calls)
 }
 
@@ -3216,7 +3306,7 @@ fn has_worker_leftovers(store: &Store, work: &str, actor: &str) -> Result<bool> 
         "SELECT EXISTS(
             SELECT 1 FROM invocations
             WHERE actor=?1 AND work=?2
-              AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')
+              AND state IN ('prepared','dispatched','probe_prepared','probe_dispatched')
          ) OR EXISTS(
             SELECT 1 FROM outbox
             WHERE actor=?1 AND work=?2 AND state='dispatched'
@@ -3384,6 +3474,106 @@ fn is_output_recovery_cause(cause: Option<&str>) -> bool {
     )
 }
 
+#[derive(Debug)]
+struct InvocationCanceled(String);
+
+impl std::fmt::Display for InvocationCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvocationCanceled {}
+
+fn provider_error_is_cancelled(error: &provider::ProviderError) -> bool {
+    matches!(
+        error,
+        provider::ProviderError::Attempt {
+            failure: provider::Failure::Cancelled,
+            ..
+        } | provider::ProviderError::Rejected(provider::Failure::Cancelled)
+    )
+}
+
+fn boxed_error_is_provider_cancelled(error: &super::Error) -> bool {
+    error
+        .downcast_ref::<provider::ProviderError>()
+        .is_some_and(provider_error_is_cancelled)
+}
+
+struct DecisionFreshnessAnchor {
+    work_reference: Option<String>,
+    persona_revision: i64,
+    participation_revision: i64,
+    control_versions: Value,
+}
+
+impl DecisionFreshnessAnchor {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            work_reference: snapshot_work_reference(&snapshot.data).map(str::to_owned),
+            persona_revision: snapshot.persona_revision,
+            participation_revision: snapshot.participation_revision,
+            control_versions: snapshot.data["control_versions"].clone(),
+        }
+    }
+}
+
+fn check_decision_anchor_stale(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    anchor: &DecisionFreshnessAnchor,
+) -> Result<bool> {
+    if let Some(expected_work_ref) = anchor.work_reference.as_deref() {
+        let cur_work_rev: Option<i64> = db
+            .query_row(
+                "SELECT revision FROM heads WHERE kind='work' AND id=?1",
+                [work],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(rev) = cur_work_rev else {
+            return Ok(true);
+        };
+        if format!("work:{work}@{rev}") != expected_work_ref {
+            return Ok(true);
+        }
+    }
+    let cur_persona_rev: Option<i64> = db
+        .query_row(
+            "SELECT revision FROM heads WHERE kind='persona' AND id=?1",
+            [actor],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if cur_persona_rev != Some(anchor.persona_revision) {
+        return Ok(true);
+    }
+    let part_id = format!("{work}/{actor}");
+    let cur_part_rev: Option<i64> = db
+        .query_row(
+            "SELECT revision FROM heads WHERE kind='participation' AND id=?1",
+            [&part_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if cur_part_rev != Some(anchor.participation_revision) {
+        return Ok(true);
+    }
+    if anchor.control_versions.is_object()
+        && store::control_versions(db, work, actor)? != anchor.control_versions
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn snapshot_is_stale(db: &rusqlite::Connection, snapshot: &Snapshot) -> Result<bool> {
+    let anchor = DecisionFreshnessAnchor::from_snapshot(snapshot);
+    check_decision_anchor_stale(db, &snapshot.work, &snapshot.actor, &anchor)
+}
+
 pub async fn invoke(
     root: &Path,
     work: &str,
@@ -3412,23 +3602,6 @@ async fn invoke_inner(
     let is_colab_cli = settings.mode == provider::AccessMode::ColabCli;
     let local_model_id = is_local_llm.then(|| settings.model.clone());
     let colab_model_id = is_colab_cli.then(|| settings.model.clone());
-    let local_endpoint_for_handoff = is_local_llm
-        .then(|| resolve_local_endpoint_for_gate(&cfg, &settings))
-        .flatten();
-    let colab_endpoint_for_handoff = is_colab_cli
-        .then(|| {
-            resolve_colab_target(&cfg, &settings)
-                .ok()
-                .flatten()
-                .map(|(base, _)| base)
-                .or_else(|| {
-                    settings
-                        .endpoint_url
-                        .as_deref()
-                        .and_then(|u| crate::colab_cli::normalize_colab_endpoint_base(u).ok())
-                })
-        })
-        .flatten();
     let endpoint_probe_cache_key: Option<String> = if is_local_llm {
         cfg.local_llm.as_ref().and_then(|local| {
             let mut norm = local.clone();
@@ -3454,7 +3627,7 @@ async fn invoke_inner(
         })
         .flatten();
     let prompt_bytes = request.prompt.len();
-    let is_background_assessment = probe && !call_id.starts_with("appr-");
+    let is_background_assessment = probe;
     // Acquire the local LLM dispatch semaphore & lifecycle read lock BEFORE
     // starting/switching llama-server so concurrent personas can never kill an
     // active stream mid-flight.
@@ -3473,7 +3646,7 @@ async fn invoke_inner(
         match acquire_colab_cli_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes, is_background_assessment).await {
             Ok(guard) => Some(guard),
             Err(setup_err) => {
-                let clean_error = sanitize_user_facing_error(&setup_err.raw_error);
+                let clean_error = sanitize_user_facing_error_for_db(&store.db, &setup_err.raw_error);
                 if crate::process_control::signal().is_some()
                     || store::stopped(&store.db, work, actor)?.is_some()
                     || is_colab_setup_cancelled(&setup_err.raw_error)
@@ -3535,49 +3708,112 @@ async fn invoke_inner(
         }
     };
     let audit = prepared.audit().clone();
-    let is_appraisal = retry_busy_transaction_async(&mut store, |db|{
-        if store::stopped(db,work,actor)?.is_some()||crate::process_control::signal().is_some(){
+    enum PreDispatchOutcome {
+        Dispatched,
+        Stopped,
+        Stale,
+    }
+    let mut cached_snapshot: Option<Snapshot> = None;
+    let pre_dispatch = match retry_busy_transaction_async(&mut store, |db| {
+        if store::stopped(db, work, actor)?.is_some() || crate::process_control::signal().is_some()
+        {
             db.execute(
                 "UPDATE invocations SET state='abandoned_preparation',updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
                 params![call_id, now()],
             )?;
-            return Ok(None);
+            return Ok(PreDispatchOutcome::Stopped);
         }
-        let mut appraisal_probe = false;
         if probe {
-            let object:String=db.query_row("SELECT snapshot FROM invocations WHERE id=?1",[&call_id],|r|r.get(0))?;
-            let prepared:Value=store::object(db,&object)?;
-            if prepared["purpose"] == "pre_decision_appraisal" {
-                appraisal_probe = true;
-                super::appraisal_phase::check_authority(db, &prepared)?;
-            } else {
-                let original=prepared["source_invocation"].as_str().ok_or_else(||failure("Comparison lacks its authorizing decision"))?;
-                let ignore_work_revision = prepared["source_operation"] == "trial_auto_assess";
-                assessment_authority(db,&source_snapshot(db,original)?,ignore_work_revision)?;
-            }
+            let object: String = db.query_row(
+                "SELECT snapshot FROM invocations WHERE id=?1",
+                [&call_id],
+                |r| r.get(0),
+            )?;
+            let prepared: Value = store::object(db, &object)?;
+            let original = prepared["source_invocation"]
+                .as_str()
+                .ok_or_else(|| failure("Comparison lacks its authorizing decision"))?;
+            assessment_authority(db, &source_snapshot(db, original)?)?;
         } else {
-            let current = store::required(db,"work",work)?;
+            let current = store::required(db, "work", work)?;
             if current.body["last_dissolution"].is_string() {
-                let source = source_snapshot(db,&call_id)?;
-                let prior = source.data["work"]["reference"].as_str().ok_or_else(||failure("Missing prepared activity revision"))?;
-                if store::exact(db,prior)?.body["last_dissolution"] != current.body["last_dissolution"] {
+                let source = match cached_snapshot.as_ref() {
+                    Some(snap) => snap,
+                    None => {
+                        cached_snapshot = Some(source_snapshot(db, &call_id)?);
+                        cached_snapshot.as_ref().expect("cached_snapshot just set")
+                    }
+                };
+                let prior = snapshot_work_reference(&source.data)
+                    .ok_or_else(|| failure("Missing prepared activity revision"))?;
+                if store::exact(db, prior)?.body["last_dissolution"]
+                    != current.body["last_dissolution"]
+                {
                     return Err(failure("The activity ended after this decision was prepared"));
+                }
+            } else if cached_snapshot.is_none() {
+                cached_snapshot = source_snapshot(db, &call_id).ok();
+            }
+            if let Some(snap) = cached_snapshot.as_ref() {
+                let anchor = DecisionFreshnessAnchor::from_snapshot(snap);
+                if check_decision_anchor_stale(db, work, actor, &anchor)? {
+                    db.execute(
+                        "UPDATE invocations SET state='abandoned_preparation',updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
+                        params![call_id, now()],
+                    )?;
+                    return Ok(PreDispatchOutcome::Stale);
                 }
             }
         }
-        let digest=store::put(db,&audit)?;
-        let changed=db.execute("UPDATE invocations SET state=?2,receipt=?3,updated=?4 WHERE id=?1 AND state IN ('prepared','probe_prepared')",params![call_id,if probe{"probe_dispatched"}else{"dispatched"},digest,now()])?;
-        if changed!=1{return Err(failure("provider dispatch no longer owned"));}Ok(Some(appraisal_probe))
-    }).await?;
-    let Some(is_appraisal) = is_appraisal else {
-        return Err(failure("control stopped before provider dispatch"));
+        let digest = store::put(db, &audit)?;
+        let changed = db.execute(
+            "UPDATE invocations SET state=?2,receipt=?3,updated=?4 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
+            params![
+                call_id,
+                if probe { "probe_dispatched" } else { "dispatched" },
+                digest,
+                now()
+            ],
+        )?;
+        if changed != 1 {
+            return Err(failure("provider dispatch no longer owned"));
+        }
+        Ok(PreDispatchOutcome::Dispatched)
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = abandon_prepared_invocation_async(&mut store, &call_id).await;
+            return Err(err);
+        }
     };
+    match pre_dispatch {
+        PreDispatchOutcome::Dispatched => {}
+        PreDispatchOutcome::Stopped => {
+            return Err(Box::new(InvocationCanceled(
+                "control stopped before provider dispatch".into(),
+            )));
+        }
+        PreDispatchOutcome::Stale => {
+            return Err(Box::new(InvocationCanceled(
+                "decision authority became stale before provider dispatch".into(),
+            )));
+        }
+    }
+    let decision_anchor = cached_snapshot
+        .as_ref()
+        .map(DecisionFreshnessAnchor::from_snapshot);
     // Only ordinary active-character decisions can have a public draft. A
     // missing or unreadable observation must not prevent provider dispatch.
-    let ordinary = !probe && source_snapshot(&store.db, &call_id).is_ok_and(|snapshot| {
-        snapshot.invocation == call_id && snapshot.actor == actor && snapshot.work == work
-            && snapshot.model.is_some() && snapshot.data["context_recovery"].is_null()
-    });
+    let ordinary = !probe
+        && cached_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.invocation == call_id
+                && snapshot.actor == actor
+                && snapshot.work == work
+                && snapshot.model.is_some()
+                && !super::tray::has_context_recovery(&snapshot.data)
+        });
     let cancellation = if ordinary {
         provider::Cancellation::with_public_reply(&call_id)
     } else {
@@ -3585,9 +3821,7 @@ async fn invoke_inner(
     };
     let mut progress = super::live::Publisher::new(root, &call_id);
     let pending = prepared.dispatch(cancellation.clone());
-    let dispatch_event = if is_appraisal {
-        "pre_decision_appraisal_dispatched"
-    } else if probe {
+    let dispatch_event = if probe {
         "assessment_dispatched"
     } else {
         "decision_dispatched"
@@ -3603,6 +3837,7 @@ async fn invoke_inner(
     }));
     let dispatch_started = std::time::Instant::now();
     let mut last_control_data_version: Option<i64> = None;
+    let mut stale_during_stream = false;
     tokio::pin!(pending);
     let response = loop {
         tokio::select! {
@@ -3618,7 +3853,21 @@ async fn invoke_inner(
                     if cur_dv.is_none() || cur_dv != last_control_data_version {
                         match poll_control_stopped(&store.db, work, actor) {
                             ControlPoll::Stopped => cancellation.cancel(),
-                            ControlPoll::Running => last_control_data_version = cur_dv,
+                            ControlPoll::Running => {
+                                if let Some(anchor) = decision_anchor.as_ref() {
+                                    match check_decision_anchor_stale(&store.db, work, actor, anchor) {
+                                        Ok(true) => {
+                                            stale_during_stream = true;
+                                            cancellation.cancel();
+                                        }
+                                        Ok(false) => last_control_data_version = cur_dv,
+                                        Err(ref err) if is_transient_sqlite_busy(err) => {}
+                                        Err(_) => {}
+                                    }
+                                } else {
+                                    last_control_data_version = cur_dv;
+                                }
+                            }
                             ControlPoll::Busy => {}
                         }
                     }
@@ -3658,20 +3907,8 @@ async fn invoke_inner(
         }
     }
     drop(progress);
-    let keep_guard_for_phase_handoff =
-        is_appraisal && response.is_ok() && in_phase_guard_handoff_scope();
-    if keep_guard_for_phase_handoff {
-        // Never hold the prefill heavy-pacing mutex across Phase-1 -> Phase-2 handoff.
-        if let Some(g) = local_llm_guard.as_mut() {
-            g.release_heavy();
-        }
-        if let Some(g) = colab_guard.as_mut() {
-            g.release_heavy();
-        }
-    } else {
-        local_llm_guard = None;
-        colab_guard = None;
-    }
+    drop(local_llm_guard);
+    drop(colab_guard);
     match response {
         Ok(mut output) => {
             output.attempt.reported_model.clone_from(&output.reported_model);
@@ -3718,8 +3955,17 @@ async fn invoke_inner(
                 let response = &response_digest;
                 let receipt =
                     store_prepared_attempt_evidence(db, &output.attempt, &prepared_evidence)?;
+                let stale = !probe
+                    && (stale_during_stream
+                        || decision_anchor
+                            .as_ref()
+                            .map(|anchor| check_decision_anchor_stale(db, work, actor, anchor))
+                            .transpose()?
+                            .unwrap_or(false));
                 let stopped = output.disposition != provider::CompletionDisposition::Ready
-                    || store::stopped(db, work, actor)?.is_some() || crate::process_control::signal().is_some();
+                    || stale
+                    || store::stopped(db, work, actor)?.is_some()
+                    || crate::process_control::signal().is_some();
                 let mut state = match (probe, stopped) {
                     (true, false) => "probe_complete",
                     (true, true) => "probe_canceled",
@@ -3733,7 +3979,7 @@ async fn invoke_inner(
                         Err(error) => {
                             state="unverified_response";
                             store::event(db,work,"runtime",actor,"character_input_unverified",
-                                &json!({"invocation":call_id,"receipt":format!("object:{receipt}"),"response":format!("object:{response}"),"reason":error.to_string()}),Some(&call_id))?;
+                                &json!({"invocation":call_id,"receipt":format!("object:{receipt}"),"response":format!("object:{response}"),"reason":sanitize_user_facing_error_for_db(db,&error.to_string())}),Some(&call_id))?;
                         }
                     }
                 }
@@ -3742,8 +3988,8 @@ async fn invoke_inner(
                     "snapshot":format!("object:{snapshot}"),"response":format!("object:{response}"),"receipt":format!("object:{receipt}"),
                     "disposition":state,"model":output.reported_model,"prompt_sha256":output.attempt.audit.prompt_sha256,
                     "wire_sha256":output.attempt.audit.request_sha256}),Some(&call_id))?;
-                db.execute(
-                    "UPDATE invocations SET state=?2,response=?3,receipt=?4,updated=?5 WHERE id=?1",
+                let changed = db.execute(
+                    "UPDATE invocations SET state=?2,response=?3,receipt=?4,updated=?5 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
                     params![
                         call_id,
                         state,
@@ -3752,6 +3998,9 @@ async fn invoke_inner(
                         now()
                     ],
                 )?;
+                if changed != 1 {
+                    return Err(failure("provider completion no longer owned"));
+                }
                 Ok(state)
             })
             .await
@@ -3763,26 +4012,11 @@ async fn invoke_inner(
                 }
             };
             if !matches!(terminal, "responded" | "probe_complete") {
-                return Err(failure(format!("Completed provider response retained with disposition {terminal}")));
-            }
-            if keep_guard_for_phase_handoff && terminal == "probe_complete" {
-                if let (Some(guard), Some(model)) =
-                    (local_llm_guard.take(), local_model_id.clone())
-                {
-                    stash_carried_dispatch_guard(CarriedDispatchGuard::LocalLlm {
-                        endpoint: local_endpoint_for_handoff,
-                        model,
-                        guard,
-                    });
-                } else if let (Some(guard), Some(model)) =
-                    (colab_guard.take(), colab_model_id.clone())
-                {
-                    stash_carried_dispatch_guard(CarriedDispatchGuard::ColabCli {
-                        endpoint: colab_endpoint_for_handoff,
-                        model,
-                        guard,
-                    });
+                let msg = format!("Completed provider response retained with disposition {terminal}");
+                if terminal == "canceled_response" {
+                    return Err(Box::new(InvocationCanceled(msg)));
                 }
+                return Err(failure(msg));
             }
             let measured_tok_s = output
                 .attempt
@@ -3812,21 +4046,47 @@ async fn invoke_inner(
             }
         }
         Err(error) => {
-            let clean_error = sanitize_user_facing_error(&error.to_string());
-            let prepared_err_evidence = match &error {
-                provider::ProviderError::Attempt { receipt, .. } => {
-                    match prepare_attempt_evidence(receipt) {
-                        Ok(prepared) => Some(prepared),
-                        Err(prep_err) => {
-                            let _ =
-                                interrupt_dispatched_invocation_async(&mut store, &call_id).await;
-                            return Err(prep_err);
+            let clean_error = sanitize_user_facing_error_for_db(&store.db, &error.to_string());
+            let error_is_cancelled = provider_error_is_cancelled(&error);
+            let prepared_err_evidence = if error_is_cancelled {
+                None
+            } else {
+                match &error {
+                    provider::ProviderError::Attempt { receipt, .. } => {
+                        match prepare_attempt_evidence(receipt) {
+                            Ok(prepared) => Some(prepared),
+                            Err(prep_err) => {
+                                let _ =
+                                    interrupt_dispatched_invocation_async(&mut store, &call_id)
+                                        .await;
+                                return Err(prep_err);
+                            }
                         }
                     }
+                    _ => None,
                 }
-                _ => None,
             };
-            if let Err(db_err) = retry_busy_transaction_async(&mut store, |db| {
+            let was_cancelled = match retry_busy_transaction_async(&mut store, |db| {
+                let stale = !probe
+                    && (stale_during_stream
+                        || decision_anchor
+                            .as_ref()
+                            .map(|anchor| check_decision_anchor_stale(db, work, actor, anchor))
+                            .transpose()?
+                            .unwrap_or(false));
+                let cancelled = error_is_cancelled
+                    || stale
+                    || crate::process_control::signal().is_some()
+                    || store::stopped(db, work, actor)?.is_some();
+                if cancelled {
+                    // Keep the original dispatch RequestAudit digest in `receipt` so
+                    // accounting and usage verifiers accept `('interrupted', NULL)` cleanly.
+                    db.execute(
+                        "UPDATE invocations SET state='interrupted',updated=?2 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
+                        params![call_id, now()],
+                    )?;
+                    return Ok(true);
+                }
                 let receipt = match (&error, prepared_err_evidence.as_ref()) {
                     (provider::ProviderError::Attempt { receipt, .. }, Some(prepared)) => {
                         store_prepared_attempt_evidence(db, receipt, prepared)?
@@ -3836,10 +4096,13 @@ async fn invoke_inner(
                         &json!({"error":clean_error,"dispatch_observation":"consult prepared receipt; no automatic retry"}),
                     )?,
                 };
-                db.execute(
-                    "UPDATE invocations SET state='provider_failed',receipt=?2,updated=?3 WHERE id=?1",
+                let changed = db.execute(
+                    "UPDATE invocations SET state='provider_failed',receipt=?2,updated=?3 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
                     params![call_id, receipt, now()],
                 )?;
+                if changed != 1 {
+                    return Ok(false);
+                }
                 let fresh_inference_scheduled = recovery::schedule(
                     db,
                     work,
@@ -3858,12 +4121,18 @@ async fn invoke_inner(
                     &json!({"invocation":call_id,"error":clean_error,"receipt":format!("object:{receipt}"),"automatic_retry":fresh_inference_scheduled,"fresh_inference_scheduled":fresh_inference_scheduled}),
                     Some(&call_id),
                 )?;
-                Ok(())
+                Ok(false)
             })
             .await
             {
-                let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
-                return Err(db_err);
+                Ok(cancelled) => cancelled,
+                Err(db_err) => {
+                    let _ = interrupt_dispatched_invocation_async(&mut store, &call_id).await;
+                    return Err(db_err);
+                }
+            };
+            if was_cancelled && !error_is_cancelled {
+                return Err(Box::new(InvocationCanceled(clean_error)));
             }
             Err(error.into())
         }
@@ -3871,8 +4140,6 @@ async fn invoke_inner(
 }
 
 const REJECTION_BACKOFF_SECONDS: &[i64] = &[0, 2, 5, 15, 30];
-const REJECTION_SAME_REASON_PAUSE_THRESHOLD: usize = 4;
-const REJECTION_CONSECUTIVE_PAUSE_THRESHOLD: usize = 6;
 
 pub(crate) fn normalize_rejection_reason(reason: &str) -> String {
     let mut collapsed = String::with_capacity(reason.len());
@@ -3969,7 +4236,7 @@ fn reject_tx(
     db: &rusqlite::Transaction<'_>,
     snapshot: &Snapshot,
     error: &str,
-) -> Result<Option<Option<String>>> {
+) -> Result<bool> {
     let rejected_at = now();
     let response: Option<String> = db.query_row(
         "SELECT response FROM invocations WHERE id=?1",
@@ -3981,7 +4248,7 @@ fn reject_tx(
         params![snapshot.invocation, rejected_at],
     )?;
     if changed == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     let latest_accepted: Option<(String, i64)> = db
         .query_row(
@@ -4052,17 +4319,11 @@ fn reject_tx(
         .count();
     let consecutive_rejections = prior_reasons.len() + 1;
     let same_reason_streak = prior_same_streak + 1;
-    let paused_by_circuit_breaker = same_reason_streak >= REJECTION_SAME_REASON_PAUSE_THRESHOLD
-        || consecutive_rejections >= REJECTION_CONSECUTIVE_PAUSE_THRESHOLD;
-    let delay_seconds = if paused_by_circuit_breaker {
-        0
-    } else {
-        REJECTION_BACKOFF_SECONDS
-            [(consecutive_rejections - 1).min(REJECTION_BACKOFF_SECONDS.len() - 1)]
-    };
-    let not_before_unix = (!paused_by_circuit_breaker && delay_seconds > 0)
-        .then(|| rejected_at.saturating_add(delay_seconds));
+    let delay_seconds = REJECTION_BACKOFF_SECONDS
+        [(consecutive_rejections - 1).min(REJECTION_BACKOFF_SECONDS.len() - 1)];
+    let not_before_unix = (delay_seconds > 0).then(|| rejected_at.saturating_add(delay_seconds));
 
+    let safe_error = sanitize_user_facing_error_for_db(db, error);
     store::event(
         db,
         &snapshot.work,
@@ -4071,119 +4332,108 @@ fn reject_tx(
         "decision_rejected",
         &json!({
             "invocation": snapshot.invocation,
-            "reason": error,
+            "reason": safe_error,
             "rejected_response": response.map(|r| format!("object:{r}")),
             "effects_adopted": false,
             "consecutive_rejections": consecutive_rejections,
             "same_reason_streak": same_reason_streak,
             "delay_seconds": delay_seconds,
             "not_before_unix": not_before_unix,
-            "paused_by_circuit_breaker": paused_by_circuit_breaker,
         }),
         Some(&snapshot.invocation),
     )?;
-
-    if paused_by_circuit_breaker {
-        let clipped_error = clip_reason(error, 240);
-        let pause_reason = format!(
-            "Paused after {consecutive_rejections} consecutive rejected decisions ({same_reason_streak}x same reason): {clipped_error}. Inspect recent decision_rejected events and resume when ready."
-        );
-        // Pass `invocation: None` so `control` version / `control_changed` event do not
-        // attach to the rejected invocation and break `provider_evidence::unadopted_reply`.
-        pause(db, &snapshot.actor, &pause_reason, None)?;
-        return Ok(Some(Some(pause_reason)));
-    }
-    Ok(Some(None))
-}
-
-fn finish_reject_outcome(snapshot: &Snapshot, outcome: Option<Option<String>>) -> bool {
-    let Some(paused_reason) = outcome else {
-        return false;
-    };
-    if let Some(pause_reason) = paused_reason {
-        emit_runner_jsonl(json!({
-            "event": "persona_paused",
-            "work": snapshot.work,
-            "actor": snapshot.actor,
-            "invocation": snapshot.invocation,
-            "reason": pause_reason,
-        }));
-    }
-    true
+    Ok(true)
 }
 
 fn reject(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<bool> {
-    let outcome = retry_busy_transaction(store, |db| reject_tx(db, snapshot, error))?;
-    Ok(finish_reject_outcome(snapshot, outcome))
+    retry_busy_transaction(store, |db| reject_tx(db, snapshot, error))
 }
 
 async fn reject_async(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<bool> {
-    let outcome = retry_busy_transaction_async(store, |db| reject_tx(db, snapshot, error)).await?;
-    Ok(finish_reject_outcome(snapshot, outcome))
+    retry_busy_transaction_async(store, |db| reject_tx(db, snapshot, error)).await
 }
 
 fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE scope='admission' AND state!='running')",[], |r| r.get(0))?)
 }
 
-async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
-    PHASE_GUARD_HANDOFF
-        .scope(
-            PhaseGuardHandoff::default(),
-            decision_inner(root, work, actor, session),
-        )
-        .await
-}
-
-async fn decision_inner(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
-    let mut store = Store::open(root)?;
-    let appraisal_floor: i64 = store.db.query_row(
-        "SELECT COALESCE(MAX(rowid), 0) FROM invocations",
-        [],
+fn continuation_admissible(db: &rusqlite::Connection, work: &str, actor: &str) -> Result<bool> {
+    let Some(record) = store::head(db, "participation", &format!("{work}/{actor}"))? else {
+        return Ok(false);
+    };
+    let part: Participation = serde_json::from_value(record.body)?;
+    if part.declined || part.departure.is_some() || part.closed_by_activity.is_some() {
+        return Ok(false);
+    }
+    let Some(persona_record) = store::head(db, "persona", actor)? else {
+        return Ok(false);
+    };
+    if persona_record.body["lifecycle"].as_str() == Some("retired") {
+        return Ok(false);
+    }
+    let has_pending_outbox: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE actor=?1 AND work=?2 AND state='pending')",
+        params![actor, work],
         |r| r.get(0),
     )?;
-    if let Err(error) = super::appraisal_phase::maybe_appraise(root, work, actor, session).await {
-        clear_carried_dispatch_guard();
-        cleanup_stale_appraisal_probes_async(&mut store, root, work, actor, appraisal_floor).await;
-        if crate::process_control::signal().is_some()
-            || store::stopped(&store.db, work, actor).ok().flatten().is_some()
-        {
-            return Ok(());
-        }
-        let rate_limited = error
-            .downcast_ref::<provider::ProviderError>()
-            .is_some_and(|e| matches!(e, provider::ProviderError::Attempt { receipt, .. } if receipt.http_status == Some(429)));
-        let appraisal_invocation: Option<String> = store
-            .db
-            .query_row(
-                "SELECT id FROM invocations
-                 WHERE work=?1 AND actor=?2 AND id LIKE 'appr-%' AND rowid>?3
-                 ORDER BY rowid DESC LIMIT 1",
-                params![work, actor, appraisal_floor],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        emit_runner_jsonl(json!({"event":"pre_decision_appraisal_skipped","actor":actor,"work":work,"invocation":appraisal_invocation,"reason":sanitize_user_facing_error(&error.to_string())}));
-        if rate_limited {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                if crate::process_control::signal().is_some()
-                    || store::stopped(&store.db, work, actor).ok().flatten().is_some()
-                {
-                    return Ok(());
-                }
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                tokio::time::sleep(remaining.min(std::time::Duration::from_millis(200))).await;
+    if has_pending_outbox {
+        return Ok(false);
+    }
+    let has_inflight: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM invocations
+            WHERE actor=?1
+              AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')
+         ) OR EXISTS(
+            SELECT 1 FROM outbox WHERE actor=?1 AND state='dispatched'
+         )",
+        [actor],
+        |r| r.get(0),
+    )?;
+    if has_inflight {
+        return Ok(false);
+    }
+    let current_unix = now();
+    let continuation_ready = part.pending_resume.is_some()
+        || match &part.continuation {
+            Continuation::Ready { .. } => true,
+            Continuation::Stop { .. } => false,
+            Continuation::Wait { .. } => {
+                let effective_wake = super::peer_wait::effective_wake_at_unix(db, &part)?;
+                effective_wake.is_some_and(|t| t <= current_unix)
+                    || store::waiting_arrival(db, &part)?
             }
+        };
+    if !continuation_ready {
+        return Ok(false);
+    }
+    if let Some(pending_recovery) = recovery::pending_for_work(db, Some(work), actor)? {
+        let not_before = pending_recovery["not_before_unix"]
+            .as_i64()
+            .ok_or_else(|| failure("invalid retained inference recovery time"))?;
+        if current_unix < not_before {
+            return Ok(false);
         }
     }
-    let Some(snapshot) = context::prepare_when(&mut store, work, actor, |db| {
-        Ok(crate::process_control::signal().is_none() && !admission_paused(db)?
-            && !super::live::finish_requested(db,session)? && store::stopped(db,work,actor)?.is_none())
-    })? else {
-        clear_carried_dispatch_guard();
+    if recovery::pending_rejection(db, work, actor)?.is_some() {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
+    let mut store = Store::open(root)?;
+    let Some(snapshot) = retry_busy_store_async(&mut store, |store| {
+        context::prepare_when(store, work, actor, |db| {
+            Ok(crate::process_control::signal().is_none()
+                && !admission_paused(db)?
+                && !super::live::finish_requested(db, session)?
+                && store::stopped(db, work, actor)?.is_none()
+                && continuation_admissible(db, work, actor)?)
+        })
+    })
+    .await?
+    else {
         return Ok(());
     };
     let persona = source_persona(&store.db, &snapshot)?;
@@ -4193,9 +4443,10 @@ async fn decision_inner(root: &Path, work: &str, actor: &str, session: Option<&s
         match invoke_inner(root, work, actor, persona.provider, request, false, true).await {
             Ok(pair) => pair,
             Err(error) => {
-                clear_carried_dispatch_guard();
                 if crate::process_control::signal().is_some()
                     || store::stopped(&store.db, work, actor)?.is_some()
+                    || boxed_error_is_provider_cancelled(&error)
+                    || error.downcast_ref::<InvocationCanceled>().is_some()
                 {
                     cleanup_stopped_invocation_async(&mut store, root, &snapshot.invocation)
                         .await?;
@@ -4243,8 +4494,9 @@ async fn decision_inner(root: &Path, work: &str, actor: &str, session: Option<&s
                 return Err(error);
             }
         };
-    clear_carried_dispatch_guard();
-    let accepted = operations::adopt(&mut store, &snapshot.invocation);
+    let accepted =
+        retry_busy_store_async(&mut store, |store| operations::adopt(store, &snapshot.invocation))
+            .await;
     if let Some(sample) = speed_sample {
         record_measured_speed_fire_and_forget(sample);
     }
@@ -4253,37 +4505,80 @@ async fn decision_inner(root: &Path, work: &str, actor: &str, session: Option<&s
             notify_workspace_wakeup(root);
             emit_runner_jsonl(json!({"event":"decision_accepted","actor":actor,"invocation":snapshot.invocation,"work_status":value.work.status,"continuation":value.continuation,"operations":value.operations.iter().map(|o|&o.tool).collect::<Vec<_>>(),"usage":output.usage}));
         }
+        Err(error) if is_transient_sqlite_busy(&error) => {
+            return Err(error);
+        }
         Err(error) => {
             if crate::process_control::signal().is_some()
                 || store::stopped(&store.db, work, actor)?.is_some()
+                || snapshot_is_stale(&store.db, &snapshot)?
             {
                 cancel_responded_invocation_async(&mut store, &snapshot.invocation).await?;
                 return Ok(());
             }
             if reject_async(&mut store, &snapshot, &error.to_string()).await? {
-                emit_runner_jsonl(json!({"event":"decision_rejected","work":work,"actor":actor,"invocation":snapshot.invocation,"reason":sanitize_user_facing_error(&error.to_string())}));
+                emit_runner_jsonl(json!({"event":"decision_rejected","work":work,"actor":actor,"invocation":snapshot.invocation,"reason":sanitize_user_facing_error_for_db(&store.db,&error.to_string())}));
             }
         }
     }
     Ok(())
 }
 
-fn assessment_authority(
-    db: &rusqlite::Connection,
-    source: &Snapshot,
-    ignore_work_revision: bool,
+async fn adopt_orphaned_responded(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    call_id: &str,
+    snapshot_digest: &str,
 ) -> Result<()> {
+    let mut store = Store::open(root)?;
+    super::live::remove(root, call_id);
+    let accepted =
+        retry_busy_store_async(&mut store, |store| operations::adopt(store, call_id)).await;
+    match accepted {
+        Ok(value) => {
+            notify_workspace_wakeup(root);
+            emit_runner_jsonl(json!({
+                "event": "decision_accepted",
+                "actor": actor,
+                "invocation": call_id,
+                "work_status": value.work.status,
+                "continuation": value.continuation,
+                "operations": value.operations.iter().map(|o| &o.tool).collect::<Vec<_>>(),
+                "recovered_orphan_responded": true,
+            }));
+        }
+        Err(error) if is_transient_sqlite_busy(&error) => {
+            return Err(error);
+        }
+        Err(error) => {
+            let snapshot: Snapshot = store::object(&store.db, snapshot_digest)?;
+            if crate::process_control::signal().is_some()
+                || store::stopped(&store.db, work, actor)?.is_some()
+                || snapshot_is_stale(&store.db, &snapshot)?
+            {
+                cancel_responded_invocation_async(&mut store, call_id).await?;
+                return Ok(());
+            }
+            if reject_async(&mut store, &snapshot, &error.to_string()).await? {
+                emit_runner_jsonl(json!({
+                    "event": "decision_rejected",
+                    "work": work,
+                    "actor": actor,
+                    "invocation": call_id,
+                    "reason": sanitize_user_facing_error_for_db(&store.db, &error.to_string()),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assessment_authority(db: &rusqlite::Connection, source: &Snapshot) -> Result<()> {
     let persona = store::required(db, "persona", &source.actor)?;
     let work = store::required(db, "work", &source.work)?;
-    let work_changed = if ignore_work_revision {
-        work.body["last_dissolution"].is_string()
-            && source.data["work"]["reference"]
-                .as_str()
-                .and_then(|prior| store::exact(db, prior).ok())
-                .is_none_or(|prior| prior.body["last_dissolution"] != work.body["last_dissolution"])
-    } else {
-        source.data["work"]["reference"] != work.reference.handle()
-    };
+    let work_changed =
+        snapshot_work_reference(&source.data) != Some(work.reference.handle().as_str());
     if persona.reference.revision != source.persona_revision || work_changed {
         return Err(failure(
             "The activity or character configuration changed during this comparison",
@@ -4351,7 +4646,6 @@ async fn assess(
     let source = super::assessment::dispatch_source(&store.db, actor, work, invocation, op)?;
     let input: tools::AssessModel = serde_json::from_value(op.input.clone())?;
     let operation = &op.id;
-    let ignore_work_revision = operation.as_str() == "trial_auto_assess";
     let persona = source_persona(&store.db, &source)?;
     let subject = super::assessment::Subject::resolve(&store.db, &persona, &input, source.development_version)?;
     let old = context::model(&store.db, &persona)?;
@@ -4361,6 +4655,8 @@ async fn assess(
     }).transpose()?;
     let kind = subject.kind();
     let contract = FeatureContract::standard();
+    let control_params = super::assessment::control::matched_control_params(&persona)?;
+    let assessment_id = super::id("assessment")?;
     let cases = input
         .probes
         .iter()
@@ -4376,32 +4672,56 @@ async fn assess(
         snapshot_body: Value,
         arm: Value,
     }
-    for (probe, case) in input.probes.iter().zip(cases) {
+    for (case_index, (probe, case)) in input.probes.iter().zip(cases).enumerate() {
         let images = context::retained_images(&store.db, &case.images)?;
         let image_audit: Vec<_> = images.iter().map(provider::ImageInput::audit).collect();
         let fixed = json!({"situation":case.scenario,"resources":case.resources,"output_meanings":contract.outputs});
         let matched = store::put(
             &store.db,
             &json!({
-                "data":fixed,"instructions":super::assessment::INSTRUCTIONS,"appraisal":case.appraisal,
-                "replay_projection":super::assessment::REPLAY_PROJECTION,
-                "output_schema":format!("object:{schema_digest}"),"image_blobs":case.images,"image_audit":image_audit,
-                "provider_model":persona.provider.model,"reasoning_effort":persona.provider.effort
+                "data": fixed,
+                "instructions": super::assessment::INSTRUCTIONS,
+                "appraisal": case.appraisal,
+                "replay_projection": super::assessment::REPLAY_PROJECTION,
+                "output_schema": format!("object:{schema_digest}"),
+                "image_blobs": case.images,
+                "image_audit": image_audit,
+                "provider_model": persona.provider.model,
+                "reasoning_effort": persona.provider.effort,
+                "tool_specs": control_params["tool_specs"],
+                "tool_specs_digest": control_params["tool_specs_digest"],
+                "temperature": control_params["temperature"],
+                "seed": control_params["seed"],
+                "configuration_sha256": control_params["configuration_sha256"],
             }),
         )?;
+        let conditions = subject.arms(probe.include_no_character)?;
+        let (assignments, unblinding) = super::assessment::control::blind_arm_presentation(
+            &assessment_id,
+            case_index,
+            conditions,
+        );
         let mut arms = Vec::new();
-        if let Err(error) = assessment_authority(&store.db, &source, ignore_work_revision) {
-            interrupted = Some(error.to_string());
-            observations.push(
-                json!({"probe":probe,"origin":case.origin,"matched_input":format!("object:{matched}"),
-                "image_count":case.images.len(),"arms":arms}),
-            );
+        if let Err(error) = assessment_authority(&store.db, &source) {
+            interrupted = Some(sanitize_user_facing_error_for_db(
+                &store.db,
+                &error.to_string(),
+            ));
+            observations.push(json!({
+                "probe": probe,
+                "origin": case.origin,
+                "matched_input": format!("object:{matched}"),
+                "image_count": case.images.len(),
+                "unblinding": unblinding,
+                "arms": arms,
+            }));
             break;
         }
-        let conditions = subject.arms(probe.include_no_character)?;
-        let mut prepared_metas = Vec::with_capacity(conditions.len());
-        let mut arm_requests = Vec::with_capacity(conditions.len());
-        for &condition in conditions {
+        let mut prepared_metas = Vec::with_capacity(assignments.len());
+        let mut arm_requests = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            let condition = assignment.condition;
+            let blind_label = assignment.label;
             let name = condition.name();
             let package = condition.package(&old, new.as_ref())?;
             let numbers = case.numerics(condition, &contract, package)?;
@@ -4418,6 +4738,7 @@ async fn assess(
                     .then_some(split)
             });
             let expected_prompt = crate::store::sha256_bytes(prompt.as_bytes());
+            // Keep blind arm input free of unblinding metadata and arm labels.
             let snapshot_body = json!({"purpose":"isolated_character_assessment","source_invocation":invocation,
                 "source_operation":operation,"comparison_kind":kind,"active_model":persona.model,
                 "candidate":input.candidate,"arm":name,"model":model,"prompt":prompt,"data":data,
@@ -4427,13 +4748,19 @@ async fn assess(
                 prompt,
                 reusable_prefix_bytes: Some(prefix.len()),
                 stable_user_prefix_bytes,
+                user_checkpoint_boundaries: Vec::new(),
                 input_history: None,
                 images: images.clone(),
                 output_schema: schema.clone(),
                 invocation_id: call.clone(),
             };
-            let mut arm =
-                json!({"arm":name,"model":model,"evaluation":numbers.evaluation,"invocation":call});
+            let mut arm = json!({
+                "blind_label": blind_label,
+                "arm": name,
+                "model": model,
+                "evaluation": numbers.evaluation,
+                "invocation": call,
+            });
             if let Some(values) = numbers.option_inclinations {
                 arm["option_inclinations"] = values;
             }
@@ -4524,7 +4851,7 @@ async fn assess(
                     meta.arm["response"] = response;
                     None
                 }
-                Err(error) => Some(error.to_string()),
+                Err(error) => Some(sanitize_user_facing_error(&error.to_string())),
             };
             arm_results.push((meta.call, meta.arm, error));
         }
@@ -4532,11 +4859,13 @@ async fn assess(
             let ts = now();
             for (call, arm, error) in &mut arm_results {
                 if let Some(reason) = error.as_deref() {
+                    let safe_reason = sanitize_user_facing_error_for_db(db, reason);
                     db.execute("UPDATE invocations SET state=CASE state WHEN 'probe_complete' THEN 'probe_invalid'
                         WHEN 'probe_prepared' THEN 'abandoned_preparation'
-                        WHEN 'probe_dispatched' THEN 'interrupted' ELSE state END, updated=?2 WHERE id=?1",
+                        WHEN 'probe_dispatched' THEN 'uncertain' ELSE state END, updated=?2 WHERE id=?1",
                         params![call.as_str(), ts])?;
-                    arm["error"] = json!(reason);
+                    arm["error"] = json!(&safe_reason);
+                    *error = Some(safe_reason);
                 }
                 let (state, receipt, response): (String, Option<String>, Option<String>) =
                     db.query_row(
@@ -4560,26 +4889,30 @@ async fn assess(
             }
             arms.push(arm);
         }
-        observations.push(
-            json!({"probe":probe,"origin":case.origin,"matched_input":format!("object:{matched}"),
-            "image_count":case.images.len(),"arms":arms}),
-        );
+        observations.push(json!({
+            "probe": probe,
+            "origin": case.origin,
+            "matched_input": format!("object:{matched}"),
+            "image_count": case.images.len(),
+            "unblinding": unblinding,
+            "arms": arms,
+        }));
         if interrupted.is_some() {
             break;
         }
     }
     retry_busy_transaction_async(&mut store, |db| {
         let final_interrupted = interrupted.clone().or_else(|| {
-            assessment_authority(db, &source, ignore_work_revision)
+            assessment_authority(db, &source)
                 .err()
-                .map(|e| e.to_string())
+                .map(|e| sanitize_user_facing_error_for_db(db, &e.to_string()))
         });
         let completed=final_interrupted.is_none() && observations.len()==input.probes.len();
         let body=json!({"owner":actor,"candidate":input.candidate,"predecessor":persona.model,"completed":completed,
             "format":"matched-behavior-v3","source_operation":operation,"comparison_kind":kind,"active_model":persona.model,
             "interruption":final_interrupted,"observations":observations,
             "meaning":"Isolated hypothetical choices under matched inputs. A live outcome and its interpretation require their own evidence."});
-        let r=store::write(db,"assessment",&super::id("assessment")?,0,&body,Some(invocation))?;
+        let r=store::write(db,"assessment",&assessment_id,0,&body,Some(invocation))?;
         Ok(json!({"assessment":r.handle(),"success":completed,"result":body}))
     })
     .await
@@ -4606,7 +4939,7 @@ async fn external(
         }
         "command.local" => {
             let input: super::commands::local::Run = serde_json::from_value(op.input.clone())?;
-            let directory = if input.directory == super::commands::local::Directory::Workspace {
+            let directory = if input.effective_directory() == super::commands::local::Directory::Workspace {
                 let source = source_snapshot(&store.db, invocation)?;
                 PathBuf::from(source.data["host_working_directory"].as_str()
                     .ok_or_else(|| failure("The admitted decision did not name a shared working directory"))?)
@@ -4623,9 +4956,9 @@ async fn external(
         }
         "geometry.render" => {
             let input = serde_json::from_value(op.input.clone())?;
-            match super::geometry::render(root,&input,move ||control_observation(&store,work,actor).is_some()).await {
+            match super::geometry::render_for(root, Some(actor), &input, move || control_observation(&store, work, actor).is_some()).await {
                 Ok(result)=>Ok(result),
-                Err(error)=>Ok(json!({"success":false,"source":input.reference,"companions":input.companions,"parameters":input.parameters,"error":error.to_string()})),
+                Err(error)=>Ok(json!({"success":false,"source":input.reference,"companions":input.companions,"parameters":input.parameters,"error":sanitize_user_facing_error(&error.to_string())})),
             }
         }
         "geometry.profile_stl" => {
@@ -4634,7 +4967,7 @@ async fn external(
         }
         "geometry.inspect_stl" => {
             let input:super::geometry::Inspect=serde_json::from_value(op.input.clone())?;
-            super::geometry::inspect(root,input).await
+            super::geometry::inspect_for(root, Some(actor), input).await
         }
         "workspace.list" => {
             let page: tools::ListDirectory = serde_json::from_value(op.input.clone())?;
@@ -4658,6 +4991,7 @@ async fn external(
         }
         "workspace.write" => {
             let input: tools::WorkspaceWrite = serde_json::from_value(op.input.clone())?;
+            let path = super::workspace::normalize_relative_path(&input.path)?;
             let source = source_snapshot(&store.db, invocation)?;
             let directory = source.data["host_working_directory"]
                 .as_str()
@@ -4667,7 +5001,7 @@ async fn external(
                 super::workspace::write_file(
                     &store.db,
                     &directory,
-                    &input.path,
+                    &path,
                     &input.text,
                     input.overwrite,
                     input.expected_sha256.as_deref(),
@@ -4677,6 +5011,7 @@ async fn external(
         }
         "workspace.edit" => {
             let input: tools::WorkspaceEdit = serde_json::from_value(op.input.clone())?;
+            let path = super::workspace::normalize_relative_path(&input.path)?;
             let source = source_snapshot(&store.db, invocation)?;
             let directory = source.data["host_working_directory"]
                 .as_str()
@@ -4686,10 +5021,11 @@ async fn external(
                 super::workspace::edit_file(
                     &store.db,
                     &directory,
-                    &input.path,
+                    &path,
                     &input.old_text,
                     &input.new_text,
                     input.replace_all,
+                    input.expected_sha256.as_deref(),
                 )
             })
             .await?
@@ -4774,7 +5110,17 @@ async fn external(
                 (actor.to_owned(), invocation.to_owned(), op.id.clone());
             tokio::task::spawn_blocking(move || {
                 let (path, bytes) = super::workspace::read_file(&directory, &input.host_path)?;
-                store.transaction(|db| {
+                let live_secrets =
+                    crate::secret_hygiene::collect_live_secrets_for_db(&store.db, &[]);
+                let scan =
+                    crate::secret_hygiene::scan_bytes(&input.host_path, &bytes, &live_secrets);
+                if !scan.is_clean() {
+                    return Err(failure(scan.format_block_error(
+                        "asset.import",
+                        "Remove or redact credentials from the host file before importing into the shared asset vault.",
+                    )));
+                }
+                retry_busy_transaction(&mut store, |db| {
                     let blob = store::put_bytes(db, "application/octet-stream", &bytes)?;
                     db.execute_batch("SAVEPOINT import_metadata")?;
                     let saved = operations::save_asset(
@@ -4788,6 +5134,7 @@ async fn external(
                         &input.cues,
                         &input.qualifications,
                         input.resource.as_ref(),
+                        input.pegboard.as_ref(),
                     );
                     if saved.is_err() {
                         db.execute_batch("ROLLBACK TO import_metadata")?;
@@ -4804,7 +5151,7 @@ async fn external(
                             }
                             Ok(result)
                         }
-                        Err(error) => Ok(json!({"retained_blob":format!("object:{blob}"),"bytes":bytes.len(),"source":path,"asset_update_failed":error.to_string()})),
+                        Err(error) => Ok(json!({"retained_blob":format!("object:{blob}"),"bytes":bytes.len(),"source":path,"asset_update_failed":sanitize_user_facing_error_for_db(db,&error.to_string())})),
                     }
                 })
             })
@@ -4815,14 +5162,39 @@ async fn external(
             let asset = store::exact(&store.db, &x.reference)?;
             let source = asset.body["blob"].as_str().ok_or_else(||failure("Missing SVG source bytes"))?;
             let bytes = store::bytes(&store.db, source)?;
-            let (png,width,height,omitted) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (png, width, height, omitted, source_width, source_height, scale, downscaled) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let image = crate::vector_preview::render(&bytes, 1.0, None).map_err(failure)?;
-                Ok((image.pixels.encode_png()?, image.pixels.width(), image.pixels.height(), image.omitted_external_images))
+                Ok((
+                    image.pixels.encode_png()?,
+                    image.pixels.width(),
+                    image.pixels.height(),
+                    image.omitted_external_images,
+                    image.source_width,
+                    image.source_height,
+                    image.scale,
+                    image.downscaled,
+                ))
             }).await??;
-            let blob = store::put_bytes(&store.db, "image/png", &png)?;
-            Ok(json!({"reference":format!("object:{blob}"),"source":x.reference,"source_bytes":format!("object:{source}"),
-                "renderer":"resvg 0.45.1","width":width,"height":height,"omitted_external_images":omitted,
-                "image_blob":blob,"mime":"image/png","bytes":png.len()}))
+            let blob = retry_busy_transaction_async(&mut store, |db| {
+                store::put_bytes(db, "image/png", &png)
+            })
+            .await?;
+            Ok(json!({
+                "reference": format!("object:{blob}"),
+                "source": x.reference,
+                "source_bytes": format!("object:{source}"),
+                "renderer": "resvg 0.45.1",
+                "width": width,
+                "height": height,
+                "source_width": source_width,
+                "source_height": source_height,
+                "scale": scale,
+                "downscaled": downscaled,
+                "omitted_external_images": omitted,
+                "image_blob": blob,
+                "mime": "image/png",
+                "bytes": png.len(),
+            }))
         }
         "image.read" => {
             let input: tools::ImageRead = serde_json::from_value(op.input.clone())?;
@@ -4836,7 +5208,9 @@ async fn external(
                 let mime = context::image_media(&bytes).ok_or_else(|| {
                     failure("unsupported image bytes: PNG, JPEG, GIF or WebP required")
                 })?;
-                let blob = store::put_bytes(&store.db, mime, &bytes)?;
+                let blob = retry_busy_transaction(&mut store, |db| {
+                    store::put_bytes(db, mime, &bytes)
+                })?;
                 Ok(
                     json!({"path":path,"reference":format!("object:{blob}"),"image_blob":blob,"mime":mime,"bytes":bytes.len(),"next_context":"Exact captured bytes are supplied as image input. Select reference in next_context.references to keep this image in later decisions without recapturing its host file."}),
                 )
@@ -4863,43 +5237,243 @@ async fn bundle_project(root: &Path, work: &str, actor: &str, call: &str, input:
             control_observation(&store, &work, &actor).is_some()
         })
     }).await??;
-    let receipt = json!({"members":capture.members.len(), "bytes":capture.bytes.len(),
-        "format":"zip", "host_files_written":false, "issued":false});
+    let receipt = capture.receipt();
     Ok((receipt, Some(ReturnedFile::ProjectZip(capture))))
 }
 
-async fn fetch_source(root: &Path, work: &str, actor: &str, input: Value) -> Result<(Value, Option<ReturnedFile>)> {
-    let controls = Store::open(root)?;
-    let (receipt, body) = super::web::fetch(serde_json::from_value(input)?,
-        move || control_observation(&controls, work, actor).is_some()).await?;
-    Ok((receipt, body.map(ReturnedFile::Web)))
+const WEB_CACHE_TTL_SECONDS: i64 = 900;
+
+struct SingleflightSlot {
+    notify: Arc<tokio::sync::Notify>,
+    done: std::sync::atomic::AtomicBool,
 }
 
-async fn search_web(root: &Path, work: &str, actor: &str, input: Value) -> Result<(Value, Option<ReturnedFile>)> {
-    let ws = Store::open(root)
-        .ok()
-        .and_then(|store| config(&store).ok())
-        .map(|c| c.working_directory);
-    let parsed: super::web_search::Search = serde_json::from_value(input)?;
-    let (receipt, output) = super::web_search::search(parsed, ws.as_deref(), || {
-        control_stopped_async(root, work, actor)
-    })
-    .await?;
-    Ok((receipt, output.map(ReturnedFile::WebSearch)))
+type WebSingleflightKey = (PathBuf, String, String, String);
+
+static WEB_SINGLEFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<WebSingleflightKey, Arc<SingleflightSlot>>>,
+> = std::sync::OnceLock::new();
+
+struct SingleflightLeaderGuard {
+    key: WebSingleflightKey,
+    slot: Arc<SingleflightSlot>,
 }
 
-async fn browse_web(root: &Path, work: &str, actor: &str, input: Value) -> Result<(Value, Option<ReturnedFile>)> {
-    let controls = Store::open(root)?;
-    let ws = config(&controls).ok().map(|c| c.working_directory);
-    let parsed: super::web_browse::Browse = serde_json::from_value(input)?;
-    let (work, actor) = (work.to_owned(), actor.to_owned());
-    let (receipt, output) = tokio::task::spawn_blocking(move || {
-        super::web_browse::browse(parsed, ws.as_deref(), || {
-            control_observation(&controls, &work, &actor).is_some()
+impl Drop for SingleflightLeaderGuard {
+    fn drop(&mut self) {
+        if let Some(map) = WEB_SINGLEFLIGHT.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+            {
+                guard.remove(&self.key);
+            }
+        }
+        self.slot
+            .done
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.slot.notify.notify_waiters();
+    }
+}
+
+enum SingleflightClaim {
+    Leader(SingleflightLeaderGuard),
+    Wait(Arc<SingleflightSlot>),
+}
+
+fn claim_web_singleflight(key: WebSingleflightKey) -> SingleflightClaim {
+    let map =
+        WEB_SINGLEFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return SingleflightClaim::Wait(Arc::clone(existing));
+    }
+    let slot = Arc::new(SingleflightSlot {
+        notify: Arc::new(tokio::sync::Notify::new()),
+        done: std::sync::atomic::AtomicBool::new(false),
+    });
+    guard.insert(key.clone(), Arc::clone(&slot));
+    SingleflightClaim::Leader(SingleflightLeaderGuard { key, slot })
+}
+
+fn lookup_cached_web_receipt(
+    db: &rusqlite::Connection,
+    work: &str,
+    tool: &str,
+    cache_key: &str,
+) -> Result<Option<Value>> {
+    let min_stored_at = now().saturating_sub(WEB_CACHE_TTL_SECONDS);
+    let Some(entry) = store::get_web_cache(db, work, tool, cache_key, min_stored_at)? else {
+        return Ok(None);
+    };
+    let Ok(mut cached) = store::object::<Value>(db, &entry.receipt_digest) else {
+        return Ok(None);
+    };
+    if let Some(obj) = cached.as_object_mut() {
+        obj.insert("cached".into(), json!(true));
+        obj.insert("cached_from_actor".into(), json!(entry.actor));
+        obj.insert("original_observed_at".into(), json!(entry.stored_at));
+    }
+    Ok(Some(cached))
+}
+
+async fn run_cached_web_effect<F, Fut>(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    tool: &str,
+    cache_key: Option<String>,
+    execute: F,
+) -> Result<(Value, Option<ReturnedFile>)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(Value, Option<ReturnedFile>)>>,
+{
+    let Some(key) = cache_key else {
+        return execute().await;
+    };
+    let sf_key = (
+        canonical_state_root(root),
+        work.to_owned(),
+        tool.to_owned(),
+        key.clone(),
+    );
+    let mut execute = Some(execute);
+    loop {
+        if control_stopped_async(root, work, actor).await {
+            return Err(failure("Operation interrupted by workspace control"));
+        }
+        {
+            let store = Store::open(root)?;
+            if let Some(cached) = lookup_cached_web_receipt(&store.db, work, tool, &key)? {
+                return Ok((cached, None));
+            }
+        }
+        match claim_web_singleflight(sf_key.clone()) {
+            SingleflightClaim::Leader(_leader_guard) => {
+                {
+                    let store = Store::open(root)?;
+                    if let Some(cached) = lookup_cached_web_receipt(&store.db, work, tool, &key)? {
+                        return Ok((cached, None));
+                    }
+                }
+                let run = execute.take().expect("web effect executes once");
+                let (mut receipt, file) = run().await?;
+                if receipt["success"] == true {
+                    let mut store = Store::open(root)?;
+                    let work_owned = work.to_owned();
+                    let tool_owned = tool.to_owned();
+                    let key_owned = key.clone();
+                    let actor_owned = actor.to_owned();
+                    let retained_receipt =
+                        retry_busy_transaction_once_async(&mut store, move |db| {
+                            if let Some(returned) = file {
+                                returned.retain(db, &mut receipt)?;
+                            }
+                            let receipt_digest = store::put(db, &receipt)?;
+                            store::put_web_cache(
+                                db,
+                                &work_owned,
+                                &tool_owned,
+                                &key_owned,
+                                &receipt_digest,
+                                &actor_owned,
+                                now(),
+                            )?;
+                            Ok(receipt)
+                        })
+                        .await?;
+                    return Ok((retained_receipt, None));
+                }
+                return Ok((receipt, file));
+            }
+            SingleflightClaim::Wait(slot) => {
+                let notified = slot.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if slot.done.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                loop {
+                    tokio::select! {
+                        _ = &mut notified => break,
+                        _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                            if slot.done.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            if control_stopped_async(root, work, actor).await {
+                                return Err(failure("Operation interrupted by workspace control"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_source(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    input: Value,
+) -> Result<(Value, Option<ReturnedFile>)> {
+    let parsed: super::web::Fetch = serde_json::from_value(input)?;
+    let key = super::web::cache_key(&parsed);
+    run_cached_web_effect(root, work, actor, "web.fetch", key, || async move {
+        let controls = Store::open(root)?;
+        let (receipt, body) = super::web::fetch(parsed, move || {
+            control_observation(&controls, work, actor).is_some()
         })
+        .await?;
+        Ok((receipt, body.map(ReturnedFile::Web)))
     })
-    .await??;
-    Ok((receipt, output.map(ReturnedFile::WebBrowse)))
+    .await
+}
+
+async fn search_web(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    input: Value,
+) -> Result<(Value, Option<ReturnedFile>)> {
+    let parsed: super::web_search::Search = serde_json::from_value(input)?;
+    let key = super::web_search::cache_key(&parsed);
+    run_cached_web_effect(root, work, actor, "web.search", key, || async move {
+        let ws = Store::open(root)
+            .ok()
+            .and_then(|store| config(&store).ok())
+            .map(|c| c.working_directory);
+        let (receipt, output) = super::web_search::search(parsed, ws.as_deref(), || {
+            control_stopped_async(root, work, actor)
+        })
+        .await?;
+        Ok((receipt, output.map(ReturnedFile::WebSearch)))
+    })
+    .await
+}
+
+async fn browse_web(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    input: Value,
+) -> Result<(Value, Option<ReturnedFile>)> {
+    let parsed: super::web_browse::Browse = serde_json::from_value(input)?;
+    let key = super::web_browse::cache_key(&parsed);
+    run_cached_web_effect(root, work, actor, "web.browse", key, || async move {
+        let ws = Store::open(root)
+            .ok()
+            .and_then(|store| config(&store).ok())
+            .map(|c| c.working_directory);
+        let (receipt, output) = super::web_browse::browse_async(parsed, ws.as_deref(), || {
+            control_stopped_async(root, work, actor)
+        })
+        .await?;
+        Ok((receipt, output.map(ReturnedFile::WebBrowse)))
+    })
+    .await
 }
 
 const MAX_CONCURRENT_READ_WEB_EFFECTS: usize = 4;
@@ -4919,28 +5493,56 @@ fn is_parallel_safe_outbox_tool(tool: &str) -> bool {
             | "compute.inspect"
             | "geometry.inspect_stl"
             | "geometry.render"
-            | "workspace.bundle"
     )
 }
 
-fn is_mutating_workspace_tool(tool: &str) -> bool {
-    matches!(
-        tool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceLockMode {
+    None,
+    Read,
+    Write,
+}
+
+fn workspace_lock_mode(op: &Operation) -> WorkspaceLockMode {
+    match op.tool.as_str() {
+        "command.local" => {
+            match serde_json::from_value::<super::commands::local::Run>(op.input.clone()) {
+                Ok(run)
+                    if run.receiving.is_some()
+                        || run.effective_directory()
+                            == super::commands::local::Directory::Scratch =>
+                {
+                    WorkspaceLockMode::None
+                }
+                _ => WorkspaceLockMode::Write,
+            }
+        }
+        "command.run" | "command.install" | "geometry.install" | "workspace.bundle" => {
+            WorkspaceLockMode::Write
+        }
         "workspace.write"
-            | "workspace.edit"
-            | "command.local"
-            | "command.run"
-            | "command.install"
-            | "geometry.install"
-    )
+        | "workspace.edit"
+        | "workspace.list"
+        | "workspace.find"
+        | "workspace.open"
+        | "asset.import"
+        | "image.read" => WorkspaceLockMode::Read,
+        _ => WorkspaceLockMode::None,
+    }
+}
+
+#[allow(dead_code)]
+enum WorkspaceLockGuard {
+    Read(tokio::sync::OwnedRwLockReadGuard<()>),
+    Write(tokio::sync::OwnedRwLockWriteGuard<()>),
 }
 
 static WORKSPACE_MUTATION_LOCKS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::RwLock<()>>>>,
 > = std::sync::OnceLock::new();
 
-fn workspace_mutation_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    let key = root.to_path_buf();
+fn workspace_mutation_lock(root: &Path) -> Arc<tokio::sync::RwLock<()>> {
+    let key = canonical_state_root(root);
     let map = WORKSPACE_MUTATION_LOCKS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -4948,11 +5550,96 @@ fn workspace_mutation_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
         return Arc::clone(existing);
     }
     if guard.len() > 64 {
-        guard.clear();
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
     guard.insert(key, Arc::clone(&lock));
     lock
+}
+
+fn collect_object_digest(val: Option<&Value>, out: &mut BTreeSet<String>) {
+    if let Some(s) = val.and_then(Value::as_str) {
+        if let Some(digest) = s.strip_prefix("object:") {
+            if !digest.is_empty() {
+                out.insert(digest.to_owned());
+            }
+        }
+    }
+}
+
+fn record_tool_result_provenance(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    tool: &str,
+    receipt_digest: &str,
+    value: &Value,
+    source_event_seq: i64,
+) -> Result<()> {
+    if !store::has_table(db, "object_provenance")? {
+        return Ok(());
+    }
+    let visibility = if tool == "persona.assess" {
+        "private"
+    } else {
+        "work"
+    };
+    store::record_object_provenance(
+        db,
+        receipt_digest,
+        work,
+        actor,
+        "tool_result",
+        Some(tool),
+        visibility,
+        source_event_seq,
+    )?;
+    let mut inner = BTreeSet::new();
+    for key in [
+        "reference",
+        "links_reference",
+        "screenshot_reference",
+        "manifest",
+        "object",
+        "retained_blob",
+        "mesh",
+        "diagnostics",
+        "dependencies",
+        "receipt",
+    ] {
+        collect_object_digest(value.get(key), &mut inner);
+    }
+    collect_object_digest(value.pointer("/stdout/object"), &mut inner);
+    collect_object_digest(value.pointer("/stderr/object"), &mut inner);
+    collect_object_digest(value.pointer("/result/stdout/object"), &mut inner);
+    collect_object_digest(value.pointer("/result/stderr/object"), &mut inner);
+    collect_object_digest(value.pointer("/result/stdin_text/object"), &mut inner);
+    if let Some(outputs) = value.pointer("/result/outputs").and_then(Value::as_object) {
+        for item in outputs.values() {
+            collect_object_digest(item.get("object"), &mut inner);
+        }
+    }
+    if let Some(files) = value.get("files").and_then(Value::as_array) {
+        for item in files {
+            collect_object_digest(item.get("object"), &mut inner);
+            collect_object_digest(item.get("reference"), &mut inner);
+        }
+    }
+    for digest in inner {
+        if digest != receipt_digest {
+            store::record_object_provenance(
+                db,
+                &digest,
+                work,
+                actor,
+                "tool_output",
+                Some(tool),
+                visibility,
+                source_event_seq,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 async fn execute_outbox_effect(
@@ -4972,6 +5659,47 @@ async fn execute_outbox_effect(
             .await
             .map(|value| (value, None)),
     }
+}
+
+fn canceled_control_since(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    snapshot_control_versions: &Value,
+) -> Result<Option<(String, String, String)>> {
+    let Some(base_versions) = snapshot_control_versions.as_object() else {
+        return Ok(None);
+    };
+    let mut stmt = db.prepare_cached(
+        "SELECT v.revision, json_extract(CAST(o.bytes AS TEXT), '$.reason')
+         FROM versions v
+         JOIN objects o ON o.digest = v.digest
+         WHERE v.kind = 'control'
+           AND v.id = ?1
+           AND json_valid(CAST(o.bytes AS TEXT))
+           AND json_extract(CAST(o.bytes AS TEXT), '$.state') = 'canceled'
+           AND CAST(json_extract(CAST(o.bytes AS TEXT), '$.revision') AS INTEGER) > ?2
+         ORDER BY v.revision DESC
+         LIMIT 1",
+    )?;
+    for scope in [
+        "global".to_owned(),
+        format!("work:{work}"),
+        format!("persona:{actor}"),
+    ] {
+        let base_rev = base_versions.get(&scope).and_then(Value::as_i64).unwrap_or(0);
+        let row: Option<(i64, Option<String>)> = stmt
+            .query_row(params![&scope, base_rev], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((ver_rev, reason)) = row {
+            let control_ref = format!("control:{scope}@{ver_rev}");
+            let cancel_reason = reason
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Canceled by execution control before dispatch.".to_owned());
+            return Ok(Some((scope, control_ref, cancel_reason)));
+        }
+    }
+    Ok(None)
 }
 
 async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
@@ -5017,27 +5745,60 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
         if control_observation(&store, &first_work, actor).is_some() {
             return Ok(());
         }
-        // Serialize mutating host workspace operations per workspace BEFORE transitioning
-        // outbox state to `'dispatched'` so stop signals leave rows cleanly `'pending'`.
-        let _ws_mutation_guard = if candidate_batch.len() == 1
-            && is_mutating_workspace_tool(&candidate_batch[0].3.tool)
-        {
-            let lock = workspace_mutation_lock(root);
-            let acquire = lock.lock_owned();
-            tokio::pin!(acquire);
-            let guard = loop {
-                tokio::select! {
-                    g = &mut acquire => break g,
-                    _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
-                        if control_stopped_async(root, &first_work, actor).await {
-                            return Ok(());
+        // Operation-aware workspace RwLock BEFORE transitioning outbox state to
+        // `'dispatched'` so stop signals leave rows cleanly `'pending'`:
+        // scratch/receiving commands take no lock, read-only workspace tools and
+        // per-file `workspace.write`/`workspace.edit` (serialized per-path via
+        // `with_file_write_lock` in `workspace.rs` + DB OCC) share `.read()`,
+        // and workspace-wide commands / bulk mutations serialize via `.write()`.
+        let batch_lock_mode =
+            candidate_batch
+                .iter()
+                .fold(WorkspaceLockMode::None, |acc, (_, _, _, op)| {
+                    match (acc, workspace_lock_mode(op)) {
+                        (WorkspaceLockMode::Write, _) | (_, WorkspaceLockMode::Write) => {
+                            WorkspaceLockMode::Write
+                        }
+                        (WorkspaceLockMode::Read, _) | (_, WorkspaceLockMode::Read) => {
+                            WorkspaceLockMode::Read
+                        }
+                        _ => WorkspaceLockMode::None,
+                    }
+                });
+        let _ws_mutation_guard = match batch_lock_mode {
+            WorkspaceLockMode::None => None,
+            WorkspaceLockMode::Read => {
+                let lock = workspace_mutation_lock(root);
+                let acquire = lock.read_owned();
+                tokio::pin!(acquire);
+                let guard = loop {
+                    tokio::select! {
+                        g = &mut acquire => break g,
+                        _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                            if control_stopped_async(root, &first_work, actor).await {
+                                return Ok(());
+                            }
                         }
                     }
-                }
-            };
-            Some(guard)
-        } else {
-            None
+                };
+                Some(WorkspaceLockGuard::Read(guard))
+            }
+            WorkspaceLockMode::Write => {
+                let lock = workspace_mutation_lock(root);
+                let acquire = lock.write_owned();
+                tokio::pin!(acquire);
+                let guard = loop {
+                    tokio::select! {
+                        g = &mut acquire => break g,
+                        _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                            if control_stopped_async(root, &first_work, actor).await {
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
+                Some(WorkspaceLockGuard::Write(guard))
+            }
         };
         let (dispatched_batch, any_superseded) = retry_busy_transaction_async(&mut store, |db| {
             let mut dispatched = Vec::with_capacity(candidate_batch.len());
@@ -5049,26 +5810,56 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                     break;
                 }
                 let source = source_snapshot(db, invocation)?;
+                if let Some((scope, control_ref, cancel_reason)) =
+                    canceled_control_since(db, work, actor, &source.data["control_versions"])?
+                {
+                    let result = store::put(
+                        db,
+                        &json!({
+                            "dispatched": false,
+                            "success": false,
+                            "canceled": true,
+                            "automatic_retry": false,
+                            "control": control_ref,
+                            "scope": scope,
+                            "reason": cancel_reason,
+                        }),
+                    )?;
+                    let changed = db.execute(
+                        "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
+                        params![effect, result],
+                    )?;
+                    if changed == 1 {
+                        store::clear_outbox_claims_for(db, effect)?;
+                        store::event(
+                            db,
+                            work,
+                            actor,
+                            actor,
+                            "tool_result",
+                            &json!({
+                                "operation": op.id,
+                                "tool": op.tool,
+                                "effect": effect,
+                                "result": format!("object:{result}"),
+                                "context": "complete",
+                                "canceled_by_control": control_ref,
+                            }),
+                            Some(invocation),
+                        )?;
+                    }
+                    superseded = true;
+                    continue;
+                }
                 let current = store::required(db, "persona", actor)?;
                 let mandate = store::required(db, "work", work)?;
-                let is_trial_auto_assess =
-                    op.id == "trial_auto_assess" && op.tool == "persona.assess";
                 let persona_changed = current.reference.revision != source.persona_revision
                     && !(op.tool != "persona.assess"
                         && source.persona_revision.checked_add(1)
                             == Some(current.reference.revision)
                         && store::written_by(db, &current, invocation)?);
-                let work_changed = if is_trial_auto_assess {
-                    mandate.body["last_dissolution"].is_string()
-                        && source.data["work"]["reference"]
-                            .as_str()
-                            .and_then(|prior| store::exact(db, prior).ok())
-                            .is_none_or(|prior| {
-                                prior.body["last_dissolution"] != mandate.body["last_dissolution"]
-                            })
-                } else {
-                    source.data["work"]["reference"] != mandate.reference.handle()
-                };
+                let work_changed =
+                    snapshot_work_reference(&source.data) != Some(mandate.reference.handle().as_str());
                 if persona_changed || work_changed {
                     let result = store::put(db, &json!({"dispatched":false,"success":false,
                         "reason":"The mandate or the persona configuration changed before dispatch. Reconsider the effect in a fresh decision.",
@@ -5077,6 +5868,7 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                         "UPDATE outbox SET state='superseded',result=?2 WHERE id=?1 AND state='pending'",
                         params![effect, result],
                     )?;
+                    store::clear_outbox_claims_for(db, effect)?;
                     store::event(
                         db,
                         work,
@@ -5118,7 +5910,7 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                 let (value, file) = match result {
                     Ok(pair) => pair,
                     Err(error) => (
-                        json!({"error":error.to_string(),"success":false,"automatic_retry":false}),
+                        json!({"error":sanitize_user_facing_error(&error.to_string()),"success":false,"automatic_retry":false}),
                         None,
                     ),
                 };
@@ -5172,7 +5964,7 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                         }) {
                             Ok(pair) => pair,
                             Err(error) => (
-                                json!({"error":error.to_string(),"success":false,"automatic_retry":false}),
+                                json!({"error":sanitize_user_facing_error(&error.to_string()),"success":false,"automatic_retry":false}),
                                 None,
                             ),
                         };
@@ -5187,7 +5979,10 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                     if let Err(retain_err) = file.retain(db, &mut value) {
                         let prior = std::mem::take(&mut value);
                         value = json!({
-                            "error": format!("Host output retention failed after execution: {retain_err}"),
+                            "error": sanitize_user_facing_error_for_db(
+                                db,
+                                &format!("Host output retention failed after execution: {retain_err}"),
+                            ),
                             "success": false,
                             "automatic_retry": false,
                             "execution_observed": prior,
@@ -5202,7 +5997,22 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                 {
                     return Err(failure("Effect completion lost its dispatched outbox entry"));
                 }
-                store::event(
+                if matches!(op.tool.as_str(), "workspace.write" | "workspace.edit") {
+                    let norm_path = op.input["path"]
+                        .as_str()
+                        .and_then(|p| super::workspace::normalize_relative_path(p).ok());
+                    let final_head = value["error"].is_null().then(|| {
+                        value["sha256"]
+                            .as_str()
+                            .zip(value["bytes"].as_u64().and_then(|b| usize::try_from(b).ok()))
+                    }).flatten();
+                    if let Some(path) = norm_path {
+                        store::clear_workspace_file_outbox(db, &path, &effect, final_head, now())?;
+                    } else {
+                        store::clear_outbox_claims_for(db, &effect)?;
+                    }
+                }
+                let event_seq = store::event(
                     db,
                     &work,
                     actor,
@@ -5210,6 +6020,15 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                     "tool_result",
                     &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
                     Some(&invocation),
+                )?;
+                record_tool_result_provenance(
+                    db,
+                    &work,
+                    actor,
+                    &op.tool,
+                    &digest,
+                    &value,
+                    event_seq,
                 )?;
                 if op.tool == "command.local" {
                     if let Err(check_err) = super::commands::local::publish_receiving_check(
@@ -5220,7 +6039,13 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
                         &value,
                         &digest,
                     ) {
-                        emit_runner_jsonl(json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()}));
+                        emit_runner_jsonl(json!({
+                            "event": "receiving_check_publish_error",
+                            "work": work,
+                            "actor": actor,
+                            "effect": effect,
+                            "error": sanitize_user_facing_error_for_db(db, &check_err.to_string()),
+                        }));
                     }
                 }
                 let result_digest = crate::store::sha256_bytes(&serde_json::to_vec(&value)?);
@@ -5236,10 +6061,415 @@ async fn effects(root: &Path, actor: &str, selected_work: &str) -> Result<()> {
     }
 }
 
+const GEOMETRY_INSTALL_PACKAGE: &str = "openscad-wasm-0.0.4";
+const GEOMETRY_INSTALL_MODULE_SHA256: &str =
+    "129a861c3acc1070ea88d8806fa3c1f286fc5a6cb96d9252fd6e4f27a88079ab";
+
+struct ReconciledOutbox {
+    value: Value,
+    workspace_head: Option<(String, String, Option<(String, usize)>)>,
+}
+
+fn resolve_outbox_workspace_dir(db: &rusqlite::Connection, call: &str) -> Option<PathBuf> {
+    source_snapshot(db, call)
+        .ok()
+        .and_then(|s| s.data["host_working_directory"].as_str().map(PathBuf::from))
+        .or_else(|| {
+            store::required(db, "config", "runtime")
+                .ok()
+                .and_then(|c| serde_json::from_value::<Config>(c.body).ok())
+                .map(|cfg| cfg.working_directory)
+        })
+}
+
+fn reconcile_outbox_destination(
+    db: &rusqlite::Connection,
+    effect: &str,
+    work: &str,
+    actor: &str,
+    call: &str,
+    op: &Operation,
+) -> Result<Option<ReconciledOutbox>> {
+    match op.tool.as_str() {
+        "command.local" | "command.run" => {
+            let prefix = if op.tool == "command.local" {
+                "local-"
+            } else {
+                "command-"
+            };
+            let origin = super::commands::Origin {
+                actor,
+                work: Some(work),
+                invocation: Some(call),
+                operation: Some(&op.id),
+            };
+            let Ok(bytes) = serde_json::to_vec(&origin) else {
+                return Ok(None);
+            };
+            let run_id = format!("{prefix}{}", crate::store::sha256_bytes(&bytes));
+            if let Some(record) = store::head(db, "command_run", &run_id)? {
+                return Ok(Some(ReconciledOutbox {
+                    value: json!({"receipt": record.reference.handle(), "result": record.body}),
+                    workspace_head: None,
+                }));
+            }
+            Ok(None)
+        }
+        "command.install" => {
+            let Ok(input) = serde_json::from_value::<super::commands::Install>(op.input.clone())
+            else {
+                return Ok(None);
+            };
+            let Ok(digest) = super::commands::validate_install(db, &input) else {
+                return Ok(None);
+            };
+            let install_id = match input.engine {
+                super::commands::Engine::Ngspice => "ngspice-wasm-0.0.0".to_owned(),
+                super::commands::Engine::Python => "cpython-wasi-3.12.0".to_owned(),
+                super::commands::Engine::Wasi => format!("wasi-{digest}"),
+            };
+            let Some(record) = store::head(db, "installation", &install_id)? else {
+                return Ok(None);
+            };
+            let expected_program = format!("object:{digest}");
+            if record.body["format"] == "portable-command-v1"
+                && record.body["engine"] == json!(input.engine)
+                && record.body["program"] == expected_program
+                && store::bytes(db, &digest).is_ok()
+            {
+                let already_installed = !store::written_by(db, &record, call)?;
+                return Ok(Some(ReconciledOutbox {
+                    value: json!({
+                        "installation": record.reference.handle(),
+                        "record": record.body,
+                        "already_installed": already_installed,
+                    }),
+                    workspace_head: None,
+                }));
+            }
+            Ok(None)
+        }
+        "geometry.install" => {
+            let Some(record) = store::head(db, "installation", GEOMETRY_INSTALL_PACKAGE)? else {
+                return Ok(None);
+            };
+            let expected_module = format!("object:{GEOMETRY_INSTALL_MODULE_SHA256}");
+            if record.body["package"] == "openscad-wasm"
+                && record.body["module"] == expected_module
+                && store::bytes(db, GEOMETRY_INSTALL_MODULE_SHA256).is_ok()
+            {
+                let already_installed = !store::written_by(db, &record, call)?;
+                return Ok(Some(ReconciledOutbox {
+                    value: json!({
+                        "installation": record.reference.handle(),
+                        "already_installed": already_installed,
+                        "record": record.body,
+                    }),
+                    workspace_head: None,
+                }));
+            }
+            Ok(None)
+        }
+        "persona.assess" => {
+            let found: Option<(String, i64)> = db
+                .query_row(
+                    "SELECT v.id, v.revision
+                     FROM versions v
+                     JOIN objects o ON o.digest = v.digest
+                     WHERE v.kind = 'assessment'
+                       AND v.invocation = ?1
+                       AND json_valid(CAST(o.bytes AS TEXT))
+                       AND json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?2
+                       AND json_extract(CAST(o.bytes AS TEXT), '$.source_operation') = ?3
+                     ORDER BY v.revision DESC
+                     LIMIT 1",
+                    params![call, actor, op.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, rev)) = found {
+                let record = store::exact(db, &format!("assessment:{id}@{rev}"))?;
+                let completed = record.body["completed"] == true;
+                return Ok(Some(ReconciledOutbox {
+                    value: json!({
+                        "assessment": record.reference.handle(),
+                        "success": completed,
+                        "result": record.body,
+                    }),
+                    workspace_head: None,
+                }));
+            }
+            Ok(None)
+        }
+        "asset.import" => {
+            let found: Option<(String, i64)> = db
+                .query_row(
+                    "SELECT v.id, v.revision
+                     FROM versions v
+                     JOIN objects o ON o.digest = v.digest
+                     WHERE v.kind = 'asset'
+                       AND v.invocation = ?1
+                       AND json_valid(CAST(o.bytes AS TEXT))
+                       AND json_extract(CAST(o.bytes AS TEXT), '$.origin_operation') = ?2
+                     ORDER BY v.revision DESC
+                     LIMIT 1",
+                    params![call, op.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, rev)) = found {
+                let record = store::exact(db, &format!("asset:{id}@{rev}"))?;
+                let blob = record.body["blob"].as_str().unwrap_or_default().to_owned();
+                let byte_len = store::bytes(db, &blob).map(|b| b.len()).unwrap_or(0);
+                let mut result = json!({
+                    "reference": record.reference.handle(),
+                    "blob": blob,
+                    "bytes": byte_len,
+                    "reconciled_from_store": true,
+                });
+                if !blob.is_empty() {
+                    if let Some(other) =
+                        super::discovery::other_registrations(db, &blob, &record.reference.id)?
+                    {
+                        result["existing_content"] = other;
+                    }
+                }
+                return Ok(Some(ReconciledOutbox {
+                    value: result,
+                    workspace_head: None,
+                }));
+            }
+            Ok(None)
+        }
+        "web.fetch" | "web.search" | "web.browse" => {
+            let cache_key = match op.tool.as_str() {
+                "web.fetch" => serde_json::from_value::<super::web::Fetch>(op.input.clone())
+                    .ok()
+                    .and_then(|p| super::web::cache_key(&p)),
+                "web.search" => {
+                    serde_json::from_value::<super::web_search::Search>(op.input.clone())
+                        .ok()
+                        .and_then(|p| super::web_search::cache_key(&p))
+                }
+                "web.browse" => {
+                    serde_json::from_value::<super::web_browse::Browse>(op.input.clone())
+                        .ok()
+                        .and_then(|p| super::web_browse::cache_key(&p))
+                }
+                _ => None,
+            };
+            let Some(key) = cache_key else {
+                return Ok(None);
+            };
+            let inv_created: i64 = db
+                .query_row(
+                    "SELECT created FROM invocations WHERE id=?1",
+                    [call],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let Some(entry) = store::get_web_cache(db, work, &op.tool, &key, 0)? else {
+                return Ok(None);
+            };
+            let Ok(mut cached) = store::object::<Value>(db, &entry.receipt_digest) else {
+                return Ok(None);
+            };
+            if cached["success"] != true {
+                return Ok(None);
+            }
+            let min_ttl = now().saturating_sub(WEB_CACHE_TTL_SECONDS);
+            if entry.actor == actor && entry.stored_at >= inv_created {
+                return Ok(Some(ReconciledOutbox {
+                    value: cached,
+                    workspace_head: None,
+                }));
+            }
+            if entry.stored_at >= min_ttl {
+                if let Some(obj) = cached.as_object_mut() {
+                    obj.insert("cached".into(), json!(true));
+                    obj.insert("cached_from_actor".into(), json!(entry.actor));
+                    obj.insert("original_observed_at".into(), json!(entry.stored_at));
+                }
+                return Ok(Some(ReconciledOutbox {
+                    value: cached,
+                    workspace_head: None,
+                }));
+            }
+            Ok(None)
+        }
+        "workspace.write" => {
+            let Ok(input) = serde_json::from_value::<tools::WorkspaceWrite>(op.input.clone())
+            else {
+                return Ok(None);
+            };
+            let Some(directory) = resolve_outbox_workspace_dir(db, call) else {
+                return Ok(None);
+            };
+            let Ok(norm_path) = super::workspace::normalize_relative_path(&input.path) else {
+                return Ok(None);
+            };
+            let expected_pre_sha =
+                super::workspace::normalize_expected_sha256(input.expected_sha256.as_deref());
+            let expected_bytes = input.text.as_bytes();
+            let expected_post_sha = crate::store::sha256_bytes(expected_bytes);
+            match super::workspace::hash_file_streaming(&directory, &norm_path) {
+                Ok((disk_sha, disk_len)) if disk_sha == expected_post_sha => {
+                    store::put_bytes(db, "text/plain; charset=utf-8", expected_bytes)?;
+                    let byte_len = usize::try_from(disk_len).unwrap_or(expected_bytes.len());
+                    let value = json!({
+                        "path": &norm_path,
+                        "bytes": byte_len,
+                        "sha256": disk_sha,
+                        "object": format!("object:{disk_sha}"),
+                        "created_or_updated": if expected_pre_sha.is_some() { "updated" } else { "created" },
+                        "reconciled_from_disk": true,
+                    });
+                    let ws_head = Some((norm_path, effect.to_owned(), Some((disk_sha, byte_len))));
+                    Ok(Some(ReconciledOutbox {
+                        value,
+                        workspace_head: ws_head,
+                    }))
+                }
+                Ok((disk_sha, disk_len))
+                    if expected_pre_sha == Some(disk_sha.as_str()) =>
+                {
+                    let value = json!({
+                        "path": &norm_path,
+                        "success": false,
+                        "applied": false,
+                        "automatic_retry": false,
+                        "reconciled_from_disk": true,
+                        "actual_sha256": disk_sha,
+                        "actual_bytes": disk_len,
+                        "error": "Interrupted before disk commit; destination file still matches pre-write SHA-256 (never replayed automatically)",
+                    });
+                    let ws_head = Some((norm_path, effect.to_owned(), None));
+                    Ok(Some(ReconciledOutbox {
+                        value,
+                        workspace_head: ws_head,
+                    }))
+                }
+                Err(err)
+                    if expected_pre_sha.is_none()
+                        && !input.overwrite
+                        && err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    let value = json!({
+                        "path": &norm_path,
+                        "success": false,
+                        "applied": false,
+                        "automatic_retry": false,
+                        "reconciled_from_disk": true,
+                        "error": "Interrupted before disk commit; destination file does not exist on disk (never replayed automatically)",
+                    });
+                    let ws_head = Some((norm_path, effect.to_owned(), None));
+                    Ok(Some(ReconciledOutbox {
+                        value,
+                        workspace_head: ws_head,
+                    }))
+                }
+                _ => Ok(None),
+            }
+        }
+        "workspace.edit" => {
+            let Ok(input) = serde_json::from_value::<tools::WorkspaceEdit>(op.input.clone()) else {
+                return Ok(None);
+            };
+            let Some(directory) = resolve_outbox_workspace_dir(db, call) else {
+                return Ok(None);
+            };
+            let Ok(norm_path) = super::workspace::normalize_relative_path(&input.path) else {
+                return Ok(None);
+            };
+            let pre_sha = super::workspace::normalize_expected_sha256(
+                input.expected_sha256.as_deref(),
+            )
+            .map(str::to_owned)
+            .or_else(|| {
+                store::get_workspace_file(db, &norm_path)
+                    .ok()
+                    .flatten()
+                    .filter(|h| {
+                        h.outbox_id.as_deref() == Some(effect) && !h.sha256.is_empty()
+                    })
+                    .map(|h| h.sha256)
+            });
+            let Some(pre_sha) = pre_sha else {
+                return Ok(None);
+            };
+            let Ok(pre_bytes) = store::bytes(db, &pre_sha) else {
+                return Ok(None);
+            };
+            let Ok(pre_text) = std::str::from_utf8(&pre_bytes) else {
+                return Ok(None);
+            };
+            let Ok(expected_updated) = super::workspace::apply_exact_edit(
+                pre_text,
+                &input.old_text,
+                &input.new_text,
+                input.replace_all,
+            ) else {
+                return Ok(None);
+            };
+            let expected_bytes = expected_updated.as_bytes();
+            let expected_post_sha = crate::store::sha256_bytes(expected_bytes);
+            match super::workspace::hash_file_streaming(&directory, &norm_path) {
+                Ok((disk_sha, disk_len)) if disk_sha == expected_post_sha => {
+                    store::put_bytes(db, "text/plain; charset=utf-8", expected_bytes)?;
+                    let byte_len = usize::try_from(disk_len).unwrap_or(expected_bytes.len());
+                    let replacements = if input.replace_all {
+                        pre_text.matches(&input.old_text).count()
+                    } else {
+                        1
+                    };
+                    let value = json!({
+                        "path": &norm_path,
+                        "replacements": replacements,
+                        "bytes": byte_len,
+                        "sha256": disk_sha,
+                        "previous_sha256": pre_sha,
+                        "object": format!("object:{disk_sha}"),
+                        "reconciled_from_disk": true,
+                    });
+                    let ws_head = Some((norm_path, effect.to_owned(), Some((disk_sha, byte_len))));
+                    Ok(Some(ReconciledOutbox {
+                        value,
+                        workspace_head: ws_head,
+                    }))
+                }
+                Ok((disk_sha, disk_len)) if disk_sha == pre_sha => {
+                    let value = json!({
+                        "path": &norm_path,
+                        "success": false,
+                        "applied": false,
+                        "automatic_retry": false,
+                        "reconciled_from_disk": true,
+                        "actual_sha256": disk_sha,
+                        "actual_bytes": disk_len,
+                        "error": "Interrupted before disk commit; destination file still matches pre-edit SHA-256 (never replayed automatically)",
+                    });
+                    let ws_head = Some((norm_path, effect.to_owned(), None));
+                    Ok(Some(ReconciledOutbox {
+                        value,
+                        workspace_head: ws_head,
+                    }))
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Reconcile any `state='dispatched'` outbox rows for the given filter:
-/// if a deterministic `command_run` receipt (`local-` or `command-`) was already
-/// committed, complete the outbox row cleanly (and publish any receiving check);
-/// otherwise transition `dispatched -> uncertain` and emit `uncertain_effect`.
+/// before falling back to `'uncertain'`, inspect destination reality and retained
+/// receipts (`command_run`, `installation`, `assessment`, `asset`, `web_cache`,
+/// and disk SHA-256 for `workspace.write` / `workspace.edit`). Only when
+/// destination state cannot be confirmed either way, transition `dispatched -> uncertain`
+/// and emit `uncertain_effect` (never blindly replaying!).
 fn reconcile_dispatched_outbox(
     db: &rusqlite::Connection,
     work_filter: Option<&str>,
@@ -5265,41 +6495,51 @@ fn reconcile_dispatched_outbox(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for (effect, work, actor, call, op_digest) in rows {
         let op: Option<Operation> = store::object(db, &op_digest).ok();
-        let deterministic_run = op.as_ref().and_then(|op| {
-            let prefix = match op.tool.as_str() {
-                "command.local" => "local-",
-                "command.run" => "command-",
-                _ => return None,
-            };
-            let origin = super::commands::Origin {
-                actor: &actor,
-                work: Some(&work),
-                invocation: Some(&call),
-                operation: Some(&op.id),
-            };
-            let bytes = serde_json::to_vec(&origin).ok()?;
-            let run_id = format!("{prefix}{}", crate::store::sha256_bytes(&bytes));
-            store::head(db, "command_run", &run_id)
-                .ok()
-                .flatten()
-                .map(|r| (op, r))
-        });
-        if let Some((op, record)) = deterministic_run {
-            let value = json!({"receipt": record.reference.handle(), "result": record.body});
+        let reconciled = match op.as_ref() {
+            Some(op) => reconcile_outbox_destination(db, &effect, &work, &actor, &call, op)?,
+            None => None,
+        };
+        if let (Some(op), Some(reconciled)) = (op.as_ref(), reconciled) {
+            let mut value = reconciled.value;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("lane_c_reconciled".into(), json!(true));
+            }
             let digest = store::put(db, &value)?;
             if db.execute(
                 "UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",
                 params![effect, digest],
             )? == 1
             {
-                store::event(
+                if let Some((path, outbox_id, final_head)) = reconciled.workspace_head {
+                    store::clear_workspace_file_outbox(
+                        db,
+                        &path,
+                        &outbox_id,
+                        final_head
+                            .as_ref()
+                            .map(|(sha, len)| (sha.as_str(), *len)),
+                        now(),
+                    )?;
+                } else {
+                    store::clear_outbox_claims_for(db, &effect)?;
+                }
+                let event_seq = store::event(
                     db,
                     &work,
                     &actor,
                     &actor,
                     "tool_result",
-                    &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
+                    &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete","lane_c_reconciled":true}),
                     Some(&call),
+                )?;
+                record_tool_result_provenance(
+                    db,
+                    &work,
+                    &actor,
+                    &op.tool,
+                    &digest,
+                    &value,
+                    event_seq,
                 )?;
                 if op.tool == "command.local" {
                     if let Err(check_err) = super::commands::local::publish_receiving_check(
@@ -5310,7 +6550,13 @@ fn reconcile_dispatched_outbox(
                         &value,
                         &digest,
                     ) {
-                        emit_runner_jsonl(json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()}));
+                        emit_runner_jsonl(json!({
+                            "event": "receiving_check_publish_error",
+                            "work": work,
+                            "actor": actor,
+                            "effect": effect,
+                            "error": sanitize_user_facing_error_for_db(db, &check_err.to_string()),
+                        }));
                     }
                 }
                 continue;
@@ -5320,13 +6566,23 @@ fn reconcile_dispatched_outbox(
             "UPDATE outbox SET state='uncertain' WHERE id=?1 AND state='dispatched'",
             [&effect],
         )?;
+        store::clear_outbox_claims_for(db, &effect)?;
+        let mut uncertain_body = json!({
+            "effect": effect,
+            "automatic_retry": false,
+            "action": "Inspect the actual host state before deciding any new action",
+        });
+        if let Some(op) = op.as_ref() {
+            uncertain_body["operation"] = json!(op.id);
+            uncertain_body["tool"] = json!(op.tool);
+        }
         store::event(
             db,
             &work,
             "runtime",
             &actor,
             "uncertain_effect",
-            &json!({"effect":effect,"automatic_retry":false,"action":"Inspect the actual host state before deciding any new action"}),
+            &uncertain_body,
             Some(&call),
         )?;
         if pause_on_uncertain {
@@ -5374,10 +6630,14 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
     drop(statement);
     for (call, source) in rows {
         super::live::remove(&store.root, &call);
-        if let Err(error) = operations::adopt(store, &call) {
+        if let Err(error) = retry_busy_store(store, |store| operations::adopt(store, &call)) {
+            if is_transient_sqlite_busy(&error) {
+                return Err(error);
+            }
             let snapshot: Snapshot = store::object(&store.db, &source)?;
             if crate::process_control::signal().is_some()
                 || store::stopped(&store.db, &snapshot.work, &snapshot.actor)?.is_some()
+                || snapshot_is_stale(&store.db, &snapshot)?
             {
                 cancel_responded_invocation(store, &call)?;
                 continue;
@@ -5388,7 +6648,7 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
                     "work": snapshot.work,
                     "actor": snapshot.actor,
                     "invocation": snapshot.invocation,
-                    "reason": sanitize_user_facing_error(&error.to_string()),
+                    "reason": sanitize_user_facing_error_for_db(&store.db, &error.to_string()),
                 }));
             }
         }
@@ -5396,9 +6656,36 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
     Ok(())
 }
 
+fn runtime_pause_blocked_by_existing_control(
+    db: &rusqlite::Connection,
+    scope: &str,
+) -> Result<bool> {
+    let Some(existing) = super::controls::current(db, scope)? else {
+        return Ok(false);
+    };
+    let state = existing["state"].as_str();
+    let origin_kind = existing["origin"]["kind"].as_str();
+    // Human main-breaker cancel/pause always wins over a runtime pause: never
+    // downgrade any "canceled" control or overwrite an operator (or unattributed
+    // non-runtime) "paused" control with Origin::Runtime.
+    Ok(matches!(state, Some("canceled"))
+        || (matches!(state, Some("paused")) && origin_kind != Some("runtime")))
+}
+
 fn pause(db: &rusqlite::Connection, actor: &str, reason: &str, invocation: Option<&str>) -> Result<()> {
-    let reason = sanitize_user_facing_error(reason);
-    super::controls::change(db,&format!("persona:{actor}"),"paused",&reason,super::controls::Origin::Runtime,invocation)?;
+    let scope = format!("persona:{actor}");
+    if runtime_pause_blocked_by_existing_control(db, &scope)? {
+        return Ok(());
+    }
+    let reason = sanitize_user_facing_error_for_db(db, reason);
+    super::controls::change(
+        db,
+        &scope,
+        "paused",
+        &reason,
+        super::controls::Origin::Runtime,
+        invocation,
+    )?;
     Ok(())
 }
 
@@ -5423,722 +6710,6 @@ pub async fn follow_workspace(root:&Path,finish:&std::sync::atomic::AtomicBool)-
 
 fn data_version(db: &rusqlite::Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
-}
-
-fn is_human_operator_wait_event(event: &str) -> bool {
-    matches!(
-        event,
-        "user_message" | "user_acceptance" | "requirements_amended" | "explicit_resume"
-    )
-}
-
-fn participation_is_active_in_work(
-    db: &rusqlite::Connection,
-    wid: &str,
-    part: &Participation,
-    busy: &BTreeMap<String, String>,
-    ignore_waiting_only_on_prefix: Option<&str>,
-) -> Result<bool> {
-    if part.declined || part.departure.is_some() || part.closed_by_activity.is_some() {
-        return Ok(false);
-    }
-    if store::stopped(db, wid, &part.persona)?.is_some() {
-        return Ok(false);
-    }
-    if part.pending_resume.is_some() {
-        return Ok(true);
-    }
-    if busy.get(&part.persona).is_some_and(|w| w == wid) {
-        return Ok(true);
-    }
-    if matches!(part.continuation, Continuation::Stop { .. }) {
-        return Ok(false);
-    }
-    if !part.accepted || matches!(part.continuation, Continuation::Ready { .. }) {
-        return Ok(true);
-    }
-    if let Continuation::Wait {
-        wake_at_unix,
-        on_events,
-        on_peer_settled,
-        on_peer_publication,
-        ..
-    } = &part.continuation
-    {
-        if wake_at_unix.is_some() || store::waiting_arrival(db, part)? {
-            return Ok(true);
-        }
-        let has_active_work: bool = db.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched')
-             ) OR EXISTS(
-                SELECT 1 FROM invocations WHERE work=?1 AND actor=?2
-                  AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')
-             )",
-            params![wid, part.persona],
-            |r| r.get(0),
-        )?;
-        if has_active_work {
-            return Ok(true);
-        }
-        if let Some(rec) = recovery::pending(db, &part.persona)? {
-            let rec_in_this_work = rec["failed_invocation"]
-                .as_str()
-                .map(|inv_id| {
-                    db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1 AND work=?2)",
-                        params![inv_id, wid],
-                        |r| r.get::<_, bool>(0),
-                    )
-                })
-                .transpose()?
-                .unwrap_or(false);
-            if rec_in_this_work
-                && rec["not_before_unix"]
-                    .as_i64()
-                    .is_some_and(|not_before| now() < not_before)
-            {
-                return Ok(true);
-            }
-        }
-        if recovery::pending_rejection(db, wid, &part.persona)?.is_some() {
-            return Ok(true);
-        }
-        if let Some(prefix) = ignore_waiting_only_on_prefix {
-            if on_peer_settled.is_empty()
-                && on_peer_publication.is_empty()
-                && !on_events.is_empty()
-                && on_events.iter().all(|e| e.starts_with(prefix))
-            {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn has_active_open_child_activity(
-    db: &rusqlite::Connection,
-    wid: &str,
-    all_parts: &[store::Record],
-    busy: &BTreeMap<String, String>,
-) -> Result<bool> {
-    let mut stmt = db.prepare(
-        "SELECT DISTINCT v.id FROM invocations i
-         JOIN versions v ON v.invocation = i.id AND v.kind = 'work' AND v.revision = 1
-         JOIN heads h ON h.kind = 'work' AND h.id = v.id
-         JOIN objects o ON o.digest = h.digest
-         WHERE i.work = ?1 AND i.state = 'accepted' AND v.id != ?1
-           AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'open'",
-    )?;
-    let child_ids: Vec<String> = stmt
-        .query_map([wid], |r| r.get(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for child_id in child_ids {
-        for p_rec in all_parts {
-            if p_rec.body["work"] != child_id {
-                continue;
-            }
-            let part: Participation = serde_json::from_value(p_rec.body.clone())?;
-            if participation_is_active_in_work(db, &child_id, &part, busy, Some("requester_"))? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn has_active_open_parent_activity(
-    db: &rusqlite::Connection,
-    wid: &str,
-    all_parts: &[store::Record],
-    busy: &BTreeMap<String, String>,
-) -> Result<bool> {
-    let Some(origin) = super::activity_requests::origin(db, wid)? else {
-        return Ok(false);
-    };
-    if !store::head(db, "work", &origin.parent)?.is_some_and(|w| w.body["phase"] == "open") {
-        return Ok(false);
-    }
-    for p_rec in all_parts {
-        if p_rec.body["work"] != origin.parent || p_rec.body["persona"] != origin.requester {
-            continue;
-        }
-        let part: Participation = serde_json::from_value(p_rec.body.clone())?;
-        if participation_is_active_in_work(db, &origin.parent, &part, busy, Some("request_"))? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Detect a per-activity quiescent stall (symmetric mutual-wait, asymmetric
-/// Stop/Paused+Wait, or solo/abandoned wait) in an open task activity that has
-/// no active producer while work remains unfinished. Separates room-wide
-/// producers from per-waiter human/uncertain exclusions, resets wake
-/// generations on fresh stimulus/progress (including `explicit_resume`,
-/// `package_review`, `delivery_check`, `outcome_changed`, and any completed
-/// `outbox` `tool_result`), and backs off across up to 3 attempts (`0s -> 60s
-/// -> 300s`) per generation. Returns `(rescan, earliest_reconsider_unix)` where
-/// `rescan` is true when a wake was emitted or a concurrent event committed
-/// before emission.
-fn detect_and_break_mutual_wait(
-    store: &mut Store,
-    work_filter: Option<&str>,
-    tree: Option<&super::activity_tree::Tree>,
-    actor_filter: Option<&str>,
-    busy: &BTreeMap<String, String>,
-    occupied: &BTreeSet<String>,
-    occupied_works: &BTreeSet<String>,
-) -> Result<(bool, Option<i64>)> {
-    if actor_filter.is_some() {
-        return Ok((false, None));
-    }
-    let busy_works: BTreeSet<&str> = busy.values().map(String::as_str).collect();
-    let mut woke_any = false;
-    let mut rescan = false;
-    let mut earliest_reconsider: Option<i64> = None;
-    let works = store::list(&store.db, "work")?;
-    let all_parts = store::list(&store.db, "participation")?;
-    for w_rec in works {
-        let wid = w_rec.reference.id.as_str();
-        if work_filter.is_some_and(|w| w != wid)
-            || tree.is_some_and(|t| !t.contains(wid))
-            || w_rec.body["phase"] != "open"
-            || w_rec.body["kind"] == "social"
-            || busy_works.contains(wid)
-            || occupied_works.contains(wid)
-        {
-            continue;
-        }
-        let observed_head: i64 = store.db.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1",
-            [wid],
-            |r| r.get(0),
-        )?;
-        let mut waiting_parts = Vec::new();
-        let mut user_waiters = Vec::new();
-        let mut has_excluded_waiter = false;
-        let mut room_has_producer = false;
-        let mut open_human_request: Option<bool> = None;
-        let mut open_child_activity: Option<bool> = None;
-        let mut open_parent_activity: Option<bool> = None;
-        for p_rec in &all_parts {
-            if p_rec.body["work"] != wid {
-                continue;
-            }
-            let part: Participation = serde_json::from_value(p_rec.body.clone())?;
-            if part.declined || part.departure.is_some() || part.closed_by_activity.is_some() {
-                continue;
-            }
-            if store::stopped(&store.db, wid, &part.persona)?.is_some() {
-                if matches!(part.continuation, Continuation::Wait { .. }) {
-                    has_excluded_waiter = true;
-                }
-                continue;
-            }
-            if (!part.accepted && !matches!(part.continuation, Continuation::Stop { .. }))
-                || part.pending_resume.is_some()
-            {
-                room_has_producer = true;
-                break;
-            }
-            let active_ops: i64 = store.db.query_row(
-                "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched')",
-                params![wid, part.persona],
-                |r| r.get(0),
-            )?;
-            if active_ops > 0 {
-                room_has_producer = true;
-                break;
-            }
-            let uncertain_ops: i64 = store.db.query_row(
-                "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state='uncertain'",
-                params![wid, part.persona],
-                |r| r.get(0),
-            )?;
-            if uncertain_ops > 0 {
-                // An uncertain effect needs manual reconciliation for THIS actor only;
-                // it will never run automatically and must not silence other peers.
-                if matches!(part.continuation, Continuation::Wait { .. }) {
-                    has_excluded_waiter = true;
-                }
-                continue;
-            }
-            if let Some(rec) = recovery::pending(&store.db, &part.persona)? {
-                let rec_in_this_work = rec["failed_invocation"]
-                    .as_str()
-                    .map(|inv_id| {
-                        store.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1 AND work=?2)",
-                            params![inv_id, wid],
-                            |r| r.get::<_, bool>(0),
-                        )
-                    })
-                    .transpose()?
-                    .unwrap_or(false);
-                if rec_in_this_work
-                    && rec["not_before_unix"]
-                        .as_i64()
-                        .is_some_and(|not_before| now() < not_before)
-                {
-                    room_has_producer = true;
-                    break;
-                }
-            }
-            if recovery::pending_rejection(&store.db, wid, &part.persona)?.is_some() {
-                room_has_producer = true;
-                break;
-            }
-            match &part.continuation {
-                Continuation::Ready { .. } => {
-                    room_has_producer = true;
-                    break;
-                }
-                Continuation::Stop { .. } => {}
-                Continuation::Wait {
-                    wake_at_unix,
-                    on_events,
-                    ..
-                } => {
-                    if wake_at_unix.is_some() || store::waiting_arrival(&store.db, &part)? {
-                        room_has_producer = true;
-                        break;
-                    }
-                    if on_events.iter().any(|e| e.starts_with("request_")) {
-                        let has_child = match open_child_activity {
-                            Some(open) => open,
-                            None => {
-                                let open = has_active_open_child_activity(
-                                    &store.db,
-                                    wid,
-                                    &all_parts,
-                                    busy,
-                                )?;
-                                open_child_activity = Some(open);
-                                open
-                            }
-                        };
-                        if has_child {
-                            room_has_producer = true;
-                            break;
-                        }
-                    }
-                    if on_events.iter().any(|e| e.starts_with("requester_")) {
-                        let has_parent = match open_parent_activity {
-                            Some(open) => open,
-                            None => {
-                                let open = has_active_open_parent_activity(
-                                    &store.db,
-                                    wid,
-                                    &all_parts,
-                                    busy,
-                                )?;
-                                open_parent_activity = Some(open);
-                                open
-                            }
-                        };
-                        if has_parent {
-                            room_has_producer = true;
-                            break;
-                        }
-                    }
-                    let wants_human_request = on_events
-                        .iter()
-                        .any(|e| e.starts_with("human_request:") || e == "human_request_progress");
-                    let wants_operator_event = on_events
-                        .iter()
-                        .any(|e| is_human_operator_wait_event(e));
-                    if wants_human_request || wants_operator_event {
-                        let has_open_req = match open_human_request {
-                            Some(open) => open,
-                            None => {
-                                let open = store::in_work(&store.db, "human_request", wid)?
-                                    .into_iter()
-                                    .any(|r| {
-                                        matches!(
-                                            r.body["state"].as_str(),
-                                            Some("open" | "in_progress")
-                                        )
-                                    });
-                                open_human_request = Some(open);
-                                open
-                            }
-                        };
-                        if has_open_req {
-                            // Keep THIS participant waiting on the open formal
-                            // human_request without vetoing independent peers.
-                            has_excluded_waiter = true;
-                            continue;
-                        }
-                        let has_unanswered_user = if wants_operator_event {
-                            store::has_unanswered_user_communication(
-                                &store.db,
-                                wid,
-                                Some(&part.persona),
-                            )?
-                        } else {
-                            false
-                        };
-                        if has_unanswered_user {
-                            // Keep THIS participant out of `waiting_parts` so
-                            // independent peers with autonomous work wake first,
-                            // while tracking `user_waiters` in case the entire
-                            // room freezes waiting on an unanswered user reply.
-                            user_waiters.push(part.persona);
-                            continue;
-                        }
-                    }
-                    waiting_parts.push(part.persona);
-                }
-            }
-        }
-        if room_has_producer {
-            continue;
-        }
-        let has_open_human_request = match open_human_request {
-            Some(open) => open,
-            None => store::in_work(&store.db, "human_request", wid)?
-                .into_iter()
-                .any(|r| {
-                    matches!(
-                        r.body["state"].as_str(),
-                        Some("open" | "in_progress")
-                    )
-                }),
-        };
-        let user_waiter_wake =
-            waiting_parts.is_empty() && !has_open_human_request && !user_waiters.is_empty();
-        let target_waiters = if user_waiter_wake {
-            &user_waiters
-        } else {
-            &waiting_parts
-        };
-        let has_schedulable_waiter = target_waiters
-            .iter()
-            .any(|p| !busy.contains_key(p) && !occupied.contains(p));
-        if target_waiters.is_empty() || !has_schedulable_waiter {
-            continue;
-        }
-        let outcomes = store::in_work(&store.db, "outcome", wid)?;
-        let total_outcomes = outcomes.len();
-        let unfinished_outcomes = outcomes
-            .iter()
-            .filter(|o| super::handoff::unfinished(&o.body))
-            .count();
-        let current_work_handle = w_rec.reference.handle();
-        let deliveries = store::in_work(&store.db, "delivery", wid)?;
-        let total_deliveries = deliveries.len() as i64;
-        let mut claimed_complete_deliveries: i64 = 0;
-        let mut legacy_mandates: Option<BTreeMap<String, Value>> = None;
-        let mut followup_boundary: Option<(Option<i64>, Option<i64>)> = None;
-        for d_rec in &deliveries {
-            if d_rec.body["scope"] != "claimed_complete" {
-                continue;
-            }
-            let handle = d_rec.reference.handle();
-            let mandate = match d_rec.body["mandate"].as_str() {
-                Some(m) => Some(m),
-                None => {
-                    if legacy_mandates.is_none() {
-                        legacy_mandates = Some(store::delivery_mandates(&store.db, Some(wid))?);
-                    }
-                    legacy_mandates
-                        .as_ref()
-                        .and_then(|m| m.get(&handle))
-                        .and_then(|v| v["delivered_under"].as_str())
-                }
-            };
-            if mandate != Some(current_work_handle.as_str()) {
-                continue;
-            }
-            let rejected_by_operator: bool = store
-                .db
-                .query_row(
-                    "SELECT json_type(CAST(o.bytes AS TEXT), '$.accepted') = 'false'
-                     FROM versions v
-                     JOIN objects o ON o.digest = v.digest
-                     WHERE v.kind = 'acceptance'
-                       AND json_valid(CAST(o.bytes AS TEXT))
-                       AND json_extract(CAST(o.bytes AS TEXT), '$.delivery') = ?1
-                     ORDER BY v.rowid DESC
-                     LIMIT 1",
-                    [&handle],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(false);
-            if rejected_by_operator {
-                continue;
-            }
-            let (last_followup_seq, last_followup_created) = match followup_boundary {
-                Some(pair) => pair,
-                None => {
-                    let pair: (Option<i64>, Option<i64>) = store.db.query_row(
-                        "SELECT MAX(seq), MAX(created) FROM events
-                         WHERE work = ?1
-                           AND kind IN ('user_message', 'requirements_amended', 'explicit_resume')",
-                        [wid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    followup_boundary = Some(pair);
-                    pair
-                }
-            };
-            if last_followup_seq.is_some() {
-                let mut delivery_seq: Option<i64> = store.db.query_row(
-                    "SELECT MAX(e.seq) FROM events e
-                     JOIN objects o ON o.digest = e.digest
-                     WHERE e.work = ?1
-                       AND e.kind = 'delivery'
-                       AND json_valid(CAST(o.bytes AS TEXT))
-                       AND json_extract(CAST(o.bytes AS TEXT), '$.reference') = ?2",
-                    params![wid, &handle],
-                    |r| r.get(0),
-                )?;
-                let delivery_version: Option<(Option<String>, i64)> = if delivery_seq.is_none() {
-                    store
-                        .db
-                        .query_row(
-                            "SELECT invocation, created FROM versions
-                             WHERE kind = 'delivery' AND id = ?1 AND revision = ?2",
-                            params![d_rec.reference.id, d_rec.reference.revision],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?
-                } else {
-                    None
-                };
-                if delivery_seq.is_none() {
-                    if let Some(inv) = delivery_version
-                        .as_ref()
-                        .and_then(|(inv, _)| inv.as_deref())
-                    {
-                        delivery_seq = store.db.query_row(
-                            "SELECT MAX(seq) FROM events WHERE work = ?1 AND invocation = ?2",
-                            params![wid, inv],
-                            |r| r.get(0),
-                        )?;
-                    }
-                }
-                let superseded_by_event = match delivery_seq {
-                    Some(seq) => last_followup_seq.is_some_and(|s| s > seq),
-                    None => delivery_version.is_some_and(|(_, created)| {
-                        last_followup_created.is_some_and(|c| c > created)
-                    }),
-                };
-                if superseded_by_event {
-                    continue;
-                }
-            }
-            claimed_complete_deliveries += 1;
-        }
-        let needs_progress = has_open_human_request
-            || unfinished_outcomes > 0
-            || claimed_complete_deliveries == 0;
-        if !needs_progress {
-            continue;
-        }
-        // Reset wake generation whenever fresh stimulus/progress occurred
-        // (including explicit_resume, reviews, checks, outcome updates, or any
-        // completed external outbox op) and back off across at most 3 wakes
-        // (0s -> 60s -> 300s) per quiescent generation.
-        let last_reset_event_seq: i64 = store.db.query_row(
-            "SELECT COALESCE(MAX(e.seq), 0) FROM events e
-             WHERE e.work = ?1
-               AND (
-                 e.kind IN (
-                   'explicit_resume', 'user_message', 'user_acceptance',
-                   'requirements_amended', 'activity_reopened',
-                   'delivery', 'package_review', 'delivery_check',
-                   'agreement_proposed', 'agreement_response',
-                   'handoff_resolved', 'outcome_changed', 'asset_feedback'
-                 )
-                 OR (
-                   e.kind = 'tool_result'
-                   AND e.invocation IS NOT NULL
-                   AND EXISTS(
-                     SELECT 1 FROM outbox o
-                     WHERE o.work = ?1
-                       AND o.invocation = e.invocation
-                       AND o.state = 'completed'
-                       AND o.id = (SELECT json_extract(CAST(bytes AS TEXT), '$.effect') FROM objects WHERE digest = e.digest)
-                   )
-                 )
-               )",
-            [wid],
-            |r| r.get(0),
-        )?;
-        let mut wake_stmt = store.db.prepare(
-            "SELECT e.seq, e.created,
-                    CASE WHEN json_valid(CAST(o.bytes AS TEXT))
-                              AND json_type(CAST(o.bytes AS TEXT), '$.wake_attempt') = 'integer'
-                         THEN json_extract(CAST(o.bytes AS TEXT), '$.wake_attempt')
-                    END
-             FROM events e
-             JOIN objects o ON o.digest = e.digest
-             WHERE e.work=?1 AND e.kind='room_quiescent_wake' AND e.seq>?2
-             ORDER BY e.seq ASC",
-        )?;
-        let wakes: Vec<(i64, i64, Option<i64>)> = wake_stmt
-            .query_map(params![wid, last_reset_event_seq], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(wake_stmt);
-        let mut consecutive_wakes = wakes
-            .last()
-            .and_then(|w| w.2.filter(|&n| n > 0))
-            .unwrap_or(wakes.len() as i64);
-        let mut last_wake_created = wakes.last().map(|w| w.1);
-        if let Some(&(wake_seq, wake_created, _)) = wakes.last() {
-            let versions_since: bool = store.db.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM versions v
-                    JOIN objects o ON o.digest = v.digest
-                    LEFT JOIN invocations i ON i.id = v.invocation
-                    WHERE v.kind IN ('asset','outcome','delivery','agreement')
-                      AND (i.work = ?1 OR (v.invocation IS NULL AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1))
-                      AND (
-                          v.created > ?2
-                          OR (v.created = ?2 AND v.invocation IS NOT NULL AND EXISTS(
-                              SELECT 1 FROM events e WHERE e.work = ?1 AND e.invocation = v.invocation AND e.seq > ?3
-                          ))
-                      )
-                )",
-                params![wid, wake_created, wake_seq],
-                |r| r.get(0),
-            )?;
-            if versions_since {
-                consecutive_wakes = 0;
-                last_wake_created = None;
-            }
-        }
-        let delay = match consecutive_wakes {
-            0 => 0_i64,
-            1 => 60_i64,
-            2 => 300_i64,
-            _ => continue,
-        };
-        let mut due = if delay > 0 {
-            Some(last_wake_created.unwrap_or(0).saturating_add(delay))
-        } else {
-            None
-        };
-        if user_waiter_wake {
-            const USER_WAITER_GRACE_SECS: i64 = 60;
-            let latest_work_event_created: i64 = store.db.query_row(
-                "SELECT COALESCE(MAX(created), 0) FROM events WHERE work = ?1",
-                [wid],
-                |r| r.get(0),
-            )?;
-            let grace_due = latest_work_event_created.saturating_add(USER_WAITER_GRACE_SECS);
-            due = Some(due.map_or(grace_due, |prior| prior.max(grace_due)));
-        }
-        if let Some(due) = due {
-            if now() < due {
-                earliest_reconsider = Some(earliest_reconsider.map_or(due, |p| p.min(due)));
-                continue;
-            }
-        }
-        let reason = if user_waiter_wake {
-            "No user reply has arrived yet and no participants are currently active while the work remains unfinished. Like a collaborative team, peers may answer open questions from workspace evidence, reach out directly to each other via peer.message for clarification or coordination, or advance conditional craft under explicit [unverified premise] markers—or stop explicitly if no further work is warranted."
-        } else {
-            match (
-                waiting_parts.len() >= 2,
-                unfinished_outcomes > 0,
-                claimed_complete_deliveries == 0,
-            ) {
-                (true, true, _) => {
-                    "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain."
-                }
-                (false, true, _) => {
-                    "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while unfinished outcomes remain."
-                }
-                (true, false, true) => {
-                    "All active participants are waiting with no timer or pending outside request while no current claimed_complete delivery has been recorded yet."
-                }
-                (false, false, true) => {
-                    "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while no current claimed_complete delivery has been recorded yet."
-                }
-                (true, false, false) => {
-                    "All active participants are waiting with no timer or pending outside request while an open human request remains."
-                }
-                (false, false, false) => {
-                    "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while an open human request remains."
-                }
-            }
-        };
-        let wake_attempt = consecutive_wakes + 1;
-        let payload = json!({
-            "reason": reason,
-            "waiting_participants": target_waiters,
-            "unfinished_outcomes_count": unfinished_outcomes,
-            "total_outcomes_count": total_outcomes,
-            "total_deliveries_count": total_deliveries,
-            "claimed_complete_deliveries_count": claimed_complete_deliveries,
-            "has_open_human_request": has_open_human_request,
-            "wake_attempt": wake_attempt,
-        });
-        let send_targeted =
-            has_excluded_waiter || (!user_waiter_wake && !user_waiters.is_empty());
-        let emitted = store.transaction(|db| {
-            let current_head: i64 = db.query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1",
-                [wid],
-                |r| r.get(0),
-            )?;
-            if current_head != observed_head {
-                return Ok(false);
-            }
-            if send_targeted {
-                for actor in target_waiters {
-                    store::event(
-                        db,
-                        wid,
-                        "runtime",
-                        actor,
-                        "room_quiescent_wake",
-                        &payload,
-                        None,
-                    )?;
-                }
-            } else {
-                store::event(
-                    db,
-                    wid,
-                    "runtime",
-                    "*",
-                    "room_quiescent_wake",
-                    &payload,
-                    None,
-                )?;
-            }
-            Ok(true)
-        })?;
-        if emitted {
-            emit_runner_jsonl(json!({
-                    "event": "room_quiescent_wake",
-                    "work": wid,
-                    "waiting_participants": target_waiters,
-                    "unfinished_outcomes_count": unfinished_outcomes,
-                    "total_outcomes_count": total_outcomes,
-                    "total_deliveries_count": total_deliveries,
-                    "claimed_complete_deliveries_count": claimed_complete_deliveries,
-                    "has_open_human_request": has_open_human_request,
-                    "wake_attempt": wake_attempt
-                }));
-            woke_any = true;
-        } else {
-            rescan = true;
-        }
-    }
-    if woke_any || rescan {
-        Ok((true, None))
-    } else {
-        Ok((false, earliest_reconsider))
-    }
 }
 
 static WORKSPACE_WAKEUPS: std::sync::OnceLock<
@@ -6167,7 +6738,7 @@ impl Drop for WorkspaceWakeupGuard {
 }
 
 fn register_workspace_wakeup(root: &Path) -> (Arc<tokio::sync::Notify>, WorkspaceWakeupGuard) {
-    let key = root.to_path_buf();
+    let key = canonical_state_root(root);
     let notify = Arc::new(tokio::sync::Notify::new());
     let map = WORKSPACE_WAKEUPS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -6193,9 +6764,8 @@ pub(crate) fn notify_workspace_wakeup(root: &Path) {
             .get(root)
             .and_then(std::sync::Weak::upgrade)
             .or_else(|| {
-                root.canonicalize()
-                    .ok()
-                    .and_then(|canon| guard.get(&canon).and_then(std::sync::Weak::upgrade))
+                let canon = canonical_state_root(root);
+                guard.get(&canon).and_then(std::sync::Weak::upgrade)
             })
     };
     if let Some(notify) = target {
@@ -6203,9 +6773,30 @@ pub(crate) fn notify_workspace_wakeup(root: &Path) {
     }
 }
 
+struct BrowserWorkersShutdownGuard;
+
+static ACTIVE_RUNNER_DRIVES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+impl BrowserWorkersShutdownGuard {
+    fn enter() -> Self {
+        ACTIVE_RUNNER_DRIVES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for BrowserWorkersShutdownGuard {
+    fn drop(&mut self) {
+        if ACTIVE_RUNNER_DRIVES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            super::web_browse::shutdown_browser_workers();
+        }
+    }
+}
+
 async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_activity:Option<&str>,finish:Option<&std::sync::atomic::AtomicBool>)->Result<Value> {
     let mut store = Store::open(root)?;
     let _lock = RunnerLock::acquire(&store.root)?;
+    let _browser_workers_guard = BrowserWorkersShutdownGuard::enter();
     if from_activity.is_some() && (work.is_some() || actor.is_some()) {
         return Err(failure("Choose an activity tree or an exact work/persona filter"));
     }
@@ -6233,56 +6824,124 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
     let mut last_checkpoint = std::time::Instant::now();
     let mut last_data_version: Option<i64> = None;
     let mut next_wake = None::<i64>;
+    let mut pending_child_recoveries: Vec<String> = Vec::new();
     loop {
         if let Some(signal) = crate::process_control::signal() {
             if observed_signal != Some(signal) {
-                store.control("global", "paused", signal, super::controls::Origin::Runtime)?;
+                retry_busy_transaction_async(&mut store, |db| {
+                    if !runtime_pause_blocked_by_existing_control(db, "global")? {
+                        super::controls::change(
+                            db,
+                            "global",
+                            "paused",
+                            signal,
+                            super::controls::Origin::Runtime,
+                            None,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
                 invalidate_workspace_control_cache(&root);
                 observed_signal = Some(signal);
                 last_data_version = None;
             }
         }
-        let version = data_version(&store.db)?;
-        let skip_scan = !tasks.is_empty()
-            && last_data_version == Some(version)
-            && next_wake.is_none_or(|t| now() < t);
-        if !skip_scan {
+        let scan_outcome = (|| -> Result<_> {
+            let version = data_version(&store.db)?;
+            let skip_scan = !tasks.is_empty()
+                && last_data_version == Some(version)
+                && next_wake.is_none_or(|t| now() < t);
+            if skip_scan {
+                return Ok(None);
+            }
             refresh_workspace_control_cache_from_db(&root, &store.db);
             if let Some(tree) = &mut tree {
                 loop {
-                    let added = tree.refresh(&store.db)?;
-                    if added.is_empty() { break; }
-                    for child in added {
-                        recover(&mut store,Some(&child),None)?;
+                    while let Some(child) = pending_child_recoveries.first().cloned() {
+                        recover(&mut store, Some(&child), None)?;
+                        pending_child_recoveries.remove(0);
                     }
+                    let added = tree.refresh(&store.db)?;
+                    if added.is_empty() {
+                        break;
+                    }
+                    pending_child_recoveries.extend(added);
+                }
+            }
+            let released =
+                finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            let session = owner.as_ref().map(|o| o.id.as_str());
+            let next_finish_requested =
+                finish_requested || super::live::finish_requested(&store.db, session)?;
+            let shutting_down =
+                released || next_finish_requested || crate::process_control::signal().is_some();
+            let draining = admission_paused(&store.db)?;
+            let retired_personas: BTreeSet<String> = store::list(&store.db, "persona")?
+                .into_iter()
+                .filter(|r| r.body["lifecycle"].as_str() == Some("retired"))
+                .map(|r| r.reference.id)
+                .collect();
+            let mut orphan_responded: Vec<(String, String, String, String)> = Vec::new();
+            if !shutting_down {
+                let mut q = store.db.prepare(
+                    "SELECT id, work, actor, snapshot FROM invocations
+                     WHERE state = 'responded'
+                     ORDER BY created, rowid",
+                )?;
+                let rows: Vec<(String, String, String, String)> = q
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(q);
+                for (call_id, inv_work, inv_actor, snapshot_digest) in rows {
+                    if work.is_some_and(|w| w != inv_work)
+                        || tree.as_ref().is_some_and(|t| !t.contains(&inv_work))
+                        || actor.is_some_and(|a| a != inv_actor)
+                        || retired_personas.contains(&inv_actor)
+                        || busy.contains_key(&inv_actor)
+                        || store::stopped(&store.db, &inv_work, &inv_actor)?.is_some()
+                    {
+                        continue;
+                    }
+                    orphan_responded.push((call_id, inv_work, inv_actor, snapshot_digest));
                 }
             }
             // A narrow run leaves other activities' interrupted dispatches and
             // retained responses intact. Those actors still have outstanding authority.
-            let (occupied, occupied_works) = {
+            let occupied: BTreeSet<String> = {
                 let mut q = store.db.prepare(
-                    "SELECT actor, work FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor, work FROM outbox WHERE state='dispatched'",
+                    "SELECT actor FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor FROM outbox WHERE state='dispatched'",
                 )?;
                 let mut actors = BTreeSet::new();
-                let mut works = BTreeSet::new();
-                for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-                    let (actor, work) = row?;
-                    actors.insert(actor);
-                    works.insert(work);
+                for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                    actors.insert(row?);
                 }
-                (actors, works)
+                actors
             };
-            let released = finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire));
-            let session = owner.as_ref().map(|o| o.id.as_str());
-            finish_requested = finish_requested || super::live::finish_requested(&store.db,session)?;
-            let shutting_down = released || finish_requested || crate::process_control::signal().is_some();
-            let draining = admission_paused(&store.db)?;
+            let all_parts: Vec<Participation> = store::list(&store.db, "participation")?
+                .into_iter()
+                .map(|record| -> Result<Participation> { Ok(serde_json::from_value(record.body)?) })
+                .collect::<Result<Vec<_>>>()?;
             let mut eligible = Vec::new();
-            next_wake = None;
-            for record in store::list(&store.db, "participation")? {
-                let part: Participation = serde_json::from_value(record.body)?;
-                if work.is_some_and(|w|w!=part.work) || tree.as_ref().is_some_and(|t|!t.contains(&part.work))
-                    || actor.is_some_and(|a|a!=part.persona) || busy.contains_key(&part.persona) || occupied.contains(&part.persona)
+            let mut scan_next_wake = None::<i64>;
+            let mut scan_retry_wake = None::<i64>;
+            for part in all_parts {
+                if part.declined
+                    || part.departure.is_some()
+                    || part.closed_by_activity.is_some()
+                    || retired_personas.contains(&part.persona)
+                    || work.is_some_and(|w| w != part.work)
+                    || tree.as_ref().is_some_and(|t| !t.contains(&part.work))
+                    || actor.is_some_and(|a| a != part.persona)
+                    || busy.contains_key(&part.persona)
+                    || occupied.contains(&part.persona)
                     || store::stopped(&store.db, &part.work, &part.persona)?.is_some()
                 {
                     continue;
@@ -6293,24 +6952,37 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                     |r| r.get(0),
                 )?;
                 let mut ready = !draining
-                    && (part.pending_resume.is_some() || match &part.continuation {
-                        Continuation::Ready { .. } => true,
-                        Continuation::Stop { .. } => false,
-                        Continuation::Wait { wake_at_unix, .. } => {
-                            if let Some(t) = wake_at_unix.filter(|t| *t > now()) {
-                                next_wake = Some(next_wake.map_or(t, |prior| prior.min(t)));
+                    && (part.pending_resume.is_some()
+                        || match &part.continuation {
+                            Continuation::Ready { .. } => true,
+                            Continuation::Stop { .. } => false,
+                            Continuation::Wait { .. } => {
+                                let effective_wake =
+                                    super::peer_wait::effective_wake_at_unix(&store.db, &part)?;
+                                let now_ts = now();
+                                if let Some(t) = effective_wake.filter(|t| *t > now_ts) {
+                                    scan_next_wake =
+                                        Some(scan_next_wake.map_or(t, |prior| prior.min(t)));
+                                }
+                                effective_wake.is_some_and(|t| t <= now_ts)
+                                    || store::waiting_arrival(&store.db, &part)?
                             }
-                            wake_at_unix.is_some_and(|t| t <= now())
-                                || store::waiting_arrival(&store.db, &part)?
-                        }
-                    });
+                        });
                 if ready {
-                    if let Some(recovery) = recovery::pending(&store.db, &part.persona)? {
-                        let not_before = recovery["not_before_unix"].as_i64()
+                    if let Some(recovery) =
+                        recovery::pending_for_work(&store.db, Some(&part.work), &part.persona)?
+                    {
+                        let not_before = recovery["not_before_unix"]
+                            .as_i64()
                             .ok_or_else(|| failure("invalid retained inference recovery time"))?;
                         if now() < not_before {
                             ready = false;
-                            next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
+                            scan_next_wake = Some(
+                                scan_next_wake.map_or(not_before, |prior| prior.min(not_before)),
+                            );
+                            scan_retry_wake = Some(
+                                scan_retry_wake.map_or(not_before, |prior| prior.min(not_before)),
+                            );
                         }
                     }
                 }
@@ -6319,7 +6991,12 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         recovery::pending_rejection(&store.db, &part.work, &part.persona)?
                     {
                         ready = false;
-                        next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
+                        scan_next_wake = Some(
+                            scan_next_wake.map_or(not_before, |prior| prior.min(not_before)),
+                        );
+                        scan_retry_wake = Some(
+                            scan_retry_wake.map_or(not_before, |prior| prior.min(not_before)),
+                        );
                     }
                 }
                 if !shutting_down && (pending > 0 || ready) {
@@ -6334,26 +7011,78 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                     .copied()
                     .unwrap_or(0)
             });
-            for (actor, work, ready) in eligible {
-                if finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)) { break; }
+            let mut work_closures = std::collections::HashMap::<String, Value>::new();
+            for (_, work_id, _, _) in &orphan_responded {
+                if !work_closures.contains_key(work_id) {
+                    let closure = store::head(&store.db, "work", work_id)?
+                        .map(|w| w.body["last_dissolution"].clone())
+                        .unwrap_or(Value::Null);
+                    work_closures.insert(work_id.clone(), closure);
+                }
+            }
+            for (_, work_id, _) in &eligible {
+                if !work_closures.contains_key(work_id) {
+                    let closure = store::required(&store.db, "work", work_id)?.body
+                        ["last_dissolution"]
+                        .clone();
+                    work_closures.insert(work_id.clone(), closure);
+                }
+            }
+            Ok(Some((
+                version,
+                next_finish_requested,
+                shutting_down,
+                draining,
+                scan_next_wake,
+                scan_retry_wake,
+                orphan_responded,
+                eligible,
+                work_closures,
+            )))
+        })();
+        let scan_data = match scan_outcome {
+            Ok(data) => data,
+            Err(err) if is_transient_sqlite_busy(&err) => {
+                drop(err);
+                last_data_version = None;
+                tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some((
+            version,
+            next_finish_requested,
+            shutting_down,
+            draining,
+            scan_next_wake,
+            scan_retry_wake,
+            orphan_responded,
+            eligible,
+            work_closures,
+        )) = scan_data
+        {
+            finish_requested = next_finish_requested;
+            next_wake = scan_next_wake;
+            for (call_id, work, actor, snapshot_digest) in orphan_responded {
+                if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    break;
+                }
                 if busy.contains_key(&actor) {
                     continue;
                 }
+                let prior_closure = work_closures
+                    .get(&work)
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 busy.insert(actor.clone(), work.clone());
-                scheduling_order = scheduling_order
-                    .checked_add(1)
-                    .ok_or_else(|| failure("scheduler order overflow"))?;
-                served.insert((actor.clone(), work.clone()), scheduling_order);
-                let prior_closure = store::required(&store.db, "work", &work)?.body["last_dissolution"].clone();
                 let owner_entry = (actor.clone(), work.clone(), prior_closure.clone());
                 let root = root.clone();
-                let session = session.map(str::to_owned);
                 let handle = tasks.spawn(async move {
                     let result = async {
-                        if ready {
-                            decision(&root, &work, &actor,session.as_deref()).await?;
-                        }
-                        effects(&root, &actor,&work).await?;
+                        adopt_orphaned_responded(&root, &work, &actor, &call_id, &snapshot_digest)
+                            .await?;
+                        effects(&root, &actor, &work).await?;
                         Ok::<(), super::Error>(())
                     }
                     .await;
@@ -6361,40 +7090,63 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                 });
                 task_owners.insert(handle.id(), owner_entry);
             }
-            if let Some(owner) = &mut owner { owner.update_workers(&busy); }
-            let finish_now = finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-            if !draining && !shutting_down && !finish_now {
-                let (rescan, next_reconsider) = detect_and_break_mutual_wait(
-                    &mut store,
-                    work,
-                    tree.as_ref(),
-                    actor,
-                    &busy,
-                    &occupied,
-                    &occupied_works,
-                )?;
-                if let Some(t) = next_reconsider {
-                    next_wake = Some(next_wake.map_or(t, |prior| prior.min(t)));
+            let session = owner.as_ref().map(|o| o.id.as_str());
+            for (actor, work, ready) in eligible {
+                if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    break;
                 }
-                if rescan {
-                    last_data_version = None;
+                if busy.contains_key(&actor) {
                     continue;
                 }
+                let prior_closure = work_closures
+                    .get(&work)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                busy.insert(actor.clone(), work.clone());
+                scheduling_order = scheduling_order
+                    .checked_add(1)
+                    .ok_or_else(|| failure("scheduler order overflow"))?;
+                served.insert((actor.clone(), work.clone()), scheduling_order);
+                let owner_entry = (actor.clone(), work.clone(), prior_closure.clone());
+                let root = root.clone();
+                let session = session.map(str::to_owned);
+                let handle = tasks.spawn(async move {
+                    let result = async {
+                        if ready {
+                            decision(&root, &work, &actor, session.as_deref()).await?;
+                        }
+                        effects(&root, &actor, &work).await?;
+                        Ok::<(), super::Error>(())
+                    }
+                    .await;
+                    (actor, work, prior_closure, result)
+                });
+                task_owners.insert(handle.id(), owner_entry);
             }
+            if let Some(owner) = &mut owner {
+                owner.update_workers(&busy);
+            }
+            let finish_now =
+                finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
             last_data_version = Some(version);
-            if tasks.is_empty()
-                && !draining
-                && !shutting_down
-                && !finish_now
-                && !watch
-                && next_wake.is_none()
-                && data_version(&store.db)? != version
-            {
-                last_data_version = None;
-                continue;
+            if tasks.is_empty() && !draining && !shutting_down && !finish_now && !watch && scan_retry_wake.is_none() {
+                match data_version(&store.db) {
+                    Ok(current_version) if current_version != version => {
+                        last_data_version = None;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_transient_sqlite_busy(&err) => {
+                        drop(err);
+                        last_data_version = None;
+                        tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             if tasks.is_empty()
-                && ((draining && !watch) || (!watch && next_wake.is_none()) || shutting_down)
+                && ((draining && !watch) || (!watch && scan_retry_wake.is_none()) || shutting_down)
             {
                 break;
             }
@@ -6405,11 +7157,24 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                     let _ = store.checkpoint_passive();
                     last_checkpoint = std::time::Instant::now();
                 }
-                while data_version(&store.db)? == version
-                    && next_wake.is_none_or(|t| now() < t)
-                    && !finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire))
-                    && crate::process_control::signal().is_none()
-                {
+                loop {
+                    match data_version(&store.db) {
+                        Ok(current_version) if current_version != version => break,
+                        Ok(_) => {}
+                        Err(err) if is_transient_sqlite_busy(&err) => {
+                            drop(err);
+                            tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    if !next_wake.is_none_or(|t| now() < t)
+                        || finish
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                        || crate::process_control::signal().is_some()
+                    {
+                        break;
+                    }
                     if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
                         let _ = store.checkpoint_passive();
                         last_checkpoint = std::time::Instant::now();
@@ -6428,58 +7193,87 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                 last_data_version = None;
                 let (succeeded_worker, failed): (
                     Option<(String, String)>,
-                    Option<(String, String, Value, String)>,
+                    Option<(String, String, Value, String, bool)>,
                 ) = match joined {
                     Ok((id, (actor, work, prior_closure, result))) => {
                         task_owners.remove(&id);
                         busy.remove(&actor);
                         match result {
                             Ok(()) => (Some((actor, work)), None),
-                            Err(e) => (None, Some((actor, work, prior_closure, e.to_string()))),
+                            Err(e) => {
+                                let is_busy = is_transient_sqlite_busy(&e);
+                                (None, Some((actor, work, prior_closure, e.to_string(), is_busy)))
+                            }
                         }
                     }
                     Err(join_err) => {
                         let id = join_err.id();
                         let failed = task_owners.remove(&id).map(|(actor, work, prior_closure)| {
                             busy.remove(&actor);
-                            (actor, work, prior_closure, format!("worker task panicked or aborted: {join_err}"))
+                            (
+                                actor,
+                                work,
+                                prior_closure,
+                                format!("worker task panicked or aborted: {join_err}"),
+                                false,
+                            )
                         });
                         (None, failed)
                     }
                 };
                 if let Some((actor, work)) = succeeded_worker {
-                    let cleaned_calls = cleanup_worker_leftovers_async(&mut store, &root, &work, &actor).await?;
-                    if !cleaned_calls.is_empty() {
-                        emit_runner_jsonl(json!({
-                            "event": "stale_invocation_cleaned",
-                            "work": work,
-                            "actor": actor,
-                            "invocations": cleaned_calls,
-                        }));
+                    match cleanup_worker_leftovers_async(&mut store, &root, &work, &actor).await {
+                        Ok(cleaned_calls) => {
+                            if !cleaned_calls.is_empty() {
+                                emit_runner_jsonl(json!({
+                                    "event": "stale_invocation_cleaned",
+                                    "work": work,
+                                    "actor": actor,
+                                    "invocations": cleaned_calls,
+                                }));
+                            }
+                        }
+                        Err(err) if is_transient_sqlite_busy(&err) => {
+                            drop(err);
+                            last_data_version = None;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
-                if let Some((actor, work, prior_closure, raw_error_msg)) = failed {
-                    let error_msg = sanitize_user_facing_error(&raw_error_msg);
+                if let Some((actor, work, prior_closure, raw_error_msg, is_busy)) = failed {
+                    if is_busy {
+                        // Never auto-pause a persona on transient SQLite lock contention;
+                        // clean non-responded leftovers best-effort and retry on the next scan.
+                        let _ = cleanup_worker_leftovers_async(&mut store, &root, &work, &actor).await;
+                        emit_runner_jsonl(json!({
+                            "event": "worker_transient_sqlite_busy",
+                            "work": work,
+                            "actor": actor,
+                            "error": sanitize_user_facing_error(&raw_error_msg),
+                        }));
+                        last_data_version = None;
+                        tokio::time::sleep(sqlite_busy_backoff_duration(2, 80, 200)).await;
+                        continue;
+                    }
+                    let error_msg = sanitize_user_facing_error_for_db(&store.db, &raw_error_msg);
                     let (event, cleaned_calls): (Option<&'static str>, Vec<String>) = retry_busy_transaction_async(&mut store, |db| {
                         let activity = store::required(db, "work", &work)?;
                         let ended = activity.body["phase"] == "dissolved"
                             || activity.body["last_dissolution"] != prior_closure;
                         let externally_stopped = crate::process_control::signal().is_some()
                             || store::stopped(db, &work, &actor)?.is_some();
-                        let mut stmt = db.prepare(
-                            "SELECT id FROM invocations
-                             WHERE actor=?1 AND work=?2
-                               AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
+                        let cleaned_calls = cleanup_worker_invocations_tx(
+                            db,
+                            &work,
+                            &actor,
+                            !ended && externally_stopped,
                         )?;
-                        let cleaned_calls: Vec<String> = stmt
-                            .query_map(params![actor, work], |r| r.get(0))?
-                            .collect::<std::result::Result<Vec<_>, _>>()?;
-                        drop(stmt);
-                        db.execute(
-                            "UPDATE invocations SET state=CASE WHEN state IN ('prepared','probe_prepared') THEN 'abandoned_preparation' ELSE 'interrupted' END, updated=?2 WHERE actor=?1 AND work=?3 AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
-                            params![actor, now(), work],
+                        reconcile_dispatched_outbox(
+                            db,
+                            Some(&work),
+                            Some(&actor),
+                            !ended && externally_stopped,
                         )?;
-                        reconcile_dispatched_outbox(db, Some(&work), Some(&actor), false)?;
                         if ended {
                             store::event(
                                 db,

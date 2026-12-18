@@ -30,7 +30,6 @@ pub const BLUE: Color32 = Color32::from_rgb(46, 94, 163);
 pub const GREEN: Color32 = Color32::from_rgb(120, 191, 153);
 pub const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 pub const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
-pub const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
 pub const BODY_TEXT: f32 = 16.0;
 pub const SMALL_TEXT: f32 = 13.0;
 pub const MONO_TEXT: f32 = 14.0;
@@ -758,57 +757,6 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     ctx.set_zoom_factor(if zoom.is_finite() { zoom.clamp(MIN_ZOOM, MAX_ZOOM) } else { 1.0 });
 }
 
-pub fn panel(ctx: &egui::Context) -> egui::Frame {
-    let p = Palette::new(ctx.style().visuals.dark_mode);
-    egui::Frame::new()
-        .fill(p.panel)
-        .inner_margin(8)
-        .stroke(Stroke::new(1.0_f32, p.border))
-}
-pub fn header(ui: &mut Ui, icon: Icon, title: &str, detail: &str) {
-    let p = palette(ui);
-    let resp = egui::Frame::new()
-        .fill(p.header)
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .corner_radius(6)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                glyph(ui, icon, p.muted);
-                let title_text = RichText::new(title)
-                    .font(FontId::new(15.5_f32, font_semibold()))
-                    .color(p.text);
-                if detail.is_empty() {
-                    ui.add(egui::Label::new(title_text).truncate());
-                } else {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(detail)
-                                    .font(FontId::new(12.5_f32, font_medium()))
-                                    .color(p.muted),
-                            )
-                            .truncate(),
-                        );
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(title_text).truncate());
-                        });
-                    });
-                }
-            });
-        })
-        .response;
-    let r = resp.rect;
-    if r.width() > 8.0_f32 {
-        ui.painter().line_segment(
-            [
-                Pos2::new(r.left() + 4.0_f32, r.bottom()),
-                Pos2::new(r.right() - 4.0_f32, r.bottom()),
-            ],
-            Stroke::new(1.0_f32, p.hairline),
-        );
-    }
-}
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
     let p = palette(ui);
     let tint = p.ink(color);
@@ -845,33 +793,14 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
     );
 }
 /// High-emphasis primary action button widget that delegates to [`primary_btn`]
-/// (or [`disabled_action_btn`] when disabled), supporting `.min_size(...)`.
+/// (or [`disabled_action_btn`] when disabled).
 pub struct PrimaryButton<'a> {
     label: &'a str,
-    min_size: Option<egui::Vec2>,
-}
-
-impl<'a> PrimaryButton<'a> {
-    pub fn min_size(mut self, size: egui::Vec2) -> Self {
-        self.min_size = Some(size);
-        self
-    }
 }
 
 impl egui::Widget for PrimaryButton<'_> {
     fn ui(self, ui: &mut Ui) -> egui::Response {
-        if let Some(size) = self.min_size {
-            ui.scope(|ui| {
-                ui.set_min_size(size);
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Center), |ui| {
-                    primary_btn(ui, self.label)
-                })
-                .inner
-            })
-            .inner
-        } else {
-            primary_btn(ui, self.label)
-        }
+        primary_btn(ui, self.label)
     }
 }
 
@@ -879,10 +808,7 @@ impl egui::Widget for PrimaryButton<'_> {
 /// automatically using live theme palette, hover/active states, and calibrated
 /// WCAG-AA neutral disabled styling when wrapped in `ui.add_enabled(...)`.
 pub fn primary<'a>(label: &'a str) -> PrimaryButton<'a> {
-    PrimaryButton {
-        label,
-        min_size: None,
-    }
+    PrimaryButton { label }
 }
 
 fn disabled_action_btn(ui: &mut Ui, label: &str, p: Palette) -> egui::Response {
@@ -1065,28 +991,9 @@ pub fn ghost_btn(ui: &mut Ui, label: &str) -> egui::Response {
     .inner
 }
 
-pub fn property(ui: &mut Ui, label: &str, value: &str) {
-    if ui.available_width() < 240.0_f32 {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0_f32;
-            ui.add(egui::Label::new(RichText::new(label).small().weak()).wrap());
-            ui.add(egui::Label::new(value).wrap());
-        });
-    } else {
-        ui.horizontal_top(|ui| {
-            ui.add_sized(
-                [100.0_f32, 20.0_f32],
-                egui::Label::new(RichText::new(label).small().weak()).wrap(),
-            );
-            ui.add(egui::Label::new(value).wrap());
-        });
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum Icon {
     Search,
-    Workspaces,
     Folder,
     Task,
     People,
@@ -1135,11 +1042,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::Search => {
             painter.circle_stroke(at(0.43, 0.42), rect.width() * 0.28, stroke);
             line(&[(0.63, 0.63), (0.91, 0.91)]);
-        }
-        Icon::Workspaces => {
-            for (x, y) in [(0.1, 0.1), (0.57, 0.1), (0.1, 0.57), (0.57, 0.57)] {
-                box_at(x, y, 0.33, 0.33);
-            }
         }
         Icon::Folder => {
             line(&[
@@ -1314,18 +1216,6 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
 /// Shared document formatting preserves the retained source text.
 pub fn message_body(ui: &mut Ui, text: &str) {
     super::document::markdown(ui, text);
-}
-
-pub fn continuation_label(value: &str) -> &str {
-    match value {
-        "persona_stop" => "Stopped on this task",
-        "persona_pause" => "Paused",
-        "immediate" => "Continuing",
-        "wait" => "Waiting",
-        "reconsider_at" => "Scheduled",
-        "absent" => "No choice yet",
-        _ => value,
-    }
 }
 
 /// Split a filename or path into `(stem, ext_with_dot)` when the leaf carries a

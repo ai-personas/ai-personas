@@ -24,13 +24,10 @@ pub const KERNEL_PROXY_PY: &str = include_str!("kernel_proxy.py");
 /// Single-line stdout prefix emitted by the remote bootstrap script upon readiness.
 pub const READY_MARKER_PREFIX: &str = "AI_PERSONAS_COLAB_READY_JSON:";
 
-/// Remote working directory on the Colab VM for binaries, models, keys, and logs.
-pub const REMOTE_WORK_DIR: &str = "/tmp/ai-personas-colab";
-
 /// Remote `0o600` Bearer API key file written atomically on the Colab VM.
 pub const REMOTE_KEY_FILE: &str = "/tmp/ai-personas-colab/server.key";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RemoteServerLaunchSpec {
     pub engine: ColabServingEngine,
     pub accelerator: ColabAccelerator,
@@ -45,6 +42,29 @@ pub struct RemoteServerLaunchSpec {
     pub ctx_size: u32,
     pub parallel_slots: u32,
     pub hf_token: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteServerLaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteServerLaunchSpec")
+            .field("engine", &self.engine)
+            .field("accelerator", &self.accelerator)
+            .field("high_mem", &self.high_mem)
+            .field("model_id", &self.model_id)
+            .field("hf_repo", &self.hf_repo)
+            .field("hf_file", &self.hf_file)
+            .field("hf_extra_files", &self.hf_extra_files)
+            .field("sha256", &self.sha256)
+            .field("remote_port", &self.remote_port)
+            .field("api_key", &"[REDACTED]")
+            .field("ctx_size", &self.ctx_size)
+            .field("parallel_slots", &self.parallel_slots)
+            .field(
+                "hf_token",
+                &self.hf_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,7 +304,9 @@ pub fn parse_bootstrap_report(stdout: &str) -> Result<RemoteServerLaunchReport, 
             .filter(|l| !l.is_empty())
             .collect();
         let start = tail_lines.len().saturating_sub(15);
-        let mut snippet = tail_lines[start..].join("\n");
+        let raw_snippet = tail_lines[start..].join("\n");
+        let live = crate::secret_hygiene::collect_live_secrets(&[]);
+        let mut snippet = crate::secret_hygiene::redact_text(&raw_snippet, &live).text;
         if snippet.len() > 1200 {
             let cut = snippet.len().saturating_sub(1200);
             let safe_cut = snippet
@@ -2572,7 +2594,7 @@ def _launch_llama_server(hw):
     help_text = _llama_help_text(bin_path, lib_dir)
 
     def supports(flag):
-        return (not help_text) or _help_has_flag(help_text, flag)
+        return bool(help_text) and _help_has_flag(help_text, flag)
 
     def supports_verified(flag):
         return bool(help_text) and _help_has_flag(help_text, flag)
@@ -2717,10 +2739,12 @@ def _launch_llama_server(hw):
             if supports_verified("--kv-unified-per-slot") and try_slots > 1:
                 per_slot_ctx = min(try_ctx, max(32768, try_ctx // max(1, min(try_slots, 2))))
                 cmd.extend(["--kv-unified-per-slot", str(per_slot_ctx)])
-        if cache_ram_mib > 0 and supports_verified("--cache-ram"):
+        if supports_verified("--cache-ram"):
             cmd.extend(["--cache-ram", str(cache_ram_mib)])
         if cache_ram_mib > 0 and supports_verified("--cache-idle-slots"):
             cmd.append("--cache-idle-slots")
+        elif cache_ram_mib == 0 and supports_verified("--no-cache-idle-slots"):
+            cmd.append("--no-cache-idle-slots")
         if supports("--timeout"):
             cmd.extend(["--timeout", "900"])
         if supports("--metrics"):
@@ -2731,11 +2755,11 @@ def _launch_llama_server(hw):
             cmd.append("--cache-prompt")
         if supports("--cache-reuse"):
             cmd.extend(["--cache-reuse", "256"])
-        if supports("--slot-prompt-similarity"):
-            cmd.extend(["--slot-prompt-similarity", "0.25"])
-        if supports("--checkpoint-min-step"):
-            cmd.extend(["--checkpoint-min-step", "1024"])
-        if supports("--ctx-checkpoints"):
+        if supports_verified("--slot-prompt-similarity"):
+            cmd.extend(["--slot-prompt-similarity", "0.15"])
+        if supports_verified("--checkpoint-min-step"):
+            cmd.extend(["--checkpoint-min-step", "128"])
+        if supports_verified("--ctx-checkpoints"):
             cmd.extend(["--ctx-checkpoints", "32"])
         if supports("--jinja"):
             cmd.append("--jinja")
@@ -3054,25 +3078,6 @@ def _launch_llama_server(hw):
                     ),
                 )
             )
-        cpu_ctx = min(ctx_size, 16384)
-        add_attempt(
-            (
-                f"CPU fallback (f16 + flash-attn off, ctx={cpu_ctx})",
-                False,
-                "f16",
-                "off",
-                cpu_ctx,
-                1,
-                1024,
-                256,
-                False,
-                False,
-                _append_note(
-                    bin_fallback_note,
-                    f"GPU llama-server startup failed; fell back to CPU execution (ctx={cpu_ctx})",
-                ),
-            )
-        )
     else:
         # On CPU VMs, f16 KV cache avoids expensive CPU q8_0 dequantization during
         # attention (~3.1x faster CPU prompt prefill). Prefer f16 whenever host RAM
@@ -3232,6 +3237,14 @@ def _launch_llama_server(hw):
         _log(f"llama-server attempt '{label}' failed: {err.splitlines()[0]}")
         _terminate_pid(proc.pid)
 
+    if has_gpu:
+        gpu_label = hw.get("gpu_name") or "GPU"
+        raise RuntimeError(
+            f"llama-server failed to start on {gpu_label} ({vram_gb:.1f} GB VRAM) for {model_id} "
+            f"(refusing silent pure-CPU fallback on a paid GPU VM). "
+            f"Pick a smaller model/quantization, reduce context length, or switch to a larger GPU. "
+            f"Last error: {last_err}"
+        )
     raise RuntimeError(f"llama-server failed to start: {last_err}")
 
 
@@ -5601,17 +5614,17 @@ def _launch_sglang(hw):
         _terminate_pid(proc.pid)
         err_low = err.lower()
         if "rejected bearer api key" in err_low:
-            break
-        if "timed out waiting" in err_low and was_alive:
-            _log("SGLang startup timed out while server process was still running; skipping retry.")
-            break
+            raise RuntimeError(f"SGLang failed due to bearer API key rejection: {last_err}")
+        if "timed out waiting" in err_low:
+            _log("SGLang startup timed out; skipping retry and vLLM fallback.")
+            raise RuntimeError(f"SGLang startup timed out: {last_err}")
 
         attempt_log = _read_log_since(log_offset)
         check_text = f"{err}\n{attempt_log}" if attempt_log else err
         if _is_hf_auth_or_not_found_error(check_text):
             raise RuntimeError(f"SGLang failed due to Hugging Face repository access error: {last_err}")
         if _is_host_ram_oom_error(check_text):
-            break
+            raise RuntimeError(f"SGLang failed due to host RAM OOM: {last_err}")
 
         if (
             (not retried_triton_backend)
@@ -5865,199 +5878,204 @@ def _launch_vllm_tpu(hw):
     # Overlap Hugging Face weight prefetch (using preinstalled system huggingface_hub + hf_xet)
     # with venv creation & package installation so 8-15 GB model weights finish downloading
     # during the ~25s uv install instead of adding serial latency afterward.
+    prefetch_env = env.copy()
     prefetch_error = []
 
     def _run_bg_prefetch():
         try:
-            _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"), py_bin=sys.executable, is_tpu=True, env=env)
+            _prefetch_hf_snapshot(
+                hf_repo, _SPEC.get("hf_token"), py_bin=sys.executable, is_tpu=True, env=prefetch_env
+            )
         except Exception as exc:
             prefetch_error.append(exc)
 
     prefetch_thread = threading.Thread(target=_run_bg_prefetch, daemon=True)
     prefetch_thread.start()
 
-    venv_dir = os.path.join(VENVS_ROOT, "vllm-tpu")
-    uv_bin, py_bin = _ensure_isolated_venv(
-        venv_dir, require_py312=True, system_site_packages=False
-    )
-    vllm_bin = os.path.join(venv_dir, "bin", "vllm")
-    installed_pkg = None
-
-    if not os.path.isfile(vllm_bin):
-        # Prefer vllm-torchtpu on both TPU v6e-1 and TPU v5e-1: installs in ~24s with CPU
-        # PyTorch wheels (zero NVIDIA CUDA bloat), loads safetensors shards ~6x faster than
-        # JAX vllm-tpu, and unlocks batched max_num_seqs > 1 with llguidance structured outputs.
-        # Always pass the PyTorch CPU wheel index for BOTH vllm-torchtpu and vllm-tpu so uv
-        # never downloads ~4 GB of unused NVIDIA CUDA 13 wheels onto a Cloud TPU VM.
-        pkg_order = ["vllm-torchtpu", "vllm-tpu"]
-        cpu_uv_args = [
-            "--extra-index-url",
-            "https://download.pytorch.org/whl/cpu",
-            "--index-strategy",
-            "unsafe-best-match",
-        ]
-        cpu_pip_args = [
-            "--extra-index-url",
-            "https://download.pytorch.org/whl/cpu",
-        ]
-        last_install_err = ""
-        for idx, pkg in enumerate(pkg_order):
-            if idx > 0:
-                _log(f"Recreating clean venv at {venv_dir} before trying {pkg}...")
-                shutil.rmtree(venv_dir, ignore_errors=True)
-                uv_bin, py_bin = _ensure_isolated_venv(
-                    venv_dir, require_py312=True, system_site_packages=False
-                )
-            try:
-                if pkg == "vllm-torchtpu":
-                    _ensure_libibverbs()
-                try:
-                    _install_venv_package(
-                        uv_bin,
-                        py_bin,
-                        [pkg, "llguidance"],
-                        timeout=600,
-                        extra_uv_args=cpu_uv_args,
-                        extra_pip_args=cpu_pip_args,
-                    )
-                except Exception as _bundle_exc:
-                    _log(
-                        f"Combined {pkg} + llguidance install failed ({_bundle_exc}); "
-                        f"installing {pkg} standalone..."
-                    )
-                    _install_venv_package(
-                        uv_bin,
-                        py_bin,
-                        pkg,
-                        timeout=600,
-                        extra_uv_args=cpu_uv_args,
-                        extra_pip_args=cpu_pip_args,
-                    )
-                    try:
-                        _install_venv_package(uv_bin, py_bin, "llguidance", timeout=180)
-                    except Exception as _lg_exc:
-                        _log(f"Optional llguidance install on TPU venv skipped: {_lg_exc}")
-                if not os.path.isfile(vllm_bin):
-                    raise RuntimeError(
-                        f"Package {pkg} installed without providing {vllm_bin}"
-                    )
-                installed_pkg = pkg
-                if idx > 0:
-                    fallback_note = _append_note(
-                        fallback_note,
-                        f"Fell back to {pkg} after {pkg_order[0]} installation failed",
-                    )
-                break
-            except Exception as exc:
-                last_install_err = str(exc)
-                _log(f"TPU package {pkg} install failed ({exc}); trying fallback...")
-        if not installed_pkg or not os.path.isfile(vllm_bin):
-            raise RuntimeError(
-                f"Failed installing vLLM TPU backend: {last_install_err or 'vllm binary not found'}"
-            )
-
-    is_torchtpu = installed_pkg == "vllm-torchtpu"
-    if not is_torchtpu:
-        tp_chk = _run_cmd(
-            [
-                py_bin,
-                "-c",
-                "import importlib.metadata as m; m.version('vllm-torchtpu')",
-            ],
-            timeout=15,
+    try:
+        venv_dir = os.path.join(VENVS_ROOT, "vllm-tpu")
+        uv_bin, py_bin = _ensure_isolated_venv(
+            venv_dir, require_py312=True, system_site_packages=False
         )
-        is_torchtpu = bool(tp_chk is not None and tp_chk.returncode == 0)
-    if is_torchtpu:
-        _ensure_libibverbs()
-        env["TPU_PARALLEL_PRECOMPILE"] = "1"
+        vllm_bin = os.path.join(venv_dir, "bin", "vllm")
+        installed_pkg = None
 
-    vllm_flags = _probe_vllm_flags(
-        vllm_bin,
-        py_bin,
-        allow_guidance=bool(model_cfg.get("has_fast_tokenizer")),
-        help_timeout=90,
-    )
-    _log(
-        f"Probed vLLM TPU CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
-        f"max_num_seqs={vllm_flags['max_num_seqs']}, "
-        f"kv_cache_dtype={vllm_flags['kv_cache_dtype']}, "
-        f"enable_chunked_prefill={vllm_flags['enable_chunked_prefill']}, "
-        f"max_num_batched_tokens={vllm_flags['max_num_batched_tokens']}, "
-        f"compilation_config={vllm_flags['compilation_config']}, "
-        f"async_scheduling={vllm_flags['async_scheduling']}, "
-        f"no_async_scheduling={vllm_flags['no_async_scheduling']}, "
-        f"structured_outputs={vllm_flags['structured_outputs_config']} "
-        f"(backend={vllm_flags['structured_outputs_backend']}), "
-        f"override_gen_cfg={vllm_flags['override_generation_config']}, "
-        f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}, "
-        f"vllm_torchtpu={is_torchtpu}"
-    )
+        if not os.path.isfile(vllm_bin):
+            # Prefer vllm-torchtpu on both TPU v6e-1 and TPU v5e-1: installs in ~24s with CPU
+            # PyTorch wheels (zero NVIDIA CUDA bloat), loads safetensors shards ~6x faster than
+            # JAX vllm-tpu, and unlocks batched max_num_seqs > 1 with llguidance structured outputs.
+            # Always pass the PyTorch CPU wheel index for BOTH vllm-torchtpu and vllm-tpu so uv
+            # never downloads ~4 GB of unused NVIDIA CUDA 13 wheels onto a Cloud TPU VM.
+            pkg_order = ["vllm-torchtpu", "vllm-tpu"]
+            cpu_uv_args = [
+                "--extra-index-url",
+                "https://download.pytorch.org/whl/cpu",
+                "--index-strategy",
+                "unsafe-best-match",
+            ]
+            cpu_pip_args = [
+                "--extra-index-url",
+                "https://download.pytorch.org/whl/cpu",
+            ]
+            last_install_err = ""
+            for idx, pkg in enumerate(pkg_order):
+                if idx > 0:
+                    _log(f"Recreating clean venv at {venv_dir} before trying {pkg}...")
+                    shutil.rmtree(venv_dir, ignore_errors=True)
+                    uv_bin, py_bin = _ensure_isolated_venv(
+                        venv_dir, require_py312=True, system_site_packages=False
+                    )
+                try:
+                    if pkg == "vllm-torchtpu":
+                        _ensure_libibverbs()
+                    try:
+                        _install_venv_package(
+                            uv_bin,
+                            py_bin,
+                            [pkg, "llguidance"],
+                            timeout=600,
+                            extra_uv_args=cpu_uv_args,
+                            extra_pip_args=cpu_pip_args,
+                        )
+                    except Exception as _bundle_exc:
+                        _log(
+                            f"Combined {pkg} + llguidance install failed ({_bundle_exc}); "
+                            f"installing {pkg} standalone..."
+                        )
+                        _install_venv_package(
+                            uv_bin,
+                            py_bin,
+                            pkg,
+                            timeout=600,
+                            extra_uv_args=cpu_uv_args,
+                            extra_pip_args=cpu_pip_args,
+                        )
+                        try:
+                            _install_venv_package(uv_bin, py_bin, "llguidance", timeout=180)
+                        except Exception as _lg_exc:
+                            _log(f"Optional llguidance install on TPU venv skipped: {_lg_exc}")
+                    if not os.path.isfile(vllm_bin):
+                        raise RuntimeError(
+                            f"Package {pkg} installed without providing {vllm_bin}"
+                        )
+                    installed_pkg = pkg
+                    if idx > 0:
+                        fallback_note = _append_note(
+                            fallback_note,
+                            f"Fell back to {pkg} after {pkg_order[0]} installation failed",
+                        )
+                    break
+                except Exception as exc:
+                    last_install_err = str(exc)
+                    _log(f"TPU package {pkg} install failed ({exc}); trying fallback...")
+            if not installed_pkg or not os.path.isfile(vllm_bin):
+                raise RuntimeError(
+                    f"Failed installing vLLM TPU backend: {last_install_err or 'vllm binary not found'}"
+                )
 
-    # On vllm-tpu (JAX tpu-inference), batched structured outputs (max_num_seqs > 1)
-    # trigger a known tpu_runner.py grammar bitmask indexing bug ("grammar rejected tokens"
-    # -> Internal server error) whenever 2+ schema-constrained requests run concurrently.
-    # Keep max_num_seqs = 1 on vllm-tpu for 100% reliable JSON-schema persona runs (55-90 tok/s
-    # with ~80% prefix caching); allow batched max_num_seqs up to 4 (v5e-1, 16GB HBM) or
-    # 8 (v6e-1, 32GB HBM) on vllm-torchtpu when --structured-outputs-config with llguidance
-    # can actually be configured.
-    so_backend = vllm_flags.get("structured_outputs_backend")
-    can_configure_guidance = bool(
-        vllm_flags.get("structured_outputs_config") and so_backend == "guidance"
-    )
-    tpu_slot_cap = 8 if accel == "V6E1" else 4
-    req_slots = max(1, int(_SPEC.get("parallel_slots") or tpu_slot_cap))
-    if is_torchtpu and can_configure_guidance:
-        max_num_seqs = min(req_slots, tpu_slot_cap)
-    else:
-        max_num_seqs = 1
-    initial_max_num_seqs = max_num_seqs
-    _SPEC["parallel_slots"] = max_num_seqs
+        is_torchtpu = installed_pkg == "vllm-torchtpu"
+        if not is_torchtpu:
+            tp_chk = _run_cmd(
+                [
+                    py_bin,
+                    "-c",
+                    "import importlib.metadata as m; m.version('vllm-torchtpu')",
+                ],
+                timeout=15,
+            )
+            is_torchtpu = bool(tp_chk is not None and tp_chk.returncode == 0)
+        if is_torchtpu:
+            _ensure_libibverbs()
+            env["TPU_PARALLEL_PRECOMPILE"] = "1"
 
-    tpu_mem_util = 0.90 if accel == "V6E1" else 0.88
-    tpu_mem_util_str = f"{tpu_mem_util:.2f}"
-    use_gpu_mem_util = True
-    retried_without_gpu_mem_util = False
+        vllm_flags = _probe_vllm_flags(
+            vllm_bin,
+            py_bin,
+            allow_guidance=bool(model_cfg.get("has_fast_tokenizer")),
+            help_timeout=90,
+        )
+        _log(
+            f"Probed vLLM TPU CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
+            f"max_num_seqs={vllm_flags['max_num_seqs']}, "
+            f"kv_cache_dtype={vllm_flags['kv_cache_dtype']}, "
+            f"enable_chunked_prefill={vllm_flags['enable_chunked_prefill']}, "
+            f"max_num_batched_tokens={vllm_flags['max_num_batched_tokens']}, "
+            f"compilation_config={vllm_flags['compilation_config']}, "
+            f"async_scheduling={vllm_flags['async_scheduling']}, "
+            f"no_async_scheduling={vllm_flags['no_async_scheduling']}, "
+            f"structured_outputs={vllm_flags['structured_outputs_config']} "
+            f"(backend={vllm_flags['structured_outputs_backend']}), "
+            f"override_gen_cfg={vllm_flags['override_generation_config']}, "
+            f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}, "
+            f"vllm_torchtpu={is_torchtpu}"
+        )
 
-    # Quantized checkpoints (fp8, nvfp4, mxfp4, int8, compressed-tensors) need
-    # --dtype auto so vLLM preserves native quantized weight loaders.
-    dtype_arg = "auto" if model_cfg.get("quant_method") else "bfloat16"
-    mt_low = (model_cfg.get("model_type") or "").lower()
-    head_dim = model_cfg.get("head_dim")
-    fp8_kv_unsafe_tpu = (
-        "qwen3_5" in mt_low
-        or "qwen3.5" in mt_low
-        or bool(model_cfg.get("has_hybrid_linear_attn"))
-        or (isinstance(head_dim, int) and head_dim > 256)
-    )
-    kv_cache_dtype_arg = (
-        "fp8"
-        if (accel == "V6E1" and vllm_flags.get("kv_cache_dtype") and not fp8_kv_unsafe_tpu)
-        else None
-    )
+        # On vllm-tpu (JAX tpu-inference), batched structured outputs (max_num_seqs > 1)
+        # trigger a known tpu_runner.py grammar bitmask indexing bug ("grammar rejected tokens"
+        # -> Internal server error) whenever 2+ schema-constrained requests run concurrently.
+        # Keep max_num_seqs = 1 on vllm-tpu for 100% reliable JSON-schema persona runs (55-90 tok/s
+        # with ~80% prefix caching); allow batched max_num_seqs up to 4 (v5e-1, 16GB HBM) or
+        # 8 (v6e-1, 32GB HBM) on vllm-torchtpu when --structured-outputs-config with llguidance
+        # can actually be configured.
+        so_backend = vllm_flags.get("structured_outputs_backend")
+        can_configure_guidance = bool(
+            vllm_flags.get("structured_outputs_config") and so_backend == "guidance"
+        )
+        tpu_slot_cap = 8 if accel == "V6E1" else 4
+        req_slots = max(1, int(_SPEC.get("parallel_slots") or tpu_slot_cap))
+        if is_torchtpu and can_configure_guidance:
+            max_num_seqs = min(req_slots, tpu_slot_cap)
+        else:
+            max_num_seqs = 1
+        initial_max_num_seqs = max_num_seqs
+        _SPEC["parallel_slots"] = max_num_seqs
 
-    ctx_candidates = _build_ctx_candidates(ctx_size)
-    last_err = ""
-    attempt_num = 0
-    retried_dtype_fallback = False
-    retried_kv_dtype_fallback = False
-    use_structured_outputs_cfg = bool(
-        vllm_flags.get("structured_outputs_config") and so_backend
-    )
-    so_disable_any_whitespace = True
-    use_chat_template_kwargs = bool(
-        model_cfg.get("supports_enable_thinking")
-        and vllm_flags.get("default_chat_template_kwargs")
-    )
-    use_no_async_scheduling = bool(vllm_flags.get("no_async_scheduling"))
-    retried_without_no_async_sched = False
-    retried_minimal_structured_outputs_cfg = False
-    retried_without_structured_outputs_cfg = False
-    retried_without_chat_template_kwargs = False
-    use_optional_flags = True
-    retried_without_optional_flags = False
+        tpu_mem_util = 0.90 if accel == "V6E1" else 0.88
+        tpu_mem_util_str = f"{tpu_mem_util:.2f}"
+        use_gpu_mem_util = True
+        retried_without_gpu_mem_util = False
 
-    # Wait for the background HF weight prefetch thread that ran in parallel with uv install.
-    prefetch_thread.join()
+        # Quantized checkpoints (fp8, nvfp4, mxfp4, int8, compressed-tensors) need
+        # --dtype auto so vLLM preserves native quantized weight loaders.
+        dtype_arg = "auto" if model_cfg.get("quant_method") else "bfloat16"
+        mt_low = (model_cfg.get("model_type") or "").lower()
+        head_dim = model_cfg.get("head_dim")
+        fp8_kv_unsafe_tpu = (
+            "qwen3_5" in mt_low
+            or "qwen3.5" in mt_low
+            or bool(model_cfg.get("has_hybrid_linear_attn"))
+            or (isinstance(head_dim, int) and head_dim > 256)
+        )
+        kv_cache_dtype_arg = (
+            "fp8"
+            if (accel == "V6E1" and vllm_flags.get("kv_cache_dtype") and not fp8_kv_unsafe_tpu)
+            else None
+        )
+
+        ctx_candidates = _build_ctx_candidates(ctx_size)
+        last_err = ""
+        attempt_num = 0
+        retried_dtype_fallback = False
+        retried_kv_dtype_fallback = False
+        use_structured_outputs_cfg = bool(
+            vllm_flags.get("structured_outputs_config") and so_backend
+        )
+        so_disable_any_whitespace = True
+        use_chat_template_kwargs = bool(
+            model_cfg.get("supports_enable_thinking")
+            and vllm_flags.get("default_chat_template_kwargs")
+        )
+        use_no_async_scheduling = bool(vllm_flags.get("no_async_scheduling"))
+        retried_without_no_async_sched = False
+        retried_minimal_structured_outputs_cfg = False
+        retried_without_structured_outputs_cfg = False
+        retried_without_chat_template_kwargs = False
+        use_optional_flags = True
+        retried_without_optional_flags = False
+    finally:
+        # Always join the background HF weight prefetch thread even if venv setup fails.
+        prefetch_thread.join()
+
     if prefetch_error:
         raise prefetch_error[0]
     _stop_prior_listener(port)
@@ -6928,17 +6946,17 @@ def _launch_sglang_jax(hw):
         _terminate_pid(proc.pid)
         err_low = err.lower()
         if "rejected bearer api key" in err_low:
-            break
-        if "timed out waiting" in err_low and was_alive:
-            _log("SGLang-JAX startup timed out while server process was still running; skipping retry.")
-            break
+            raise RuntimeError(f"SGLang-JAX failed due to bearer API key rejection: {last_err}")
+        if "timed out waiting" in err_low:
+            _log("SGLang-JAX startup timed out; skipping retry and vLLM-TPU fallback.")
+            raise RuntimeError(f"SGLang-JAX startup timed out: {last_err}")
 
         attempt_log = _read_log_since(log_offset)
         check_text = f"{err}\n{attempt_log}" if attempt_log else err
         if _is_hf_auth_or_not_found_error(check_text):
             raise RuntimeError(f"SGLang-JAX failed due to Hugging Face repository access error: {last_err}")
         if _is_host_ram_oom_error(check_text):
-            break
+            raise RuntimeError(f"SGLang-JAX failed due to host RAM OOM: {last_err}")
 
         if dtype_arg == "bfloat16" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "bfloat16"

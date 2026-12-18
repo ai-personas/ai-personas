@@ -1,12 +1,12 @@
 //! Tab 3: Breakdown (Tasks, Models, Personas, Workspaces, Providers).
 
 use super::{
-    compact_tokens,
     economics::begin_edit_model_rate,
     fmt::{
-        badge, billed_spend_tag, billing_color, clip_str, fmt_cache_pct, format_call_subcounts,
-        frameless_link, is_colab_disconnect_call, mini_metric_bar, paint_inline_persona_sigil,
-        persona_key, plural, show_section_card,
+        badge, billed_spend_tag, billing_color, clip_str, fmt_billed_usd, fmt_cache_pct,
+        fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_tokens_with_unknown,
+        format_call_subcounts, frameless_link, is_colab_disconnect_call, mini_metric_bar,
+        paint_inline_persona_sigil, persona_key, plural, show_section_card,
     },
     fmt_int, fmt_usd,
 };
@@ -19,6 +19,39 @@ use crate::desktop::{design, theme};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui};
 use std::{collections::HashMap, hash::Hash};
 
+fn fmt_net_cache_savings(m: &MetricBucket) -> String {
+    if (m.unreported_token_calls > 0 || m.unreported_cost_calls > 0)
+        && m.cache_reported_calls == 0
+    {
+        "unknown".to_owned()
+    } else if m.cache_reported_calls == 0 {
+        "—".to_owned()
+    } else if m.unreported_token_calls > 0 {
+        format!(
+            "{} (+{} unknown)",
+            fmt_usd(m.net_cache_savings_usd),
+            m.unreported_token_calls,
+        )
+    } else {
+        fmt_usd(m.net_cache_savings_usd)
+    }
+}
+
+fn fmt_row_billed(m: &MetricBucket, est_label: &'static str) -> String {
+    if m.actual_billed_usd <= 1e-9
+        && m.measured_cost_calls == 0
+        && m.unreported_cost_calls == 0
+    {
+        "Plan / unbilled".to_owned()
+    } else {
+        let tag = billed_spend_tag(m, est_label, "Billed");
+        format!(
+            "{tag} {}",
+            fmt_billed_usd(m.actual_billed_usd, m.unreported_cost_calls)
+        )
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct LatestDisconnect {
     latest_is_colab_dc: bool,
@@ -29,8 +62,8 @@ impl LatestDisconnect {
     fn observe(&mut self, c: &CallRecord) {
         if !self.seen_latest {
             self.seen_latest = true;
-            self.latest_is_colab_dc =
-                c.state == "provider_failed" && is_colab_disconnect_call(c);
+            self.latest_is_colab_dc = matches!(c.state.as_str(), "provider_failed" | "failed")
+                && is_colab_disconnect_call(c);
         }
     }
 
@@ -258,6 +291,8 @@ pub(super) fn show_breakdown_tab(
                     let is_true_quota_block = task.quota_blocked_now && !dc;
                     let is_dc_block = task.quota_blocked_now && dc;
                     let calls_detail = if task.metrics.abandoned > 0
+                        || task.metrics.uncertain_calls > 0
+                        || task.metrics.rehearsals > 0
                         || task.metrics.provider_failed > 0
                         || task.metrics.rejected > 0
                         || task.metrics.in_flight > 0
@@ -275,20 +310,30 @@ pub(super) fn show_breakdown_tab(
                             plural(task.metrics.calls, "call", "calls")
                         )
                     };
+                    let bytes_part = fmt_raw_bytes_summary(&task.metrics)
+                        .map(|b| format!(" · {b}"))
+                        .unwrap_or_default();
                     let row = RowSummary {
                         metrics: &task.metrics,
                         max_tok,
                         stat: format!(
-                            "Billed {} · Market ~{}",
-                            fmt_usd(task.metrics.actual_billed_usd),
-                            fmt_usd(task.metrics.market_equiv_usd)
+                            "{} · Market {}",
+                            fmt_row_billed(&task.metrics, "Est."),
+                            fmt_market_equiv_usd(
+                                task.metrics.market_equiv_usd,
+                                task.metrics.total_tokens,
+                                task.metrics.unreported_token_calls,
+                            ),
                         ),
                         caption: format!(
-                            "When: {}  ·  Account: {}  ·  Studio: {}  ·  {calls_detail} · {} tok · {} cache",
+                            "When: {}  ·  Account: {}  ·  Studio: {}  ·  {calls_detail} · {} tok{bytes_part} · {} cache",
                             fmt_span(task.first_call_unix, task.last_call_unix),
                             task.accounts_used.join(", "),
                             task.workspace_name,
-                            compact_tokens(task.metrics.total_tokens),
+                            fmt_tokens_with_unknown(
+                                task.metrics.total_tokens,
+                                task.metrics.unreported_token_calls,
+                            ),
                             fmt_cache_pct(task.metrics.cache_hit_ratio()),
                         ),
                     };
@@ -349,8 +394,9 @@ pub(super) fn show_breakdown_tab(
                 &r.models,
                 |m| &m.metrics,
                 |ui, _, m, max_tok| {
-                    let tag = billed_spend_tag(&m.metrics, "Est.", "Billed");
                     let calls_detail = if m.metrics.abandoned > 0
+                        || m.metrics.uncertain_calls > 0
+                        || m.metrics.rehearsals > 0
                         || m.metrics.provider_failed > 0
                         || m.metrics.rejected > 0
                         || m.metrics.in_flight > 0
@@ -368,20 +414,30 @@ pub(super) fn show_breakdown_tab(
                             plural(m.metrics.calls, "call", "calls")
                         )
                     };
+                    let bytes_part = fmt_raw_bytes_summary(&m.metrics)
+                        .map(|b| format!(" · {b}"))
+                        .unwrap_or_default();
                     let row = RowSummary {
                         metrics: &m.metrics,
                         max_tok,
                         stat: format!(
-                            "{tag} {} · Market ~{} (net cache {})",
-                            fmt_usd(m.metrics.actual_billed_usd),
-                            fmt_usd(m.metrics.market_equiv_usd),
-                            fmt_usd(m.metrics.net_cache_savings_usd)
+                            "{} · Market {} (net cache {})",
+                            fmt_row_billed(&m.metrics, "Est."),
+                            fmt_market_equiv_usd(
+                                m.metrics.market_equiv_usd,
+                                m.metrics.total_tokens,
+                                m.metrics.unreported_token_calls,
+                            ),
+                            fmt_net_cache_savings(&m.metrics),
                         ),
                         caption: format!(
-                            "When: {} · {} · {calls_detail} · {} tok · Rate: ${:.2} in / ${:.2} cache / ${:.2} write / ${:.2} out per 1M",
+                            "When: {} · {} · {calls_detail} · {} tok{bytes_part} · Rate: ${:.2} in / ${:.2} cache / ${:.2} write / ${:.2} out per 1M",
                             fmt_span(m.first_unix, m.last_unix),
                             m.provider_label,
-                            compact_tokens(m.metrics.total_tokens),
+                            fmt_tokens_with_unknown(
+                                m.metrics.total_tokens,
+                                m.metrics.unreported_token_calls,
+                            ),
                             m.rate.input_per_m,
                             m.rate.cached_read_per_m,
                             m.rate.cache_write_per_m,
@@ -436,16 +492,26 @@ pub(super) fn show_breakdown_tab(
                 |ui, p_idx, per, max_tok| {
                     let pid = persona_key(&per.actor, &per.actor_label);
                     let subcounts = format_call_subcounts(&per.metrics, true);
+                    let bytes_part = fmt_raw_bytes_summary(&per.metrics)
+                        .map(|b| format!(" · {b}"))
+                        .unwrap_or_default();
                     let row = RowSummary {
                         metrics: &per.metrics,
                         max_tok,
                         stat: format!(
-                            "Market ~{} · {} tok",
-                            fmt_usd(per.metrics.market_equiv_usd),
-                            compact_tokens(per.metrics.total_tokens)
+                            "Market {} · {} tok",
+                            fmt_market_equiv_usd(
+                                per.metrics.market_equiv_usd,
+                                per.metrics.total_tokens,
+                                per.metrics.unreported_token_calls,
+                            ),
+                            fmt_tokens_with_unknown(
+                                per.metrics.total_tokens,
+                                per.metrics.unreported_token_calls,
+                            ),
                         ),
                         caption: format!(
-                            "When: {} · Studio: {} · {} {} ({subcounts}) · {} cache",
+                            "When: {} · Studio: {} · {} {} ({subcounts}) · {} cache{bytes_part}",
                             fmt_span(per.first_unix, per.last_unix),
                             per.workspace_name,
                             per.metrics.calls,
@@ -547,6 +613,8 @@ pub(super) fn show_breakdown_tab(
                     let is_true_quota_block = ws.quota_blocked_now && !dc;
                     let is_dc_block = ws.quota_blocked_now && dc;
                     let calls_detail = if ws.metrics.abandoned > 0
+                        || ws.metrics.uncertain_calls > 0
+                        || ws.metrics.rehearsals > 0
                         || ws.metrics.provider_failed > 0
                         || ws.metrics.rejected > 0
                         || ws.metrics.in_flight > 0
@@ -564,19 +632,29 @@ pub(super) fn show_breakdown_tab(
                             plural(ws.metrics.calls, "call", "calls")
                         )
                     };
+                    let bytes_part = fmt_raw_bytes_summary(&ws.metrics)
+                        .map(|b| format!(" · {b}"))
+                        .unwrap_or_default();
                     let row = RowSummary {
                         metrics: &ws.metrics,
                         max_tok,
                         stat: format!(
-                            "Billed {} · Market ~{}",
-                            fmt_usd(ws.metrics.actual_billed_usd),
-                            fmt_usd(ws.metrics.market_equiv_usd)
+                            "{} · Market {}",
+                            fmt_row_billed(&ws.metrics, "Est."),
+                            fmt_market_equiv_usd(
+                                ws.metrics.market_equiv_usd,
+                                ws.metrics.total_tokens,
+                                ws.metrics.unreported_token_calls,
+                            ),
                         ),
                         caption: format!(
-                            "When: {}  ·  Account: {}  ·  {calls_detail} · {} tok · {} cache",
+                            "When: {}  ·  Account: {}  ·  {calls_detail} · {} tok{bytes_part} · {} cache",
                             fmt_span(ws.first_call_unix, ws.last_call_unix),
                             ws.accounts_used.join(", "),
-                            compact_tokens(ws.metrics.total_tokens),
+                            fmt_tokens_with_unknown(
+                                ws.metrics.total_tokens,
+                                ws.metrics.unreported_token_calls,
+                            ),
                             fmt_cache_pct(ws.metrics.cache_hit_ratio()),
                         ),
                     };
@@ -645,8 +723,9 @@ pub(super) fn show_breakdown_tab(
                         .is_disconnect_block(&prov.metrics);
                     let is_true_quota_block = prov.quota_blocked_now && !dc;
                     let is_dc_block = prov.quota_blocked_now && dc;
-                    let tag = billed_spend_tag(&prov.metrics, "Est. API", "Billed");
                     let calls_detail = if prov.metrics.abandoned > 0
+                        || prov.metrics.uncertain_calls > 0
+                        || prov.metrics.rehearsals > 0
                         || prov.metrics.provider_failed > 0
                         || prov.metrics.rejected > 0
                         || prov.metrics.in_flight > 0
@@ -664,19 +743,29 @@ pub(super) fn show_breakdown_tab(
                             plural(prov.metrics.calls, "call", "calls")
                         )
                     };
+                    let bytes_part = fmt_raw_bytes_summary(&prov.metrics)
+                        .map(|b| format!(" · {b}"))
+                        .unwrap_or_default();
                     let row = RowSummary {
                         metrics: &prov.metrics,
                         max_tok,
                         stat: format!(
-                            "{tag} {} · Market ~{}",
-                            fmt_usd(prov.metrics.actual_billed_usd),
-                            fmt_usd(prov.metrics.market_equiv_usd),
+                            "{} · Market {}",
+                            fmt_row_billed(&prov.metrics, "Est. API"),
+                            fmt_market_equiv_usd(
+                                prov.metrics.market_equiv_usd,
+                                prov.metrics.total_tokens,
+                                prov.metrics.unreported_token_calls,
+                            ),
                         ),
                         caption: format!(
-                            "{calls_detail} · {} tok · Cache {} · Net cache {}",
-                            compact_tokens(prov.metrics.total_tokens),
+                            "{calls_detail} · {} tok{bytes_part} · Cache {} · Net cache {}",
+                            fmt_tokens_with_unknown(
+                                prov.metrics.total_tokens,
+                                prov.metrics.unreported_token_calls,
+                            ),
                             fmt_cache_pct(prov.metrics.cache_hit_ratio()),
-                            fmt_usd(prov.metrics.net_cache_savings_usd),
+                            fmt_net_cache_savings(&prov.metrics),
                         ),
                     };
                     plain_row(ui, is_true_quota_block, p, |ui| {

@@ -9,7 +9,7 @@ use crate::neural::{
     protocol::Continuation,
     provider_evidence,
     store::{self, Record},
-    Result,
+    tray, Result,
 };
 use registration::Registration;
 use rusqlite::{params, Connection};
@@ -49,12 +49,11 @@ fn input(
         return Err(failure("Input brief differs from its recorded edition"));
     }
     let reference = e.reference();
-    let mut entries = s.data["new_events"]
-        .as_array()
+    let mut entries = tray::new_events_opt(&s.data)
         .ok_or_else(|| failure("Missing input inbox"))?
         .iter()
         .filter(|v| v["event"] == e.seq || v["experience"] == reference);
-    let part = &s.data["participation"];
+    let part = tray::participation(&s.data);
     if s.model.is_none() {
         if entries.next().is_some()
             || !part["pending_resume"].is_null()
@@ -82,7 +81,7 @@ fn input(
     {
         return Err(failure("Ambiguous or inconsistent request entry"));
     }
-    let notice = if s.data["context_recovery"].is_null() {
+    let notice = if !tray::has_context_recovery(&s.data) {
         if !e.incoming_matches(incoming) {
             return Err(failure("Input differs from the original decision request"));
         }
@@ -268,15 +267,19 @@ pub(super) fn report(db: &Connection, e: &Event) -> Result<Value> {
     let reg = Registration::read(db, e)?;
     // Admission order, not wall time. Don't miss a consuming write merely
     // because its alleged writer has a missing or substituted snapshot.
-    let mut q=db.prepare("SELECT i.id,i.state,i.snapshot,i.response,i.receipt,v.rowid,
-        CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN CASE
-          WHEN json_extract(CAST(o.bytes AS TEXT),'$.purpose') IN ('isolated_character_assessment','pre_decision_appraisal') THEN 0
-          WHEN json_type(CAST(o.bytes AS TEXT),'$.participation_revision')='integer' THEN
-            json_extract(CAST(o.bytes AS TEXT),'$.participation_revision') BETWEEN ?3 AND ?4 OR
-            coalesce(json_extract(CAST(o.bytes AS TEXT),'$.data.participation.pending_resume.event')=?5,0)
-        END END FROM invocations i LEFT JOIN objects o ON o.digest=i.snapshot
+    let sql = format!(
+        "SELECT i.id,i.state,i.snapshot,i.response,i.receipt,v.rowid,
+        CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN CASE
+          WHEN json_extract(CAST(s.bytes AS TEXT),'$.purpose') IN ('isolated_character_assessment','pre_decision_appraisal') THEN 0
+          WHEN json_type(CAST(s.bytes AS TEXT),'$.participation_revision')='integer' THEN
+            json_extract(CAST(s.bytes AS TEXT),'$.participation_revision') BETWEEN ?3 AND ?4 OR
+            coalesce({}=?5,0)
+        END END FROM invocations i LEFT JOIN objects s ON s.digest=i.snapshot
         LEFT JOIN versions v ON v.kind='provider_completion' AND v.id=i.id AND v.revision=1 AND v.invocation=i.id
-        WHERE i.id=?6 OR (i.work=?1 AND i.actor=?2 AND i.state NOT GLOB 'probe_*') ORDER BY i.rowid")?;
+        WHERE i.id=?6 OR (i.work=?1 AND i.actor=?2 AND i.state NOT GLOB 'probe_*') ORDER BY i.rowid",
+        tray::SQL_SNAP_PENDING_RESUME_EVENT,
+    );
+    let mut q = db.prepare(&sql)?;
     let mut rows = q.query(params![
         e.work,
         e.target,

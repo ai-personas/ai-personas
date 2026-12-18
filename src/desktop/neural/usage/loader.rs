@@ -3,9 +3,9 @@
 
 use super::{
     stats::{
-        file_len_mtime, is_abandoned_state, ActivityStats, CallData, CompactCompletion,
-        CompactContextResource, CompactOpenedFile, CompactReceipt, CompactTextEntry,
-        CompactToolObj, ResolvedTextAsset,
+        call_kind_from_data, file_len_mtime, is_abandoned_state, ActivityStats, CallData, CallKind,
+        CompactCompletion, CompactContextResource, CompactOpenedFile, CompactReceipt,
+        CompactTextEntry, CompactToolObj, KindStats, Measure, ResolvedTextAsset,
     },
     UsageProgress,
 };
@@ -427,33 +427,6 @@ pub(super) fn load_storage_2phase(
 // --- Fast 2-Phase Selected Activity Loader ---
 
 #[derive(Default)]
-struct Measure {
-    sum: u64,
-    reported: usize,
-    missing: usize,
-}
-
-impl Measure {
-    fn observe(&mut self, amount: Option<u64>) {
-        if let Some(n) = amount {
-            self.sum = self.sum.saturating_add(n);
-            self.reported += 1;
-        } else {
-            self.missing += 1;
-        }
-    }
-
-    fn report(&self) -> Value {
-        json!({
-            "sum": (self.reported > 0).then_some(self.sum),
-            "reported": self.reported,
-            "missing": self.missing,
-            "complete": self.reported > 0 && self.missing == 0
-        })
-    }
-}
-
-#[derive(Default)]
 struct Coverage {
     path: Option<String>,
     supplied: u64,
@@ -498,10 +471,10 @@ impl Coverage {
 }
 
 fn initial_call_mode(id: &str, state: &str) -> &'static str {
-    if id.starts_with("appr-") {
-        "pre_decision_appraisal"
-    } else if id.starts_with("probe-") || state.starts_with("probe_") {
-        "assessment"
+    if id.starts_with("probe-") || state.starts_with("probe_") {
+        "blind_twin"
+    } else if id.starts_with("appr-") {
+        "legacy_pre_decision_appraisal"
     } else {
         "decision"
     }
@@ -533,6 +506,11 @@ fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
     let mut total_tokens = Measure::default();
     let mut actual_cost_microusd = Measure::default();
 
+    let mut ordinary_turns = KindStats::default();
+    let mut birth_init = KindStats::default();
+    let mut blind_twin = KindStats::default();
+    let mut legacy_appraisals = KindStats::default();
+
     for c in calls {
         if !c.is_failed_connect {
             prompt_bytes.observe(c.prompt_bytes);
@@ -561,9 +539,26 @@ fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
             total_tokens.observe(None);
             actual_cost_microusd.observe(None);
         }
+        match call_kind_from_data(c) {
+            CallKind::OrdinaryTurn => ordinary_turns.observe(c),
+            CallKind::BirthInit => birth_init.observe(c),
+            CallKind::BlindTwin => blind_twin.observe(c),
+            CallKind::LegacyPreDecision => legacy_appraisals.observe(c),
+        }
     }
 
-    let mut totals = serde_json::Map::with_capacity(13);
+    let mut by_kind = serde_json::Map::new();
+    by_kind.insert("ordinary_turns".to_owned(), ordinary_turns.to_json());
+    by_kind.insert("birth_init".to_owned(), birth_init.to_json());
+    by_kind.insert("blind_twin".to_owned(), blind_twin.to_json());
+    if legacy_appraisals.count > 0 {
+        by_kind.insert(
+            "legacy_pre_decision_appraisals".to_owned(),
+            legacy_appraisals.to_json(),
+        );
+    }
+
+    let mut totals = serde_json::Map::with_capacity(14);
     totals.insert("prompt_bytes".to_owned(), prompt_bytes.report());
     totals.insert("request_bytes".to_owned(), request_bytes.report());
     totals.insert(
@@ -595,6 +590,7 @@ fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
         "actual_cost_microusd".to_owned(),
         actual_cost_microusd.report(),
     );
+    totals.insert("by_kind".to_owned(), Value::Object(by_kind));
     totals
 }
 
@@ -714,6 +710,35 @@ fn resolve_text_asset(
     })();
     cache.insert(reference.to_owned(), resolved.clone());
     resolved
+}
+
+fn elapsed_seconds(started: Option<i64>, finished: Option<i64>) -> Option<u64> {
+    match (started, finished) {
+        (Some(s), Some(f)) if f >= s => Some((f - s) as u64),
+        _ => None,
+    }
+}
+
+fn observe_inline_excerpt(
+    reference: Option<&str>,
+    excerpt: Option<&str>,
+    total_bytes: Option<u64>,
+    path: Option<&str>,
+    coverage: &mut BTreeMap<String, Coverage>,
+) {
+    let (Some(reference), Some(excerpt)) = (reference, excerpt) else {
+        return;
+    };
+    if excerpt.is_empty() {
+        return;
+    }
+    let end = excerpt.len() as u64;
+    let whole = total_bytes == Some(end);
+    let cov = coverage.entry(reference.to_owned()).or_default();
+    if cov.path.is_none() {
+        cov.path = path.map(str::to_owned);
+    }
+    cov.add_many(0, end, whole, 1);
 }
 
 fn observe_text_entry(
@@ -1025,7 +1050,9 @@ pub(super) fn load_activity_2phase(
         "totals": phase1_totals_val,
         "tool_results": {},
         "verified_component_json_bytes": {},
-        "verified_image_bytes_with_repeats": 0,
+        "verified_tray_measures": {},
+        "verified_image_bytes_with_repeats": Value::Null,
+        "verified_image_bytes": Measure::default().report(),
         "text_sources": [],
         "reasoning_receipts": phase1_receipts,
         "calls": phase1_calls,
@@ -1312,11 +1339,14 @@ pub(super) fn load_activity_2phase(
         }
     }
 
-    // Also inspect image_blobs on verified assessment calls (if any).
+    // Also inspect image_blobs on verified blind-twin rehearsal calls (if any).
     let assessment_indices: Vec<usize> = calls
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.mode == "assessment" && c.input_evidence == "verified_completed_input")
+        .filter(|(_, c)| {
+            (c.mode == "blind_twin" || c.mode == "assessment")
+                && c.input_evidence == "verified_completed_input"
+        })
         .map(|(idx, _)| idx)
         .collect();
     if !assessment_indices.is_empty() {
@@ -1345,9 +1375,10 @@ pub(super) fn load_activity_2phase(
     }
 
     // Resolve image blob lengths once per unique digest using length(bytes) (zero Base64!).
-    let mut verified_image_bytes_with_repeats = 0_u64;
+    // Missing blobs remain None/null rather than being coerced to 0 bytes.
+    let mut verified_image_bytes = Measure::default();
     if !pending_images.is_empty() {
-        let mut img_len_cache: HashMap<String, u64> = HashMap::new();
+        let mut img_len_cache: HashMap<String, Option<u64>> = HashMap::new();
         let mut len_stmt = db
             .prepare("SELECT length(bytes) FROM objects WHERE digest = ?1")
             .map_err(|e| e.to_string())?;
@@ -1360,17 +1391,16 @@ pub(super) fn load_activity_2phase(
                     cached
                 } else {
                     let measured = len_stmt
-                        .query_row([&digest], |r| r.get::<_, i64>(0))
+                        .query_row([&digest], |r| r.get::<_, Option<i64>>(0))
                         .optional()
                         .ok()
                         .flatten()
-                        .unwrap_or(0)
-                        .max(0) as u64;
+                        .flatten()
+                        .and_then(|n| u64::try_from(n).ok());
                     img_len_cache.insert(digest.clone(), measured);
                     measured
                 };
-                verified_image_bytes_with_repeats =
-                    verified_image_bytes_with_repeats.saturating_add(bytes);
+                verified_image_bytes.observe(bytes);
                 calls[idx].images.push(json!({
                     "reference": format!("object:{digest}"),
                     "mime": mime,
@@ -1413,10 +1443,13 @@ pub(super) fn load_activity_2phase(
                 })
                 .optional()
             {
-                if purpose.as_deref() == Some("isolated_character_assessment") {
-                    c.mode = "assessment";
+                if matches!(
+                    purpose.as_deref(),
+                    Some("isolated_character_assessment" | "blind_twin" | "blind_twin_rehearsal")
+                ) {
+                    c.mode = "blind_twin";
                 } else if purpose.as_deref() == Some("pre_decision_appraisal") {
-                    c.mode = "pre_decision_appraisal";
+                    c.mode = "legacy_pre_decision_appraisal";
                 } else if matches!(model_type.as_deref(), None | Some("null")) {
                     c.mode = "initialization";
                 }
@@ -1452,6 +1485,254 @@ pub(super) fn load_activity_2phase(
         actor_call_pos.insert(c.id.as_str(), *running);
     }
 
+    // 2d-2. Populate `verified_component_json_bytes` & per-tray `Measure`s from verified calls' snapshots:
+    // prefer `tray_4_receipt.tray_bytes`, falling back to direct byte measurement of
+    // `$.data.tray_1_compass`..`$.data.tray_4_receipt`, and then legacy `context_accounting`.
+    const CANONICAL_TRAY_KEYS: [&str; 5] = [
+        "tray_1_compass",
+        "tray_2_commission",
+        "tray_3_chosen_pages",
+        "tray_4_receipt",
+        "developer_prefix_bytes",
+    ];
+    let mut verified_component_json_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tray_measures: BTreeMap<&'static str, Measure> = CANONICAL_TRAY_KEYS
+        .iter()
+        .map(|&k| (k, Measure::default()))
+        .collect();
+    if verified_count > 0 {
+        let mut comp_cache: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
+        let mut comp_stmt = db
+            .prepare(
+                "SELECT \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_extract(CAST(bytes AS TEXT), '$.data.tray_4_receipt.tray_bytes') END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_extract(CAST(bytes AS TEXT), '$.data.tray_4_receipt.developer_prefix_bytes') END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_extract(CAST(bytes AS TEXT), '$.data.developer_prefix_bytes') END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_extract(CAST(bytes AS TEXT), '$.data.context_accounting.components_serialized_bytes') END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_extract(CAST(bytes AS TEXT), '$.data.context_accounting.developer_prefix_bytes') END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) AND json_type(CAST(bytes AS TEXT), '$.data.tray_1_compass') IS NOT NULL \
+                 THEN length(CAST(json_extract(CAST(bytes AS TEXT), '$.data.tray_1_compass') AS BLOB)) END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) AND json_type(CAST(bytes AS TEXT), '$.data.tray_2_commission') IS NOT NULL \
+                 THEN length(CAST(json_extract(CAST(bytes AS TEXT), '$.data.tray_2_commission') AS BLOB)) END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) AND json_type(CAST(bytes AS TEXT), '$.data.tray_3_chosen_pages') IS NOT NULL \
+                 THEN length(CAST(json_extract(CAST(bytes AS TEXT), '$.data.tray_3_chosen_pages') AS BLOB)) END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) AND json_type(CAST(bytes AS TEXT), '$.data.tray_4_receipt') IS NOT NULL \
+                 THEN length(CAST(json_extract(CAST(bytes AS TEXT), '$.data.tray_4_receipt') AS BLOB)) END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) AND json_type(CAST(bytes AS TEXT), '$.data_refs') = 'object' \
+                 THEN 1 ELSE 0 END \
+                 FROM objects WHERE digest = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        for (idx, c) in calls.iter().enumerate() {
+            if idx & 0xFF == 0 && cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if c.input_evidence != "verified_completed_input" {
+                continue;
+            }
+            if !comp_cache.contains_key(&c.snapshot_digest) {
+                let mut map: BTreeMap<String, u64> = BTreeMap::new();
+                if let Ok(Some((
+                    tray_bytes_json,
+                    tray_dev_prefix,
+                    data_dev_prefix,
+                    legacy_comp_json,
+                    legacy_dev_prefix,
+                    t1_direct,
+                    t2_direct,
+                    t3_direct,
+                    t4_direct,
+                    has_data_refs,
+                ))) = comp_stmt
+                    .query_row([&c.snapshot_digest], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<i64>>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                            r.get::<_, Option<i64>>(7)?,
+                            r.get::<_, Option<i64>>(8)?,
+                            r.get::<_, i64>(9)? != 0,
+                        ))
+                    })
+                    .optional()
+                {
+                    if let Some(raw_tray) = tray_bytes_json.as_deref() {
+                        if let Ok(parsed) = serde_json::from_str::<BTreeMap<String, u64>>(raw_tray)
+                        {
+                            map.extend(parsed);
+                        } else if let Ok(Value::Object(obj)) =
+                            serde_json::from_str::<Value>(raw_tray)
+                        {
+                            for (k, v) in obj {
+                                if let Some(n) = v.as_u64() {
+                                    map.insert(k, n);
+                                }
+                            }
+                        }
+                    }
+                    // When `tray_4_receipt.tray_bytes` is absent (or omits any tray) and the
+                    // snapshot has externalized `data_refs` written by `store::put`, rehydrate
+                    // via `store::object` instead of measuring stripped inline JSON (which
+                    // returns NULL for externalized `context_accounting` and undercounts
+                    // `tray_2_commission` and `tray_3_chosen_pages`).
+                    let has_all_trays = [
+                        "tray_1_compass",
+                        "tray_2_commission",
+                        "tray_3_chosen_pages",
+                        "tray_4_receipt",
+                    ]
+                    .iter()
+                    .all(|k| map.contains_key(*k));
+                    let needs_dev_prefix = !map.contains_key("developer_prefix_bytes")
+                        && tray_dev_prefix.is_none()
+                        && data_dev_prefix.is_none()
+                        && legacy_dev_prefix.is_none();
+                    if has_data_refs && (!has_all_trays || needs_dev_prefix) {
+                        if let Ok(rehydrated) =
+                            ai_personas::neural::store::object::<Value>(db, &c.snapshot_digest)
+                        {
+                            if let Some(data) = rehydrated.get("data").and_then(Value::as_object) {
+                                if let Some(tb) = data
+                                    .get("tray_4_receipt")
+                                    .and_then(|v| v.get("tray_bytes"))
+                                    .and_then(Value::as_object)
+                                {
+                                    for (k, v) in tb {
+                                        if !map.contains_key(k) {
+                                            if let Some(n) = v.as_u64() {
+                                                map.insert(k.clone(), n);
+                                            }
+                                        }
+                                    }
+                                }
+                                for tray_key in [
+                                    "tray_1_compass",
+                                    "tray_2_commission",
+                                    "tray_3_chosen_pages",
+                                    "tray_4_receipt",
+                                ] {
+                                    if !map.contains_key(tray_key) {
+                                        if let Some(tray_val) =
+                                            data.get(tray_key).filter(|v| !v.is_null())
+                                        {
+                                            if let Ok(bytes) = serde_json::to_vec(tray_val) {
+                                                map.insert(
+                                                    tray_key.to_owned(),
+                                                    bytes.len() as u64,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if map.is_empty() {
+                                    if let Some(comp_obj) = data
+                                        .get("context_accounting")
+                                        .and_then(|v| v.get("components_serialized_bytes"))
+                                        .and_then(Value::as_object)
+                                    {
+                                        for (k, v) in comp_obj {
+                                            if let Some(n) = v.as_u64() {
+                                                map.insert(k.clone(), n);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !map.contains_key("developer_prefix_bytes") {
+                                    if let Some(prefix_bytes) = data
+                                        .get("tray_4_receipt")
+                                        .and_then(|v| v.get("developer_prefix_bytes"))
+                                        .and_then(Value::as_u64)
+                                        .or_else(|| {
+                                            data.get("developer_prefix_bytes")
+                                                .and_then(Value::as_u64)
+                                        })
+                                        .or_else(|| {
+                                            data.get("context_accounting")
+                                                .and_then(|v| v.get("developer_prefix_bytes"))
+                                                .and_then(Value::as_u64)
+                                        })
+                                    {
+                                        map.insert(
+                                            "developer_prefix_bytes".to_owned(),
+                                            prefix_bytes,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Direct measurement fallback for `$.data.tray_1_compass`..`$.data.tray_4_receipt`
+                    // whenever `tray_bytes` is absent or omits a tray.
+                    for (tray_key, direct_len) in [
+                        ("tray_1_compass", t1_direct),
+                        ("tray_2_commission", t2_direct),
+                        ("tray_3_chosen_pages", t3_direct),
+                        ("tray_4_receipt", t4_direct),
+                    ] {
+                        if !map.contains_key(tray_key) {
+                            if let Some(bytes) = direct_len.and_then(|n| u64::try_from(n).ok()) {
+                                map.insert(tray_key.to_owned(), bytes);
+                            }
+                        }
+                    }
+                    if map.is_empty() {
+                        if let Some(raw_legacy) = legacy_comp_json.as_deref() {
+                            if let Ok(parsed) =
+                                serde_json::from_str::<BTreeMap<String, u64>>(raw_legacy)
+                            {
+                                map.extend(parsed);
+                            } else if let Ok(Value::Object(obj)) =
+                                serde_json::from_str::<Value>(raw_legacy)
+                            {
+                                for (k, v) in obj {
+                                    if let Some(n) = v.as_u64() {
+                                        map.insert(k, n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !map.contains_key("developer_prefix_bytes") {
+                        if let Some(prefix_bytes) = tray_dev_prefix
+                            .or(data_dev_prefix)
+                            .or(legacy_dev_prefix)
+                            .and_then(|n| u64::try_from(n).ok())
+                        {
+                            map.insert("developer_prefix_bytes".to_owned(), prefix_bytes);
+                        }
+                    }
+                }
+                comp_cache.insert(c.snapshot_digest.clone(), map);
+            }
+            if let Some(entries) = comp_cache.get(&c.snapshot_digest) {
+                for (key, bytes) in entries {
+                    let slot = verified_component_json_bytes
+                        .entry(key.clone())
+                        .or_default();
+                    *slot = slot.saturating_add(*bytes);
+                }
+                for &tray_key in &CANONICAL_TRAY_KEYS {
+                    if let Some(measure) = tray_measures.get_mut(tray_key) {
+                        measure.observe(entries.get(tray_key).copied());
+                    }
+                }
+            }
+        }
+    }
+    let verified_tray_measures: serde_json::Map<String, Value> = tray_measures
+        .into_iter()
+        .map(|(k, m)| (k.to_owned(), m.report()))
+        .collect();
+
     // 2e. Fast `tool_results` + text source coverage from tool_result events.
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -1459,9 +1740,25 @@ pub(super) fn load_activity_2phase(
     let mut tool_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut find_scans = Measure::default();
     let mut search_revisions = Measure::default();
+    let mut web_search_results = Measure::default();
+    let mut web_search_bytes = Measure::default();
+    let mut web_search_elapsed_s = Measure::default();
+    let mut web_browse_text_bytes = Measure::default();
+    let mut web_browse_links = Measure::default();
+    let mut web_browse_screenshot_bytes = Measure::default();
+    let mut web_browse_elapsed_s = Measure::default();
+    let mut web_fetch_bytes = Measure::default();
+    let mut web_fetch_elapsed_s = Measure::default();
+    let mut ws_find_files = Measure::default();
+    let mut ws_find_matches = Measure::default();
+    let mut ws_find_bytes = Measure::default();
+    let mut ws_list_entries = Measure::default();
+    let mut ws_list_bytes = Measure::default();
+    let mut cmd_local_output_bytes = Measure::default();
+    let mut cmd_local_elapsed_s = Measure::default();
     let mut coverage: BTreeMap<String, Coverage> = BTreeMap::new();
     {
-        let mut obj_cache: HashMap<String, Option<CompactToolObj>> = HashMap::new();
+        let mut obj_cache: HashMap<String, Option<(CompactToolObj, u64)>> = HashMap::new();
         let mut obj_stmt = db
             .prepare("SELECT bytes FROM objects WHERE digest = ?1")
             .map_err(|e| e.to_string())?;
@@ -1492,7 +1789,15 @@ pub(super) fn load_activity_2phase(
 
             let need_obj = matches!(
                 tool,
-                "asset.find" | "asset.search" | "asset.read" | "command.local"
+                "asset.find"
+                    | "asset.search"
+                    | "asset.read"
+                    | "command.local"
+                    | "web.search"
+                    | "web.browse"
+                    | "web.fetch"
+                    | "workspace.find"
+                    | "workspace.list"
             );
             if !need_obj {
                 continue;
@@ -1508,16 +1813,31 @@ pub(super) fn load_activity_2phase(
                     .get(event_actor)
                     .is_some_and(|&max_t| max_t >= event_created);
 
-            if !matches!(tool, "asset.find" | "asset.search") && !should_collect_text {
+            let metered_tool = matches!(
+                tool,
+                "asset.find"
+                    | "asset.search"
+                    | "command.local"
+                    | "web.search"
+                    | "web.browse"
+                    | "web.fetch"
+                    | "workspace.find"
+                    | "workspace.list"
+            );
+            if !metered_tool && !should_collect_text {
                 continue;
             }
 
-            let parsed_obj: Option<&CompactToolObj> = if let Some(digest) = result_digest {
+            let cached_obj: Option<&(CompactToolObj, u64)> = if let Some(digest) = result_digest {
                 if !obj_cache.contains_key(digest) {
                     let loaded = obj_stmt
                         .query_row([digest], |r| {
-                            Ok(blob_col(r, 0)
-                                .and_then(|b| serde_json::from_slice::<CompactToolObj>(b).ok()))
+                            Ok(blob_col(r, 0).and_then(|b| {
+                                let raw_len = b.len() as u64;
+                                serde_json::from_slice::<CompactToolObj>(b)
+                                    .ok()
+                                    .map(|obj| (obj, raw_len))
+                            }))
                         })
                         .optional()
                         .ok()
@@ -1529,6 +1849,8 @@ pub(super) fn load_activity_2phase(
             } else {
                 None
             };
+            let parsed_obj = cached_obj.map(|(obj, _)| obj);
+            let raw_obj_bytes = cached_obj.map(|(_, len)| *len);
 
             if tool == "asset.find" {
                 find_scans.observe(parsed_obj.and_then(|o| o.scanned_text_bytes));
@@ -1559,13 +1881,82 @@ pub(super) fn load_activity_2phase(
                         }
                     }
                 }
-            } else if tool == "command.local" && should_collect_text {
-                if let Some(streams) = parsed_obj.and_then(|o| o.result.as_ref()) {
-                    if let Some(out) = &streams.stdout {
-                        observe_text_entry(out, None, &mut coverage);
+            } else if tool == "web.search" {
+                web_search_results.observe(parsed_obj.and_then(|o| o.result_count));
+                web_search_bytes.observe(raw_obj_bytes);
+                web_search_elapsed_s.observe(
+                    parsed_obj.and_then(|o| elapsed_seconds(o.started, o.finished)),
+                );
+            } else if tool == "web.browse" {
+                web_browse_text_bytes.observe(parsed_obj.and_then(|o| o.text_bytes));
+                web_browse_links.observe(parsed_obj.and_then(|o| o.link_count));
+                if let Some(sb) = parsed_obj.and_then(|o| o.screenshot_bytes) {
+                    web_browse_screenshot_bytes.observe(Some(sb));
+                }
+                web_browse_elapsed_s.observe(
+                    parsed_obj.and_then(|o| elapsed_seconds(o.started, o.finished)),
+                );
+                if should_collect_text {
+                    if let Some(obj) = parsed_obj {
+                        observe_inline_excerpt(
+                            obj.reference.as_deref(),
+                            obj.text_excerpt.as_deref(),
+                            obj.text_bytes,
+                            obj.final_url.as_deref(),
+                            &mut coverage,
+                        );
                     }
-                    if let Some(err) = &streams.stderr {
-                        observe_text_entry(err, None, &mut coverage);
+                }
+            } else if tool == "web.fetch" {
+                web_fetch_bytes.observe(parsed_obj.and_then(|o| o.received_bytes));
+                web_fetch_elapsed_s.observe(
+                    parsed_obj.and_then(|o| elapsed_seconds(o.started, o.finished)),
+                );
+                if should_collect_text {
+                    if let Some(obj) = parsed_obj {
+                        observe_inline_excerpt(
+                            obj.reference.as_deref(),
+                            obj.text_excerpt.as_deref(),
+                            obj.received_bytes,
+                            obj.final_url.as_deref(),
+                            &mut coverage,
+                        );
+                    }
+                }
+            } else if tool == "workspace.find" {
+                ws_find_files.observe(parsed_obj.and_then(|o| o.files_searched));
+                ws_find_matches.observe(parsed_obj.and_then(|o| o.match_count));
+                ws_find_bytes.observe(
+                    parsed_obj
+                        .and_then(|o| o.scanned_text_bytes)
+                        .or(raw_obj_bytes),
+                );
+            } else if tool == "workspace.list" {
+                ws_list_entries.observe(parsed_obj.and_then(|o| o.total));
+                ws_list_bytes.observe(raw_obj_bytes);
+            } else if tool == "command.local" {
+                let streams = parsed_obj.and_then(|o| o.result.as_ref());
+                let out_bytes = streams.and_then(|r| {
+                    let out = r.stdout.as_ref().and_then(|s| s.bytes);
+                    let err = r.stderr.as_ref().and_then(|s| s.bytes);
+                    match (out, err) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                });
+                cmd_local_output_bytes.observe(out_bytes);
+                cmd_local_elapsed_s
+                    .observe(streams.and_then(|r| elapsed_seconds(r.started, r.finished)));
+                if should_collect_text {
+                    if let Some(streams) = streams {
+                        if let Some(out) = &streams.stdout {
+                            observe_text_entry(out, None, &mut coverage);
+                        }
+                        if let Some(err) = &streams.stderr {
+                            observe_text_entry(err, None, &mut coverage);
+                        }
                     }
                 }
             }
@@ -1750,10 +2141,44 @@ pub(super) fn load_activity_2phase(
     let mut tool_results_map = serde_json::Map::new();
     for (tool, count) in tool_counts {
         let mut entry = json!({ "results": count });
-        if tool == "asset.find" {
-            entry["scanned_text_bytes"] = find_scans.report();
-        } else if tool == "asset.search" {
-            entry["scanned_revisions"] = search_revisions.report();
+        match tool.as_str() {
+            "asset.find" => {
+                entry["scanned_text_bytes"] = find_scans.report();
+            }
+            "asset.search" => {
+                entry["scanned_revisions"] = search_revisions.report();
+            }
+            "web.search" => {
+                entry["results_returned"] = web_search_results.report();
+                entry["result_bytes"] = web_search_bytes.report();
+                entry["elapsed_seconds"] = web_search_elapsed_s.report();
+            }
+            "web.browse" => {
+                entry["retrieved_text_bytes"] = web_browse_text_bytes.report();
+                entry["links_extracted"] = web_browse_links.report();
+                if web_browse_screenshot_bytes.reported > 0 {
+                    entry["screenshot_bytes"] = web_browse_screenshot_bytes.report();
+                }
+                entry["elapsed_seconds"] = web_browse_elapsed_s.report();
+            }
+            "web.fetch" => {
+                entry["retrieved_bytes"] = web_fetch_bytes.report();
+                entry["elapsed_seconds"] = web_fetch_elapsed_s.report();
+            }
+            "workspace.find" => {
+                entry["files_searched"] = ws_find_files.report();
+                entry["matches_returned"] = ws_find_matches.report();
+                entry["result_bytes"] = ws_find_bytes.report();
+            }
+            "workspace.list" => {
+                entry["entries_listed"] = ws_list_entries.report();
+                entry["result_bytes"] = ws_list_bytes.report();
+            }
+            "command.local" => {
+                entry["output_bytes"] = cmd_local_output_bytes.report();
+                entry["elapsed_seconds"] = cmd_local_elapsed_s.report();
+            }
+            _ => {}
         }
         tool_results_map.insert(tool, entry);
     }
@@ -1783,8 +2208,10 @@ pub(super) fn load_activity_2phase(
         "decision_revisions_by_kind": {},
         "totals": final_totals_val,
         "tool_results": Value::Object(tool_results_map),
-        "verified_component_json_bytes": {},
-        "verified_image_bytes_with_repeats": verified_image_bytes_with_repeats,
+        "verified_component_json_bytes": verified_component_json_bytes,
+        "verified_tray_measures": Value::Object(verified_tray_measures),
+        "verified_image_bytes_with_repeats": (verified_image_bytes.reported > 0).then_some(verified_image_bytes.sum),
+        "verified_image_bytes": verified_image_bytes.report(),
         "text_sources": sources,
         "reasoning_receipts": final_receipts,
         "calls": final_calls,

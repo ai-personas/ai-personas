@@ -126,35 +126,6 @@ pub(crate) fn issued(db: &Connection, reference: &str) -> Result<Issued> {
     })
 }
 
-/// Keep late package feedback discoverable when a later ordinary message has
-/// become the latest correspondence. Only its addressee gets this pointer.
-pub(super) fn latest_elsewhere(db: &Connection, actor: &str, work: &str) -> Result<Option<Value>> {
-    let row: Option<(i64, String, String, String)> = db
-        .query_row(
-            "SELECT e.seq,e.work,e.actor,e.digest FROM events e JOIN objects o ON o.digest=e.digest
-         WHERE e.target=?1 AND e.work<>?2 AND e.kind='user_message' AND e.invocation IS NULL
-         AND json_type(CAST(o.bytes AS TEXT),'$.delivery')='text' ORDER BY e.seq DESC LIMIT 1",
-            [actor, work],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((seq, activity, author, digest)) = row else {
-        return Ok(None);
-    };
-    let message: Value = store::object(db, &digest)?;
-    let reference = message["delivery"]
-        .as_str()
-        .ok_or_else(|| failure("Feedback lacks a delivery edition"))?;
-    let edition = issued(db, reference)?;
-    edition.check_message(&message, &activity, actor, seq)?;
-    let observation = format!("experience:event-{seq}@1");
-    let choice = format!("experience:{}@1", edition.invocation);
-    Ok(Some(
-        json!({"experience":observation,"work":activity,"author":author,"delivery":reference,
-        "issuing_decision":choice,"read_together":[choice,observation],"bodies_supplied":false}),
-    ))
-}
-
 /// Read a page of human feedback. Full message/file supply is verified on demand
 /// by the message-receipt operation. An unthreaded later reply is deliberately
 /// absent here, since there is no evidence tying it to a particular message.
@@ -171,6 +142,7 @@ pub fn history(db: &Connection, reference: &str, offset: usize, limit: usize) ->
         .ok_or_else(|| failure("Delivery edition lacks an activity"))?;
     let filter = "FROM events e JOIN objects o ON o.digest=e.digest
         WHERE e.work=?1 AND e.target=?2 AND e.kind='user_message' AND e.invocation IS NULL
+        AND json_valid(CAST(o.bytes AS TEXT))
         AND json_extract(CAST(o.bytes AS TEXT),'$.delivery')=?3";
     let total: i64 = db.query_row(
         &format!("SELECT count(*) {filter}"),
@@ -203,6 +175,7 @@ pub fn history(db: &Connection, reference: &str, offset: usize, limit: usize) ->
             FROM events e JOIN objects o ON o.digest=e.digest JOIN invocations i ON i.id=e.invocation
             WHERE e.work=?1 AND e.actor=?2 AND e.target='user' AND e.kind IN ('reply','message')
             AND i.state='accepted' AND i.actor=e.actor AND i.work=e.work
+            AND json_valid(CAST(o.bytes AS TEXT))
             AND json_extract(CAST(o.bytes AS TEXT),'$.reply_to') IN (SELECT value FROM json_each(?3))
             ORDER BY e.seq")?;
         let mut replies = q.query(params![

@@ -1,6 +1,6 @@
 # Orchard House supplier dispatches
 
-Two unedited native Studio downloads from the [preregistered supplier transfer trial](../../docs/supplier-transfer-trial.md). Each `orchard-house-print.zip` is Arden’s original single-file dispatch. Unpack either ZIP and open its `orchard-house.pdf` for the 100 × 60 mm landscape plaque; print at **Actual size / 100%**. The companion SVG has editable text. Font setup for editing is described in each author’s README.
+Two unedited native Studio downloads from the preregistered supplier transfer trial. Each `orchard-house-print.zip` is Arden’s original single-file dispatch. Unpack either ZIP and open its `orchard-house.pdf` for the 100 × 60 mm landscape plaque; print at **Actual size / 100%**. The companion SVG has editable text. Font setup for editing is described in each author’s README.
 
 | Issuer history | Download | Bytes | SHA-256 |
 |---|---|---:|---|

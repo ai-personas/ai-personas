@@ -33,9 +33,9 @@ tobj = { version = "=4.0.3", optional = true, default-features = false }
 gltf = { version = "=1.4.1", optional = true, default-features = false, features = ["utils", "names"] }
 glam = { version = "=0.30.9", optional = true }
 csv = { version = "=1.4.0", optional = true }
-serde = { version = "1", features = ["derive", "rc"] }
-# Isolate application JSON from raw-value features required by optional viewers.
-# Both parsers use the same pinned upstream source version.
+serde = { version = "1", features = ["derive"] }
+# Isolate application JSON from the `raw_value` feature enabled on crates.io `serde_json`
+# (used by `schemars` attributes and optional viewers); both are pinned to upstream 1.0.154.
 serde_json = { git = "https://github.com/serde-rs/json", rev = "20572a6d066958542d79cdd6cf1a7cd9f0c8e1f8", features = ["unbounded_depth", "float_roundtrip"] }
 serde_json_raw = { package = "serde_json", version = "=1.0.154", features = ["unbounded_depth", "float_roundtrip", "raw_value"] }
 serde_path_to_error = "=0.1.20"

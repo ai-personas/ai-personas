@@ -1026,12 +1026,15 @@ impl FileRenderer for RasterImageRenderer {
         chips.push(MetadataChip::plain(format!("{orig_w} × {orig_h} px")));
         chips.push(MetadataChip::plain(color_label));
         chips.push(MetadataChip::plain(format!("Ratio {aspect}")));
-        if let Some((dw, dh)) = downscaled_to {
+        let truncation_notice = downscaled_to.map(|(dw, dh)| {
             chips.push(MetadataChip::tinted(
                 format!("Scaled {dw}×{dh}"),
-                theme::ACCENT,
+                super::chrome_kit::AMBER_TONE,
             ));
-        }
+            format!(
+                "Image downscaled from {orig_w} × {orig_h} px to {dw} × {dh} px for preview (>24 MP limit)."
+            )
+        });
 
         let summary = format!(
             "{} · {} × {} px · {} · aspect {}",
@@ -1054,6 +1057,7 @@ impl FileRenderer for RasterImageRenderer {
             chips,
             copy_payload: summary,
             svg_reraster: None,
+            truncation_notice,
         }))
     }
 }
@@ -1146,20 +1150,23 @@ impl FileRenderer for SvgVectorRenderer {
             "Ratio {}",
             format_aspect_ratio(lw.round().max(1.0) as u32, lh.round().max(1.0) as u32)
         )));
-        if preview.omitted_external_images > 0 {
+        let truncation_notice = if preview.omitted_external_images > 0 {
+            let noun = if preview.omitted_external_images == 1 {
+                "image"
+            } else {
+                "images"
+            };
             chips.push(MetadataChip::tinted(
-                format!(
-                    "{} external {}",
-                    preview.omitted_external_images,
-                    if preview.omitted_external_images == 1 {
-                        "image omitted"
-                    } else {
-                        "images omitted"
-                    }
-                ),
-                theme::ACCENT,
+                format!("{} external {noun} omitted", preview.omitted_external_images),
+                super::chrome_kit::AMBER_TONE,
             ));
-        }
+            Some(format!(
+                "{} external SVG {noun} omitted for safety during rendering.",
+                preview.omitted_external_images
+            ))
+        } else {
+            None
+        };
 
         let copy_payload = svg_text.unwrap_or_else(|| {
             format!(
@@ -1188,6 +1195,7 @@ impl FileRenderer for SvgVectorRenderer {
                 raster_max_dim: pw.max(ph),
                 pending: None,
             }),
+            truncation_notice,
         }))
     }
 }
@@ -1262,6 +1270,7 @@ struct ImageCanvasView {
     chips: Vec<MetadataChip>,
     copy_payload: String,
     svg_reraster: Option<SvgRerasterState>,
+    truncation_notice: Option<String>,
 }
 
 impl ImageCanvasView {
@@ -1383,7 +1392,16 @@ impl RenderedView for ImageCanvasView {
         self.chips.clone()
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        self.truncation_notice.clone()
+    }
+
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+        if let Some(msg) = &self.truncation_notice {
+            if !super::shell::shell_truncation_banner_active(ui.ctx()) {
+                super::chrome_kit::amber_notice_banner(ui, msg);
+            }
+        }
         self.poll_svg_reraster();
         if self.texture.is_none() {
             if let Some(img) = self.pending.take() {

@@ -13,6 +13,7 @@ use super::super::{
 use super::{
     flow_dock::{
         command_output_preview_line, command_status_pill_spec, meaningful_output_preview,
+        relay_badge_spec,
     },
     format_bytes, format_duration_ms, format_elapsed_at, format_rate, format_tool_activity_chip,
     is_visual_delta,
@@ -33,7 +34,7 @@ use crate::desktop::{
         ChangeKind, DeltaResult, DeltaVisual, FileRevision, FileRevisionLedger, RevisionSource,
     },
     design, document,
-    flow::{CommandRunSummary, RelayTarget, TurnResponseSummary},
+    flow::{CommandRunSummary, FlowRelay, FlowRelayKind, RelayTarget, TurnResponseSummary},
     theme,
 };
 use eframe::egui::{
@@ -826,11 +827,15 @@ pub(super) fn paint_mind_card_with_delta(
     let active_phase = MindPhase::from_persona(person);
     let selected = *focus == Focus::Persona(person.id.clone());
     let corner = CornerRadius::same(10);
-    let flow_persona = view.flow.persona(&person.id);
+    let eff_work = view.scope_work.or(person.work.as_deref());
+    let flow_persona = view.flow.persona_for_scope(&person.id, eff_work);
     let live_or_last_cmd =
         flow_persona.and_then(|fp| fp.live_command.as_deref().or(fp.last_command.as_deref()));
 
-    let is_paused = person.state == NowState::Paused;
+    let is_paused = matches!(
+        person.state,
+        NowState::Paused | NowState::Canceled | NowState::Uncertain
+    );
     let pause_reason = is_paused
         .then(|| {
             person
@@ -1114,10 +1119,10 @@ pub(super) fn paint_mind_card_with_delta(
                                 } else {
                                     None
                                 };
-                                let resting_meta: Option<String> = if active_phase.is_none() {
-                                    format_resting_counts(person, persona_rev_count)
+                                let resting_candidates: Vec<String> = if active_phase.is_none() {
+                                    format_resting_count_candidates(person, persona_rev_count)
                                 } else {
-                                    None
+                                    Vec::new()
                                 };
 
                                 let time_w = time_str.as_ref().map_or(0.0_f32, |(s, _)| {
@@ -1134,11 +1139,18 @@ pub(super) fn paint_mind_card_with_delta(
                                     } else {
                                         104.0_f32
                                     }
+                                } else if let Some(first) = resting_candidates.first() {
+                                    let full_w = measure_mono_text_w(ui, first, 9.4_f32) + 8.0_f32;
+                                    let compact_w = resting_candidates.get(1).map_or(full_w, |c| {
+                                        measure_mono_text_w(ui, c, 9.4_f32) + 8.0_f32
+                                    });
+                                    if inner_w >= 340.0_f32 {
+                                        full_w.min(132.0_f32)
+                                    } else {
+                                        compact_w.min(84.0_f32)
+                                    }
                                 } else {
-                                    resting_meta.as_ref().map_or(0.0_f32, |s| {
-                                        (measure_mono_text_w(ui, s, 9.5_f32) + 8.0_f32)
-                                            .min(132.0_f32)
-                                    })
+                                    0.0_f32
                                 };
                                 let right_cap_frac = if inner_w < 280.0_f32 {
                                     if live_bps > 0.0_f32 {
@@ -1310,27 +1322,26 @@ pub(super) fn paint_mind_card_with_delta(
                                                         dark,
                                                     );
                                                 }
-                                            } else if let Some(ref meta_lbl) = resting_meta {
-                                                if aux_avail >= 36.0_f32 {
-                                                    let meta_col = p.muted;
-                                                    let mg = WidgetText::from(
-                                                        RichText::new(meta_lbl)
+                                            } else if !resting_candidates.is_empty() {
+                                                let chosen = resting_candidates.iter().find_map(|cand| {
+                                                    let g = WidgetText::from(
+                                                        RichText::new(cand)
                                                             .monospace()
                                                             .size(9.4_f32)
-                                                            .color(meta_col),
+                                                            .color(p.muted),
                                                     )
                                                     .into_galley(
                                                         ui,
-                                                        Some(TextWrapMode::Truncate),
-                                                        aux_avail,
+                                                        Some(TextWrapMode::Extend),
+                                                        f32::INFINITY,
                                                         TextStyle::Small,
                                                     );
+                                                    (g.size().x.ceil() <= aux_avail).then_some(g)
+                                                });
+                                                if let Some(mg) = chosen {
                                                     let msz = mg.size();
-                                                    let (mr, _mresp) = ui.allocate_exact_size(
-                                                        vec2(
-                                                            msz.x.min(aux_avail).ceil(),
-                                                            row1_h,
-                                                        ),
+                                                    let (mr, mresp) = ui.allocate_exact_size(
+                                                        vec2(msz.x.ceil(), row1_h),
                                                         Sense::hover(),
                                                     );
                                                     ui.painter().galley(
@@ -1339,8 +1350,16 @@ pub(super) fn paint_mind_card_with_delta(
                                                             mr.center().y - msz.y * 0.5_f32,
                                                         ),
                                                         mg,
-                                                        meta_col,
+                                                        p.muted,
                                                     );
+                                                    if let Some(full_tip) =
+                                                        resting_candidates.first()
+                                                    {
+                                                        let full_tip = full_tip.clone();
+                                                        mresp.on_hover_ui(move |ui| {
+                                                            ui.label(&full_tip);
+                                                        });
+                                                    }
                                                 }
                                             }
                                         },
@@ -1640,18 +1659,36 @@ pub(super) fn paint_mind_card_with_delta(
                                         p,
                                         dark,
                                     );
-                                } else if paint_response_or_stance_well(
-                                    ui,
-                                    person,
-                                    flow_persona.and_then(|fp| fp.last_response.as_deref()),
-                                    hue,
-                                    inner_w,
-                                    pane_h,
-                                    expanded,
-                                    p,
-                                    dark,
-                                ) {
-                                    interaction.open_persona_flow = Some(person.id.clone());
+                                } else {
+                                    let last_response =
+                                        flow_persona.and_then(|fp| fp.last_response.as_deref());
+                                    let recent_peer_relay = latest_outgoing_peer_relay(
+                                        view,
+                                        &person.id,
+                                        eff_work,
+                                        last_response,
+                                    );
+                                    match paint_response_or_stance_well(
+                                        ui,
+                                        view,
+                                        person,
+                                        last_response,
+                                        recent_peer_relay,
+                                        hue,
+                                        inner_w,
+                                        pane_h,
+                                        expanded,
+                                        p,
+                                        dark,
+                                    ) {
+                                        ResponseWellClick::None => {}
+                                        ResponseWellClick::OpenPersonaFlow => {
+                                            interaction.open_persona_flow = Some(person.id.clone());
+                                        }
+                                        ResponseWellClick::InspectRelay(rid) => {
+                                            interaction.inspect_flow_relay = Some((rid, false));
+                                        }
+                                    }
                                 }
                             },
                         );
@@ -1789,7 +1826,11 @@ pub(super) fn paint_mind_card_with_delta(
     let rect = card_resp.inner.response.rect;
     let phase_sig_tone = if let Some(ph) = MindPhase::from_persona(person) {
         Some(ph.tone(hue, p))
-    } else if person.state == NowState::Paused || has_rejection_streak {
+    } else if matches!(
+        person.state,
+        NowState::Paused | NowState::Canceled | NowState::Uncertain
+    ) || has_rejection_streak
+    {
         Some(CORAL)
     } else if person.state == NowState::Ready {
         Some(theme::GREEN)
@@ -1936,18 +1977,137 @@ fn paint_mind_streaming_draft_well(
         });
 }
 
+enum ResponseWellClick {
+    None,
+    OpenPersonaFlow,
+    InspectRelay(u64),
+}
+
+fn is_room_lifecycle_badge(badge: &str) -> bool {
+    let b = badge.trim();
+    b.eq_ignore_ascii_case("joined")
+        || b.eq_ignore_ascii_case("invite")
+        || b.eq_ignore_ascii_case("invited")
+        || b.eq_ignore_ascii_case("declined")
+}
+
+/// Find the most recent outgoing peer/team relay (`Message | Review | Handoff | Agreement`)
+/// from `persona_id` when its latest turn had `reply: null` (or no `last_response` yet),
+/// stopping at any earlier direct reply to the user so stale pre-reply chatter isn't resurfaced.
+fn latest_outgoing_peer_relay<'a>(
+    view: &View<'a>,
+    persona_id: &str,
+    scope_work: Option<&str>,
+    last_response: Option<&TurnResponseSummary>,
+) -> Option<&'a FlowRelay> {
+    let has_user_reply = last_response
+        .and_then(|resp| resp.reply.as_deref())
+        .is_some_and(|r| !r.trim().is_empty());
+    if has_user_reply {
+        return None;
+    }
+    let last_inv = last_response.map(|r| r.invocation_id.as_str());
+    let mut outgoing_seen = 0usize;
+    for &idx in view.flow.persona_relay_indices(persona_id).iter().rev() {
+        let Some(relay) = view.flow.relays.get(idx) else {
+            continue;
+        };
+        if relay.from_is_operator || relay.from_actor != persona_id {
+            continue;
+        }
+        if let Some(wid) = scope_work {
+            if relay.work_id != wid {
+                continue;
+            }
+        }
+        if !relay.is_self_loop
+            && relay.kind == FlowRelayKind::Message
+            && matches!(relay.to, RelayTarget::User)
+        {
+            break;
+        }
+        let same_turn = last_inv.is_some_and(|inv| {
+            relay
+                .response
+                .as_ref()
+                .is_some_and(|r| r.invocation_id == inv)
+        });
+        if !same_turn && outgoing_seen >= 12 {
+            break;
+        }
+        outgoing_seen += 1;
+        if !relay.is_self_loop
+            && !is_room_lifecycle_badge(&relay.kind_badge)
+            && matches!(
+                relay.kind,
+                FlowRelayKind::Message
+                    | FlowRelayKind::Review
+                    | FlowRelayKind::Handoff
+                    | FlowRelayKind::Agreement
+            )
+            && matches!(relay.to, RelayTarget::Peer(_) | RelayTarget::Team(_))
+            && (!relay.body_preview.trim().is_empty() || !relay.headline.trim().is_empty())
+        {
+            return Some(relay);
+        }
+    }
+    None
+}
+
+fn peer_relay_excerpt(relay: &FlowRelay, root: &std::path::Path, expanded: bool) -> String {
+    let clean = |s: &str| sanitize_single_line_preview(&strip_workspace_prefixes(s, root));
+    let full = expanded
+        .then(|| {
+            relay
+                .full_body
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let raw_body = full.unwrap_or(relay.body_preview.trim());
+    let body = clean(raw_body);
+    let head = clean(relay.headline.trim());
+    let combined = match relay.kind {
+        FlowRelayKind::Review | FlowRelayKind::Agreement => {
+            if !head.is_empty()
+                && !body.is_empty()
+                && !head.eq_ignore_ascii_case("package review")
+                && !body.contains(&head)
+                && !head.contains(&body)
+            {
+                format!("{head} — {body}")
+            } else if !body.is_empty() {
+                body
+            } else {
+                head
+            }
+        }
+        _ => {
+            if !body.is_empty() {
+                body
+            } else {
+                head
+            }
+        }
+    };
+    document::excerpt(&combined, if expanded { 1200 } else { 220 })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_response_or_stance_well(
     ui: &mut Ui,
+    view: &View,
     person: &PersonaNow,
     last_response: Option<&TurnResponseSummary>,
+    recent_peer_relay: Option<&FlowRelay>,
     hue: Color32,
     well_w: f32,
     well_h: f32,
     expanded: bool,
     p: theme::Palette,
     dark: bool,
-) -> bool {
+) -> ResponseWellClick {
     let well_fill = if dark { p.plinth } else { p.field };
     let well_stroke_w = 0.75_f32;
     let well_margin = Margin {
@@ -1972,25 +2132,38 @@ fn paint_response_or_stance_well(
         (inner_h - bottom_inset).max(0.0_f32)
     };
 
-    let mut details_clicked = false;
+    let mut click_action = ResponseWellClick::None;
     let is_live = person.state.is_live();
 
-    let resp_primary = last_response.and_then(|resp| {
-        resp.reply
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let h = resp.headline.trim();
-                (!h.is_empty()).then_some(h)
-            })
-            .or_else(|| {
-                let r = resp.work_reason.trim();
-                (!r.is_empty()).then_some(r)
-            })
+    let peer_preview: Option<(&FlowRelay, String)> = recent_peer_relay.and_then(|relay| {
+        let ex = peer_relay_excerpt(relay, view.root, expanded);
+        (!ex.is_empty()).then_some((relay, ex))
     });
+
+    let resp_primary = last_response
+        .and_then(|resp| {
+            resp.reply
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let h = resp.headline.trim();
+                    (!h.is_empty()).then_some(h)
+                })
+                .or_else(|| {
+                    let r = resp.work_reason.trim();
+                    (!r.is_empty()).then_some(r)
+                })
+        })
+        .filter(|body| {
+            !peer_preview
+                .as_ref()
+                .is_some_and(|(_, ex)| ex.trim().eq_ignore_ascii_case(body.trim()))
+        });
     let resp_sub: Option<String> = last_response.and_then(|resp| {
-        let primary = resp_primary.unwrap_or("");
+        let primary = resp_primary
+            .or_else(|| peer_preview.as_ref().map(|(_, ex)| ex.as_str()))
+            .unwrap_or("");
         let cont = resp.continuation_detail.trim();
         let reason = resp.work_reason.trim();
         if !cont.is_empty() && cont != primary && !primary.contains(cont) {
@@ -2015,24 +2188,120 @@ fn paint_response_or_stance_well(
                 ui.spacing_mut().item_spacing.y = hdr_gap;
 
                 if show_hdr {
-                    // Lay out `"Details ↗"` FIRST (right-to-left) and strictly clip left header
-                    // content so status pills NEVER collide.
+                    let resp_hdr_spec = last_response.map(|resp| {
+                        let title_col = p.ink_on(hue, well_fill);
+                        let full_title = if is_live {
+                            "PREVIOUS RESPONSE"
+                        } else {
+                            "LAST RESPONSE"
+                        };
+                        let short_title = if is_live {
+                            "PREVIOUS"
+                        } else {
+                            "RESPONSE"
+                        };
+                        let short_title_g = WidgetText::from(
+                            design::mono_bold(short_title, 9.2_f32)
+                                .extra_letter_spacing(0.5_f32)
+                                .color(title_col),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Small,
+                        );
+                        let short_title_w = short_title_g.size().x.ceil();
+
+                        let ts = if resp.updated > 0 {
+                            resp.updated
+                        } else {
+                            resp.created
+                        };
+                        let ts_galley = (ts > 0).then(|| {
+                            WidgetText::from(
+                                RichText::new(format!("· {}", clock(ts)))
+                                    .monospace()
+                                    .size(9.2_f32)
+                                    .color(p.muted),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            )
+                        });
+                        let ts_slot = ts_galley
+                            .as_ref()
+                            .map_or(0.0_f32, |g| g.size().x.ceil() + 5.0_f32);
+
+                        let st_spec = resolve_work_status_chip(
+                            resp.work_status.as_str(),
+                            Some(person.state),
+                            p,
+                        )
+                        .map(|(st_label, st_tone)| {
+                            let sf = widgets::dual_wash(p, dark, st_tone);
+                            let si = p.ink_on(st_tone, sf);
+                            let sg = WidgetText::from(
+                                design::mono_bold(st_label, 8.8_f32).color(si),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            );
+                            let pw = sg.size().x.ceil() + 7.0_f32;
+                            (st_label, st_tone, sf, si, sg, pw)
+                        });
+                        let pill_slot = st_spec
+                            .as_ref()
+                            .map_or(0.0_f32, |(_, _, _, _, _, pw)| *pw + 5.0_f32);
+                        (
+                            full_title,
+                            title_col,
+                            short_title_g,
+                            short_title_w,
+                            ts_slot,
+                            pill_slot,
+                            ts_galley,
+                            st_spec,
+                        )
+                    });
+                    let det_full_w = measure_mono_text_w(ui, "Details ↗", 9.2_f32) + 10.0_f32;
+                    let compact_det = if let Some((_, _, _, short_title_w, ts_slot, pill_slot, _, _)) =
+                        &resp_hdr_spec
+                    {
+                        *short_title_w + *ts_slot + *pill_slot > inner_w - det_full_w - 8.0_f32
+                    } else {
+                        inner_w < 210.0_f32
+                    };
+
+                    // Lay out `"Details ↗"` (or compact `"↗"` when tight so `HH:MM` stays visible
+                    // beside `Paused`) FIRST (right-to-left) and strictly clip left header content.
                     ui.allocate_ui_with_layout(
                         vec2(inner_w, hdr_h),
                         egui::Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.x = 0.0_f32;
+                            let det_lbl = if compact_det { "↗" } else { "Details ↗" };
                             let det_btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Details ↗")
+                                        RichText::new(det_lbl)
                                             .monospace()
                                             .size(9.2_f32)
                                             .color(p.muted),
                                     )
                                     .small()
-                                    .frame(false),
+                                    .frame(false)
+                                    .min_size(vec2(
+                                        if compact_det { 16.0_f32 } else { 0.0_f32 },
+                                        hdr_h,
+                                    )),
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_ui(|ui| {
@@ -2042,9 +2311,9 @@ fn paint_response_or_stance_well(
                                     ));
                                 });
                             if det_btn.clicked() {
-                                details_clicked = true;
+                                click_action = ResponseWellClick::OpenPersonaFlow;
                             }
-                            ui.add_space(8.0_f32);
+                            ui.add_space(if compact_det { 4.0_f32 } else { 8.0_f32 });
 
                             let left_w = ui.available_width().max(0.0_f32);
                             ui.allocate_ui_with_layout(
@@ -2055,21 +2324,20 @@ fn paint_response_or_stance_well(
                                     ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                                     ui.spacing_mut().item_spacing.x = 5.0_f32;
 
-                                    if let Some(resp) = last_response {
-                                        let title_col = p.ink_on(hue, well_fill);
-                                        let full_title = if is_live {
-                                            "PREVIOUS RESPONSE"
-                                        } else {
-                                            "LAST RESPONSE"
-                                        };
-                                        let short_title = if is_live {
-                                            "PREVIOUS"
-                                        } else {
-                                            "RESPONSE"
-                                        };
-                                        let make_title_galley = |ui: &Ui, txt: &str| {
-                                            WidgetText::from(
-                                                design::mono_bold(txt, 9.2_f32)
+                                    if let Some((
+                                        full_title,
+                                        title_col,
+                                        short_title_g,
+                                        _short_title_w,
+                                        ts_slot,
+                                        pill_slot,
+                                        ts_galley,
+                                        st_spec,
+                                    )) = resp_hdr_spec
+                                    {
+                                        let title_g = if inner_w >= 270.0_f32 {
+                                            let full_g = WidgetText::from(
+                                                design::mono_bold(full_title, 9.2_f32)
                                                     .extra_letter_spacing(0.5_f32)
                                                     .color(title_col),
                                             )
@@ -2078,70 +2346,17 @@ fn paint_response_or_stance_well(
                                                 Some(TextWrapMode::Extend),
                                                 f32::INFINITY,
                                                 TextStyle::Small,
-                                            )
-                                        };
-
-                                        let ts = if resp.updated > 0 {
-                                            resp.updated
-                                        } else {
-                                            resp.created
-                                        };
-                                        let ts_galley = (ts > 0).then(|| {
-                                            WidgetText::from(
-                                                RichText::new(format!("· {}", clock(ts)))
-                                                    .monospace()
-                                                    .size(9.2_f32)
-                                                    .color(p.muted),
-                                            )
-                                            .into_galley(
-                                                ui,
-                                                Some(TextWrapMode::Extend),
-                                                f32::INFINITY,
-                                                TextStyle::Small,
-                                            )
-                                        });
-                                        let ts_slot = ts_galley
-                                            .as_ref()
-                                            .map_or(0.0_f32, |g| g.size().x.ceil() + 5.0_f32);
-
-                                        let st_spec = resolve_work_status_chip(
-                                            resp.work_status.as_str(),
-                                            person.state == NowState::Paused,
-                                            p,
-                                        )
-                                        .map(|(st_label, st_tone)| {
-                                            let sf = widgets::dual_wash(p, dark, st_tone);
-                                            let si = p.ink_on(st_tone, sf);
-                                            let sg = WidgetText::from(
-                                                design::mono_bold(st_label, 8.8_f32).color(si),
-                                            )
-                                            .into_galley(
-                                                ui,
-                                                Some(TextWrapMode::Extend),
-                                                f32::INFINITY,
-                                                TextStyle::Small,
                                             );
-                                            let pw = sg.size().x.ceil() + 7.0_f32;
-                                            (st_label, st_tone, sf, si, sg, pw)
-                                        });
-                                        let pill_slot = st_spec
-                                            .as_ref()
-                                            .map_or(0.0_f32, |(_, _, _, _, _, pw)| *pw + 5.0_f32);
-
-                                        let mut title_g = make_title_galley(
-                                            ui,
-                                            if inner_w < 270.0_f32 {
-                                                short_title
+                                            if full_g.size().x.ceil() + ts_slot + pill_slot
+                                                <= left_w + 0.5_f32
+                                            {
+                                                full_g
                                             } else {
-                                                full_title
-                                            },
-                                        );
-                                        if inner_w >= 270.0_f32
-                                            && title_g.size().x.ceil() + ts_slot + pill_slot
-                                                > left_w + 0.5_f32
-                                        {
-                                            title_g = make_title_galley(ui, short_title);
-                                        }
+                                                short_title_g
+                                            }
+                                        } else {
+                                            short_title_g
+                                        };
 
                                         let title_sz = title_g.size();
                                         let title_w = title_sz.x.ceil();
@@ -2235,12 +2450,103 @@ fn paint_response_or_stance_well(
                                                 );
                                             }
                                         }
-                                    } else {
+                                    } else if is_live {
+                                        let phase_hdr = match MindPhase::from_persona(person) {
+                                            Some(MindPhase::Deciding) => "DECIDING",
+                                            Some(MindPhase::Composing) => "COMPOSING",
+                                            Some(MindPhase::Acting) => "ACTING",
+                                            None => "LIVE TURN",
+                                        };
                                         ui.add(
                                             egui::Label::new(
-                                                design::mono_bold("STANCE", 9.2_f32)
+                                                design::mono_bold(phase_hdr, 9.2_f32)
                                                     .extra_letter_spacing(0.5_f32)
                                                     .color(p.ink_on(hue, well_fill)),
+                                            )
+                                            .extend()
+                                            .selectable(false),
+                                        );
+                                        let (meta_lbl, meta_tone) = match person.eval_basis.as_str() {
+                                            "Contextual" => ("Contextual", TEAL),
+                                            "Baseline" => ("Baseline", p.amber),
+                                            _ => ("Live", TEAL),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("· {meta_lbl}"))
+                                                    .monospace()
+                                                    .size(9.2_f32)
+                                                    .color(p.ink_on(meta_tone, well_fill)),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    } else if person.state == NowState::Uncertain {
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::mono_bold("UNCERTAIN", 9.2_f32)
+                                                    .extra_letter_spacing(0.5_f32)
+                                                    .color(p.ink_on(CORAL, well_fill)),
+                                            )
+                                            .extend()
+                                            .selectable(false),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("· Unverified outcome")
+                                                    .monospace()
+                                                    .size(9.2_f32)
+                                                    .color(p.ink_on(CORAL, well_fill)),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    } else if let Some((relay, _)) = peer_preview.as_ref() {
+                                        let (badge_txt, badge_tone) = relay_badge_spec(relay, p);
+                                        let hdr_lbl = if relay.kind == FlowRelayKind::Message
+                                            && badge_txt == "MSG"
+                                        {
+                                            "PEER RELAY".to_owned()
+                                        } else {
+                                            badge_txt
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::mono_bold(hdr_lbl, 9.2_f32)
+                                                    .extra_letter_spacing(0.5_f32)
+                                                    .color(p.ink_on(badge_tone, well_fill)),
+                                            )
+                                            .extend()
+                                            .selectable(false),
+                                        );
+                                        if relay.created > 0 {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "· {}",
+                                                        clock(relay.created)
+                                                    ))
+                                                    .monospace()
+                                                    .size(9.2_f32)
+                                                    .color(p.muted),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        }
+                                    } else {
+                                        let has_eval = matches!(
+                                            person.eval_basis.as_str(),
+                                            "Contextual" | "Baseline"
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::mono_bold(
+                                                    if has_eval { "STANCE" } else { "STATUS" },
+                                                    9.2_f32,
+                                                )
+                                                .extra_letter_spacing(0.5_f32)
+                                                .color(p.ink_on(hue, well_fill)),
                                             )
                                             .extend()
                                             .selectable(false),
@@ -2249,7 +2555,7 @@ fn paint_response_or_stance_well(
                                         {
                                             "Contextual" => ("Contextual", TEAL),
                                             "Baseline" => ("Baseline", p.amber),
-                                            _ => ("Pending", p.muted),
+                                            _ => (person.state.label(), state_color(person.state, p)),
                                         };
                                         ui.add(
                                             egui::Label::new(
@@ -2306,6 +2612,162 @@ fn paint_response_or_stance_well(
                             }
                         }
 
+                        let mut peer_preview_shown = false;
+                        if let Some((relay, excerpt)) = peer_preview.as_ref() {
+                            let relay = *relay;
+                            if expanded || remaining_h >= 14.0_f32 {
+                                let (target_label, target_tone) = match &relay.to {
+                                    RelayTarget::Peer(pid) => {
+                                        (clip(view.model.label(pid), 18), view.color(pid))
+                                    }
+                                    RelayTarget::Team(_) => ("Room".to_owned(), p.blue),
+                                    RelayTarget::User => ("You".to_owned(), p.accent),
+                                    RelayTarget::Operator(op) => (clip(op, 18), p.accent),
+                                    RelayTarget::Runtime => ("Runtime".to_owned(), p.muted),
+                                    RelayTarget::SelfLoop { .. } => ("Self".to_owned(), p.amber),
+                                };
+                                let (badge_txt, badge_tone) = relay_badge_spec(relay, p);
+                                let accent_tone = if relay.problem {
+                                    p.coral
+                                } else {
+                                    target_tone
+                                };
+                                let strip_fill = widgets::dual_wash(p, dark, accent_tone);
+                                let strip_border = widgets::dual_border(p, dark, accent_tone);
+                                let target_ink = p.ink_on(target_tone, strip_fill);
+                                let badge_ink = p.ink_on(badge_tone, strip_fill);
+                                let pad_y = if expanded { 3.0_f32 } else { 2.0_f32 };
+                                let text_w = (wrap_w - 13.0_f32).max(60.0_f32);
+
+                                let mut job = egui::text::LayoutJob::default();
+                                job.wrap.max_width = text_w;
+                                if !expanded {
+                                    let line_h = ui
+                                        .ctx()
+                                        .fonts_mut(|f| {
+                                            f.row_height(&FontId::proportional(11.0_f32))
+                                        })
+                                        .max(13.5_f32);
+                                    let max_rows = if resp_primary.is_some()
+                                        && remaining_h
+                                            >= line_h * 3.0_f32 + pad_y * 2.0_f32 + item_gap
+                                    {
+                                        2usize
+                                    } else {
+                                        ((remaining_h - pad_y * 2.0_f32) / line_h)
+                                            .floor()
+                                            .clamp(1.0_f32, 3.0_f32)
+                                            as usize
+                                    };
+                                    job.wrap.max_rows = max_rows;
+                                    job.wrap.overflow_character = Some('…');
+                                }
+                                job.append(
+                                    &format!("→ {target_label}"),
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: FontId::new(10.8_f32, theme::font_semibold()),
+                                        color: target_ink,
+                                        ..Default::default()
+                                    },
+                                );
+                                if relay.kind != FlowRelayKind::Message || relay.problem {
+                                    job.append(
+                                        " · ",
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(10.5_f32),
+                                            color: p.muted,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        &badge_txt,
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: FontId::new(9.4_f32, theme::font_mono_bold()),
+                                            color: badge_ink,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                job.append(
+                                    &format!(": {excerpt}"),
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(11.0_f32),
+                                        color: p.text,
+                                        ..Default::default()
+                                    },
+                                );
+
+                                let galley = ui.painter().layout_job(job);
+                                let strip_h = (galley.size().y + pad_y * 2.0_f32).max(17.0_f32);
+                                let (strip_r, strip_resp) =
+                                    ui.allocate_exact_size(vec2(wrap_w, strip_h), Sense::click());
+                                if ui.is_rect_visible(strip_r) {
+                                    let hovered = strip_resp.hovered();
+                                    let draw_fill = if hovered {
+                                        strip_fill.lerp_to_gamma(
+                                            accent_tone,
+                                            if dark { 0.12_f32 } else { 0.07_f32 },
+                                        )
+                                    } else {
+                                        strip_fill
+                                    };
+                                    let painter = ui
+                                        .painter()
+                                        .with_clip_rect(ui.clip_rect().intersect(strip_r));
+                                    painter.rect(
+                                        strip_r,
+                                        CornerRadius::same(5),
+                                        draw_fill,
+                                        Stroke::new(
+                                            if hovered { 0.95_f32 } else { 0.7_f32 },
+                                            strip_border,
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    painter.rect_filled(
+                                        Rect::from_min_max(
+                                            pos2(strip_r.left() + 1.5_f32, strip_r.top() + 3.0_f32),
+                                            pos2(
+                                                strip_r.left() + 3.5_f32,
+                                                strip_r.bottom() - 3.0_f32,
+                                            ),
+                                        ),
+                                        CornerRadius::same(1),
+                                        p.ink_on(accent_tone, draw_fill),
+                                    );
+                                    painter.galley(
+                                        pos2(strip_r.left() + 7.0_f32, strip_r.top() + pad_y),
+                                        galley,
+                                        p.text,
+                                    );
+                                }
+                                if strip_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_ui(|ui| {
+                                        let mut tip = format!("→ {target_label} · {badge_txt}");
+                                        if relay.created > 0 {
+                                            tip.push_str(&format!(" · {} UTC", clock(relay.created)));
+                                        }
+                                        let full_tip = peer_relay_excerpt(relay, view.root, true);
+                                        if !full_tip.is_empty() {
+                                            tip.push_str(&format!("\n{full_tip}"));
+                                        }
+                                        tip.push_str("\nClick to inspect in Flow & Outputs");
+                                        ui.label(tip);
+                                    })
+                                    .clicked()
+                                {
+                                    click_action = ResponseWellClick::InspectRelay(relay.id);
+                                }
+                                remaining_h = (remaining_h - strip_h - item_gap).max(0.0_f32);
+                                peer_preview_shown = true;
+                            }
+                        }
+
                         let stance_quote = person
                             .stance
                             .as_deref()
@@ -2313,7 +2775,7 @@ fn paint_response_or_stance_well(
                             .filter(|s| !s.is_empty());
 
                         if let Some(body) = resp_primary {
-                            let body_col = if is_live {
+                            let body_col = if is_live || peer_preview_shown {
                                 p.text.lerp_to_gamma(p.muted, 0.22_f32)
                             } else {
                                 p.text
@@ -2486,15 +2948,24 @@ fn paint_response_or_stance_well(
                             ]
                             .into_iter()
                             .flatten()
-                            .next();
+                            .find(|&line| {
+                                !peer_preview
+                                    .as_ref()
+                                    .is_some_and(|(_, ex)| ex.trim().eq_ignore_ascii_case(line))
+                            });
 
                             if let Some(doing) = fallback_line {
+                                let fb_col = if peer_preview_shown {
+                                    p.text.lerp_to_gamma(p.muted, 0.22_f32)
+                                } else {
+                                    p.text
+                                };
                                 if expanded {
                                     let clean_fb = repair_midword_truncation(doing);
                                     let job = inline_markdown_layout_job(
                                         &clean_fb,
                                         11.8_f32,
-                                        p.text,
+                                        fb_col,
                                         well_fill,
                                         p,
                                         dark,
@@ -2511,7 +2982,7 @@ fn paint_response_or_stance_well(
                                         ui,
                                         doing,
                                         11.8_f32,
-                                        p.text,
+                                        fb_col,
                                         well_fill,
                                         wrap_w,
                                         max_rows,
@@ -2607,15 +3078,26 @@ fn paint_response_or_stance_well(
                                         }
                                     }
                                 }
-                            } else if fallback_line.is_none() && !is_live {
-                                ui.add(
-                                    egui::Label::new(
-                                        design::italic("Quiet on the Stage", 11.2_f32)
-                                            .color(p.muted),
-                                    )
-                                    .wrap()
-                                    .selectable(false),
-                                );
+                            } else if fallback_line.is_none() && !peer_preview_shown {
+                                let has_phase_callout = is_live
+                                    && person
+                                        .active_phase_detail
+                                        .as_deref()
+                                        .is_some_and(|s| !s.trim().is_empty());
+                                if !has_phase_callout {
+                                    let placeholder = if is_live {
+                                        "Preparing turn…"
+                                    } else {
+                                        "Quiet on the Stage"
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::italic(placeholder, 11.2_f32).color(p.muted),
+                                        )
+                                        .wrap()
+                                        .selectable(false),
+                                    );
+                                }
                             }
                         }
                     });
@@ -2623,7 +3105,7 @@ fn paint_response_or_stance_well(
             });
         });
 
-    details_clicked
+    click_action
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2640,7 +3122,9 @@ fn paint_persona_command_strip(
     let predicted = Rect::from_min_size(ui.cursor().min, vec2(strip_w, strip_h));
     let hovered = ui.is_enabled() && ui.rect_contains_pointer(predicted);
     let stripe_tone = if cmd.is_live {
-        if cmd.live_state == "pending" {
+        if cmd.live_state == "uncertain" {
+            CORAL
+        } else if cmd.live_state == "pending" {
             p.amber
         } else {
             TEAL
@@ -2720,13 +3204,20 @@ fn paint_persona_command_strip(
         cursor_r -= 4.0_f32;
 
         if show_delta_toggle {
-            let tg_w = 21.0_f32;
-            let tg_h = 13.0_f32;
+            let tg_w = 24.0_f32;
+            let tg_h = 14.0_f32;
             let tg_r = Rect::from_min_size(
                 pos2(cursor_r - tg_w, line1_cy - tg_h * 0.5_f32),
                 vec2(tg_w, tg_h),
             );
-            let tg_hov = ui.rect_contains_pointer(tg_r);
+            let hit_w = tg_w.max(24.0_f32);
+            let hit_h = tg_h.max(22.0_f32);
+            let hit_x = (tg_r.center().x - hit_w * 0.5_f32)
+                .clamp(rect.left(), (rect.right() - hit_w).max(rect.left()));
+            let hit_y = (tg_r.center().y - hit_h * 0.5_f32)
+                .clamp(rect.top(), (rect.bottom() - hit_h).max(rect.top()));
+            let tg_hit = Rect::from_min_size(pos2(hit_x, hit_y), vec2(hit_w, hit_h));
+            let tg_hov = ui.rect_contains_pointer(tg_hit);
             let tg_fill = if tg_hov {
                 widgets::dual_wash(p, dark, p.amber)
             } else {
@@ -2760,7 +3251,7 @@ fn paint_persona_command_strip(
                 tg_g,
                 tg_ink,
             );
-            toggle_rect = Some(tg_r);
+            toggle_rect = Some(tg_hit);
             cursor_r = tg_r.left() - 4.0_f32;
         }
 
@@ -2853,7 +3344,11 @@ fn paint_persona_command_strip(
             if let Some(code) = cmd.exit_code {
                 tip.push_str(&format!("\nExit {code}"));
             } else if cmd.is_live {
-                tip.push_str(&format!("\nLive ({})", cmd.live_state));
+                if cmd.live_state == "uncertain" {
+                    tip.push_str("\nUncertain outcome");
+                } else {
+                    tip.push_str(&format!("\nLive ({})", cmd.live_state));
+                }
             }
             if let Some(ms) = cmd.elapsed_ms {
                 tip.push_str(&format!(" · {}", format_duration_ms(ms)));
@@ -3273,13 +3768,23 @@ fn paint_persona_latest_change_strip(
                             } else {
                                 29.0_f32
                             };
-                            let tg_h = 13.0_f32;
+                            let tg_h = 14.0_f32;
                             let tg_top = (top_cy - tg_h * 0.5_f32).max(text_r.top());
                             let tg_r = Rect::from_min_size(
                                 pos2(right_bound - tg_w - 4.0_f32, tg_top),
                                 vec2(tg_w, tg_h),
                             );
-                            let tg_hov = ui.rect_contains_pointer(tg_r);
+                            let hit_w = tg_w.max(24.0_f32);
+                            let hit_h = tg_h.max(22.0_f32);
+                            let hit_x = (tg_r.center().x - hit_w * 0.5_f32)
+                                .clamp(text_r.left(), (text_r.right() - hit_w).max(text_r.left()));
+                            let hit_min_y = text_r.top() - 2.0_f32;
+                            let hit_max_y = (text_r.bottom() + 2.0_f32 - hit_h).max(hit_min_y);
+                            let hit_y =
+                                (tg_r.center().y - hit_h * 0.5_f32).clamp(hit_min_y, hit_max_y);
+                            let tg_hit =
+                                Rect::from_min_size(pos2(hit_x, hit_y), vec2(hit_w, hit_h));
+                            let tg_hov = ui.rect_contains_pointer(tg_hit);
                             let tg_fill = if tg_hov {
                                 widgets::dual_wash(p, dark, p.blue)
                             } else {
@@ -3318,7 +3823,7 @@ fn paint_persona_latest_change_strip(
                                 tg_g,
                                 tg_ink,
                             );
-                            cmd_toggle_rect = Some(tg_r);
+                            cmd_toggle_rect = Some(tg_hit);
                             right_bound = tg_r.left() - 3.0_f32;
                         }
 
@@ -3432,32 +3937,39 @@ fn paint_persona_latest_change_strip(
     (strip_clicked && !flipped, flipped)
 }
 
-fn format_resting_counts(person: &PersonaNow, rev_count: usize) -> Option<String> {
-    let mut parts: Vec<String> = Vec::with_capacity(2);
-    if person.turn > 0 {
-        parts.push(format!(
+fn format_resting_count_candidates(person: &PersonaNow, rev_count: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(3);
+    if person.turn > 0 && rev_count > 0 {
+        out.push(format!(
+            "{} {} · {rev_count} {}",
+            person.turn,
+            if person.turn == 1 { "turn" } else { "turns" },
+            if rev_count == 1 { "diff" } else { "diffs" },
+        ));
+        out.push(format!("{}t · {rev_count}Δ", person.turn));
+        out.push(format!("{}t", person.turn));
+    } else if person.turn > 0 {
+        out.push(format!(
             "{} {}",
             person.turn,
-            if person.turn == 1 { "turn" } else { "turns" }
+            if person.turn == 1 { "turn" } else { "turns" },
         ));
-    }
-    if rev_count > 0 {
-        parts.push(format!(
+        out.push(format!("{}t", person.turn));
+    } else if rev_count > 0 {
+        out.push(format!(
             "{rev_count} {}",
-            if rev_count == 1 { "diff" } else { "diffs" }
+            if rev_count == 1 { "diff" } else { "diffs" },
         ));
-    } else if parts.is_empty() && !person.deliveries.is_empty() {
+        out.push(format!("{rev_count}Δ"));
+    } else if !person.deliveries.is_empty() {
         let n = person.deliveries.len();
-        parts.push(format!(
+        out.push(format!(
             "{n} {}",
-            if n == 1 { "delivery" } else { "deliveries" }
+            if n == 1 { "delivery" } else { "deliveries" },
         ));
+        out.push(format!("{n}d"));
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" · "))
-    }
+    out
 }
 
 fn measure_mono_text_w(ui: &Ui, text: &str, size: f32) -> f32 {
@@ -3534,17 +4046,7 @@ fn paint_phase_vector_glyph(painter: &egui::Painter, rect: Rect, phase: MindPhas
     let c = rect.center();
     let r = (rect.width().min(rect.height()) * 0.42_f32).max(2.8_f32);
     match phase {
-        MindPhase::Appraising => {
-            let pts = vec![
-                pos2(c.x, c.y - r),
-                pos2(c.x + r, c.y),
-                pos2(c.x, c.y + r),
-                pos2(c.x - r, c.y),
-            ];
-            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.05_f32, color)));
-            painter.circle_filled(c, 1.2_f32, color);
-        }
-        MindPhase::Reasoning => {
+        MindPhase::Deciding => {
             let a = pos2(c.x, c.y - r * 0.85_f32);
             let b = pos2(c.x - r * 0.85_f32, c.y + r * 0.65_f32);
             let d = pos2(c.x + r * 0.85_f32, c.y + r * 0.65_f32);
@@ -3555,18 +4057,6 @@ fn paint_phase_vector_glyph(painter: &egui::Painter, rect: Rect, phase: MindPhas
             painter.circle_filled(a, 1.35_f32, color);
             painter.circle_filled(b, 1.35_f32, color);
             painter.circle_filled(d, 1.35_f32, color);
-        }
-        MindPhase::Tool => {
-            painter.circle_stroke(c, r * 0.62_f32, Stroke::new(1.1_f32, color));
-            for (dx, dy) in [(0.0_f32, -1.0_f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
-                painter.line_segment(
-                    [
-                        pos2(c.x + dx * r * 0.65_f32, c.y + dy * r * 0.65_f32),
-                        pos2(c.x + dx * r * 1.05_f32, c.y + dy * r * 1.05_f32),
-                    ],
-                    Stroke::new(1.1_f32, color),
-                );
-            }
         }
         MindPhase::Composing => {
             let tip = pos2(c.x - r * 0.85_f32, c.y + r * 0.85_f32);
@@ -3580,12 +4070,24 @@ fn paint_phase_vector_glyph(painter: &egui::Painter, rect: Rect, phase: MindPhas
                 Stroke::new(0.95_f32, color.gamma_multiply(0.72_f32)),
             );
         }
+        MindPhase::Acting => {
+            painter.circle_stroke(c, r * 0.62_f32, Stroke::new(1.1_f32, color));
+            for (dx, dy) in [(0.0_f32, -1.0_f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                painter.line_segment(
+                    [
+                        pos2(c.x + dx * r * 0.65_f32, c.y + dy * r * 0.65_f32),
+                        pos2(c.x + dx * r * 1.05_f32, c.y + dy * r * 1.05_f32),
+                    ],
+                    Stroke::new(1.1_f32, color),
+                );
+            }
+        }
     }
 }
 
-/// Adaptive inline 4-stage phase stepper for Row 1 of a Living Mind Card.
-/// Renders `Appraise — Reason — Tool — Compose` when width permits, stepping
-/// down smoothly to glowing linked phase dots + active label pill when tighter.
+/// Adaptive inline 3-stage DecisionV4 phase stepper for Row 1 of a Living Mind Card.
+/// Renders `Decide — Compose — Act` when width permits, stepping down smoothly
+/// to glowing linked phase dots + active label pill when tighter.
 #[allow(clippy::too_many_arguments)]
 fn paint_inline_phase_stepper(
     ui: &mut Ui,
@@ -3635,7 +4137,7 @@ fn paint_inline_phase_stepper(
         paint_phase_vector_glyph(ui.painter(), gr, active, ink);
         gresp.on_hover_ui(move |ui| {
             ui.label(format!(
-                "Phase: {} (Appraise → Reason → Tool → Compose)",
+                "Phase: {} (Decide → Compose → Act)",
                 active.label()
             ));
         });
@@ -3671,11 +4173,11 @@ fn paint_inline_phase_stepper(
         })
         .collect();
     let total_full_nodes: f32 = full_widths.iter().sum();
-    let full_min_w = total_full_nodes + 18.0_f32;
+    let full_min_w = total_full_nodes + 12.0_f32;
 
     if stepper_max_w >= full_min_w {
-        let conn_w = ((stepper_max_w - total_full_nodes) / 3.0_f32).clamp(6.0_f32, 12.0_f32);
-        let used_w = (total_full_nodes + conn_w * 3.0_f32).min(stepper_max_w);
+        let conn_w = ((stepper_max_w - total_full_nodes) / 2.0_f32).clamp(6.0_f32, 12.0_f32);
+        let used_w = (total_full_nodes + conn_w * 2.0_f32).min(stepper_max_w);
         let (rect, resp) = ui.allocate_exact_size(vec2(used_w, 18.0_f32), Sense::hover());
         let painter = ui
             .painter()
@@ -3743,27 +4245,27 @@ fn paint_inline_phase_stepper(
         }
         resp.on_hover_ui(move |ui| {
             ui.label(format!(
-                "Phase: {} (Appraise → Reason → Tool → Compose)",
+                "Phase: {} (Decide → Compose → Act)",
                 active.label()
             ));
         });
         return;
     }
 
-    // Compact mode: 4 linked glowing dots, expanding the active stage into a pill when space allows.
+    // Compact mode: 3 linked glowing dots, expanding the active stage into a pill when space allows.
     let active_pill_w = active_idx.map(|i| galleys[i].size().x + 15.0_f32);
     let compact_conn = 7.0_f32;
     let dot_slot = 6.0_f32;
     let show_active_pill = active_pill_w
-        .is_some_and(|pw| pw + dot_slot * 3.0_f32 + compact_conn * 3.0_f32 + 2.0_f32 <= stepper_max_w);
+        .is_some_and(|pw| pw + dot_slot * 2.0_f32 + compact_conn * 2.0_f32 + 2.0_f32 <= stepper_max_w);
     let used_w = if show_active_pill {
         (active_pill_w.unwrap_or(0.0_f32)
-            + dot_slot * 3.0_f32
-            + compact_conn * 3.0_f32
+            + dot_slot * 2.0_f32
+            + compact_conn * 2.0_f32
             + 2.0_f32)
             .min(stepper_max_w)
     } else {
-        (dot_slot * 4.0_f32 + compact_conn * 3.0_f32 + 4.0_f32).min(stepper_max_w)
+        (dot_slot * 3.0_f32 + compact_conn * 2.0_f32 + 4.0_f32).min(stepper_max_w)
     };
 
     let (rect, resp) = ui.allocate_exact_size(vec2(used_w, 18.0_f32), Sense::hover());
@@ -3837,7 +4339,7 @@ fn paint_inline_phase_stepper(
     }
     resp.on_hover_ui(move |ui| {
         ui.label(format!(
-            "Phase: {} (Appraise → Reason → Tool → Compose)",
+            "Phase: {} (Decide → Compose → Act)",
             active.label()
         ));
     });
@@ -3990,22 +4492,43 @@ fn paint_mini_state_chip(
         resp.on_hover_ui(|ui| {
             if let Some(reason) = wait_reason {
                 ui.label(format!(
-                    "{reason}\nStill reachable by direct peer messages, room updates, or a quiescent coordination wake."
+                    "{reason}\nWaiting on chosen arrival/timer · explicit resume or brief amendment also wakes"
                 ));
             } else {
                 ui.label(
-                    "Waiting · still reachable by direct peer messages, room updates, or a quiescent coordination wake.",
+                    "Waiting on chosen arrival/timer · explicit resume or brief amendment also wakes",
                 );
             }
         });
-    } else if state == NowState::Paused {
+    } else if matches!(state, NowState::Paused | NowState::Canceled) {
         let reason = pause_reason.map(str::trim).filter(|s| !s.is_empty());
+        let prefix = if state == NowState::Canceled {
+            "Canceled"
+        } else {
+            "Paused"
+        };
         resp.on_hover_ui(|ui| {
             if let Some(r) = reason {
-                ui.label(format!("Paused: {r}"));
+                ui.label(format!("{prefix}: {r}"));
             } else {
-                ui.label("Scheduling paused");
+                ui.label(format!("Scheduling {}", prefix.to_ascii_lowercase()));
             }
+        });
+    } else if state == NowState::Uncertain {
+        resp.on_hover_ui(|ui| {
+            ui.label("Uncertain tool or model outcome — verify before retrying");
+        });
+    } else if state == NowState::Declined {
+        resp.on_hover_ui(|ui| {
+            ui.label("Declined invitation to join this work");
+        });
+    } else if state == NowState::Departed {
+        resp.on_hover_ui(|ui| {
+            ui.label("Voluntarily departed from this work");
+        });
+    } else if state == NowState::Retired {
+        resp.on_hover_ui(|ui| {
+            ui.label("Retired from active workspace participation");
         });
     }
 }
@@ -4032,7 +4555,7 @@ fn paint_passing_pill(
             };
             (lbl, p.amber)
         }
-        RelayTarget::Team(_) => ("→ Team".to_owned(), p.blue),
+        RelayTarget::Team(_) => ("→ Room notice".to_owned(), p.blue),
         RelayTarget::User | RelayTarget::Operator(_) => ("→ You".to_owned(), p.accent),
         RelayTarget::Runtime => ("→ Runtime".to_owned(), p.muted),
     };
@@ -4207,6 +4730,10 @@ fn paint_top_shift_drives(
     if person.top_drives.is_empty() {
         return;
     }
+    let total_avail = (ui.available_width() - 4.0_f32).max(0.0_f32);
+    if total_avail < 68.0_f32 {
+        return;
+    }
     // Prefer the top 2 drives with genuine contextual shifts; fall back to top 2 baseline drives.
     let mut ranked: Vec<&DriveChip> = person.top_drives.iter().collect();
     let has_shifts = ranked
@@ -4216,83 +4743,136 @@ fn paint_top_shift_drives(
         ranked.sort_by(|a, b| b.delta.abs().total_cmp(&a.delta.abs()));
     }
     let items: Vec<&DriveChip> = ranked.into_iter().take(2).collect();
-    let count = items.len();
-    for (idx, drive) in items.into_iter().enumerate() {
-        let avail = (ui.available_width() - 4.0_f32).max(0.0_f32);
-        let min_w = if idx == 0 { 68.0_f32 } else { 96.0_f32 };
-        if avail < min_w {
+    let pad_x = 5.0_f32;
+    let item_gap = ui.spacing().item_spacing.x;
+
+    struct MeasuredDrive<'a> {
+        drive: &'a DriveChip,
+        name: &'a str,
+        is_shift: bool,
+        head_txt: String,
+        suffix_g: Arc<egui::Galley>,
+        suffix_w: f32,
+        full_head_g: Arc<egui::Galley>,
+        full_head_w: f32,
+        full_pill_w: f32,
+        pill_fill: Color32,
+        pill_border: Color32,
+        text_col: Color32,
+    }
+
+    let measured: Vec<MeasuredDrive<'_>> = items
+        .into_iter()
+        .map(|drive| {
+            let name = if drive.label.trim().is_empty() {
+                drive.id.as_str()
+            } else {
+                drive.label.as_str()
+            };
+            let is_shift =
+                has_shifts && drive.delta.is_finite() && drive.delta.abs() >= 0.015_f32;
+            let (prefix, suffix, pill_fill, pill_border, text_col) = if is_shift {
+                let arrow = if drive.delta > 0.0_f32 { "▴ " } else { "▾ " };
+                let tone = if drive.delta > 0.0_f32 { TEAL } else { CORAL };
+                let fill = widgets::dual_wash(p, dark, tone);
+                let border = widgets::dual_border(p, dark, tone);
+                let ink = p.ink_on(tone, fill);
+                (arrow, format!(" {:+.2}", drive.delta), fill, border, ink)
+            } else {
+                let fill = if dark { p.plinth } else { p.field };
+                let ink = p.muted.lerp_to_gamma(p.ink_on(hue, fill), 0.25_f32);
+                ("", format!(" {:+.2}", drive.value), fill, p.hairline, ink)
+            };
+
+            let suffix_g = WidgetText::from(if is_shift {
+                design::mono_bold(&suffix, 9.2_f32).color(text_col)
+            } else {
+                RichText::new(&suffix).monospace().size(9.2_f32).color(text_col)
+            })
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+            let suffix_w = suffix_g.size().x.ceil();
+
+            let clean_name = name.trim().trim_end_matches(['…', '.', ' ']);
+            let head_txt = format!("{prefix}{clean_name}");
+            let full_head_g = WidgetText::from(if is_shift {
+                design::mono_bold(&head_txt, 9.2_f32).color(text_col)
+            } else {
+                RichText::new(&head_txt).monospace().size(9.2_f32).color(text_col)
+            })
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+            let full_head_w = full_head_g.size().x.ceil();
+            let full_pill_w = pad_x * 2.0_f32 + full_head_w + suffix_w;
+
+            MeasuredDrive {
+                drive,
+                name,
+                is_shift,
+                head_txt,
+                suffix_g,
+                suffix_w,
+                full_head_g,
+                full_head_w,
+                full_pill_w,
+                pill_fill,
+                pill_border,
+                text_col,
+            }
+        })
+        .collect();
+
+    // Show a 2nd drive chip ONLY when BOTH fit completely untruncated at their exact measured widths.
+    let show_count = if measured.len() >= 2
+        && measured[0].full_pill_w + item_gap + measured[1].full_pill_w <= total_avail + 0.5_f32
+    {
+        2
+    } else {
+        1
+    };
+
+    for m in measured.into_iter().take(show_count) {
+        let avail = (ui.available_width() - 2.0_f32).max(0.0_f32);
+        if avail < 52.0_f32 {
             break;
         }
-        let name = if drive.label.trim().is_empty() {
-            drive.id.as_str()
+        let (head_g, head_w, pill_w) = if m.full_pill_w <= avail + 0.5_f32 {
+            (m.full_head_g, m.full_head_w, m.full_pill_w.min(avail))
         } else {
-            drive.label.as_str()
+            let name_budget = (avail - pad_x * 2.0_f32 - m.suffix_w).max(24.0_f32);
+            let trunc_g = WidgetText::from(if m.is_shift {
+                design::mono_bold(&m.head_txt, 9.2_f32).color(m.text_col)
+            } else {
+                RichText::new(&m.head_txt).monospace().size(9.2_f32).color(m.text_col)
+            })
+            .into_galley(ui, Some(TextWrapMode::Truncate), name_budget, TextStyle::Small);
+            let tw = trunc_g.size().x.min(name_budget).ceil();
+            let pw = (pad_x * 2.0_f32 + tw + m.suffix_w).min(avail);
+            (trunc_g, tw, pw)
         };
-        let is_shift = has_shifts && drive.delta.is_finite() && drive.delta.abs() >= 0.015_f32;
-        let slot_max_w = if idx == 0 && count > 1 && avail >= 200.0_f32 {
-            (avail * 0.50_f32).max(94.0_f32)
-        } else {
-            avail
-        };
-
-        let (prefix, suffix, pill_fill, pill_border, text_col) = if is_shift {
-            let arrow = if drive.delta > 0.0_f32 { "▴ " } else { "▾ " };
-            let tone = if drive.delta > 0.0_f32 { TEAL } else { CORAL };
-            let fill = widgets::dual_wash(p, dark, tone);
-            let border = widgets::dual_border(p, dark, tone);
-            let ink = p.ink_on(tone, fill);
-            (arrow, format!(" {:+.2}", drive.delta), fill, border, ink)
-        } else {
-            let fill = if dark { p.plinth } else { p.field };
-            let ink = p.muted.lerp_to_gamma(p.ink_on(hue, fill), 0.25_f32);
-            ("", format!(" {:+.2}", drive.value), fill, p.hairline, ink)
-        };
-
-        // Single-pass O(1) truncation: shape numeric suffix once, then truncate `prefix + name` once.
-        let pad_x = 5.0_f32;
-        let suffix_g = WidgetText::from(if is_shift {
-            design::mono_bold(&suffix, 9.2_f32).color(text_col)
-        } else {
-            RichText::new(&suffix).monospace().size(9.2_f32).color(text_col)
-        })
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-        let suffix_w = suffix_g.size().x.ceil();
-        let name_budget = (slot_max_w - pad_x * 2.0_f32 - suffix_w).max(24.0_f32);
-
-        let clean_name = name.trim().trim_end_matches(['…', '.', ' ']);
-        let head_txt = format!("{prefix}{clean_name}");
-        let head_g = WidgetText::from(if is_shift {
-            design::mono_bold(&head_txt, 9.2_f32).color(text_col)
-        } else {
-            RichText::new(&head_txt).monospace().size(9.2_f32).color(text_col)
-        })
-        .into_galley(ui, Some(TextWrapMode::Truncate), name_budget, TextStyle::Small);
-        let head_w = head_g.size().x.min(name_budget).ceil();
-        let pill_w = (pad_x * 2.0_f32 + head_w + suffix_w).min(slot_max_w);
 
         let (r, resp) = ui.allocate_exact_size(vec2(pill_w, 16.0_f32), Sense::hover());
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         painter.rect(
             r,
             CornerRadius::same(5),
-            pill_fill,
-            Stroke::new(0.7_f32, pill_border),
+            m.pill_fill,
+            Stroke::new(0.7_f32, m.pill_border),
             StrokeKind::Inside,
         );
         let cy = r.center().y;
         painter.galley(
             pos2(r.left() + pad_x, cy - head_g.size().y * 0.5_f32),
             head_g,
-            text_col,
+            m.text_col,
         );
         painter.galley(
-            pos2(r.left() + pad_x + head_w, cy - suffix_g.size().y * 0.5_f32),
-            suffix_g,
-            text_col,
+            pos2(r.left() + pad_x + head_w, cy - m.suffix_g.size().y * 0.5_f32),
+            m.suffix_g,
+            m.text_col,
         );
 
-        let drive_val = drive.value;
-        let drive_delta = drive.delta;
+        let name = m.name;
+        let drive_val = m.drive.value;
+        let drive_delta = m.drive.delta;
         resp.on_hover_ui(move |ui| {
             if drive_delta.abs() >= 0.015_f32 {
                 ui.label(format!(

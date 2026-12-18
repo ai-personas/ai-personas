@@ -10,7 +10,6 @@ use wasmi::{
 };
 
 pub const PROFILE: &str = "compute.wasm.v1";
-pub const OUTPUT_ESTIMATE_BYTES: usize = 8_192;
 pub(crate) const CARGO_LOCK: &str = include_str!("../Cargo.lock");
 const FUEL_BUDGET: u64 = 500_000_000;
 const MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
@@ -168,12 +167,6 @@ fn compile_cached(program: &[u8]) -> Result<(Engine, CachedCompiledModule), &'st
     Ok((engine.clone(), entry))
 }
 
-/// Validation never instantiates or executes the program. No imports, including
-/// WASI, filesystem, network, clocks, randomness or model calls, are linked.
-pub fn validate(program: &str) -> Result<(), &'static str> {
-    compile(program.as_bytes()).map(|_| ())
-}
-
 pub(crate) fn compile(program: &[u8]) -> Result<(Engine, Module), &'static str> {
     let (engine, entry) = compile_cached(program)?;
     Ok((engine, entry.module))
@@ -209,10 +202,6 @@ pub struct Outcome {
 
 /// Call only after durable dispatch. Every invocation gets fresh linear memory.
 /// Module declarations, the exported ABI and bounded host resources apply.
-pub fn execute(program: &str, input: &str) -> Outcome {
-    execute_bytes(program.as_bytes(), input)
-}
-
 pub(crate) fn execute_bytes(program: &[u8], input: &str) -> Outcome {
     let mut fuel_consumed = None;
     let result = (|| {

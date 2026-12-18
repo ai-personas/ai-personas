@@ -360,7 +360,7 @@ fn cited_reviews(body: &Value) -> Vec<&str> {
 pub(super) fn scope(body: &Value) -> (&str, egui::Color32) {
     match s(body, "scope") {
         "partial" => ("Partial delivery", theme::ACCENT),
-        "claimed_complete" => ("Complete", TEAL),
+        "claimed_complete" => ("Claimed complete", TEAL),
         other if !other.is_empty() => (other, TEAL),
         _ => ("Scope not recorded", theme::ACCENT),
     }
@@ -1158,8 +1158,193 @@ impl App {
         self.receiving_check_summary_badge(delivery, dispatch_filter, dispatch_filter.is_none())
     }
 
-    fn review_summary_badge(&self, delivery: &str) -> Option<(String, Color32, String)> {
+    pub(super) fn brief_drift_warning(&self, delivery: &str) -> Option<String> {
+        let mandate = &self.snapshot.status["delivery_mandates"][delivery];
+        let delivered_under = mandate["delivered_under"].as_str().unwrap_or("");
+        let current_brief = mandate["current_brief"].as_str().unwrap_or("");
+        if mandate["same_revision"] == false
+            || (!delivered_under.is_empty()
+                && !current_brief.is_empty()
+                && delivered_under != current_brief)
+        {
+            return Some(format!(
+                "Brief drifted: issued under {} · current {}",
+                brief_terms::revision(delivered_under),
+                brief_terms::revision(current_brief),
+            ));
+        }
         let review = &self.snapshot.status["delivery_reviews"][delivery];
+        let reviewed_brief = review["reviewed_brief"].as_str().unwrap_or("");
+        if !reviewed_brief.is_empty()
+            && !current_brief.is_empty()
+            && reviewed_brief != current_brief
+        {
+            return Some(format!(
+                "Brief drifted: reviewed under {} · current {}",
+                brief_terms::revision(reviewed_brief),
+                brief_terms::revision(current_brief),
+            ));
+        }
+        None
+    }
+
+    pub(super) fn peer_review_tally(
+        &self,
+        delivery: &str,
+        body: &Value,
+    ) -> (u64, u64, u64, u64) {
+        let pr = &self.snapshot.status["delivery_package_reviews"][delivery];
+        let mut total = pr["total"].as_u64().unwrap_or(0);
+        let mut supported = pr["supported"].as_u64().unwrap_or(0);
+        let mut concerns = pr["concern"].as_u64().unwrap_or(0);
+        let mut inconclusive = pr["inconclusive"].as_u64().unwrap_or(0);
+
+        let refs = cited_reviews(body);
+        if !refs.is_empty() {
+            let mut c_sup = 0u64;
+            let mut c_con = 0u64;
+            let mut c_inc = 0u64;
+            for &r in &refs {
+                if let Some(ev) = self.find_cited_review_event(r) {
+                    match s(&ev["body"], "verdict") {
+                        "supported" => c_sup += 1,
+                        "concern" => c_con += 1,
+                        "inconclusive" => c_inc += 1,
+                        _ => {}
+                    }
+                }
+            }
+            supported = supported.max(c_sup);
+            concerns = concerns.max(c_con);
+            inconclusive = inconclusive.max(c_inc);
+            total = total.max(refs.len() as u64);
+        }
+        (total, supported, concerns, inconclusive)
+    }
+
+    pub(super) fn delivery_checks_badge(
+        &self,
+        delivery: &str,
+        muted: Color32,
+    ) -> (String, Color32, String) {
+        let tally = self.cached_active_check_tally(delivery);
+        let check_badge = self.cached_active_check_badge(delivery);
+        if tally.issues > 0 {
+            let col = if tally.passed > 0 {
+                theme::ACCENT
+            } else {
+                widgets::PEER_CONCERN_COLOR
+            };
+            let lbl = if tally.total > 1 {
+                format!("! Check issue · {}/{}", tally.issues, tally.total)
+            } else {
+                "! Check issue".to_owned()
+            };
+            let hover = check_badge
+                .map(|(_, _, h)| h.clone())
+                .unwrap_or_else(|| {
+                    "Automated/receiving check recorded an issue.\nClick to inspect Checks & reviews."
+                        .to_owned()
+                });
+            (lbl, col, hover)
+        } else if tally.all_passed() {
+            let lbl = if tally.total > 1 {
+                format!("✓ Checks passed · {}", tally.total)
+            } else {
+                "✓ Checks passed".to_owned()
+            };
+            let hover = check_badge
+                .map(|(_, _, h)| h.clone())
+                .unwrap_or_else(|| {
+                    "All recorded receiving checks passed (separate from peer review and human acceptance)."
+                        .to_owned()
+                });
+            (lbl, theme::GREEN, hover)
+        } else if tally.total > 0 {
+            (
+                format!("Checks · {}", tally.total),
+                TEAL,
+                "Receiving checks recorded on this edition.\nClick to inspect Checks & reviews."
+                    .to_owned(),
+            )
+        } else {
+            (
+                "No checks".to_owned(),
+                muted,
+                "No automated or receiving checks recorded for this edition yet.".to_owned(),
+            )
+        }
+    }
+
+    pub(super) fn peer_review_badge(
+        &self,
+        delivery: &str,
+        body: &Value,
+        muted: Color32,
+    ) -> (String, Color32, String) {
+        let (total, supported, concerns, inconclusive) = self.peer_review_tally(delivery, body);
+        if concerns > 0 {
+            let lbl = format!(
+                "! Peer {}",
+                counted(concerns, "concern", "concerns")
+            );
+            let mut hover = format!(
+                "Peer review flagged {} on this edition",
+                counted(concerns, "open concern", "open concerns")
+            );
+            if supported > 0 {
+                hover.push_str(&format!(" ({supported} supported)"));
+            }
+            if inconclusive > 0 {
+                hover.push_str(&format!(" ({inconclusive} inconclusive)"));
+            }
+            hover.push_str(".\nPeer concerns are never masked by passing checks.");
+            (lbl, widgets::PEER_CONCERN_COLOR, hover)
+        } else if supported > 0 {
+            let lbl = if inconclusive > 0 {
+                format!("Peer supported ({supported}) · ?{inconclusive}")
+            } else {
+                format!("Peer supported ({supported})")
+            };
+            let hover = format!(
+                "{} recorded on this edition (distinct from human acceptance).",
+                counted(supported, "supported peer review", "supported peer reviews")
+            );
+            (lbl, TEAL, hover)
+        } else if inconclusive > 0 {
+            (
+                format!("? Peer inconclusive ({inconclusive})"),
+                theme::ACCENT,
+                format!(
+                    "{} marked inconclusive on this edition.",
+                    counted(inconclusive, "peer review", "peer reviews")
+                ),
+            )
+        } else if total > 0 {
+            (
+                format!("Peer reviews ({total})"),
+                TEAL,
+                format!(
+                    "{} recorded on this edition.",
+                    counted(total, "peer review", "peer reviews")
+                ),
+            )
+        } else {
+            (
+                "No peer review".to_owned(),
+                muted,
+                "No peer package review verdict recorded for this edition yet.".to_owned(),
+            )
+        }
+    }
+
+    pub(super) fn human_acceptance_badge(
+        &self,
+        delivery: &str,
+        muted: Color32,
+    ) -> (String, Color32, String) {
+        let review = &self.snapshot.status["delivery_reviews"][delivery];
+        let drift = self.brief_drift_warning(delivery);
         if let Some(accepted) = review["accepted"].as_bool() {
             let decisions = review["decision_count"].as_u64().unwrap_or(1);
             let reviewer = s(review, "reviewer");
@@ -1175,9 +1360,9 @@ impl App {
                 )
             };
             let mut hover = if decisions > 1 {
-                format!("Operator verdict: {verdict_word} (latest of {decisions} decisions)")
+                format!("Human acceptance: {verdict_word} (latest of {decisions} decisions)")
             } else {
-                format!("Operator verdict: {verdict_word}")
+                format!("Human acceptance: {verdict_word}")
             };
             if !reviewer.is_empty() {
                 hover.push_str(&format!("\nReviewer: {reviewer}"));
@@ -1185,22 +1370,139 @@ impl App {
             if let Some(rev) = brief_rev {
                 hover.push_str(&format!("\nReviewed against brief {rev}"));
             }
+            if let Some(d) = drift {
+                hover.push_str(&format!("\n⚠ {d}"));
+            }
             if !reference.is_empty() {
                 hover.push_str(&format!("\n{reference}"));
             }
             hover.push_str("\nClick to open Operator review.");
-            return Some((label, color, hover));
+            return (label, color, hover);
         }
         let decisions = review["decision_count"].as_u64().unwrap_or(0);
         if decisions > 0 {
-            let label = format!("Reviewed · {decisions}");
+            let label = format!("Pending human acceptance · {decisions}");
             let hover = format!(
-                "{} recorded on this edition.\nClick to open Operator review.",
+                "{} recorded without final acceptance.\nClick to open Operator review.",
                 counted(decisions, "review decision", "review decisions")
             );
-            return Some((label, PURPLE, hover));
+            return (label, PURPLE, hover);
         }
-        None
+        (
+            "Pending human acceptance".to_owned(),
+            muted,
+            "No human operator acceptance verdict recorded for this edition yet.\nClick to open Operator review."
+                .to_owned(),
+        )
+    }
+
+    fn retired_prior_peer_passes(&self, p: &Package) -> (usize, Vec<String>) {
+        fn parse_handle<'a>(handle: &'a str, prefix: &str) -> Option<(&'a str, i64)> {
+            let rest = handle.strip_prefix(prefix)?;
+            let (id, rev_s) = rest.rsplit_once('@')?;
+            let rev = rev_s.parse::<i64>().ok()?;
+            Some((id, rev))
+        }
+        let cur_delivery = parse_handle(&p.reference, "delivery:");
+        let mut cur_file_revs: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::new();
+        for f in &p.files {
+            if let Some((aid, arev)) = parse_handle(&f.reference, "asset:") {
+                cur_file_revs.insert(aid, arev);
+            }
+        }
+        let cur_cited: std::collections::HashSet<&str> =
+            cited_reviews(&p.body).into_iter().collect();
+
+        let mut seen_refs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut details: Vec<String> = Vec::new();
+        let mut retired_count = 0usize;
+
+        // 1. Prior delivery editions in the same delivery family with retired `supported` peer verdicts.
+        if let Some((deliv_id, cur_rev)) = cur_delivery {
+            if cur_rev > 1 {
+                if let Some(map) = self.snapshot.status["delivery_package_reviews"].as_object() {
+                    let prefix = format!("delivery:{deliv_id}@");
+                    for (k, v) in map {
+                        if let Some(rev_s) = k.strip_prefix(&prefix) {
+                            if let Ok(old_rev) = rev_s.parse::<i64>() {
+                                if old_rev < cur_rev {
+                                    let sup = v["supported"].as_u64().unwrap_or(0) as usize;
+                                    if sup > 0 {
+                                        retired_count += sup;
+                                        details.push(format!(
+                                            "Edition v{old_rev}: {} prior peer pass{} retired",
+                                            sup,
+                                            if sup == 1 { "" } else { "es" }
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Prior `package_review` events with `verdict == "supported"` targeting an older
+        //    revision of a file now edited in this edition.
+        for ev in &self.events {
+            if ev["kind"] != "package_review" {
+                continue;
+            }
+            let body = &ev["body"];
+            if s(body, "verdict") != "supported" {
+                continue;
+            }
+            let r = s(body, "reference");
+            if r.is_empty() || cur_cited.contains(r) {
+                continue;
+            }
+            if body["subject"]["delivery"].as_str() == Some(p.reference.as_str()) {
+                continue;
+            }
+            let mut matched_older_file: Option<(String, i64, i64)> = None;
+            let arts = body["subject"]["artifacts"]
+                .as_array()
+                .or_else(|| body["artifacts"].as_array());
+            for a in arts.into_iter().flatten().filter_map(Value::as_str) {
+                if let Some((aid, old_arev)) = parse_handle(a, "asset:") {
+                    if let Some(&cur_arev) = cur_file_revs.get(aid) {
+                        if old_arev < cur_arev {
+                            matched_older_file = Some((aid.to_owned(), old_arev, cur_arev));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((aid, old_arev, cur_arev)) = matched_older_file {
+                if seen_refs.insert(r.to_owned()) {
+                    // Avoid double-counting if already counted via prior delivery edition summary.
+                    let already_counted_via_prior_edition =
+                        body["subject"]["delivery"].as_str().is_some_and(|d| {
+                            cur_delivery.is_some_and(|(did, crev)| {
+                                parse_handle(d, "delivery:")
+                                    .is_some_and(|(odid, orev)| odid == did && orev < crev)
+                            })
+                        });
+                    if !already_counted_via_prior_edition {
+                        retired_count += 1;
+                    }
+                    let actor = s(ev, "actor");
+                    let who = actor
+                        .strip_prefix("operator:")
+                        .unwrap_or_else(|| self.label(actor));
+                    let path_hint = self
+                        .asset_path_by_ref(&format!("asset:{aid}@{cur_arev}"))
+                        .unwrap_or(&aid);
+                    details.push(format!(
+                        "{who} supported {path_hint} at v{old_arev} (edited to v{cur_arev})"
+                    ));
+                }
+            }
+        }
+
+        (retired_count, details)
     }
 
     fn ensure_asset_index(&mut self) {
@@ -1409,77 +1711,20 @@ impl App {
         let has_md = p.files.iter().any(|f| f.format.markdown());
         let has_zip = p.files.iter().any(|f| f.format.archive());
 
-        // Compute ONE canonical honest status badge for the slim command bar.
-        let check_tally = self.cached_active_check_tally(&p.reference);
-        let check_badge = self.cached_active_check_badge(&p.reference);
-        let review_badge = self.review_summary_badge(&p.reference);
+        // Compute 3 strictly separate, non-masking badges:
+        // (1) Delivery / Automated Checks, (2) Peer Review, (3) Human Acceptance.
         let operator_accepted =
             self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
+        let (checks_label, checks_col, checks_hover) =
+            self.delivery_checks_badge(&p.reference, colors.muted);
+        let (peer_label, peer_col, peer_hover) =
+            self.peer_review_badge(&p.reference, &p.body, colors.muted);
+        let (human_label, human_col, human_hover) =
+            self.human_acceptance_badge(&p.reference, colors.muted);
+        let brief_drift = self.brief_drift_warning(&p.reference);
+        let (retired_prior_passes, retired_prior_details) = self.retired_prior_peer_passes(p);
         let (scope_label, scope_tint) = scope(b);
         let open_n = strings(&p.body["remaining"]).count();
-        let (status_label, status_col, status_hover) = if check_tally.issues > 0 {
-            let col = if check_tally.passed > 0 {
-                theme::ACCENT
-            } else {
-                widgets::PEER_CONCERN_COLOR
-            };
-            let lbl = if check_tally.total > 1 {
-                format!("! Check issue · {}/{}", check_tally.issues, check_tally.total)
-            } else {
-                "! Check issue".to_owned()
-            };
-            let hover = check_badge
-                .map(|(_, _, h)| h.clone())
-                .unwrap_or_else(|| "Receiving check recorded an issue.\nClick to inspect Checks & reviews.".to_owned());
-            (lbl, col, hover)
-        } else if check_tally.all_passed() {
-            let lbl = if check_tally.total > 1 {
-                format!("✓ Checks passed · {}", check_tally.total)
-            } else {
-                "✓ Checks passed".to_owned()
-            };
-            let mut hover = check_badge
-                .map(|(_, _, h)| h.clone())
-                .unwrap_or_else(|| "All recorded receiving checks passed.".to_owned());
-            if open_n > 0 {
-                hover.push_str(&format!("\n{open_n} open items listed in Use & limits."));
-            }
-            (lbl, theme::GREEN, hover)
-        } else if operator_accepted == Some(true) {
-            let hover = review_badge
-                .as_ref()
-                .map(|(_, _, h)| h.clone())
-                .unwrap_or_else(|| "Operator verdict: Accepted.\nClick to inspect Checks & reviews.".to_owned());
-            ("✓ Accepted".to_owned(), theme::BLUE, hover)
-        } else if operator_accepted == Some(false) {
-            let hover = review_badge
-                .as_ref()
-                .map(|(_, _, h)| h.clone())
-                .unwrap_or_else(|| "Operator requested changes.\nClick to inspect Checks & reviews.".to_owned());
-            ("! Changes req.".to_owned(), widgets::PEER_CONCERN_COLOR, hover)
-        } else {
-            let lbl = match s(b, "scope") {
-                "partial" => {
-                    if open_n > 0 {
-                        format!("Partial · {open_n} open")
-                    } else {
-                        "Partial".to_owned()
-                    }
-                }
-                "claimed_complete" => "Awaiting review".to_owned(),
-                _ => scope_label.to_owned(),
-            };
-            let col = if s(b, "scope") == "partial" || open_n > 0 {
-                theme::ACCENT
-            } else {
-                scope_tint
-            };
-            (
-                lbl,
-                col,
-                format!("{scope_label} · Click to open Checks & reviews"),
-            )
-        };
 
         enum CmdAction {
             BrowseEditions,
@@ -1604,13 +1849,16 @@ impl App {
                         );
                         picker.response.on_hover_text(&picker_hover);
 
-                        if status_pill_button(ui, &status_label, status_col, false, &status_hover) {
-                            left_action = Some(CmdAction::OpenChecks);
+                        if status_pill_button(
+                            ui,
+                            scope_label,
+                            scope_tint,
+                            false,
+                            "Issuer-declared scope at release (distinct from peer review and human acceptance)",
+                        ) {
+                            left_action = Some(CmdAction::OpenUseAndLimits);
                         }
-                        if !self.delivery_desk.folio_drawer_open
-                            && open_n > 0
-                            && !status_label.contains("open")
-                        {
+                        if !self.delivery_desk.folio_drawer_open && open_n > 0 {
                             let open_lbl = format!("! {open_n} open");
                             let open_hover = format!(
                                 "{} recorded by the issuer at release.\nClick to inspect Use & limits.",
@@ -1791,6 +2039,52 @@ impl App {
                         }
                     },
                 );
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                    if status_pill_button(ui, &checks_label, checks_col, false, &checks_hover) {
+                        left_action = Some(CmdAction::OpenChecks);
+                    }
+                    if status_pill_button(ui, &peer_label, peer_col, false, &peer_hover) {
+                        left_action = Some(CmdAction::OpenChecks);
+                    }
+                    if status_pill_button(ui, &human_label, human_col, false, &human_hover) {
+                        left_action = Some(CmdAction::OpenChecks);
+                    }
+                    if let Some(drift_msg) = &brief_drift {
+                        status_pill(
+                            ui,
+                            &format!("! {drift_msg}"),
+                            theme::ACCENT,
+                            "The activity brief was amended after this edition was issued or reviewed",
+                        );
+                    }
+                    if retired_prior_passes > 0 {
+                        let tip = if retired_prior_details.is_empty() {
+                            "Peer passes from earlier editions or file revisions were retired after files changed."
+                                .to_owned()
+                        } else {
+                            retired_prior_details.join("\n")
+                        };
+                        if status_pill_button(
+                            ui,
+                            &format!(
+                                "! {} prior peer {} retired",
+                                retired_prior_passes,
+                                if retired_prior_passes == 1 {
+                                    "pass"
+                                } else {
+                                    "passes"
+                                }
+                            ),
+                            theme::ACCENT,
+                            false,
+                            &tip,
+                        ) {
+                            left_action = Some(CmdAction::OpenChecks);
+                        }
+                    }
+                });
             });
 
         let cmd_action = left_action.or(right_action);
@@ -1864,9 +2158,10 @@ impl App {
         let (scope_label, scope_tint) = scope(b);
         let check_tally = self.cached_active_check_tally(&p.reference);
         let check_badge = self.cached_active_check_badge(&p.reference);
-        let review_badge = self.review_summary_badge(&p.reference);
-        let operator_accepted =
-            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
+        let (peer_label, peer_col, peer_hover) =
+            self.peer_review_badge(&p.reference, &p.body, colors.muted);
+        let (human_label, human_col, human_hover) =
+            self.human_acceptance_badge(&p.reference, colors.muted);
         let cited = cited_reviews(&p.body);
         let cited_concerns = cited
             .iter()
@@ -1908,10 +2203,7 @@ impl App {
                 }
             }
 
-            let accepted_without_checks =
-                check_tally.total == 0 && operator_accepted == Some(true);
-
-            // Emit ONE canonical check/seal stamp — never duplicate VERIFIED SEAL + ✓ Check passed.
+            // 1. Receiving / automated checks — always distinct, never masked by Human Acceptance.
             if check_tally.issues > 0 {
                 let issue_col = if check_tally.passed > 0 {
                     theme::ACCENT
@@ -1942,23 +2234,6 @@ impl App {
                     "CHECKS PASSED".to_owned()
                 };
                 widgets::verification_seal_stamp(ui, &seal_label, theme::GREEN, false, &hover);
-            } else if accepted_without_checks {
-                let base = review_badge
-                    .as_ref()
-                    .map(|(_, _, h)| h.as_str())
-                    .unwrap_or("Operator verdict: Accepted");
-                let hover = format!(
-                    "{base}\nNo receiving checks recorded for this edition.\nClick to inspect Checks & reviews."
-                );
-                if widgets::operator_accepted_stamp(
-                    ui,
-                    "ACCEPTED",
-                    theme::BLUE,
-                    true,
-                    &hover,
-                ) {
-                    *jump = Some(Jump::Updates);
-                }
             } else if let Some((label, col, hover)) = check_badge {
                 if status_pill_button(ui, label, *col, false, hover) {
                     *jump = Some(Jump::Updates);
@@ -1973,23 +2248,8 @@ impl App {
                 *jump = Some(Jump::Updates);
             }
 
-            if !accepted_without_checks {
-                if let Some((label, col, hover)) = &review_badge {
-                    if status_pill_button(ui, label, *col, false, hover) {
-                        *jump = Some(Jump::Updates);
-                    }
-                } else if status_pill_button(
-                    ui,
-                    "Awaiting review",
-                    colors.muted,
-                    false,
-                    "No operator acceptance decision recorded yet.\nClick to open Operator review.",
-                ) {
-                    *jump = Some(Jump::Updates);
-                }
-            }
-
-            if updates_summary.concerns > 0 {
+            // 2. Peer review — always shown (including "No peer review"), never masked.
+            if updates_summary.concerns > 0 && !peer_label.starts_with('!') {
                 let label = format!(
                     "! {}",
                     counted(
@@ -2007,8 +2267,8 @@ impl App {
                 ) {
                     *jump = Some(Jump::Updates);
                 }
-            } else if updates_summary.supported > 0 {
-                let label = format!("✓ {} supported", updates_summary.supported);
+            } else if peer_label == "No peer review" && updates_summary.supported > 0 {
+                let label = format!("Peer supported ({})", updates_summary.supported);
                 if status_pill_button(
                     ui,
                     &label,
@@ -2018,7 +2278,34 @@ impl App {
                 ) {
                     *jump = Some(Jump::Updates);
                 }
-            } else if updates_summary.total > 0 {
+            } else if status_pill_button(
+                ui,
+                &peer_label,
+                peer_col,
+                false,
+                &format!("{peer_hover}\nClick to inspect Checks & reviews."),
+            ) {
+                *jump = Some(Jump::Updates);
+            }
+
+            // 3. Human acceptance — always shown independently of Checks and Peer Review.
+            if status_pill_button(ui, &human_label, human_col, false, &human_hover) {
+                *jump = Some(Jump::Updates);
+            }
+
+            if let Some(drift_msg) = self.brief_drift_warning(&p.reference) {
+                status_pill(
+                    ui,
+                    &format!("! {drift_msg}"),
+                    theme::ACCENT,
+                    "The activity brief was amended after this edition was issued or reviewed",
+                );
+            }
+
+            if updates_summary.total > 0
+                && updates_summary.concerns == 0
+                && updates_summary.supported == 0
+            {
                 let label = format!("After issue · {}", updates_summary.total);
                 if status_pill_button(
                     ui,
@@ -2509,66 +2796,13 @@ impl App {
             None => widgets::short_text(&work_title, if compact_pane { 14 } else { 20 }),
         };
 
-        let check_tally = self.cached_active_check_tally(&p.reference);
-        let operator_accepted =
-            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
-        let (check_label, check_tone, check_hover) = if check_tally.issues > 0 {
-            let tone = if check_tally.passed > 0 {
-                theme::ACCENT
-            } else {
-                widgets::PEER_CONCERN_COLOR
-            };
-            (
-                format!("! {}/{} checks", check_tally.issues, check_tally.total),
-                tone,
-                "Receiving check recorded an issue · Click to open Checks & reviews".to_owned(),
-            )
-        } else if check_tally.all_passed() && operator_accepted == Some(true) {
-            (
-                if compact_pane {
-                    "✓ Verified".to_owned()
-                } else {
-                    format!("✓ {} checks · Accepted", check_tally.passed)
-                },
-                theme::GREEN,
-                "All receiving checks passed and operator accepted · Click to inspect".to_owned(),
-            )
-        } else if check_tally.all_passed() {
-            (
-                format!("✓ {} passed", check_tally.passed),
-                theme::GREEN,
-                "All recorded receiving checks passed · Click to inspect Checks & reviews"
-                    .to_owned(),
-            )
-        } else if operator_accepted == Some(true) {
-            (
-                "✓ Accepted".to_owned(),
-                theme::BLUE,
-                "Operator accepted this edition · Click to inspect Checks & reviews".to_owned(),
-            )
-        } else if operator_accepted == Some(false) {
-            (
-                "! Changes req.".to_owned(),
-                widgets::PEER_CONCERN_COLOR,
-                "Operator requested changes · Click to inspect Checks & reviews".to_owned(),
-            )
-        } else if check_tally.total > 0 {
-            (
-                counted(check_tally.total as u64, "check", "checks"),
-                TEAL,
-                "Recorded receiving checks · Click to inspect Checks & reviews".to_owned(),
-            )
-        } else {
-            (
-                if compact_pane {
-                    "Review".to_owned()
-                } else {
-                    "Awaiting checks".to_owned()
-                },
-                colors.muted,
-                "No checks recorded yet · Click to open Checks & reviews".to_owned(),
-            )
-        };
+        let (checks_label, checks_tone, checks_hover) =
+            self.delivery_checks_badge(&p.reference, colors.muted);
+        let (peer_label, peer_tone, peer_hover) =
+            self.peer_review_badge(&p.reference, &p.body, colors.muted);
+        let (human_label, human_tone, human_hover) =
+            self.human_acceptance_badge(&p.reference, colors.muted);
+        let brief_drift = self.brief_drift_warning(&p.reference);
 
         let active_digest = p
             .files
@@ -2716,8 +2950,26 @@ impl App {
                     ) {
                         clicked_node = Some(TrailClick::Work);
                     }
+                    if let Some(drift_msg) = &brief_drift {
+                        let short_drift = if compact_pane {
+                            "! Brief drifted".to_owned()
+                        } else {
+                            format!("! {drift_msg}")
+                        };
+                        if ribbon_node(ui, &short_drift, theme::ACCENT, None, true, drift_msg) {
+                            clicked_node = Some(TrailClick::Work);
+                        }
+                    }
                     paint_arrow(ui);
-                    if ribbon_node(ui, &check_label, check_tone, None, true, &check_hover) {
+                    if ribbon_node(ui, &checks_label, checks_tone, None, true, &checks_hover) {
+                        clicked_node = Some(TrailClick::Checks);
+                    }
+                    paint_arrow(ui);
+                    if ribbon_node(ui, &peer_label, peer_tone, None, true, &peer_hover) {
+                        clicked_node = Some(TrailClick::Checks);
+                    }
+                    paint_arrow(ui);
+                    if ribbon_node(ui, &human_label, human_tone, None, true, &human_hover) {
                         clicked_node = Some(TrailClick::Checks);
                     }
                     paint_arrow(ui);
@@ -3223,9 +3475,9 @@ impl App {
                                 "Operator requested changes · Click to open Checks & reviews",
                             ),
                             None => (
-                                "Awaiting review",
+                                "Pending human acceptance",
                                 colors.muted,
-                                "No operator review recorded yet · Click to open Checks & reviews",
+                                "No human operator acceptance verdict recorded yet · Click to open Checks & reviews",
                             ),
                         };
                         let mut open_issuer: Option<String> = None;
@@ -3703,6 +3955,13 @@ impl App {
             if let Some(n) = file.bytes {
                 hover.push_str(&format!(" · {}", size(n)));
             }
+            if !file.qualifications.is_empty() {
+                hover.push_str(&format!(
+                    "\nQualifications ({}): {}",
+                    file.qualifications.len(),
+                    file.qualifications.join("; ")
+                ));
+            }
             let resp = egui::Frame::new()
                 .fill(colors.panel)
                 .stroke(Stroke::new(1.0_f32, colors.border.lerp_to_gamma(colors.accent, 0.45_f32)))
@@ -3732,6 +3991,14 @@ impl App {
                                         .monospace()
                                         .size(10.5_f32)
                                         .color(colors.muted),
+                                );
+                            }
+                            if !file.qualifications.is_empty() {
+                                status_pill(
+                                    ui,
+                                    &format!("! {} qual.", file.qualifications.len()),
+                                    theme::ACCENT,
+                                    "Per-file qualifications recorded by the author",
                                 );
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3764,8 +4031,14 @@ impl App {
                 .cached_active_check_tally(&p.reference)
                 .latest_detail
                 .clone();
-            let check_badge = self.cached_active_check_badge(&p.reference).cloned();
-            let review_badge = self.review_summary_badge(&p.reference);
+            let (checks_lbl, checks_col, checks_hover) =
+                self.delivery_checks_badge(&p.reference, colors.muted);
+            let (peer_lbl, peer_col, peer_hover) =
+                self.peer_review_badge(&p.reference, &p.body, colors.muted);
+            let (human_lbl, human_col, human_hover) =
+                self.human_acceptance_badge(&p.reference, colors.muted);
+            let brief_drift = self.brief_drift_warning(&p.reference);
+            let (retired_prior, retired_details) = self.retired_prior_peer_passes(p);
             let snap_max_h = (ui.available_height() - 6.0_f32).max(120.0_f32);
             egui::ScrollArea::vertical()
                 .id_salt(("single-archive-snapshot", &p.reference))
@@ -3781,6 +4054,65 @@ impl App {
                             ui.set_width(ui.available_width());
                             eyebrow(ui, "PACKAGE SNAPSHOT");
                             ui.add_space(5.0_f32);
+
+                            if let Some(drift_msg) = &brief_drift {
+                                let wash = colors.wash(theme::ACCENT);
+                                let ink = colors.ink_on(theme::ACCENT, wash);
+                                egui::Frame::new()
+                                    .fill(wash)
+                                    .stroke(Stroke::new(0.85_f32, colors.border_for(theme::ACCENT)))
+                                    .corner_radius(5)
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::semibold(format!("! {drift_msg}"), 11.5_f32)
+                                                    .color(ink),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                ui.add_space(6.0_f32);
+                            }
+
+                            if retired_prior > 0 {
+                                let wash = colors.wash(theme::ACCENT);
+                                let ink = colors.ink_on(theme::ACCENT, wash);
+                                egui::Frame::new()
+                                    .fill(wash)
+                                    .stroke(Stroke::new(0.85_f32, colors.border_for(theme::ACCENT)))
+                                    .corner_radius(5)
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::semibold(
+                                                    format!(
+                                                        "! {} prior-edition peer {} retired after file edit",
+                                                        retired_prior,
+                                                        if retired_prior == 1 { "pass" } else { "passes" }
+                                                    ),
+                                                    11.5_f32,
+                                                )
+                                                .color(ink),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if let Some(first) = retired_details.first() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(first)
+                                                        .size(11.0_f32)
+                                                        .color(colors.text),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(6.0_f32);
+                            }
 
                             // Supported Use excerpt
                             ui.label(design::semibold("Supported use", 11.5_f32).color(colors.muted));
@@ -3803,6 +4135,41 @@ impl App {
                                 );
                             }
 
+                            // Per-file qualifications (surfaced inline even in single-file mode)
+                            if !file.qualifications.is_empty() {
+                                ui.add_space(8.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(6.0_f32);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.label(
+                                        design::semibold("File qualifications", 11.5_f32)
+                                            .color(colors.muted),
+                                    );
+                                    status_pill(
+                                        ui,
+                                        &counted(
+                                            file.qualifications.len() as u64,
+                                            "qualification",
+                                            "qualifications",
+                                        ),
+                                        theme::ACCENT,
+                                        "Recorded limitations or scope notes attached to this file revision",
+                                    );
+                                });
+                                ui.add_space(3.0_f32);
+                                for q in &file.qualifications {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("• {q}"))
+                                                .size(11.5_f32)
+                                                .color(colors.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+
                             ui.add_space(8.0_f32);
                             design::divider_h(ui);
                             ui.add_space(6.0_f32);
@@ -3816,9 +4183,9 @@ impl App {
                                 if open_items.is_empty() {
                                     status_pill(
                                         ui,
-                                        "✓ None at issue",
-                                        theme::GREEN,
-                                        "No open caveats recorded at release",
+                                        "None recorded at issue",
+                                        TEAL,
+                                        "No open caveats declared by the issuer at release",
                                     );
                                 } else if status_pill_button(
                                     ui,
@@ -3865,26 +4232,47 @@ impl App {
                             design::divider_h(ui);
                             ui.add_space(6.0_f32);
 
-                            // Latest check / review result
+                            // 3 strictly separate, non-masking verification signals
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 ui.label(
-                                    design::semibold("Latest check", 11.5_f32).color(colors.muted),
+                                    design::semibold("Checks", 11.5_f32).color(colors.muted),
                                 );
-                                if let Some((lbl, col, hover)) = &check_badge {
-                                    if status_pill_button(ui, lbl, *col, false, hover) {
-                                        snapshot_jump = Some(DrawerPane::ChecksAndReviews);
-                                    }
-                                } else if let Some((lbl, col, hover)) = &review_badge {
-                                    if status_pill_button(ui, lbl, *col, false, hover) {
-                                        snapshot_jump = Some(DrawerPane::ChecksAndReviews);
-                                    }
-                                } else {
-                                    ui.label(
-                                        RichText::new("None recorded yet")
-                                            .size(11.5_f32)
-                                            .color(colors.muted),
-                                    );
+                                if status_pill_button(
+                                    ui,
+                                    &checks_lbl,
+                                    checks_col,
+                                    false,
+                                    &checks_hover,
+                                ) {
+                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
+                                }
+                            });
+                            ui.add_space(4.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                ui.label(
+                                    design::semibold("Peer review", 11.5_f32).color(colors.muted),
+                                );
+                                if status_pill_button(ui, &peer_lbl, peer_col, false, &peer_hover) {
+                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
+                                }
+                            });
+                            ui.add_space(4.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                ui.label(
+                                    design::semibold("Human acceptance", 11.5_f32)
+                                        .color(colors.muted),
+                                );
+                                if status_pill_button(
+                                    ui,
+                                    &human_lbl,
+                                    human_col,
+                                    false,
+                                    &human_hover,
+                                ) {
+                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
                                 }
                             });
                             if let Some(detail) = &latest_detail {
@@ -5257,7 +5645,8 @@ impl App {
 
     fn pre_issue_cited_reviews(&mut self, ui: &mut Ui, p: &Package) {
         let refs = cited_reviews(&p.body);
-        if refs.is_empty() {
+        let (retired_prior, retired_details) = self.retired_prior_peer_passes(p);
+        if refs.is_empty() && retired_prior == 0 {
             return;
         }
         let colors = theme::palette(ui);
@@ -5280,6 +5669,72 @@ impl App {
         ui.add_space(8.0_f32);
         panel(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if retired_prior > 0 {
+                let wash = colors.wash(theme::ACCENT);
+                let ink = colors.ink_on(theme::ACCENT, wash);
+                egui::Frame::new()
+                    .fill(wash)
+                    .stroke(Stroke::new(0.9_f32, colors.border_for(theme::ACCENT)))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            status_pill(
+                                ui,
+                                &format!(
+                                    "! {} prior peer {} retired",
+                                    retired_prior,
+                                    if retired_prior == 1 { "pass" } else { "passes" }
+                                ),
+                                theme::ACCENT,
+                                "Prior peer passes do not carry forward after file edits",
+                            );
+                            ui.label(
+                                design::semibold(
+                                    "Prior-edition peer passes retired after file edit",
+                                    12.5_f32,
+                                )
+                                .color(ink),
+                            );
+                        });
+                        ui.add_space(2.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Earlier peer 'supported' verdicts targeted prior edition(s) or pre-edit file revision(s) and were retired when files changed. Re-review is required for this edition.",
+                                )
+                                .size(theme::SMALL_TEXT)
+                                .color(colors.text),
+                            )
+                            .wrap(),
+                        );
+                        for detail in retired_details.iter().take(4) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("• {detail}"))
+                                        .size(11.0_f32)
+                                        .color(colors.muted),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                if refs.is_empty() {
+                    ui.add_space(4.0_f32);
+                    if ui
+                        .small_button("Compare reviews…")
+                        .on_hover_text(
+                            "Open Package reviews to inspect retired prior-edition verdicts alongside this edition",
+                        )
+                        .clicked()
+                    {
+                        open_compare = true;
+                    }
+                    return;
+                }
+                ui.add_space(6.0_f32);
+            }
             ui.horizontal_wrapped(|ui| {
                 heading(ui, "Pre-issue cited reviews");
                 status_pill(

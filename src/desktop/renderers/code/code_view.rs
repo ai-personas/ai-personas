@@ -275,6 +275,13 @@ impl CodeView {
                         Stroke::new(1.0_f32, p.hairline),
                     );
                 }
+                if self.truncated
+                    && !crate::desktop::renderers::shell::shell_truncation_banner_active(ui.ctx())
+                {
+                    if let Some(msg) = self.truncation_notice() {
+                        crate::desktop::renderers::chrome_kit::amber_notice_banner(ui, &msg);
+                    }
+                }
 
                 self.render_code_body(ui, p, dark);
             });
@@ -1113,6 +1120,21 @@ impl RenderedView for CodeView {
         }
     }
 
+    fn find_matches_capped(&self) -> bool {
+        self.matches_capped
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        if self.truncated {
+            Some(
+                "Showing first 16 MiB of file — search and copy apply to the loaded prefix only."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn set_hosted_chrome(&mut self, hosted: bool) {
         self.show_toolbar = !hosted;
     }
@@ -1201,6 +1223,14 @@ impl RenderedView for SyntectCodeView {
 
     fn find_status(&self) -> Option<(usize, usize)> {
         self.code.find_status()
+    }
+
+    fn find_matches_capped(&self) -> bool {
+        self.code.find_matches_capped()
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        self.code.truncation_notice()
     }
 
     fn set_hosted_chrome(&mut self, hosted: bool) {

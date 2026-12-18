@@ -1,7 +1,7 @@
 //! Receipt of the founding brief is separate from accepting the invitation,
 //! opening a source file, or returning an edition.
 use super::{address, Origin};
-use crate::neural::{activity_sources::delivery, failure, provider_evidence, store, Result};
+use crate::neural::{activity_sources::delivery, failure, provider_evidence, store, tray, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -13,13 +13,19 @@ pub(super) fn inspect(db: &Connection, origin: &Origin, only: Option<&str>) -> R
     let mut receipts = Vec::new();
     let mut invitations = db.prepare_cached("SELECT seq,digest,created FROM events WHERE work=?1
         AND actor=?2 AND target=?3 AND invocation=?4 AND kind='invitation' ORDER BY seq")?;
-    let mut inputs = db.prepare_cached("SELECT i.id FROM invocations i JOIN objects o ON i.snapshot=o.digest
+    let inputs_sql = format!(
+        "SELECT i.id FROM invocations i JOIN objects s ON i.snapshot=s.digest
         WHERE i.work=?1 AND i.actor=?2 AND i.state='accepted'
-        AND json_type(CAST(o.bytes AS TEXT),'$.model')='text'
-        AND json_extract(CAST(o.bytes AS TEXT),'$.data.context_recovery') IS NULL
-        AND EXISTS(SELECT 1 FROM json_each(CAST(o.bytes AS TEXT),'$.data.new_events') e
+        AND json_valid(CAST(s.bytes AS TEXT))
+        AND json_type(CAST(s.bytes AS TEXT),'$.model')='text'
+        AND {recovery_null}
+        AND EXISTS(SELECT 1 FROM json_each({new_events}) e
                    WHERE json_extract(e.value,'$.event')=?3)
-        ORDER BY i.rowid LIMIT 1")?;
+        ORDER BY i.rowid LIMIT 1",
+        recovery_null = tray::SQL_SNAP_CONTEXT_RECOVERY_NULL,
+        new_events = tray::SQL_SNAP_NEW_EVENTS_JSON,
+    );
+    let mut inputs = db.prepare_cached(&inputs_sql)?;
     for person in origin.invited.iter().filter(|p| only.is_none_or(|one| p.as_str() == one)) {
         let mut rows = invitations.query(params![origin.child, origin.requester, person, issuer_call])?;
         let row = rows.next()?.ok_or_else(|| failure("The founding invitation is missing"))?;
@@ -38,8 +44,10 @@ pub(super) fn inspect(db: &Connection, origin: &Origin, only: Option<&str>) -> R
             let at_choice = store::exact(db, reference)?;
             let need_unchanged = ["kind", "original_need", "requester", "materials", "from_edition"]
                 .iter().all(|&k| opening.body.get(k) == at_choice.body.get(k));
-            let received = s.data["new_events"].as_array().into_iter().flatten()
-                .filter(|event| event["event"] == seq).collect::<Vec<_>>();
+            let received = tray::new_events(&s.data)
+                .iter()
+                .filter(|event| event["event"] == seq)
+                .collect::<Vec<_>>();
             let expected_body: Value = store::object(db, &digest)?;
             let same_event = matches!(received.as_slice(), [e] if e["experience"] == invitation && e["digest"] == digest
                 && e["invocation"] == issuer_call && e["actor"] == origin.requester && e["target"] == *person

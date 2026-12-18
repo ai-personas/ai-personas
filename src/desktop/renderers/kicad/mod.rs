@@ -68,7 +68,10 @@ impl FileRenderer for KicadCanvasRenderer {
     }
 
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
-        let (text, _truncated) = input.read_text_capped(MAX_KICAD_BYTES)?;
+        let (text, truncated) = input.read_text_capped(MAX_KICAD_BYTES)?;
+        if truncated {
+            return Err("KiCad file exceeds the 32 MiB canvas render limit.".into());
+        }
         let kind = detect_kicad_kind(&input.probe.format_id, &input.probe.ext, &text)
             .ok_or_else(|| format!("Unrecognized KiCad document `{}`", input.display_name))?;
         let doc = match kind {

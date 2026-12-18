@@ -2,13 +2,13 @@
 
 use super::{
     breakdown::hover_row,
-    compact_tokens,
     fmt::{
-        badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone, fmt_cache_pct,
+        badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone, fmt_billed_usd,
+        fmt_cache_pct, fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_tokens_with_unknown,
         format_call_subcounts, is_colab_disconnect_call, mini_metric_bar,
         normalize_colab_hw_label, plural, section_card,
     },
-    fmt_int, fmt_usd, fmt_usd_short,
+    fmt_int, fmt_usd_short,
 };
 use super::super::{
     pricing::{now_unix, BillingMode},
@@ -258,6 +258,8 @@ pub(super) fn show_accounts_and_purposes_tab(
                 let cache_str = format!("{} cache", fmt_cache_pct(acct.metrics.cache_hit_ratio()));
                 let billed_tag = billed_spend_tag(&acct.metrics, "Est. API", "Actual");
                 let acct_calls_str = if acct.metrics.abandoned > 0
+                    || acct.metrics.uncertain_calls > 0
+                    || acct.metrics.rehearsals > 0
                     || acct.metrics.provider_failed > 0
                     || acct.metrics.rejected > 0
                     || acct.metrics.in_flight > 0
@@ -275,6 +277,14 @@ pub(super) fn show_accounts_and_purposes_tab(
                         plural(acct.metrics.calls, "call", "calls"),
                     )
                 };
+                let acct_bytes_part = fmt_raw_bytes_summary(&acct.metrics)
+                    .map(|b| format!(" · {b}"))
+                    .unwrap_or_default();
+                let acct_cost_tone = if acct.metrics.has_unknown_cost() {
+                    p.amber
+                } else {
+                    tone
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     ui.label(
@@ -289,14 +299,24 @@ pub(super) fn show_accounts_and_purposes_tab(
                     );
                     ui.label(
                         RichText::new(format!(
-                            "{acct_calls_str} · {} tok · {cache_str} · {billed_tag} {} · Market ~{}",
-                            compact_tokens(acct.metrics.total_tokens),
-                            fmt_usd(acct.metrics.actual_billed_usd),
-                            fmt_usd(acct.metrics.market_equiv_usd)
+                            "{acct_calls_str} · {} tok{acct_bytes_part} · {cache_str} · {billed_tag} {} · Market {}",
+                            fmt_tokens_with_unknown(
+                                acct.metrics.total_tokens,
+                                acct.metrics.unreported_token_calls,
+                            ),
+                            fmt_billed_usd(
+                                acct.metrics.actual_billed_usd,
+                                acct.metrics.unreported_cost_calls,
+                            ),
+                            fmt_market_equiv_usd(
+                                acct.metrics.market_equiv_usd,
+                                acct.metrics.total_tokens,
+                                acct.metrics.unreported_token_calls,
+                            ),
                         ))
                         .monospace()
                         .size(11.0)
-                        .color(p.ink_on(tone, p.panel)),
+                        .color(p.ink_on(acct_cost_tone, p.panel)),
                     );
                 });
 
@@ -352,19 +372,37 @@ pub(super) fn show_accounts_and_purposes_tab(
                         "Click to inspect this exact task in Observatory",
                         p,
                         |ui| {
+                            let purp_billed_tag =
+                                billed_spend_tag(&purp.metrics, "Est.", "Billed");
+                            let purp_right_text = format!(
+                                "{} · {purp_billed_tag} {} · Market {}",
+                                fmt_tokens_with_unknown(
+                                    purp.metrics.total_tokens,
+                                    purp.metrics.unreported_token_calls,
+                                ),
+                                fmt_billed_usd(
+                                    purp.metrics.actual_billed_usd,
+                                    purp.metrics.unreported_cost_calls,
+                                ),
+                                fmt_market_equiv_usd(
+                                    purp.metrics.market_equiv_usd,
+                                    purp.metrics.total_tokens,
+                                    purp.metrics.unreported_token_calls,
+                                ),
+                            );
+                            let purp_right_tone = if purp.metrics.has_unknown_cost() {
+                                p.amber
+                            } else {
+                                p.accent
+                            };
                             if ui.available_width() >= 640.0 {
                                 ui.horizontal(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{} · Billed {} · Market ~{}",
-                                                compact_tokens(purp.metrics.total_tokens),
-                                                fmt_usd(purp.metrics.actual_billed_usd),
-                                                fmt_usd(purp.metrics.market_equiv_usd)
-                                            ))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(p.ink_on(p.accent, p.field)),
+                                            RichText::new(&purp_right_text)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.ink_on(purp_right_tone, p.field)),
                                         );
                                         ui.add_space(8.0);
                                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -386,21 +424,18 @@ pub(super) fn show_accounts_and_purposes_tab(
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{} · Billed {} · Market ~{}",
-                                                compact_tokens(purp.metrics.total_tokens),
-                                                fmt_usd(purp.metrics.actual_billed_usd),
-                                                fmt_usd(purp.metrics.market_equiv_usd)
-                                            ))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(p.ink_on(p.accent, p.field)),
+                                            RichText::new(&purp_right_text)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.ink_on(purp_right_tone, p.field)),
                                         );
                                     });
                                 });
                             }
                             ui.add_space(3.0);
                             let purp_calls_str = if purp.metrics.abandoned > 0
+                                || purp.metrics.uncertain_calls > 0
+                                || purp.metrics.rehearsals > 0
                                 || purp.metrics.provider_failed > 0
                                 || purp.metrics.rejected > 0
                                 || purp.metrics.in_flight > 0
@@ -418,13 +453,16 @@ pub(super) fn show_accounts_and_purposes_tab(
                                     plural(purp.metrics.calls, "call", "calls"),
                                 )
                             };
+                            let purp_bytes_part = fmt_raw_bytes_summary(&purp.metrics)
+                                .map(|b| format!("  ·  {b}"))
+                                .unwrap_or_default();
                             mini_metric_bar(
                                 ui,
                                 purp.metrics.total_tokens,
                                 max_p_tok,
                                 purp.metrics.cache_hit_ratio(),
                                 &format!(
-                                    "When: {}  ·  Studio: {}  ·  {purp_calls_str}  ·  {} cache",
+                                    "When: {}  ·  Studio: {}  ·  {purp_calls_str}  ·  {} cache{purp_bytes_part}",
                                     fmt_span(purp.first_unix, purp.last_unix),
                                     purp.workspace_name,
                                     fmt_cache_pct(purp.metrics.cache_hit_ratio()),

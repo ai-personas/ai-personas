@@ -517,10 +517,82 @@ pub struct AppraisalReconsideration {
     pub event_kind: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppraisalFeatureEntry {
+    axis: String,
+    #[serde(default)]
+    value: Option<f64>,
+    #[serde(default)]
+    evidence: Vec<String>,
+    interpretation: String,
+}
+
+fn deserialize_appraisal_features<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, FeatureValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct AppraisalFeaturesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for AppraisalFeaturesVisitor {
+        type Value = BTreeMap<String, FeatureValue>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of appraisal features or an array of feature entries")
+        }
+
+        fn visit_map<M>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut features = BTreeMap::new();
+            while let Some((axis, feature)) = map.next_entry::<String, FeatureValue>()? {
+                features.insert(axis, feature);
+            }
+            Ok(features)
+        }
+
+        fn visit_seq<A>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut features = BTreeMap::new();
+            while let Some(entry) = seq.next_element::<AppraisalFeatureEntry>()? {
+                if features.contains_key(&entry.axis) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate appraisal feature axis: {}",
+                        entry.axis
+                    )));
+                }
+                features.insert(
+                    entry.axis,
+                    FeatureValue {
+                        value: entry.value,
+                        evidence: entry.evidence,
+                        interpretation: entry.interpretation,
+                    },
+                );
+            }
+            Ok(features)
+        }
+    }
+
+    deserializer.deserialize_any(AppraisalFeaturesVisitor)
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Appraisal {
     /// Omitted axes remain explicitly unknown in the evaluation input mask.
+    #[serde(default, deserialize_with = "deserialize_appraisal_features")]
     pub features: BTreeMap<String, FeatureValue>,
     /// Optional applicability for this appraisal. Reuse retains its original boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -563,19 +635,21 @@ pub enum InputChannel {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum NamedEdit {
-    /// Edit an output bias by output axis name (e.g. {"bias":"exploration","value":1.2}).
+    /// Edit an output bias by output axis name (e.g. {"bias":"exploration","expected":0.0,"value":1.2}).
     Bias {
         bias: String,
+        /// Pinned current value at this coordinate (required on `persona.patch`; pass 0.0 for currently-zero sparse entries; omit on `persona.initialize`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<f64>,
         value: f64,
     },
-    /// Edit a direct input->output weight by axis names (e.g. {"output":"exploration","input":"evidence_conflict","value":0.55}).
+    /// Edit a direct input->output weight by axis names (e.g. {"output":"exploration","input":"evidence_conflict","expected":0.0,"value":0.55}).
     Direct {
         output: String,
         input: String,
         #[serde(default)]
         channel: InputChannel,
+        /// Pinned current value at this coordinate (required on `persona.patch`; pass 0.0 for currently-zero sparse entries; omit on `persona.initialize`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<f64>,
         value: f64,
@@ -586,6 +660,7 @@ pub enum NamedEdit {
         input: String,
         #[serde(default)]
         channel: InputChannel,
+        /// Pinned current value at this coordinate (required on `persona.patch`; pass 0.0 for currently-zero sparse entries; omit on `persona.initialize`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<f64>,
         value: f64,
@@ -593,6 +668,7 @@ pub enum NamedEdit {
     /// Edit a hidden-unit bias by unit index.
     HiddenBias {
         hidden_bias: usize,
+        /// Pinned current value at this coordinate (required on `persona.patch`; pass 0.0 for currently-zero sparse entries; omit on `persona.initialize`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<f64>,
         value: f64,
@@ -601,6 +677,7 @@ pub enum NamedEdit {
     HiddenOutput {
         output: String,
         hidden_unit: usize,
+        /// Pinned current value at this coordinate (required on `persona.patch`; pass 0.0 for currently-zero sparse entries; omit on `persona.initialize`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<f64>,
         value: f64,
@@ -614,6 +691,7 @@ pub struct RawEdit {
     pub tensor: Tensor,
     pub row: usize,
     pub column: usize,
+    /// Pinned current value at this coordinate (required on `persona.patch`; pass 0.0 for currently-zero sparse entries; omit on `persona.initialize`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<f64>,
     pub value: f64,
@@ -637,6 +715,19 @@ pub struct ResolvedEdit {
 }
 
 impl Edit {
+    pub fn expected(&self) -> Option<f64> {
+        match self {
+            Self::Raw(raw) => raw.expected,
+            Self::Named(named) => match named {
+                NamedEdit::Bias { expected, .. }
+                | NamedEdit::Direct { expected, .. }
+                | NamedEdit::HiddenInput { expected, .. }
+                | NamedEdit::HiddenBias { expected, .. }
+                | NamedEdit::HiddenOutput { expected, .. } => *expected,
+            },
+        }
+    }
+
     pub fn resolve(&self, contract: &FeatureContract) -> Result<ResolvedEdit> {
         let out_idx = |name: &str| -> Result<usize> {
             contract
@@ -709,9 +800,37 @@ pub struct ParameterPatch {
     /// Optional new hidden-unit count (>= current) when adding nonlinear interaction units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_units: Option<usize>,
+    /// Literal edits; every edit in a new `persona.patch` must specify a pinned finite `expected` value (0.0 for currently-zero sparse coordinates).
     pub edits: Vec<Edit>,
     pub reason: String,
     pub evidence: Vec<String>,
+}
+
+impl ParameterPatch {
+    /// Enforce that every edit in a new `persona.patch` carries an explicit finite pinned
+    /// `expected` value (pass `0.0` for currently-zero sparse coordinates), preventing blind
+    /// overwrites while preserving compatibility with historical replay and `persona.initialize`.
+    pub fn validate_pinned_expected(&self) -> Result<()> {
+        if self.edits.is_empty() {
+            return Err("patch requires at least one literal edit".into());
+        }
+        for (index, edit) in self.edits.iter().enumerate() {
+            match edit.expected() {
+                Some(v) if v.is_finite() => {}
+                Some(_) => {
+                    return Err(format!(
+                        "patch.edits[{index}] has a nonfinite expected value"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "patch.edits[{index}] must specify an explicit pinned expected value (pass 0.0 for a currently-zero sparse coordinate)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

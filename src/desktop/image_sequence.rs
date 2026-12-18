@@ -818,8 +818,9 @@ mod renderer_adapter {
     use super::{decode_frames, Cancellation, Player, Sequence, NEXT_SEQUENCE_ID};
     use crate::desktop::{
         renderers::{
-            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+            chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
+            RenderedView, RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities,
+            ViewCommand,
         },
         theme,
     };
@@ -1024,12 +1025,28 @@ mod renderer_adapter {
                 MetadataChip::plain(format!("{:.2}s loop", self.total_duration.as_secs_f64())),
             ];
             if self.truncated_frames {
-                chips.push(MetadataChip::tinted("Frame cap", theme::ACCENT));
+                chips.push(MetadataChip::tinted("Frame cap", chrome_kit::AMBER_TONE));
             }
             chips
         }
 
+        fn truncation_notice(&self) -> Option<String> {
+            if self.truncated_frames {
+                Some(format!(
+                    "Animation truncated at {} frames (96 MiB / 1,200-frame decode cap) — trailing frames are omitted.",
+                    self.sequence.frames.len(),
+                ))
+            } else {
+                None
+            }
+        }
+
         fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            if self.truncated_frames && !shell::shell_truncation_banner_active(ui.ctx()) {
+                if let Some(msg) = self.truncation_notice() {
+                    chrome_kit::amber_notice_banner(ui, &msg);
+                }
+            }
             let default_white = !ui.visuals().dark_mode;
             let mut white = self.white.unwrap_or(default_white);
             self.sequence.ui(

@@ -1,5 +1,5 @@
 use super::*;
-use crate::neural::provider_evidence;
+use crate::neural::{provider_evidence, tray};
 use rusqlite::OptionalExtension;
 
 fn first_supplied(
@@ -11,12 +11,21 @@ fn first_supplied(
 ) -> Result<Option<String>> {
     // Only a complete inbox event in an accepted input demonstrates supply.
     // Compacted or read-only history cues are discoverable separately.
-    let id=db.query_row("SELECT i.id FROM invocations i JOIN objects o ON o.digest=i.snapshot
-        WHERE i.work=?1 AND i.actor=?2 AND i.state='accepted' AND json_extract(CAST(o.bytes AS TEXT),'$.data.context_recovery') IS NULL AND EXISTS (
-            SELECT 1 FROM json_each(CAST(o.bytes AS TEXT),'$.data.new_events') item
+    let sql = format!(
+        "SELECT i.id FROM invocations i JOIN objects s ON s.digest=i.snapshot
+        WHERE i.work=?1 AND i.actor=?2 AND i.state='accepted' AND {recovery_null} AND EXISTS (
+            SELECT 1 FROM json_each({new_events}) item
             WHERE json_extract(item.value,'$.event')=?3 AND json_extract(item.value,'$.digest')=?4
             AND json_extract(item.value,'$.body')=json((SELECT CAST(bytes AS TEXT) FROM objects WHERE digest=?4)))
-        ORDER BY i.rowid LIMIT 1",params![work,recipient,seq,digest],|r|r.get::<_,String>(0)).optional()?;
+        ORDER BY i.rowid LIMIT 1",
+        recovery_null = tray::SQL_SNAP_CONTEXT_RECOVERY_NULL,
+        new_events = tray::SQL_SNAP_NEW_EVENTS_JSON,
+    );
+    let id = db
+        .query_row(&sql, params![work, recipient, seq, digest], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?;
     id.map(|id| {
         provider_evidence::accepted(db, recipient, &id, true)?;
         Ok(format!("experience:{id}@1"))

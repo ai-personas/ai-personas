@@ -545,17 +545,20 @@ struct CompassFrame {
 
 #[derive(Clone, Copy)]
 struct SpokeGeometry {
-    left_val: f64,
-    right_val: f64,
-    pt_left: egui::Pos2,
-    pt_right: egui::Pos2,
+    left_val: Option<f64>,
+    right_val: Option<f64>,
+    pt_left: Option<egui::Pos2>,
+    pt_right: Option<egui::Pos2>,
     cos_a: f32,
     sin_a: f32,
 }
 
 impl SpokeGeometry {
     fn reversed(self) -> bool {
-        self.left_val * self.right_val < 0.0_f64 && (self.right_val - self.left_val).abs() > 1e-9_f64
+        match (self.left_val, self.right_val) {
+            (Some(l), Some(r)) => l * r < 0.0_f64 && (r - l).abs() > 1e-9_f64,
+            _ => false,
+        }
     }
 }
 
@@ -728,57 +731,57 @@ fn paint_compass_polygons(
         }
     }
 
-    // Before polygon: translucent fill (0.07) + dashed contour (1.5, dash 5.0, gap 3.0)
+    // Before polygon: translucent fill (0.07) + dashed contour over present axes only
     let left_fill = left_ink.gamma_multiply(0.07_f32);
     paint_radar_polygon_mesh(
         painter,
         center,
         left_fill,
-        spokes.iter().map(|sp| Some((sp.pt_left, left_fill))),
+        spokes.iter().map(|sp| sp.pt_left.map(|pt| (pt, left_fill))),
     );
-    let mut closed_left = Vec::with_capacity(n + 1);
-    for sp in spokes {
-        closed_left.push(sp.pt_left);
+    let left_stroke = Stroke::new(1.5_f32, left_ink);
+    for i in 0..n {
+        let next = (i + 1) % n;
+        if let (Some(a), Some(b)) = (spokes[i].pt_left, spokes[next].pt_left) {
+            painter.extend(egui::Shape::dashed_line(&[a, b], left_stroke, 5.0_f32, 3.0_f32));
+        }
     }
-    closed_left.push(spokes[0].pt_left);
-    painter.extend(egui::Shape::dashed_line(
-        &closed_left,
-        Stroke::new(1.5_f32, left_ink),
-        5.0_f32,
-        3.0_f32,
-    ));
 
-    // After polygon: 13-vertex GPU radial-gradient star mesh + outer aura + crisp solid contour
+    // After polygon: GPU radial-gradient star mesh + outer aura + crisp solid contour over present axes only
     let rim_fill = right_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.18_f32 });
     paint_radar_polygon_mesh(
         painter,
         center,
         right_ink.gamma_multiply(0.04_f32),
-        spokes.iter().map(|sp| Some((sp.pt_right, rim_fill))),
+        spokes.iter().map(|sp| sp.pt_right.map(|pt| (pt, rim_fill))),
     );
-    let right_pts: Vec<egui::Pos2> = spokes.iter().map(|sp| sp.pt_right).collect();
-    painter.add(egui::Shape::closed_line(
-        right_pts.clone(),
-        Stroke::new(
-            3.6_f32,
-            right_ink.gamma_multiply(if dark { 0.15_f32 } else { 0.08_f32 }),
-        ),
-    ));
-    painter.add(egui::Shape::closed_line(
-        right_pts,
-        Stroke::new(2.0_f32, right_ink),
-    ));
+    let aura_stroke = Stroke::new(
+        3.6_f32,
+        right_ink.gamma_multiply(if dark { 0.15_f32 } else { 0.08_f32 }),
+    );
+    let solid_stroke = Stroke::new(2.0_f32, right_ink);
+    for i in 0..n {
+        let next = (i + 1) % n;
+        if let (Some(a), Some(b)) = (spokes[i].pt_right, spokes[next].pt_right) {
+            painter.line_segment([a, b], aura_stroke);
+            painter.line_segment([a, b], solid_stroke);
+        }
+    }
 
-    // Vertices: hollow knock-out rings for Before, luminous solid vertices for After
+    // Vertices: hollow knock-out rings for Before, luminous solid vertices for After (present axes only)
     let dial_bg = compass_dial_bg(frame.p);
     for sp in spokes {
-        painter.circle_filled(sp.pt_left, 2.8_f32, dial_bg);
-        painter.circle_stroke(sp.pt_left, 2.8_f32, Stroke::new(1.4_f32, left_ink));
+        if let Some(pt) = sp.pt_left {
+            painter.circle_filled(pt, 2.8_f32, dial_bg);
+            painter.circle_stroke(pt, 2.8_f32, Stroke::new(1.4_f32, left_ink));
+        }
     }
     let bloom = right_ink.gamma_multiply(if dark { 0.20_f32 } else { 0.11_f32 });
     for sp in spokes {
-        painter.circle_filled(sp.pt_right, 4.5_f32, bloom);
-        painter.circle_filled(sp.pt_right, 3.2_f32, right_ink);
+        if let Some(pt) = sp.pt_right {
+            painter.circle_filled(pt, 4.5_f32, bloom);
+            painter.circle_filled(pt, 3.2_f32, right_ink);
+        }
     }
 }
 
@@ -798,8 +801,12 @@ fn paint_compass_shift_vectors(
 
     // Subtle directional vector bridges for non-reversal major shifts (|delta| >= 0.15)
     for sp in spokes {
-        if !sp.reversed() && (sp.right_val - sp.left_val).abs() >= 0.15_f64 {
-            painter.line_segment([sp.pt_left, sp.pt_right], Stroke::new(1.1_f32, major_bridge));
+        if let (Some(lv), Some(rv), Some(pl), Some(pr)) =
+            (sp.left_val, sp.right_val, sp.pt_left, sp.pt_right)
+        {
+            if !sp.reversed() && (rv - lv).abs() >= 0.15_f64 {
+                painter.line_segment([pl, pr], Stroke::new(1.1_f32, major_bridge));
+            }
         }
     }
 
@@ -808,9 +815,14 @@ fn paint_compass_shift_vectors(
         if !sp.reversed() {
             continue;
         }
+        let (Some(lv), Some(rv), Some(pl), Some(pr)) =
+            (sp.left_val, sp.right_val, sp.pt_left, sp.pt_right)
+        else {
+            continue;
+        };
         let dir = egui::vec2(sp.cos_a, sp.sin_a);
-        painter.line_segment([sp.pt_left, sp.pt_right], Stroke::new(5.6_f32, rev_halo));
-        painter.line_segment([sp.pt_left, sp.pt_right], Stroke::new(2.2_f32, rev_ink));
+        painter.line_segment([pl, pr], Stroke::new(5.6_f32, rev_halo));
+        painter.line_segment([pl, pr], Stroke::new(2.2_f32, rev_ink));
 
         // Crisp zero-crossing ring right where the spoke intersects the 0.0 dashed circle
         let zero_pt = frame.center + dir * (frame.radius * RADAR_ZERO_RATIO);
@@ -818,14 +830,14 @@ fn paint_compass_shift_vectors(
         painter.circle_stroke(zero_pt, 3.5_f32, Stroke::new(1.4_f32, rev_ink));
 
         // Re-stamp Before hollow origin so the reversal beam launches cleanly from the ring
-        painter.circle_filled(sp.pt_left, 2.8_f32, dial_bg);
-        painter.circle_stroke(sp.pt_left, 2.8_f32, Stroke::new(1.4_f32, left_ink));
+        painter.circle_filled(pl, 2.8_f32, dial_bg);
+        painter.circle_stroke(pl, 2.8_f32, Stroke::new(1.4_f32, left_ink));
 
         // Tiny directional arrowhead at pt_right pointing in the shift direction
-        let shift_dir = dir * if sp.right_val >= sp.left_val { 1.0_f32 } else { -1.0_f32 };
+        let shift_dir = dir * if rv >= lv { 1.0_f32 } else { -1.0_f32 };
         let perp = egui::vec2(-shift_dir.y, shift_dir.x);
-        let tip = sp.pt_right + shift_dir * 2.0_f32;
-        let base = sp.pt_right - shift_dir * 4.2_f32;
+        let tip = pr + shift_dir * 2.0_f32;
+        let base = pr - shift_dir * 4.2_f32;
         let wing = perp * 2.8_f32;
         painter.add(egui::Shape::convex_polygon(
             vec![tip, base + wing, base - wing],
@@ -838,16 +850,20 @@ fn paint_compass_shift_vectors(
     if let Some(hi) = frame.hovered {
         if let Some(sp) = spokes.get(hi) {
             let hi_col = if sp.reversed() { rev_ink } else { right_ink };
-            painter.circle_stroke(
-                sp.pt_left,
-                4.6_f32,
-                Stroke::new(1.0_f32, left_ink.gamma_multiply(0.80_f32)),
-            );
-            painter.circle_stroke(
-                sp.pt_right,
-                5.4_f32,
-                Stroke::new(1.25_f32, hi_col.gamma_multiply(0.90_f32)),
-            );
+            if let Some(pl) = sp.pt_left {
+                painter.circle_stroke(
+                    pl,
+                    4.6_f32,
+                    Stroke::new(1.0_f32, left_ink.gamma_multiply(0.80_f32)),
+                );
+            }
+            if let Some(pr) = sp.pt_right {
+                painter.circle_stroke(
+                    pr,
+                    5.4_f32,
+                    Stroke::new(1.25_f32, hi_col.gamma_multiply(0.90_f32)),
+                );
+            }
         }
     }
 }
@@ -936,30 +952,35 @@ fn compass_tooltip(
 ) -> String {
     if let Some(i) = hovered_spoke {
         if let Some(axis) = compass.contract.outputs.get(i) {
-            let from = compass
+            let from_opt = compass
                 .left_values
                 .get(&axis.id)
                 .copied()
-                .unwrap_or(0.0_f64);
-            let to = compass
+                .filter(|v| v.is_finite());
+            let to_opt = compass
                 .right_values
                 .get(&axis.id)
                 .copied()
-                .unwrap_or(0.0_f64);
-            let delta = to - from;
-            let rev_tag = if from * to < 0.0_f64 && delta.abs() > 1e-9_f64 {
-                " · ↔ Polarity reversal"
-            } else {
-                ""
+                .filter(|v| v.is_finite());
+            let from_s = from_opt.map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}"));
+            let to_s = to_opt.map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}"));
+            let delta_part = match (from_opt, to_opt) {
+                (Some(from), Some(to)) => {
+                    let delta = to - from;
+                    let rev_tag = if from * to < 0.0_f64 && delta.abs() > 1e-9_f64 {
+                        " · ↔ Polarity reversal"
+                    } else {
+                        ""
+                    };
+                    format!(" · Δ {delta:+.2}{rev_tag}")
+                }
+                _ => " · Δ — (axis omitted)".to_owned(),
             };
             let mut tip = format!(
-                "{} · {} {:+.2} → {} {:+.2} · Δ {:+.2}{rev_tag}",
+                "{} · {} {from_s} → {} {to_s}{delta_part}",
                 title(&axis.id),
                 compass.left_label,
-                from,
                 compass.right_label,
-                to,
-                delta
             );
             if !axis.meaning.is_empty() {
                 tip.push('\n');
@@ -1038,17 +1059,17 @@ fn paint_comparison_compass(
                     .left_values
                     .get(&axis.id)
                     .copied()
-                    .unwrap_or(0.0_f64);
+                    .filter(|v| v.is_finite());
                 let right_val = compass
                     .right_values
                     .get(&axis.id)
                     .copied()
-                    .unwrap_or(0.0_f64);
+                    .filter(|v| v.is_finite());
                 SpokeGeometry {
                     left_val,
                     right_val,
-                    pt_left: center + dir * radar_val_radius(radius, left_val),
-                    pt_right: center + dir * radar_val_radius(radius, right_val),
+                    pt_left: left_val.map(|v| center + dir * radar_val_radius(radius, v)),
+                    pt_right: right_val.map(|v| center + dir * radar_val_radius(radius, v)),
                     cos_a: dir.x,
                     sin_a: dir.y,
                 }
@@ -1678,8 +1699,20 @@ fn word_excerpt(text: &str, max: usize) -> (String, bool) {
 fn arm_meta(
     arm: &Value,
     adopted_epoch: Option<u64>,
+    blind_slot: Option<usize>,
     p: theme::Palette,
 ) -> (String, String, Color32) {
+    if let Some(slot) = blind_slot {
+        let letter = (b'A' + (slot % 26) as u8) as char;
+        let color = match slot {
+            0 => theme::ACCENT,
+            1 => PURPLE,
+            _ => TEAL,
+        };
+        let label = format!("Arm {letter} (blind)");
+        let short = format!("Arm {letter}");
+        return (label, short, color);
+    }
     match arm["arm"].as_str() {
         Some("active") => {
             if adopted_epoch.is_some() {
@@ -1729,6 +1762,194 @@ fn arm_meta(
             p.muted,
         ),
     }
+}
+
+fn collect_case_guardrail_tags(record: &Value, case: &Value) -> (bool, Vec<String>) {
+    let mut is_counterexample = case["counterexample"] == true
+        || case["kind"].as_str() == Some("counterexample")
+        || case["probe_kind"].as_str() == Some("counterexample")
+        || case["origin"]["kind"].as_str() == Some("counterexample");
+    let mut non_goals: Vec<String> = Vec::new();
+    for arr in [
+        case.get("tags").and_then(Value::as_array),
+        record.get("tags").and_then(Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for item in arr.iter().filter_map(Value::as_str) {
+            let trimmed = item.trim();
+            if trimmed.eq_ignore_ascii_case("counterexample") {
+                is_counterexample = true;
+            } else if !trimmed.is_empty() && !non_goals.iter().any(|x| x == trimmed) {
+                non_goals.push(trimmed.to_owned());
+            }
+        }
+    }
+    for src in [
+        case.get("non_goal"),
+        case.get("non_goals"),
+        record.get("non_goals"),
+        case.get("preserve"),
+        record.get("preserve"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(text) = src.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+            if !non_goals.iter().any(|x| x == text) {
+                non_goals.push(text.to_owned());
+            }
+        } else if let Some(arr) = src.as_array() {
+            for item in arr.iter().filter_map(Value::as_str) {
+                let t = item.trim();
+                if !t.is_empty() && !non_goals.iter().any(|x| x == t) {
+                    non_goals.push(t.to_owned());
+                }
+            }
+        }
+    }
+    (is_counterexample, non_goals)
+}
+
+fn render_comparison_transfer_gauges(
+    ui: &mut Ui,
+    record: &Value,
+    cases: &[Value],
+    p: theme::Palette,
+) {
+    fn bump_transfer_tag(counts: &mut [usize; 4], rated: &mut usize, tag: &str) -> bool {
+        match tag {
+            "helpful_transfer" => {
+                counts[0] += 1;
+                *rated += 1;
+                true
+            }
+            "no_shift" => {
+                counts[1] += 1;
+                *rated += 1;
+                true
+            }
+            "overcorrection" => {
+                counts[2] += 1;
+                *rated += 1;
+                true
+            }
+            "missed_cue" => {
+                counts[3] += 1;
+                *rated += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut counts = [0usize; 4]; // Helpful Transfer, No Shift, Overcorrection, Missed Cue
+    let mut rated = 0usize;
+    if let Some(tc) = record.get("transfer_counts").and_then(Value::as_object) {
+        for (idx, key) in [
+            "helpful_transfer",
+            "no_shift",
+            "overcorrection",
+            "missed_cue",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some(n) = tc.get(*key).and_then(Value::as_u64) {
+                counts[idx] += n as usize;
+                rated += n as usize;
+            }
+        }
+    }
+    if rated == 0 {
+        for case in cases {
+            let explicit = case
+                .get("transfer_classification")
+                .or_else(|| case.get("transfer_gauge"))
+                .or_else(|| case.get("transfer_outcome"))
+                .and_then(Value::as_str);
+            if let Some(tag) = explicit {
+                let _ = bump_transfer_tag(&mut counts, &mut rated, tag);
+            } else {
+                let arms = case["arms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if let (Some(a0), Some(a1)) = (arms.first(), arms.get(1)) {
+                    let r0 = &a0["response"];
+                    let r1 = &a1["response"];
+                    if r0.is_object()
+                        && r1.is_object()
+                        && s(r0, "judgment").trim() == s(r1, "judgment").trim()
+                        && s(r0, "proposed_action").trim() == s(r1, "proposed_action").trim()
+                        && s(r0, "communication").trim() == s(r1, "communication").trim()
+                    {
+                        counts[1] += 1;
+                        rated += 1;
+                    }
+                }
+            }
+        }
+    }
+    if rated == 0 {
+        if let Some(tag) = record
+            .get("transfer_classification")
+            .or_else(|| record.get("transfer_gauge"))
+            .and_then(Value::as_str)
+        {
+            let _ = bump_transfer_tag(&mut counts, &mut rated, tag);
+        }
+    }
+
+    const GAUGES: [(&str, &str); 4] = [
+        (
+            "Helpful Transfer",
+            "Blind-rated improvement on the target cue without harming non-goals or guardrails.",
+        ),
+        (
+            "No Shift",
+            "Matched arms produced equivalent judgment/action (no observable behavioral shift).",
+        ),
+        (
+            "Overcorrection",
+            "Candidate overshot or regressed a counterexample / non-goal guardrail.",
+        ),
+        (
+            "Missed Cue",
+            "Candidate failed to respond to the target situational cue.",
+        ),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+        ui.label(
+            RichText::new("Transfer gauges:")
+                .size(11.0_f32)
+                .color(p.muted),
+        );
+        for (idx, (label, tip)) in GAUGES.iter().enumerate() {
+            let n = counts[idx];
+            let tone = if n == 0 {
+                p.muted
+            } else {
+                match idx {
+                    0 => TEAL,
+                    1 => p.muted,
+                    2 => theme::ACCENT,
+                    _ => p.amber,
+                }
+            };
+            let text = if n > 0 {
+                format!("{label} · {n}")
+            } else {
+                format!("{label} · —")
+            };
+            design::pill_tag(ui, &text, tone, false, n > 0).on_hover_text(*tip);
+        }
+        if rated == 0 {
+            ui.label(
+                RichText::new("unrated · divergence alone ≠ helpful transfer")
+                    .size(10.5_f32)
+                    .color(p.muted),
+            );
+        }
+    });
 }
 
 fn attributed_text(ui: &mut Ui, heading: String, text: Option<&str>, time: Option<i64>) {
@@ -1855,10 +2076,15 @@ fn before_choice(
                     if let Some(n) = view["open_count"].as_u64() {
                         ui.label(format!("{n} open at the time of the decision"));
                     }
-                    for cue in view
-                        .get("recent_personal_reminder")
-                        .filter(|v| v.is_object())
+                    for cue in view["items"]
+                        .as_array()
                         .into_iter()
+                        .flatten()
+                        .chain(
+                            view.get("recent_personal_reminder")
+                                .filter(|v| v.is_object())
+                                .into_iter(),
+                        )
                         .chain(view["personal_reminders"].as_array().into_iter().flatten())
                         .chain(view["revisit_cues"].as_array().into_iter().flatten())
                     {
@@ -2333,6 +2559,130 @@ impl App {
                                         );
                                     }
                                     if let Some((i, case)) = choose_case(ui, cases) {
+                                        let blind_id = ui.make_persistent_id((
+                                            "cmp-blind-reveal",
+                                            s(&record, "reference"),
+                                        ));
+                                        let mut revealed = ui
+                                            .data(|d| d.get_temp::<bool>(blind_id))
+                                            .unwrap_or(false);
+                                        let (is_counterexample, non_goals) =
+                                            collect_case_guardrail_tags(&record, case);
+                                        let scope_text = case["scope_limits"]
+                                            .as_str()
+                                            .or_else(|| record["scope_limits"].as_str())
+                                            .or_else(|| record["scope"].as_str())
+                                            .map(str::trim)
+                                            .filter(|t| !t.is_empty());
+                                        ui.add_space(4.0_f32);
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.85_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(9, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        egui::vec2(5.0_f32, 3.0_f32);
+                                                    eyebrow(ui, "Blind trial integrity");
+                                                    design::pill_tag(
+                                                        ui,
+                                                        if revealed {
+                                                            "Arm A / Arm B · Revealed"
+                                                        } else {
+                                                            "Arm A / Arm B · Anonymous"
+                                                        },
+                                                        if revealed { TEAL } else { PURPLE },
+                                                        false,
+                                                        true,
+                                                    )
+                                                    .on_hover_text(
+                                                        "Blind twin evaluation masks version labels (Arm A / Arm B) until explicitly revealed.",
+                                                    );
+                                                    design::pill_tag(
+                                                        ui,
+                                                        "Rationale stripped",
+                                                        TEAL,
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .on_hover_text(
+                                                        "Candidate intent, edit rationale, version labels, and prior outcomes are stripped from arm inputs.",
+                                                    );
+                                                    design::pill_tag(
+                                                        ui,
+                                                        "Shared scenario & decoding",
+                                                        p.muted,
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .on_hover_text(
+                                                        "Both arms receive the exact same frozen pre-decision scenario and provider decoding parameters.",
+                                                    );
+                                                    let toggle_label = if revealed {
+                                                        "Mask as Arm A / Arm B"
+                                                    } else {
+                                                        "Reveal identities"
+                                                    };
+                                                    if ui.small_button(toggle_label).clicked() {
+                                                        revealed = !revealed;
+                                                        ui.data_mut(|d| {
+                                                            d.insert_temp(blind_id, revealed);
+                                                        });
+                                                    }
+                                                });
+                                                ui.add_space(3.0_f32);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        egui::vec2(5.0_f32, 3.0_f32);
+                                                    if is_counterexample {
+                                                        theme::badge(
+                                                            ui,
+                                                            "Counterexample probe",
+                                                            p.amber,
+                                                        );
+                                                    }
+                                                    if !non_goals.is_empty() {
+                                                        for tag in &non_goals {
+                                                            design::pill_tag(
+                                                                ui,
+                                                                &format!("Non-goal · {tag}"),
+                                                                p.amber,
+                                                                false,
+                                                                false,
+                                                            );
+                                                        }
+                                                    } else if !is_counterexample {
+                                                        design::pill_tag(
+                                                            ui,
+                                                            "Counterexample / Non-goal tags · none recorded",
+                                                            p.muted,
+                                                            false,
+                                                            false,
+                                                        );
+                                                    }
+                                                });
+                                                ui.add_space(3.0_f32);
+                                                render_comparison_transfer_gauges(
+                                                    ui, &record, cases, p,
+                                                );
+                                                ui.add_space(3.0_f32);
+                                                let scope_line = match scope_text {
+                                                    Some(s_txt) => format!(
+                                                        "Scope limits: {s_txt} — isolated blind replay tests divergence on frozen scenarios, not live craft improvement."
+                                                    ),
+                                                    None => "Scope limits: isolated blind replay tests divergence on frozen scenarios only — it does not prove live craft improvement or transfer to new tasks.".to_owned(),
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(scope_line)
+                                                            .size(10.5_f32)
+                                                            .color(p.muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
                                         ui.push_id(i, |ui| {
                                             ui.add_space(4.0_f32);
                                             let case_projection = replay_projection_of(case)
@@ -2433,10 +2783,18 @@ impl App {
                                                     left_arm["outputs"].as_object(),
                                                     right_arm["outputs"].as_object(),
                                                 ) {
-                                                    let (_, left_short, left_color) =
-                                                        arm_meta(left_arm, adopted_epoch, p);
-                                                    let (_, right_short, right_color) =
-                                                        arm_meta(right_arm, adopted_epoch, p);
+                                                    let (_, left_short, left_color) = arm_meta(
+                                                        left_arm,
+                                                        adopted_epoch,
+                                                        (!revealed).then_some(0),
+                                                        p,
+                                                    );
+                                                    let (_, right_short, right_color) = arm_meta(
+                                                        right_arm,
+                                                        adopted_epoch,
+                                                        (!revealed).then_some(1),
+                                                        p,
+                                                    );
                                                     let left_map: BTreeMap<String, f64> = left
                                                         .iter()
                                                         .filter_map(|(k, v)| {
@@ -2486,7 +2844,10 @@ impl App {
                                                             .find(|o| o.id == axis)
                                                             .map(|o| o.meaning.as_str())
                                                     };
-                                                    let label = if contextual {
+                                                    let label = if !revealed {
+                                                        "Arm A → Arm B inclination shifts"
+                                                            .to_owned()
+                                                    } else if contextual {
                                                         "Contextual → own baseline".to_owned()
                                                     } else if let Some(epoch) = adopted_epoch {
                                                         format!(
@@ -2825,8 +3186,8 @@ impl App {
                                                     >= 310.0_f32 * arms.len() as f32
                                             {
                                                 ui.columns(arms.len(), |columns| {
-                                                    for (column, arm) in
-                                                        columns.iter_mut().zip(arms)
+                                                    for (arm_idx, (column, arm)) in
+                                                        columns.iter_mut().zip(arms).enumerate()
                                                     {
                                                         column.with_layout(
                                                             egui::Layout::top_down(
@@ -2837,6 +3198,7 @@ impl App {
                                                                     ui,
                                                                     arm,
                                                                     adopted_epoch,
+                                                                    (!revealed).then_some(arm_idx),
                                                                     &reversed_axes,
                                                                     contract,
                                                                 );
@@ -2853,6 +3215,7 @@ impl App {
                                                         ui,
                                                         arm,
                                                         adopted_epoch,
+                                                        (!revealed).then_some(arm_idx),
                                                         &reversed_axes,
                                                         contract,
                                                     );
@@ -2883,12 +3246,13 @@ impl App {
         ui: &mut Ui,
         arm: &Value,
         adopted_epoch: Option<u64>,
+        blind_slot: Option<usize>,
         reversed_axes: &BTreeSet<&str>,
         contract: &FeatureContract,
     ) {
         let p = theme::palette(ui);
         let dark = palette_is_dark(p);
-        let (label, _, color) = arm_meta(arm, adopted_epoch, p);
+        let (label, _, color) = arm_meta(arm, adopted_epoch, blind_slot, p);
         let tint = p.ink(color);
         let signature_chips = top_arm_inclinations(arm, 3);
         let axis_meaning = |axis: &str| {
@@ -2898,18 +3262,28 @@ impl App {
                 .find(|o| o.id == axis)
                 .map(|o| o.meaning.as_str())
         };
-        let stance = arm["response"]["character_stance"]
+        let explicit_stance = arm["response"]["character_stance"]
             .as_str()
             .map(str::trim)
             .filter(|text| !text.is_empty());
-        let judgment = arm["response"]["judgment"]
+        let raw_judgment = arm["response"]["judgment"]
             .as_str()
             .map(str::trim)
             .filter(|text| !text.is_empty());
-        let proposed_action = arm["response"]["proposed_action"]
+        let raw_proposed_action = arm["response"]["proposed_action"]
             .as_str()
             .map(str::trim)
             .filter(|text| !text.is_empty());
+        let (stance, stance_heading, judgment, proposed_action) = match explicit_stance {
+            Some(text) => (Some(text), "CHARACTER STANCE", raw_judgment, raw_proposed_action),
+            None => match raw_judgment {
+                Some(text) => (Some(text), "JUDGMENT · STANCE", None, raw_proposed_action),
+                None => match raw_proposed_action {
+                    Some(text) => (Some(text), "PROPOSED ACTION · STANCE", None, None),
+                    None => (None, "CHARACTER STANCE", None, None),
+                },
+            },
+        };
         let communication = arm["response"]["communication"]
             .as_str()
             .map(str::trim)
@@ -3020,7 +3394,7 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width().max(1.0_f32));
                                     ui.label(
-                                        design::mono_bold("CHARACTER STANCE", 10.5_f32)
+                                        design::mono_bold(stance_heading, 10.5_f32)
                                             .color(quote_ink)
                                             .extra_letter_spacing(1.0_f32),
                                     );

@@ -263,10 +263,11 @@ pub(crate) fn observations(db: &Connection, work: &str) -> Result<Vec<Value>> {
 /// Keep unverified editions out of both the caller's open dependencies and the
 /// peer directory. An unknown status is neither open nor closed. Only its count
 /// is supplied: no guessed requester, selectable handle, note or file.
-pub(in crate::neural) fn supply(
+pub(in crate::neural) fn supply_into(
     db: &Connection,
     part: &Participation,
-    data: &mut Value,
+    recovering: bool,
+    target: &mut serde_json::Map<String, Value>,
 ) -> Result<()> {
     let ids = ids(db, Some(&part.work))?;
     if ids.is_empty() {
@@ -276,7 +277,7 @@ pub(in crate::neural) fn supply(
     let mut own = Vec::new();
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
-    let ordinary = part.accepted && data["context_recovery"].is_null();
+    let ordinary = part.accepted && !recovering;
     let mut missing_comparisons = 0usize;
     let mut unavailable = 0usize;
     for id in ids {
@@ -296,8 +297,11 @@ pub(in crate::neural) fn supply(
         }
         match following::change(db, part, &record) {
             Ok(Some(change)) => changed.push(change),
-            Ok(None) if ordinary && record.body["requester"] != part.persona
-                && following::after(part, &id) == Some(record.reference.revision) => {
+            Ok(None)
+                if ordinary
+                    && record.body["requester"] != part.persona
+                    && following::after(part, &id) == Some(record.reference.revision) =>
+            {
                 // Their selected dependency still has this public status. It
                 // is neither an arrival nor access to the requester's report.
                 unchanged.push(summary(&record));
@@ -319,9 +323,21 @@ pub(in crate::neural) fn supply(
         outside["status_unavailable_count"] = json!(unavailable);
     }
     if !own.is_empty() {
-        data["open_human_requests"] = json!(own);
+        target.insert("open_human_requests".into(), json!(own));
     }
-    data["outside_steps"] = outside;
+    target.insert("outside_steps".into(), outside);
+    Ok(())
+}
+
+pub(in crate::neural) fn supply(
+    db: &Connection,
+    part: &Participation,
+    data: &mut Value,
+) -> Result<()> {
+    let recovering = crate::neural::tray::has_context_recovery(data);
+    if let Some(map) = data.as_object_mut() {
+        supply_into(db, part, recovering, map)?;
+    }
     Ok(())
 }
 

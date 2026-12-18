@@ -83,7 +83,8 @@ struct SymbolInstanceOverride {
 
 /// Parse a KiCad 6/7/8/9 schematic (`.kicad_sch`) into a [`SchematicDoc`].
 pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
-    let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad schematic".to_owned())?;
+    let parsed = parse_root(src).ok_or_else(|| "Empty or invalid KiCad schematic".to_owned())?;
+    let root = parsed.root;
     if root.tag() != Some("kicad_sch") {
         return Err(format!(
             "Expected (kicad_sch ...) root, found ({})",
@@ -110,6 +111,8 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
     let mut doc = SchematicDoc {
         title,
         paper_size,
+        had_unclosed_lists: parsed.had_unclosed_lists,
+        depth_capped: parsed.depth_capped,
         ..SchematicDoc::default()
     };
 
@@ -250,7 +253,9 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
 /// Parse a standalone KiCad symbol library (`.kicad_sym`) into a catalog [`SchematicDoc`]
 /// laid out in a clean non-overlapping grid.
 pub fn parse_symbol_lib(src: &str) -> Result<SchematicDoc, String> {
-    let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad symbol library".to_owned())?;
+    let parsed =
+        parse_root(src).ok_or_else(|| "Empty or invalid KiCad symbol library".to_owned())?;
+    let root = parsed.root;
     if root.tag() != Some("kicad_symbol_lib") {
         return Err(format!(
             "Expected (kicad_symbol_lib ...) root, found ({})",
@@ -348,6 +353,8 @@ pub fn parse_symbol_lib(src: &str) -> Result<SchematicDoc, String> {
         title: format!("Symbol Library ({total_syms} symbols)"),
         paper_size: None,
         symbols: local_symbols,
+        had_unclosed_lists: parsed.had_unclosed_lists,
+        depth_capped: parsed.depth_capped,
         ..SchematicDoc::default()
     };
     doc.bounds = compute_schematic_bounds(&doc);

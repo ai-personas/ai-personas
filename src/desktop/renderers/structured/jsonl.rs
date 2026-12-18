@@ -6,8 +6,8 @@ use super::common::{
     render_jsonl_record_body, single_line_excerpt, MAX_STRUCTURED_BYTES,
 };
 use crate::desktop::renderers::{
-    shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-    RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+    chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
+    RenderedView, RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
 };
 use crate::desktop::{data_view, design, theme};
 use eframe::egui::{self, RichText, Stroke, Ui};
@@ -66,6 +66,7 @@ impl FileRenderer for JsonlRenderer {
         let (text, truncated) = input.read_text_capped(MAX_STRUCTURED_BYTES)?;
         let mut records: Vec<(usize, serde_json::Value)> = Vec::new();
         let mut parse_errors: Vec<(usize, String, String)> = Vec::new();
+        let mut total_parse_errors: usize = 0;
         let mut key_order: Vec<String> = Vec::new();
         let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         let mut has_non_object = false;
@@ -89,6 +90,7 @@ impl FileRenderer for JsonlRenderer {
                     records.push((idx + 1, val));
                 }
                 Err(err) => {
+                    total_parse_errors = total_parse_errors.saturating_add(1);
                     if parse_errors.len() < 100 {
                         parse_errors.push((
                             idx + 1,
@@ -138,20 +140,30 @@ impl FileRenderer for JsonlRenderer {
             MetadataChip::plain(counted(records.len(), "record", "records")),
             MetadataChip::plain(counted(key_order.len(), "key", "keys")),
         ];
-        if !parse_errors.is_empty() {
-            cached_chips.push(MetadataChip::tinted(
-                counted(parse_errors.len(), "malformed line", "malformed lines"),
-                theme::ACCENT,
-            ));
+        if total_parse_errors > 0 {
+            let err_chip = if total_parse_errors > parse_errors.len() {
+                format!(
+                    "{total_parse_errors} malformed lines (showing first {})",
+                    parse_errors.len()
+                )
+            } else {
+                counted(total_parse_errors, "malformed line", "malformed lines")
+            };
+            cached_chips.push(MetadataChip::tinted(err_chip, chrome_kit::AMBER_TONE));
         }
         if truncated {
-            cached_chips.push(MetadataChip::tinted("truncated at 24 MB", theme::ACCENT));
+            cached_chips.push(MetadataChip::tinted(
+                "Truncated at 24 MiB",
+                chrome_kit::AMBER_TONE,
+            ));
         }
 
         Ok(Box::new(JsonlView {
             rows,
             records,
             parse_errors,
+            total_parse_errors,
+            truncated,
             cached_chips,
             mode: JsonlMode::Table,
             inspector_index: 0,
@@ -177,6 +189,8 @@ struct JsonlView {
     rows: Vec<Vec<String>>,
     records: Vec<(usize, serde_json::Value)>,
     parse_errors: Vec<(usize, String, String)>,
+    total_parse_errors: usize,
+    truncated: bool,
     cached_chips: Vec<MetadataChip>,
     mode: JsonlMode,
     inspector_index: usize,
@@ -336,9 +350,26 @@ impl RenderedView for JsonlView {
         self.cached_chips.clone()
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        if self.truncated {
+            Some(
+                "Showing first 24 MiB of JSONL stream — record counts, schema union, and parse errors reflect only the loaded prefix."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
         let p = theme::palette(ui);
         let safe = shell::hud_safe_zones(ui.ctx());
+
+        if self.truncated && !shell::shell_truncation_banner_active(ui.ctx()) {
+            if let Some(msg) = self.truncation_notice() {
+                chrome_kit::amber_notice_banner(ui, &msg);
+            }
+        }
 
         if self.mode == JsonlMode::Inspect {
             self.ensure_inspector_filter();
@@ -357,9 +388,15 @@ impl RenderedView for JsonlView {
         } else {
             0
         };
-        let inline_parse_warnings = !self.parse_errors.is_empty() && safe.top_right_inset > 0.0_f32;
+        let inline_parse_warnings = self.total_parse_errors > 0 && safe.top_right_inset > 0.0_f32;
         let show_errors = self.show_errors;
-        let parse_err_count = self.parse_errors.len();
+        let parse_err_count = self.total_parse_errors;
+        let shown_err_count = self.parse_errors.len();
+        let parse_err_summary = if parse_err_count > shown_err_count {
+            format!("{parse_err_count} malformed lines (showing first {shown_err_count})")
+        } else {
+            counted(parse_err_count, "malformed line", "malformed lines")
+        };
         let mut next_mode = self.mode;
         let mut next_idx = self.inspector_index;
         let mut toggled_err_left = false;
@@ -437,15 +474,14 @@ impl RenderedView for JsonlView {
             if inline_parse_warnings {
                 design::divider_v(ui, 14.0_f32);
                 let err_lbl = format!(
-                    "{} {}",
-                    counted(parse_err_count, "parse warning", "parse warnings"),
+                    "{parse_err_summary} {}",
                     if show_errors { "▾" } else { "▸" }
                 );
                 if compact_tinted_seg_button(
                     ui,
                     &err_lbl,
                     show_errors,
-                    theme::ACCENT,
+                    p.amber,
                     p,
                 )
                 .clicked()
@@ -457,15 +493,14 @@ impl RenderedView for JsonlView {
         let render_top_right = |ui: &mut Ui| {
             if parse_err_count > 0 && !inline_parse_warnings {
                 let err_lbl = format!(
-                    "{} {}",
-                    counted(parse_err_count, "parse warning", "parse warnings"),
+                    "{parse_err_summary} {}",
                     if show_errors { "▾" } else { "▸" }
                 );
                 if compact_tinted_seg_button(
                     ui,
                     &err_lbl,
                     show_errors,
-                    theme::ACCENT,
+                    p.amber,
                     p,
                 )
                 .clicked()
@@ -492,11 +527,23 @@ impl RenderedView for JsonlView {
             ui.add_space(4.0_f32);
             egui::Frame::new()
                 .fill(p.panel)
-                .stroke(Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.45_f32)))
+                .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.45_f32)))
                 .corner_radius(6)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().max(1.0_f32));
+                    if self.total_parse_errors > self.parse_errors.len() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} malformed lines (showing first {})",
+                                self.total_parse_errors,
+                                self.parse_errors.len()
+                            ))
+                            .size(11.0_f32)
+                            .color(p.ink(p.amber)),
+                        );
+                        ui.add_space(3.0_f32);
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("jsonl-parse-errors")
                         .max_height(110.0_f32)

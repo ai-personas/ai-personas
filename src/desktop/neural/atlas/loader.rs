@@ -5,7 +5,7 @@ use super::{
     model, portrait, Atlas, Values,
 };
 use ai_personas::{
-    neural::protocol::Persona,
+    neural::protocol::{Persona, PersonaOrigin},
     persona_model::{Appraisal, FeatureContract, FeatureValue, ModelPackage},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -25,14 +25,23 @@ struct LoadedProfile {
     origin: String,
     seed: String,
     seed_author: String,
+    persona_origin: PersonaOrigin,
 }
 
 impl LoadedProfile {
     fn to_profile(&self) -> model::Profile {
+        let compass_package = match &self.persona_origin {
+            PersonaOrigin::ImportedCompass { package_digest, .. } => {
+                Some(format!("object:{package_digest}"))
+            }
+            _ => None,
+        };
         model::Profile {
             label: self.label.clone(),
             identity: self.identity.clone(),
             origin: self.origin.clone(),
+            persona_origin: self.persona_origin.clone(),
+            compass_package,
             seed: self.seed.clone(),
             seed_author: self.seed_author.clone(),
         }
@@ -202,6 +211,17 @@ struct ModelChangeRow {
 }
 
 impl LoadedAtlasModels {
+    pub(super) fn persona_origin(&self, owner: &str) -> Option<&PersonaOrigin> {
+        self.people
+            .iter()
+            .find(|p| p.owner == owner)
+            .and_then(|p| match &p.reading {
+                LoadedPersonaReading::Pending { profile }
+                | LoadedPersonaReading::Available { profile, .. } => Some(&profile.persona_origin),
+                LoadedPersonaReading::Unavailable { .. } => None,
+            })
+    }
+
     pub(super) fn load(
         db: &Connection,
         identities: Vec<String>,
@@ -318,11 +338,31 @@ impl LoadedAtlasModels {
         let orig_bytes = decode_verified_bytes(&orig_digest, row.origin_bytes)?;
         let seed: Persona = serde_json::from_slice(&orig_bytes).map_err(|e| e.to_string())?;
 
+        let persona_origin = if matches!(now.origin, PersonaOrigin::FreshSeed) {
+            seed.origin.clone()
+        } else {
+            now.origin.clone()
+        };
+        let imported_compass = match &seed.origin {
+            PersonaOrigin::ImportedCompass {
+                package_digest,
+                source,
+            } => Some((package_digest.as_str(), source.as_str())),
+            _ => None,
+        };
+        let valid_seed_state = match imported_compass {
+            Some((pkg_digest, _)) => {
+                !pkg_digest.is_empty()
+                    && seed.epoch == 1
+                    && seed.model.as_deref() == Some(pkg_digest)
+            }
+            None => seed.epoch == 0 && seed.model.is_none(),
+        };
+
         if row.version_head_digest.as_deref() != Some(row.head_digest.as_str())
             || now.id != row.id
             || seed.id != row.id
-            || seed.epoch != 0
-            || seed.model.is_some()
+            || !valid_seed_state
             || seed.seed != now.seed
             || seed.seed_author != now.seed_author
         {
@@ -335,10 +375,38 @@ impl LoadedAtlasModels {
             origin: format!("persona:{}@1", row.id),
             seed: seed.seed,
             seed_author: seed.seed_author,
+            persona_origin,
         };
 
-        let mut epochs = Vec::with_capacity(changes.len());
+        let mut epochs =
+            Vec::with_capacity(changes.len() + usize::from(imported_compass.is_some()));
         let mut previous: Option<String> = None;
+        if let Some((pkg_digest, import_source)) = imported_compass {
+            let (pkg, numerical) = load_or_get_package(
+                db,
+                pkg_digest,
+                &row.id,
+                contract,
+                packages,
+                arch_by_package,
+            )?;
+            let reason = if import_source.trim().is_empty() {
+                "Imported pre-existing compass weights at Epoch 1.".to_owned()
+            } else {
+                format!("Imported pre-existing compass weights from {import_source} at Epoch 1.")
+            };
+            epochs.push(LoadedEpoch {
+                epoch: 1,
+                kind: "imported_compass".to_owned(),
+                change: format!("persona:{}@1", row.id),
+                decision: format!("persona:{}@1", row.id),
+                reason,
+                package: format!("object:{pkg_digest}"),
+                numerical,
+                model: pkg,
+            });
+            previous = Some(pkg_digest.to_owned());
+        }
         for change in changes {
             let call = change
                 .invocation
@@ -347,6 +415,23 @@ impl LoadedAtlasModels {
                 .ok_or_else(|| "Model switch lacks invocation".to_owned())?;
             let event_bytes = read_verified_object_bytes(db, &change.digest)?;
             let event: Value = serde_json::from_slice(&event_bytes).map_err(|e| e.to_string())?;
+
+            if let Some((pkg_digest, _)) = imported_compass {
+                if epochs.len() == 1
+                    && event["epoch"].as_u64() == Some(1)
+                    && event["model"].as_str() == Some(pkg_digest)
+                {
+                    if let Some(reason) = event["choice"]["reason"]
+                        .as_str()
+                        .filter(|r| !r.trim().is_empty())
+                    {
+                        epochs[0].reason = reason.to_owned();
+                    }
+                    epochs[0].change = format!("experience:event-{}@1", change.seq);
+                    epochs[0].decision = format!("experience:{call}@1");
+                    continue;
+                }
+            }
 
             let epoch = epochs.len() as u64 + 1;
             if event["epoch"].as_u64() != Some(epoch) {
@@ -368,7 +453,9 @@ impl LoadedAtlasModels {
             let kind = match choice["kind"].as_str() {
                 Some("activate") => {
                     let expected_matches = match (choice.get("expected_model"), previous.as_deref()) {
-                        (Some(v), Some(p)) => v.as_str() == Some(p),
+                        (Some(v), Some(p)) => {
+                            v.as_str().map(|s| s.strip_prefix("object:").unwrap_or(s)) == Some(p)
+                        }
                         (Some(v), None) => v.is_null(),
                         (None, None) => true,
                         (None, Some(_)) => false,
@@ -385,9 +472,15 @@ impl LoadedAtlasModels {
                     }
                 }
                 Some("rollback") => {
+                    let expected_model = choice["expected_model"]
+                        .as_str()
+                        .map(|s| s.strip_prefix("object:").unwrap_or(s));
+                    let target_model = choice["model"]
+                        .as_str()
+                        .map(|s| s.strip_prefix("object:").unwrap_or(s));
                     if previous.is_none()
-                        || choice["expected_model"].as_str() != previous.as_deref()
-                        || choice["model"].as_str() != Some(model_digest)
+                        || expected_model != previous.as_deref()
+                        || target_model != Some(model_digest)
                     {
                         return Err(
                             "Model switches do not form one continuous adoption history".into(),

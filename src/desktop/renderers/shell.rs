@@ -9,8 +9,8 @@
 //! quick-peek, File History) can embed `ViewerShell` directly.
 
 use super::{
-    plugins, FormatPresentation, ProbeConfidence, RenderInput, RenderOutcome, RenderProfile,
-    RendererOffer, RendererRegistry, ShellAction, ViewCapabilities, ViewCommand,
+    chrome_kit, plugins, FormatPresentation, ProbeConfidence, RenderInput, RenderOutcome,
+    RenderProfile, RendererOffer, RendererRegistry, ShellAction, ViewCapabilities, ViewCommand,
 };
 use crate::desktop::{design, fmt, theme};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
@@ -43,6 +43,7 @@ pub struct HudSafeZones {
 }
 
 const HUD_SAFE_ZONES_KEY: &str = "personas-viewer-shell-hud-safe-zones";
+const SHELL_TRUNCATION_BANNER_KEY: &str = "personas-viewer-shell-truncation-banner";
 
 pub fn hud_safe_zones(ctx: &egui::Context) -> HudSafeZones {
     ctx.data(|d| d.get_temp::<HudSafeZones>(egui::Id::new(HUD_SAFE_ZONES_KEY)))
@@ -51,6 +52,15 @@ pub fn hud_safe_zones(ctx: &egui::Context) -> HudSafeZones {
 
 pub(crate) fn set_hud_safe_zones(ctx: &egui::Context, zones: HudSafeZones) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(HUD_SAFE_ZONES_KEY), zones));
+}
+
+pub(crate) fn shell_truncation_banner_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(SHELL_TRUNCATION_BANNER_KEY)))
+        .unwrap_or(false)
+}
+
+fn set_shell_truncation_banner_active(ctx: &egui::Context, active: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHELL_TRUNCATION_BANNER_KEY), active));
 }
 
 struct PendingRenderJob {
@@ -1675,6 +1685,20 @@ impl ViewerShell {
             self.copied_until = Some(now + COPIED_FEEDBACK_SECS);
         }
 
+        // 1b. Slim always-visible amber honesty banner whenever the active view reports
+        // truncation, partial parsing, downscaling, or omitted content.
+        let truncation_notice = if self.pending_render.is_none() {
+            self.outcome
+                .as_ref()
+                .and_then(|o| o.view.truncation_notice())
+        } else {
+            None
+        };
+        if let Some(ref notice) = truncation_notice {
+            chrome_kit::amber_notice_banner(ui, notice);
+        }
+        let banner_active = truncation_notice.is_some();
+
         // 2. Active view body filling 100% of vertical space below the 32px header
         let avail_h = ui.available_height();
         let body_height = match self.profile {
@@ -1722,6 +1746,7 @@ impl ViewerShell {
                 .unwrap_or("none"),
         );
 
+        set_shell_truncation_banner_active(ui.ctx(), banner_active);
         let body_resp = ui.allocate_ui_with_layout(
             egui::vec2(body_w, body_height),
             egui::Layout::top_down(egui::Align::Min),
@@ -1821,6 +1846,7 @@ impl ViewerShell {
         );
         // Reset HUD safe zones immediately after body render so sibling surfaces are unaffected.
         set_hud_safe_zones(ui.ctx(), HudSafeZones::default());
+        set_shell_truncation_banner_active(ui.ctx(), false);
 
         if cancelled_pending {
             self.cancel_pending_render();
@@ -1885,6 +1911,10 @@ impl ViewerShell {
                 egui::vec2(find_w, find_h),
             );
             let find_status = self.outcome.as_ref().and_then(|o| o.view.find_status());
+            let find_capped = self
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.view.find_matches_capped());
             let find_id = self.id_salt.with("find-input");
             let mut query_changed = false;
             let mut do_prev = false;
@@ -1919,7 +1949,13 @@ impl ViewerShell {
                             ui.spacing_mut().item_spacing.x = 3.0_f32;
                             ui.spacing_mut().button_padding = egui::vec2(4.0_f32, 1.0_f32);
 
-                            let status_text = find_status.map(|(cur, total)| format!("{cur}/{total}"));
+                            let status_text = find_status.map(|(cur, total)| {
+                                if find_capped && total > 0 {
+                                    format!("{cur}/{total}+")
+                                } else {
+                                    format!("{cur}/{total}")
+                                }
+                            });
                             let status_w = if let Some(txt) = &status_text {
                                 egui::WidgetText::from(
                                     RichText::new(txt).monospace().size(10.5_f32),

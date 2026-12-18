@@ -22,7 +22,7 @@ pub(super) fn observed(
         .reference
         .revision
         .max(*previous.get(id).unwrap_or(&0));
-    for change in snapshot.data["outside_steps"]["followed_editions"]
+    for change in crate::neural::tray::outside_steps(&snapshot.data)["followed_editions"]
         .as_array()
         .into_iter()
         .flatten()

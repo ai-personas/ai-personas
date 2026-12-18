@@ -2,11 +2,12 @@
 //! *adopted* packages. Nothing here supplies context or changes a persona.
 use super::{character_paths, failure, store, subject, Result};
 use crate::{
-    neural::protocol::Persona,
+    neural::protocol::{Persona, PersonaOrigin},
     persona_model::{Appraisal, FeatureContract, FeatureValue},
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Values = BTreeMap<String, f64>;
@@ -63,6 +64,9 @@ pub struct Profile {
     pub label: String,
     pub identity: String,
     pub origin: String,
+    pub persona_origin: PersonaOrigin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compass_package: Option<String>,
     pub seed: String,
     pub seed_author: String,
 }
@@ -204,11 +208,30 @@ fn history(
     let origin = store::exact(db, &format!("persona:{owner}@1"))?;
     let now: Persona = serde_json::from_value(head.body)?;
     let seed: Persona = serde_json::from_value(origin.body)?;
+    let persona_origin = if matches!(now.origin, PersonaOrigin::FreshSeed) {
+        seed.origin.clone()
+    } else {
+        now.origin.clone()
+    };
+    let imported_compass = match &seed.origin {
+        PersonaOrigin::ImportedCompass {
+            package_digest,
+            source,
+        } => Some((package_digest.as_str(), source.as_str())),
+        _ => None,
+    };
+    let valid_seed_state = match imported_compass {
+        Some((pkg_digest, _)) => {
+            !pkg_digest.is_empty()
+                && seed.epoch == 1
+                && seed.model.as_deref() == Some(pkg_digest)
+        }
+        None => seed.epoch == 0 && seed.model.is_none(),
+    };
     if store::exact(db, &identity)?.reference != head.reference
         || now.id != owner
         || seed.id != owner
-        || seed.epoch != 0
-        || seed.model.is_some()
+        || !valid_seed_state
         || seed.seed != now.seed
         || seed.seed_author != now.seed_author
     {
@@ -216,20 +239,73 @@ fn history(
             "Identity or starting profile differs from its retained record",
         ));
     }
+    let compass_package = imported_compass.map(|(pkg_digest, _)| format!("object:{pkg_digest}"));
     let profile = Profile {
         label: now.label,
         identity,
         origin: origin.reference.handle(),
+        persona_origin,
+        compass_package,
         seed: seed.seed,
         seed_author: seed.seed_author,
     };
-    let mut statement =
-        db.prepare("SELECT seq FROM events WHERE actor=?1 AND kind='model_changed' ORDER BY seq")?;
-    let changes = statement.query_map([owner], |row| row.get::<_, i64>(0))?;
+    let mut statement = db.prepare(
+        "SELECT seq, digest, invocation FROM events WHERE actor=?1 AND kind='model_changed' ORDER BY seq",
+    )?;
+    let changes: Vec<(i64, String, Option<String>)> = statement
+        .query_map([owner], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     let mut epochs = Vec::new();
     let mut previous = None;
-    for change in changes {
-        let reference = format!("experience:event-{}@1", change?);
+    if let Some((pkg_digest, import_source)) = imported_compass {
+        let package = character_paths::package(db, pkg_digest, owner)?;
+        let reason = if import_source.trim().is_empty() {
+            "Imported pre-existing compass weights at Epoch 1.".to_owned()
+        } else {
+            format!("Imported pre-existing compass weights from {import_source} at Epoch 1.")
+        };
+        epochs.push(Epoch {
+            epoch: 1,
+            kind: "imported_compass".to_owned(),
+            change: origin.reference.handle(),
+            decision: origin.reference.handle(),
+            reason,
+            package: format!("object:{pkg_digest}"),
+            numerical: package.numerical_digest(contract).map_err(failure)?,
+            inclinations: package
+                .evaluate(contract, appraisal)
+                .map_err(failure)?
+                .inclinations(),
+        });
+        previous = Some(pkg_digest.to_owned());
+    }
+    for (seq, event_digest, invocation) in changes {
+        let reference = format!("experience:event-{seq}@1");
+        if let Some((pkg_digest, _)) = imported_compass {
+            if epochs.len() == 1 {
+                let event: Value = store::object(db, &event_digest)?;
+                if event["epoch"].as_u64() == Some(1) && event["model"].as_str() == Some(pkg_digest)
+                {
+                    if let Some(reason) = event["choice"]["reason"]
+                        .as_str()
+                        .filter(|r| !r.trim().is_empty())
+                    {
+                        epochs[0].reason = reason.to_owned();
+                    }
+                    epochs[0].change = reference;
+                    if let Some(call) = invocation.as_deref().filter(|s| !s.is_empty()) {
+                        epochs[0].decision = format!("experience:{call}@1");
+                    }
+                    continue;
+                }
+            }
+        }
         // The same verifier as the single-generation inspector: accepted
         // decision, authoring candidate, exact persona versions and switch.
         let switch = subject::resolve(db, Some(owner), &reference)?;

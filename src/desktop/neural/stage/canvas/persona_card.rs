@@ -2,7 +2,7 @@
 //! command/handoff badges, and status/tool pills.
 use super::super::super::{widgets, TEAL};
 use super::super::{
-    model::{clip, Node, NowState, PersonaNow},
+    model::{clip, Entry, Node, NowState, PersonaNow, StageModel, WorkNode},
     state_color,
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, View,
@@ -31,6 +31,160 @@ const SIGIL_SIZE: f32 = 48.0_f32;
 const SIGIL_COMPACT_SIZE: f32 = 38.0_f32;
 const SIGIL_RAIL_SIZE: f32 = 34.0_f32;
 const PERSONA_MIN_H: f32 = 74.0_f32;
+
+fn active_social_work<'a>(view: &View<'a>, person: &PersonaNow) -> Option<&'a WorkNode> {
+    if let Some(wid) = view.scope_work {
+        return view.model.work(wid).filter(|w| w.is_social());
+    }
+    person
+        .work
+        .as_deref()
+        .and_then(|wid| view.model.work(wid))
+        .filter(|w| w.is_social())
+}
+
+fn consider_persona_room_entry<'a>(
+    model: &'a StageModel,
+    work_id: &str,
+    persona_id: &str,
+    seq: i64,
+    best_dialogue: &mut Option<&'a Entry>,
+    best_invite: &mut Option<&'a Entry>,
+) {
+    let Some(entry) = model.entry(seq) else {
+        return;
+    };
+    if entry.work != work_id || entry.actor != persona_id {
+        return;
+    }
+    if entry.full_text.trim().is_empty() && entry.summary.trim().is_empty() {
+        return;
+    }
+    match entry.kind.as_str() {
+        "message" | "reply" => {
+            if best_dialogue.is_none_or(|prev| entry.seq > prev.seq) {
+                *best_dialogue = Some(entry);
+            }
+        }
+        "invitation_response" => {
+            if best_invite.is_none_or(|prev| entry.seq > prev.seq) {
+                *best_invite = Some(entry);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn latest_persona_room_entry<'a>(
+    model: &'a StageModel,
+    work_id: &str,
+    persona_id: &str,
+) -> Option<&'a Entry> {
+    let mut best_dialogue: Option<&'a Entry> = None;
+    let mut best_invite: Option<&'a Entry> = None;
+
+    if let Some(seqs) = model.recent_dialogue_by_work.get(work_id) {
+        for &seq in seqs {
+            consider_persona_room_entry(
+                model,
+                work_id,
+                persona_id,
+                seq,
+                &mut best_dialogue,
+                &mut best_invite,
+            );
+        }
+    }
+    if let Some(seqs) = model.recent_by_work.get(work_id) {
+        for &seq in seqs {
+            consider_persona_room_entry(
+                model,
+                work_id,
+                persona_id,
+                seq,
+                &mut best_dialogue,
+                &mut best_invite,
+            );
+        }
+    }
+    if best_dialogue.is_none() {
+        if let Some(seqs) = model.recent_by_persona.get(persona_id) {
+            for &seq in seqs {
+                consider_persona_room_entry(
+                    model,
+                    work_id,
+                    persona_id,
+                    seq,
+                    &mut best_dialogue,
+                    &mut best_invite,
+                );
+            }
+        }
+    }
+
+    best_dialogue.or(best_invite)
+}
+
+fn is_task_jargon_in_social(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.contains("result.deliver")
+        || lower.contains("workspace.")
+        || lower.contains("command.")
+        || lower.contains("delivery.")
+        || lower.contains("outcome.")
+        || lower.contains("asset.")
+        || lower.starts_with("running ")
+        || lower.starts_with("queued ")
+        || lower.starts_with("verifying ")
+}
+
+fn is_generic_room_doing(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "" | "Quiet on the Stage"
+            | "No open work"
+            | "Participating"
+            | "Ready to continue"
+            | "Chose to wait"
+            | "Waiting"
+            | "Preparing next step…"
+            | "Deciding what to do"
+            | "Stopped on this work"
+    )
+}
+
+fn clean_room_entry_note(entry: &Entry, root: &std::path::Path) -> Option<String> {
+    let raw = if !entry.full_text.trim().is_empty() {
+        entry.full_text.trim()
+    } else {
+        entry.summary.trim()
+    };
+    let cleaned =
+        stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(raw, root));
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn social_room_fallback_status(work: &WorkNode, person: &PersonaNow) -> String {
+    if work.invited_members.iter().any(|m| m == &person.id) {
+        return "Invited to the tea room".to_owned();
+    }
+    if let Some((_, reason)) = work.declined_members.iter().find(|(m, _)| m == &person.id) {
+        let r = reason.trim();
+        return if r.is_empty() {
+            "Declined invitation".to_owned()
+        } else {
+            format!("Declined: {}", clip(r, 120))
+        };
+    }
+    if !work.is_open() {
+        return "Tea room closed".to_owned();
+    }
+    if work.members.iter().any(|m| m == &person.id) {
+        return "In the room · listening".to_owned();
+    }
+    "Quiet in the room".to_owned()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_personas_column<'a>(
@@ -151,7 +305,7 @@ pub(super) fn paint_personas_column<'a>(
                         }
                     }
                 }
-                ui.add_space(16.0_f32);
+                ui.add_space(6.0_f32);
             });
         (hidden_above, hidden_below)
     });
@@ -163,12 +317,13 @@ pub(super) fn paint_personas_column<'a>(
             .canvas
             .lerp_to_gamma(p.plinth, if dark { 0.56_f32 } else { 0.50_f32 });
         let step_y = (scroll_out.content_size.y / personas.len().max(1) as f32).max(96.0_f32);
-        if scroll_out.state.offset.y > 4.0_f32
+        if hidden_above > 0
+            && scroll_out.state.offset.y > 4.0_f32
             && paint_col_vscroll_cue(
                 ui,
                 col_rect,
                 true,
-                hidden_above.max(1),
+                hidden_above,
                 bay_bg,
                 nudge_id.with("up"),
                 p,
@@ -180,12 +335,13 @@ pub(super) fn paint_personas_column<'a>(
             ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
             ui.ctx().request_repaint();
         }
-        if scroll_out.state.offset.y < max_offset - 4.0_f32
+        if hidden_below > 0
+            && scroll_out.state.offset.y < max_offset - 4.0_f32
             && paint_col_vscroll_cue(
                 ui,
                 col_rect,
                 false,
-                hidden_below.max(1),
+                hidden_below,
                 bay_bg,
                 nudge_id.with("down"),
                 p,
@@ -218,7 +374,7 @@ fn paint_col_vscroll_cue(
     if col_rect.width() < 80.0_f32 || col_rect.height() < 64.0_f32 {
         return false;
     }
-    let fade_h = if is_top { 16.0_f32 } else { 22.0_f32 };
+    let fade_h = if is_top { 10.0_f32 } else { 14.0_f32 };
     let fade_rect = if is_top {
         Rect::from_min_max(
             pos2(col_rect.left() + 2.0_f32, col_rect.top()),
@@ -230,7 +386,7 @@ fn paint_col_vscroll_cue(
             pos2(col_rect.right() - 2.0_f32, col_rect.bottom()),
         )
     };
-    let solid = Color32::from_rgb(bay_bg.r(), bay_bg.g(), bay_bg.b());
+    let solid = Color32::from_rgb(bay_bg.r(), bay_bg.g(), bay_bg.b()).gamma_multiply(0.84_f32);
     let (top_col, bot_col) = if is_top {
         (solid, Color32::TRANSPARENT)
     } else {
@@ -243,7 +399,7 @@ fn paint_col_vscroll_cue(
     mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
-    let painter = ui.painter().with_clip_rect(col_rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(col_rect));
     painter.add(egui::Shape::mesh(mesh));
 
     let label = if is_top {
@@ -251,24 +407,23 @@ fn paint_col_vscroll_cue(
     } else {
         format!("▾ {hidden_count} more")
     };
-    let galley = WidgetText::from(design::mono_bold(&label, 9.5_f32)).into_galley(
+    let galley = WidgetText::from(design::mono_bold(&label, 9.0_f32)).into_galley(
         ui,
         Some(TextWrapMode::Extend),
         f32::INFINITY,
         TextStyle::Small,
     );
     let gsz = galley.size();
-    let pill_w = (gsz.x + 14.0_f32).ceil();
-    let pill_h = 18.0_f32;
+    let pill_w = (gsz.x + 12.0_f32).ceil();
+    let pill_h = 16.0_f32;
     let pill_y = if is_top {
-        col_rect.top() + 3.0_f32
+        col_rect.top() + 2.0_f32
     } else {
-        col_rect.bottom() - pill_h - 3.0_f32
+        col_rect.bottom() - pill_h - 2.0_f32
     };
-    let pill_rect = Rect::from_min_size(
-        pos2(col_rect.center().x - pill_w * 0.5_f32, pill_y),
-        vec2(pill_w, pill_h),
-    );
+    // Tuck cleanly into the right edge (clear of the overlay scrollbar and left-aligned card footer text).
+    let pill_x = (col_rect.right() - 14.0_f32 - pill_w).max(col_rect.left() + COL_INSET_X + 4.0_f32);
+    let pill_rect = Rect::from_min_size(pos2(pill_x, pill_y), vec2(pill_w, pill_h));
     let resp = ui
         .interact(pill_rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -354,44 +509,98 @@ fn paint_persona_card(
         lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus)
     };
     let persona_col = view.color(&person.id);
-    let state_tone = state_color(person.state, p);
+    let social_work = (!in_delta_rail)
+        .then(|| active_social_work(view, person))
+        .flatten();
+    let in_social_room = social_work.is_some();
+    let person_primary_in_scope = match view.scope_work {
+        Some(wid) => person.work.as_deref() == Some(wid),
+        None => true,
+    };
+    let display_state = if let Some(sw) = social_work {
+        if person_primary_in_scope {
+            person.state
+        } else if sw.invited_members.iter().any(|m| m == &person.id) {
+            NowState::Invited
+        } else if sw.declined_members.iter().any(|(m, _)| m == &person.id) {
+            NowState::Declined
+        } else if !sw.is_open() {
+            NowState::Stopped
+        } else {
+            NowState::Waiting
+        }
+    } else {
+        person.state
+    };
+    let is_live_in_card = display_state.is_live() && (!in_social_room || person_primary_in_scope);
+    let state_tone = state_color(display_state, p);
 
-    let (rev_count, latest_rev) = match view.scope_work {
-        None => (
-            ledger.persona_revision_count(&person.id),
-            ledger.latest_for_persona(&person.id),
-        ),
-        Some(wid) => {
-            let mut count = 0usize;
-            let mut latest = None;
-            if let Some(idxs) = ledger.by_persona.get(&person.id) {
-                for &idx in idxs {
-                    if let Some(rev) = ledger.revisions.get(idx) {
-                        if rev.work_id == wid {
-                            count += 1;
-                            latest = Some(rev);
+    let effective_work = view.scope_work.or(person.work.as_deref());
+    let rev_scope = if in_delta_rail {
+        view.scope_work
+    } else {
+        effective_work
+    };
+    let (rev_count, latest_rev) = if in_social_room {
+        // Keep Evening Tea / social room persona cards clean of unrelated task file/asset chips.
+        (0, None)
+    } else {
+        match rev_scope {
+            None => (
+                ledger.persona_revision_count(&person.id),
+                ledger.latest_for_persona(&person.id),
+            ),
+            Some(wid) => {
+                let mut count = 0usize;
+                let mut latest = None;
+                if let Some(idxs) = ledger.by_persona.get(&person.id) {
+                    for &idx in idxs {
+                        if let Some(rev) = ledger.revisions.get(idx) {
+                            if rev.work_id == wid {
+                                count += 1;
+                                latest = Some(rev);
+                            }
                         }
                     }
                 }
+                (count, latest)
             }
-            (count, latest)
         }
     };
 
-    let flow_p = (!in_delta_rail).then(|| view.flow.persona(&person.id)).flatten();
-    let cmd_summary = flow_p
-        .and_then(|fp| fp.live_command.as_deref().or(fp.last_command.as_deref()));
+    let flow_p = (!in_delta_rail && !in_social_room)
+        .then(|| view.flow.persona_for_scope(&person.id, effective_work))
+        .flatten();
+    let cmd_summary = flow_p.and_then(|fp| match effective_work {
+        None => fp.live_command.as_deref().or(fp.last_command.as_deref()),
+        Some(wid) => fp
+            .live_command
+            .as_deref()
+            .filter(|c| c.work_id == wid)
+            .or_else(|| {
+                fp.recent_commands
+                    .iter()
+                    .find(|c| c.work_id == wid)
+                    .map(Arc::as_ref)
+            }),
+    });
     let self_iter_streak = flow_p.map_or(0, |fp| fp.self_iteration_streak);
     let is_self_loop = flow_p
         .and_then(|fp| fp.last_passed_to.as_ref())
         .is_some_and(|t| matches!(t, RelayTarget::SelfLoop { .. }));
     let docked_handoff = (!in_delta_rail)
-        .then(|| view.flow.hottest_peer_handoff_for(view.scope_work))
+        .then(|| view.flow.hottest_peer_handoff_for(effective_work))
         .flatten()
-        .filter(|h| h.to == person.id);
+        .filter(|h| h.to == person.id)
+        .filter(|h| effective_work.is_none_or(|wid| h.work_id == wid))
+        .filter(|h| social_work.is_none_or(|sw| h.work_id == sw.id));
 
-    let has_rejection_streak = person.consecutive_rejections >= 2;
-    let is_paused = person.state == NowState::Paused;
+    let has_rejection_streak =
+        person.consecutive_rejections >= 2 && (!in_social_room || person_primary_in_scope);
+    let is_paused = matches!(
+        display_state,
+        NowState::Paused | NowState::Canceled | NowState::Uncertain
+    );
 
     let fill = if selected {
         p.panel.lerp_to_gamma(persona_col, if dark { 0.14_f32 } else { 0.08_f32 })
@@ -400,7 +609,7 @@ fn paint_persona_card(
     } else if has_rejection_streak || is_paused {
         p.panel
             .lerp_to_gamma(CORAL_ISSUE, if dark { 0.065_f32 } else { 0.042_f32 })
-    } else if person.state.is_live() {
+    } else if is_live_in_card {
         p.panel.lerp_to_gamma(TEAL, if dark { 0.055_f32 } else { 0.035_f32 })
     } else {
         p.panel
@@ -421,7 +630,7 @@ fn paint_persona_card(
             if dark { 0.68_f32 } else { 0.58_f32 },
         );
         Stroke::new(1.25_f32, col)
-    } else if person.state.is_live() {
+    } else if is_live_in_card {
         let col = p.border.lerp_to_gamma(p.ink(TEAL), if dark { 0.65_f32 } else { 0.55_f32 });
         Stroke::new(1.25_f32, col)
     } else if is_lit && !active_lit.is_empty() {
@@ -471,6 +680,30 @@ fn paint_persona_card(
         let mut status_dot_tip_hit: Option<(Rect, &'static str)> = None;
         let mut cmd_badge_hit: Option<(Rect, u64)> = None;
         let mut handoff_callout_hit: Option<(Rect, u64)> = None;
+        let mut invite_pill_hit: Option<(Rect, String)> = None;
+
+        let idle_invite_work_id: Option<String> = (!in_delta_rail
+            && !in_social_room
+            && person.work.is_none()
+            && person.state == NowState::Idle)
+                .then(|| {
+                    view.scope_work
+                        .filter(|wid| view.model.work(*wid).is_some_and(|w| w.is_open()))
+                        .or_else(|| {
+                            focus
+                                .work(view.model)
+                                .filter(|wid| view.model.work(*wid).is_some_and(|w| w.is_open()))
+                        })
+                        .or_else(|| {
+                            view.model
+                                .works
+                                .iter()
+                                .find(|w| w.is_open())
+                                .map(|w| w.id.as_str())
+                        })
+                        .map(str::to_owned)
+                })
+                .flatten();
 
         let min_card_h = if in_delta_rail || tight_vertical {
             0.0_f32
@@ -553,6 +786,15 @@ fn paint_persona_card(
                     return;
                 }
 
+                let room_entry = social_work
+                    .and_then(|sw| latest_persona_room_entry(view.model, &sw.id, &person.id));
+                let room_note = room_entry.and_then(|e| clean_room_entry_note(e, view.root));
+                let room_target_label = room_entry
+                    .filter(|e| matches!(e.kind.as_str(), "message" | "reply"))
+                    .filter(|e| !e.target.is_empty() && e.target != person.id)
+                    .map(|e| view.model.label(&e.target));
+                let mut social_footer_override: Option<String> = None;
+
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = col_gap_x;
 
@@ -576,9 +818,18 @@ fn paint_persona_card(
                             ui.spacing_mut().item_spacing.y = if tight_vertical { 2.5_f32 } else { 4.0_f32 };
 
                             // Row 1: Name · optional Epoch (>1) · optional `↻ N` · Unified Status Pill · optional rejection pill · turn counter
+                            let display_turn = if in_social_room && !person_primary_in_scope {
+                                0
+                            } else {
+                                person.turn
+                            };
                             let (iter_hit, rej_hit, epoch_folded, dot_hit) = paint_persona_header(
                                 ui,
                                 person,
+                                display_state,
+                                display_turn,
+                                has_rejection_streak,
+                                in_social_room,
                                 persona_col,
                                 self_iter_streak,
                                 is_self_loop,
@@ -593,23 +844,31 @@ fn paint_persona_card(
                             footer_epoch = epoch_folded.then_some(person.epoch);
 
                             let live_cmd_active = cmd_summary.is_some_and(|c| c.is_live);
-                            let active_tool_label = (!live_cmd_active)
+                            let active_tool_label = (!live_cmd_active && !in_social_room)
                                 .then(|| {
                                     format_persona_tool_label(
                                         person,
-                                        if person.state.is_live() { 38 } else { 44 },
+                                        if is_live_in_card { 38 } else { 44 },
                                     )
                                 })
                                 .flatten();
 
-                            // Row 2: Live streaming snippet OR coral rejection reason OR crisp 12.5pt "Doing Now" body
-                            let live_draft = person
-                                .state
-                                .is_live()
+                            // Row 2: Live streaming snippet OR coral rejection reason OR crisp 12.5pt "Doing Now" / social room body
+                            let live_draft = is_live_in_card
                                 .then(|| person.live_draft.as_deref())
                                 .flatten()
                                 .filter(|t| !t.trim().is_empty());
                             if let Some(draft_text) = live_draft {
+                                if in_social_room {
+                                    if let Some(ref note) = room_note {
+                                        social_footer_override = Some(match room_target_label {
+                                            Some(to_lbl) => {
+                                                format!("To {to_lbl} · {}", clip(note, 96))
+                                            }
+                                            None => format!("Latest · {}", clip(note, 104)),
+                                        });
+                                    }
+                                }
                                 stream::paint_live_snippet_line(
                                     ui,
                                     draft_text,
@@ -644,23 +903,72 @@ fn paint_persona_card(
                                     .selectable(false),
                                 );
                             } else {
-                                let doing_src = if !person.doing.trim().is_empty() {
-                                    person.doing.as_str()
+                                let doing_clean = if let Some(sw) = social_work {
+                                    let raw_doing = if person_primary_in_scope {
+                                        person.doing.trim()
+                                    } else {
+                                        ""
+                                    };
+                                    let clean_doing = (!raw_doing.is_empty()
+                                        && !is_task_jargon_in_social(raw_doing)
+                                        && !is_generic_room_doing(raw_doing))
+                                    .then(|| {
+                                        stream::sanitize_single_line_preview(
+                                            &stream::strip_workspace_prefixes(raw_doing, view.root),
+                                        )
+                                    })
+                                    .filter(|s| !s.trim().is_empty());
+
+                                    if let Some(doing_line) = clean_doing {
+                                        if let Some(ref note) = room_note {
+                                            if note != &doing_line {
+                                                social_footer_override =
+                                                    Some(match room_target_label {
+                                                        Some(to_lbl) => format!(
+                                                            "To {to_lbl} · {}",
+                                                            clip(note, 96)
+                                                        ),
+                                                        None => {
+                                                            format!("Latest · {}", clip(note, 104))
+                                                        }
+                                                    });
+                                            }
+                                        }
+                                        doing_line
+                                    } else if let Some(ref note) = room_note {
+                                        social_footer_override = room_target_label
+                                            .map(|to_lbl| format!("In room · latest to {to_lbl}"));
+                                        note.clone()
+                                    } else {
+                                        social_room_fallback_status(sw, person)
+                                    }
                                 } else {
-                                    person.last_line.as_deref().unwrap_or("Quiet on the Stage")
+                                    let doing_src = if !person.doing.trim().is_empty() {
+                                        person.doing.as_str()
+                                    } else {
+                                        person.last_line.as_deref().unwrap_or("Quiet on the Stage")
+                                    };
+                                    stream::sanitize_single_line_preview(
+                                        &stream::strip_workspace_prefixes(doing_src, view.root),
+                                    )
                                 };
-                                let doing_clean = stream::sanitize_single_line_preview(
-                                    &stream::strip_workspace_prefixes(doing_src, view.root),
-                                );
                                 let char_budget =
                                     (((content_w / 7.4_f32).floor() as usize).clamp(24, 68)) * 2;
                                 let doing_text = clip(&doing_clean, char_budget);
-                                let doing_col = match person.state {
+                                let doing_col = match display_state {
                                     NowState::Thinking | NowState::Acting | NowState::Ready => p.text,
-                                    NowState::Waiting | NowState::Invited | NowState::Paused => {
+                                    NowState::Waiting
+                                    | NowState::Invited
+                                    | NowState::Paused
+                                    | NowState::Canceled
+                                    | NowState::Uncertain => {
                                         p.text.lerp_to_gamma(p.muted, 0.24_f32)
                                     }
-                                    NowState::Stopped | NowState::Idle => p.muted,
+                                    NowState::Stopped
+                                    | NowState::Idle
+                                    | NowState::Declined
+                                    | NowState::Departed
+                                    | NowState::Retired => p.muted,
                                 };
                                 let doing_size = if tight_vertical { 12.0_f32 } else { 12.5_f32 };
                                 let doing_wrap = if tight_vertical {
@@ -678,7 +986,7 @@ fn paint_persona_card(
                             }
 
                             // Inline live telemetry micro-bar: active tool/phase (suppressed when live cmd badge is shown) + 7-bar cadence sparkline + live KB/s & bytes/elapsed chip
-                            if person.state.is_live() {
+                            if is_live_in_card {
                                 let trace = stream.trace(&person.id);
                                 let live_bps = trace
                                     .map(|t| t.bytes_per_sec)
@@ -740,6 +1048,9 @@ fn paint_persona_card(
                                             .as_deref()
                                             .map(str::trim)
                                             .filter(|s| !s.is_empty())
+                                            .filter(|s| {
+                                                !in_social_room || !is_task_jargon_in_social(s)
+                                            })
                                         {
                                             let phase_r = paint_phase_micro_chip(
                                                 ui,
@@ -825,6 +1136,12 @@ fn paint_persona_card(
                                 );
                                 cmd_badge_hit = Some((badge_rect, cmd.id));
                             }
+
+                            // Subtle compact "Invite +" action pill on idle hallway cards
+                            if let Some(ref work_id) = idle_invite_work_id {
+                                let pill_rect = paint_invite_action_pill(ui, p, dark);
+                                invite_pill_hit = Some((pill_rect, work_id.clone()));
+                            }
                         },
                     );
                 });
@@ -851,8 +1168,16 @@ fn paint_persona_card(
                     handoff_callout_hit = Some((h_rect, h.relay_id));
                 }
 
-                // Full-width footer line (`Next · …` gets 100% card width; zero `1 out · 2 del` clutter)
-                paint_persona_footer(ui, person, footer_epoch, inner_w, p);
+                // Full-width footer line (`Next · …` on task works; clean room note / posture in social rooms)
+                paint_persona_footer(
+                    ui,
+                    person,
+                    in_social_room,
+                    social_footer_override.as_deref(),
+                    footer_epoch,
+                    inner_w,
+                    p,
+                );
             });
 
         card_rect = frame_resp.response.rect;
@@ -862,7 +1187,7 @@ fn paint_persona_card(
             Some(persona_col)
         } else if has_rejection_streak || is_paused {
             Some(CORAL_ISSUE)
-        } else if person.state.is_live() {
+        } else if is_live_in_card {
             Some(TEAL)
         } else {
             None
@@ -1064,6 +1389,34 @@ fn paint_persona_card(
             if resp.clicked() {
                 *focus = Focus::Persona(person.id.clone());
                 delta_view.open_revision(newest.id, Some(person.id.clone()), true);
+                child_acted = true;
+            }
+        }
+
+        if let Some((inv_rect, work_id)) = invite_pill_hit {
+            let resp = ui
+                .interact(
+                    inv_rect,
+                    ui.id().with(("persona-invite-pill", &person.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let resp = if resp.hovered() {
+                child_hovered = true;
+                if allow_tooltips {
+                    let work_title = view.model.work_title(&work_id);
+                    resp.on_hover_text(format!("Invite {} to {work_title}", person.label))
+                } else {
+                    resp
+                }
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                actions.push(Action::InviteToWork {
+                    work: Some(work_id),
+                    persona: Some(person.id.clone()),
+                });
                 child_acted = true;
             }
         }
@@ -1966,6 +2319,10 @@ fn paint_rail_persona_header(
 fn paint_persona_header(
     ui: &mut Ui,
     person: &PersonaNow,
+    display_state: NowState,
+    display_turn: u64,
+    show_rejection: bool,
+    suppress_folio_count: bool,
     persona_col: Color32,
     self_iter_streak: u32,
     is_self_loop: bool,
@@ -1986,7 +2343,7 @@ fn paint_persona_header(
     };
 
     let show_self_iter = self_iter_streak >= 2 || is_self_loop;
-    let self_iter_tone = if person.state.is_live() {
+    let self_iter_tone = if display_state.is_live() {
         TEAL
     } else {
         p.amber
@@ -2013,12 +2370,11 @@ fn paint_persona_header(
     };
     let status_ink = p.ink_on(state_tone, status_fill);
     let status_galley = WidgetText::from(
-        design::semibold(person.state.label(), 10.5_f32).color(status_ink),
+        design::semibold(display_state.label(), 10.5_f32).color(status_ink),
     )
     .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let status_pill_w = status_galley.size().x + 23.0_f32;
 
-    let show_rejection = person.consecutive_rejections >= 2;
     let rej_fill = widgets::dual_wash(p, dark, CORAL_ISSUE);
     let rej_ink = p.ink_on(CORAL_ISSUE, rej_fill);
     let rej_galley = show_rejection.then(|| {
@@ -2057,9 +2413,9 @@ fn paint_persona_header(
     }
 
     let fixed_badges_w = used_status_w + used_epoch_w + self_iter_w + rej_w + 4.0_f32;
-    let counter_galley = if person.turn > 0 {
+    let counter_galley = if display_turn > 0 {
         let g = WidgetText::from(
-            RichText::new(format!("{}t", person.turn))
+            RichText::new(format!("{display_turn}t"))
                 .monospace()
                 .size(10.5_f32)
                 .color(p.muted),
@@ -2067,7 +2423,7 @@ fn paint_persona_header(
         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
         let cw = g.size().x + 6.0_f32;
         (content_w - fixed_badges_w - cw >= 84.0_f32).then_some(g)
-    } else if !person.deliveries.is_empty() {
+    } else if !suppress_folio_count && !person.deliveries.is_empty() {
         let n = person.deliveries.len();
         let verbose = if n == 1 {
             "1 folio".to_owned()
@@ -2140,15 +2496,15 @@ fn paint_persona_header(
             let (dot_r, _) = ui.allocate_exact_size(vec2(10.0_f32, 18.0_f32), Sense::hover());
             let c = dot_r.center();
             let dot_col = p.ink(state_tone);
-            if person.state.is_live() {
+            if display_state.is_live() {
                 ui.painter().circle_filled(c, 4.6_f32, dot_col.gamma_multiply(0.24_f32));
             }
             ui.painter().circle_filled(c, 3.0_f32, dot_col);
-            status_dot_rect = Some((dot_r, person.state.label()));
+            status_dot_rect = Some((dot_r, display_state.label()));
         } else {
             paint_status_pill_galley(
                 ui,
-                person.state,
+                display_state,
                 status_galley,
                 state_tone,
                 status_fill,
@@ -2196,16 +2552,24 @@ fn paint_persona_header(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_persona_footer(
     ui: &mut Ui,
     person: &PersonaNow,
+    in_social_room: bool,
+    social_footer: Option<&str>,
     folded_epoch: Option<u64>,
     content_w: f32,
     p: theme::Palette,
 ) {
     let epoch_tag = folded_epoch.filter(|&ep| ep > 1).map(|ep| format!("E{ep}"));
 
-    let left_text = if let Some(next) = person.next_step.as_deref().filter(|s| !s.trim().is_empty()) {
+    let left_text = if in_social_room {
+        social_footer
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| (false, s))
+    } else if let Some(next) = person.next_step.as_deref().filter(|s| !s.trim().is_empty()) {
         Some((true, next))
     } else {
         person.last_line.as_deref().filter(|s| !s.trim().is_empty()).map(|s| (false, s))
@@ -2332,7 +2696,25 @@ fn paint_status_pill_galley(
                 ink,
             );
         }
-        NowState::Stopped | NowState::Idle => {
+        NowState::Canceled => {
+            let r = 2.6_f32;
+            let stroke = Stroke::new(1.3_f32, ink);
+            painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], stroke);
+            painter.line_segment([pos2(c.x - r, c.y + r), pos2(c.x + r, c.y - r)], stroke);
+        }
+        NowState::Uncertain => {
+            painter.rect_filled(
+                Rect::from_center_size(pos2(c.x, c.y - 1.2_f32), vec2(1.6_f32, 3.8_f32)),
+                CornerRadius::same(1),
+                ink,
+            );
+            painter.circle_filled(pos2(c.x, c.y + 2.4_f32), 0.95_f32, ink);
+        }
+        NowState::Stopped
+        | NowState::Idle
+        | NowState::Declined
+        | NowState::Departed
+        | NowState::Retired => {
             painter.circle_stroke(c, 2.8_f32, Stroke::new(1.0_f32, ink));
         }
     }
@@ -2381,6 +2763,51 @@ fn paint_tool_pill(
     }
     painter.galley(
         pos2(rect.left() + icon_zone + 4.5_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    rect
+}
+
+fn paint_invite_action_pill(ui: &mut Ui, p: theme::Palette, dark: bool) -> Rect {
+    let galley = WidgetText::from(design::semibold("Invite +", 10.0_f32)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let sz = galley.size();
+    let (rect, _) = ui.allocate_exact_size(
+        vec2((sz.x + 14.0_f32).ceil(), (sz.y + 4.0_f32).max(18.0_f32)),
+        Sense::hover(),
+    );
+    let hovered = ui.rect_contains_pointer(rect);
+    let fill = if hovered {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.14_f32 })
+    } else {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.10_f32 } else { 0.06_f32 })
+    };
+    let ink = p.ink_on(p.accent, fill);
+    let border = if hovered {
+        ink.gamma_multiply(0.75_f32)
+    } else {
+        widgets::dual_border(p, dark, p.accent)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(9), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(if hovered { 0.95_f32 } else { 0.75_f32 }, border),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            rect.center().x - sz.x * 0.5_f32,
+            rect.center().y - sz.y * 0.5_f32,
+        ),
         galley,
         ink,
     );

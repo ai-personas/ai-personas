@@ -15,7 +15,7 @@ use std::{
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
-    /// Named project-relative files or directories. Directories include all descendant regular files, including hidden files (excluding `__pycache__` subdirectories unless explicitly named). No globs.
+    /// Named project-relative files or directories. Directories include all descendant regular files, including hidden files (excluding `__pycache__` subdirectories and sensitive credential/key files such as `.env`, `.pem`, `.key`, `.git/config`, `.aws/credentials` unless explicitly named). No globs.
     pub paths: Vec<String>,
     /// Exact paths or subtrees to leave out. Each must occur below a selection.
     #[serde(default)]
@@ -57,15 +57,32 @@ impl Bundle {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Member {
-    path: String,
-    bytes: u64,
-    sha256: String,
+pub struct Member {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
-pub(crate) struct Capture {
+pub struct Capture {
     pub bytes: Vec<u8>,
     pub members: Vec<Member>,
+    pub excluded_sensitive_files: Vec<String>,
+}
+
+impl Capture {
+    pub fn receipt(&self) -> serde_json::Value {
+        let mut receipt = serde_json::json!({
+            "members": self.members.len(),
+            "bytes": self.bytes.len(),
+            "format": "zip",
+            "host_files_written": false,
+            "issued": false,
+        });
+        if !self.excluded_sensitive_files.is_empty() {
+            receipt["excluded_sensitive_files"] = serde_json::json!(&self.excluded_sensitive_files);
+        }
+        receipt
+    }
 }
 
 pub(crate) fn capture(
@@ -78,6 +95,7 @@ pub(crate) fn capture(
     let explicit_paths: BTreeSet<String> = input.paths.into_iter().collect();
     let mut pending = explicit_paths.clone();
     let mut exclusions: BTreeSet<String> = input.exclude.into_iter().collect();
+    let mut excluded_sensitive = BTreeSet::new();
     let mut members = Vec::new();
     let mut names = BTreeMap::new();
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -128,6 +146,32 @@ pub(crate) fn capture(
                         excluded.as_str() != child.as_str()
                             && open_relative(&root, excluded_path).is_err()
                     });
+                    continue;
+                }
+                if crate::secret_hygiene::is_sensitive_workspace_filename(&child)
+                    && !explicit_paths.contains(&child)
+                {
+                    if exclusions.remove(&child) {
+                        continue;
+                    }
+                    if entry.kind.is_dir() {
+                        let child_path = Path::new(&child);
+                        exclusions.retain(|excluded| {
+                            let excluded_path = Path::new(excluded);
+                            if !excluded_path.starts_with(child_path) {
+                                return true;
+                            }
+                            let covered_by_explicit = explicit_paths.iter().any(|p| {
+                                let p = Path::new(p);
+                                p.starts_with(child_path) && excluded_path.starts_with(p)
+                            });
+                            if covered_by_explicit {
+                                return true;
+                            }
+                            open_relative(&root, excluded_path).is_err()
+                        });
+                    }
+                    excluded_sensitive.insert(child);
                     continue;
                 }
                 pending.insert(child);
@@ -193,10 +237,21 @@ pub(crate) fn capture(
             "Excluded path {missing:?} was not found in the selection"
         )));
     }
+    let excluded_sensitive_files: Vec<String> = excluded_sensitive.into_iter().collect();
     if members.is_empty() {
+        if !excluded_sensitive_files.is_empty() {
+            return Err(failure(format!(
+                "The selected tree has no non-sensitive regular files to capture (excluded sensitive files: {})",
+                excluded_sensitive_files.join(", ")
+            )));
+        }
         return Err(failure("The selected tree has no regular files to capture"));
     }
     let bytes = zip.finish()?.into_inner();
     check()?;
-    Ok(Capture { bytes, members })
+    Ok(Capture {
+        bytes,
+        members,
+        excluded_sensitive_files,
+    })
 }

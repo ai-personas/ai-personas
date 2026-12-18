@@ -82,6 +82,8 @@ impl Document {
         }];
         let mut depth = 0;
         let mut heading: Option<(usize, String)> = None;
+        let mut section_has_heading = false;
+        let mut section_has_body = false;
         let mut inside_link = 0;
         let mut named = Vec::new();
         let mut seen = BTreeMap::new();
@@ -112,13 +114,25 @@ impl Document {
                             heading = Some((span.start + bom, String::new()))
                         }
                         Tag::Link { dest_url, .. } => {
+                            if heading.is_none() {
+                                section_has_body = true;
+                            }
                             if inside_link == 0 {
                                 mention(span.start, &dest_url, false);
                             }
                             inside_link += 1;
                         }
-                        Tag::Image { .. } => inside_link += 1,
-                        _ => (),
+                        Tag::Image { .. } => {
+                            if heading.is_none() {
+                                section_has_body = true;
+                            }
+                            inside_link += 1;
+                        }
+                        _ => {
+                            if heading.is_none() {
+                                section_has_body = true;
+                            }
+                        }
                     }
                     depth += 1;
                 }
@@ -135,14 +149,40 @@ impl Document {
                                 title
                             };
                             if sections.len() == 1
+                                && !section_has_heading
+                                && !section_has_body
                                 && text[..at].trim_start_matches('\u{feff}').trim().is_empty()
                             {
                                 sections[0].title = title;
+                                section_has_heading = true;
+                            } else if section_has_heading && !section_has_body {
+                                // Merge heading-only sections (e.g. an H1 cover title followed
+                                // immediately by an H2) into the first body section so `By section`
+                                // never displays a bare heading over an empty dark void.
+                                if let Some(last) = sections.last_mut() {
+                                    if last.title == "Untitled section" {
+                                        last.title = title;
+                                    } else if title != "Untitled section"
+                                        && !last.title.contains(" — ")
+                                        && last.title.chars().count() + title.chars().count() <= 80
+                                    {
+                                        last.title.push_str(" — ");
+                                        last.title.push_str(&title);
+                                    }
+                                }
+                            } else if sections.len() == 1
+                                && !section_has_heading
+                                && !section_has_body
+                            {
+                                sections[0].title = title;
+                                section_has_heading = true;
                             } else {
                                 if sections.len() == 256 {
                                     return None;
                                 }
                                 sections.push(Section { start: at, title });
+                                section_has_heading = true;
+                                section_has_body = false;
                             }
                         }
                     }
@@ -153,11 +193,20 @@ impl Document {
                     }
                     if let Some((_, name)) = &mut heading {
                         name.push_str(&word);
+                    } else {
+                        section_has_body = true;
                     }
                 }
                 Event::Text(word) => {
                     if let Some((_, name)) = &mut heading {
                         name.push_str(&word);
+                    } else if !word.trim().is_empty() {
+                        section_has_body = true;
+                    }
+                }
+                Event::Html(raw) | Event::InlineHtml(raw) => {
+                    if heading.is_none() && !raw.trim().is_empty() {
+                        section_has_body = true;
                     }
                 }
                 Event::SoftBreak | Event::HardBreak => {
@@ -201,7 +250,7 @@ impl Document {
         let id = Self::state_id(ui, key);
         let (mut n, mut full_doc, mut wrap) = ui
             .data(|d| d.get_temp::<(usize, bool, bool)>(id))
-            .unwrap_or((0, false, true));
+            .unwrap_or((0, true, true));
         let count = self.sections.len();
         n = n.min(count.saturating_sub(1));
         let continuous = count <= 1 || full_doc;
@@ -349,7 +398,7 @@ impl Document {
         let id = Self::state_id(ui, key);
         let (mut n, full_doc, wrap) = ui
             .data(|d| d.get_temp::<(usize, bool, bool)>(id))
-            .unwrap_or((0, false, true));
+            .unwrap_or((0, true, true));
         let count = self.sections.len();
         n = n.min(count.saturating_sub(1));
         let continuous = count <= 1 || full_doc;

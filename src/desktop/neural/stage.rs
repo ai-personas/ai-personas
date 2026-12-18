@@ -133,14 +133,22 @@ pub(crate) enum Action {
     FinishRun,
     /// Pause global scheduling.
     Pause,
+    /// Drain: pause admission of new calls (`scope: "admission", state: "paused"`).
+    Drain,
+    /// Cancel global scheduling and abort in-flight work (`scope: "global", state: "canceled"`).
+    CancelGlobal,
+    /// Pause scheduling for one work (`work:<id>`).
+    PauseWork(String),
+    /// Cancel scheduling for one work (`work:<id>`, `state: "canceled"`).
+    CancelWork(String),
     /// Pause scheduling for one persona (`persona:<id>`).
     PausePersona(String),
-    /// Re-enable a paused control scope (`global`, `persona:<id>`, …).
+    /// Cancel scheduling for one persona (`persona:<id>`, `state: "canceled"`).
+    CancelPersona(String),
+    /// Re-enable a paused/canceled control scope (`global`, `persona:<id>`, …).
     Enable(String),
     /// Review waiting/stopped personas and request fresh decisions.
     ResumeAll,
-    /// Review waiting/stopped personas for a specific work.
-    ResumeWork(String),
     /// Open single-persona resume dialog for the current selection.
     ResumePersona,
     /// Open single-persona resume dialog for a specific work and persona.
@@ -150,6 +158,8 @@ pub(crate) enum Action {
     AmendBrief,
     NewConversation,
     NewPersona,
+    /// Open the participation invitation dialog for a work and/or persona.
+    InviteToWork { work: Option<String>, persona: Option<String> },
     /// Address a persona in a work's live composer sheet.
     Message { work: String, persona: String },
     /// Send a direct message to a persona inline from the Stage drawer.
@@ -375,11 +385,12 @@ impl Stage {
 impl App {
     /// The whole window, every frame.
     pub(super) fn stage_shell(&mut self, ctx: &egui::Context) {
+        self.llm_tracker.bind_repaint_ctx(ctx);
         let focused_work = self
-            .focus
-            .work(&self.stage.model)
-            .map(ToOwned::to_owned)
-            .or_else(|| self.stage.scope_work.clone())
+            .stage
+            .scope_work
+            .clone()
+            .or_else(|| self.focus.work(&self.stage.model).map(ToOwned::to_owned))
             .or_else(|| (!self.work.is_empty()).then(|| self.work.clone()));
         self.llm_tracker
             .set_context(Some(&self.root), focused_work.as_deref());
@@ -398,6 +409,7 @@ impl App {
             actions.push(Action::Palette);
         }
         if self.dialog.is_none()
+            && !self.stage.palette.open
             && self.can_dismiss_tool_sheet(ctx)
             && !ctx.wants_keyboard_input()
         {
@@ -424,6 +436,11 @@ impl App {
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 self.set_focus(Focus::None);
+                ctx.request_repaint();
+            } else if self.stage.scope_work.is_some()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.stage.scope_work = None;
                 ctx.request_repaint();
             }
         }
@@ -705,12 +722,23 @@ impl App {
                 let avail = ui.available_rect_before_wrap();
                 let card_w = avail.width().min(420.0_f32).max(1.0_f32);
                 let has_error = error.is_some();
-                let height_id = egui::Id::new(("stage-loading-card-h", has_error, card_w as i32));
+                let err_cap = has_error.then_some(((avail.height() - 220.0_f32).max(72.0_f32)) as i32);
+                let height_id = egui::Id::new((
+                    "stage-loading-card-h",
+                    error.as_deref(),
+                    !ws_name.is_empty(),
+                    card_w as i32,
+                    err_cap,
+                ));
                 let fallback_h = if has_error { 192.0_f32 } else { 124.0_f32 };
-                let prev_h = ctx
-                    .data(|d| d.get_temp::<f32>(height_id))
-                    .unwrap_or(fallback_h);
-                let top_pad = ((avail.height() - prev_h) * 0.5_f32).max(0.0_f32);
+                let cached_h = ctx.data(|d| d.get_temp::<f32>(height_id));
+                let sizing_pass = cached_h.is_none();
+                let prev_h = cached_h.unwrap_or(fallback_h);
+                let top_pad = if sizing_pass {
+                    0.0_f32
+                } else {
+                    ((avail.height() - prev_h) * 0.5_f32).max(0.0_f32)
+                };
                 let left_pad = ((avail.width() - card_w) * 0.5_f32).max(0.0_f32);
                 let card_rect = egui::Rect::from_min_max(
                     egui::pos2(avail.left() + left_pad, avail.top() + top_pad),
@@ -720,10 +748,14 @@ impl App {
                     ),
                 );
                 let inner_w = (card_w - 48.0_f32).max(1.0_f32);
+                let mut card_builder = egui::UiBuilder::new()
+                    .id_salt("stage-loading-card")
+                    .max_rect(card_rect);
+                if sizing_pass {
+                    card_builder = card_builder.invisible().sizing_pass();
+                }
                 let card = ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .id_salt("stage-loading-card")
-                        .max_rect(card_rect),
+                    card_builder,
                     |ui| {
                         egui::Frame::new()
                             .fill(p.panel)
@@ -826,7 +858,17 @@ impl App {
                     },
                 );
                 let actual_h = card.inner.response.rect.height();
-                let _ = design::update_layout_height_bounded(ctx, height_id, actual_h);
+                if sizing_pass {
+                    let measured = if actual_h.is_finite() && actual_h > 0.0_f32 {
+                        actual_h
+                    } else {
+                        fallback_h
+                    };
+                    ctx.data_mut(|d| d.insert_temp(height_id, measured));
+                    ctx.request_discard("center stage loading card");
+                } else {
+                    let _ = design::update_layout_height_bounded(ctx, height_id, actual_h);
+                }
                 ui.expand_to_include_rect(avail);
             });
 
@@ -856,6 +898,41 @@ impl App {
         let active_tool = self.tool;
         let can_start_run = self.can_start_run();
         let has_open_work = ready && self.stage.model.works.iter().any(|w| w.is_open());
+        let invite_work: Option<String> = if has_open_work {
+            let model = self.stage.model.as_ref();
+            let has_eligible_persona = |w: &model::WorkNode| -> bool {
+                model.personas.iter().any(|person| {
+                    person.state != model::NowState::Retired
+                        && !w.members.iter().any(|m| m == &person.id)
+                        && !w.invited_members.iter().any(|m| m == &person.id)
+                })
+            };
+            let active_work = self
+                .stage
+                .scope_work
+                .as_deref()
+                .and_then(|wid| model.work(wid))
+                .filter(|w| w.is_open())
+                .or_else(|| {
+                    self.focus
+                        .work(model)
+                        .and_then(|wid| model.work(wid))
+                        .filter(|w| w.is_open())
+                })
+                .or_else(|| {
+                    (!self.work.is_empty())
+                        .then_some(self.work.as_str())
+                        .and_then(|wid| model.work(wid))
+                        .filter(|w| w.is_open())
+                })
+                .or_else(|| model.works.iter().find(|w| w.is_open()));
+            active_work
+                .filter(|w| has_eligible_persona(*w))
+                .or_else(|| model.works.iter().find(|w| w.is_open() && has_eligible_persona(*w)))
+                .map(|w| w.id.clone())
+        } else {
+            None
+        };
         let in_flight_colab_boot = ai_personas::colab_cli::in_flight_colab_boot_status();
         let starting_colab = matches!(
             &self.dialog,
@@ -943,8 +1020,9 @@ impl App {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 6)))
             .show(ctx, |ui| {
-                // Measure & paint right-anchored zones (Zone 5 + Zone 4) FIRST so left/center
-                // zones stay strictly within the remaining width budget (zero collision).
+                // Measure & paint right-anchored zones (Zone 5 + Zone 4 + Zone 3) FIRST so
+                // left/center zones stay strictly within the remaining width budget and
+                // `Studio ▾` can never be pushed off-screen.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0_f32;
 
@@ -953,6 +1031,7 @@ impl App {
                         ui,
                         ready,
                         has_open_work,
+                        invite_work.as_deref(),
                         viewport_w,
                         disabled_tip,
                         p,
@@ -976,10 +1055,12 @@ impl App {
                     }
 
                     // ── Zone 4: Compact LLM / Token telemetry pill (exact llm_tracker hook) ──
+                    let zone3_icon_reserve = 48.0_f32;
                     if ready {
                         let tracker_min_w = if has_quota_alert { 96.0_f32 } else { 114.0_f32 };
                         if (!tuck_tracker_in_beacon || has_quota_alert)
-                            && ui.available_width() >= tracker_min_w + 18.0_f32
+                            && ui.available_width()
+                                >= tracker_min_w + 18.0_f32 + zone3_icon_reserve
                         {
                             top_bar_divider(ui, p);
                             let api_compact =
@@ -1006,6 +1087,50 @@ impl App {
                         }
                     }
 
+                    // ── Zone 3: Focal Studio navigation (always rendered when ready; never dropped) ──
+                    let has_route_pill = ready
+                        && viewport_w >= 1060.0_f32
+                        && self
+                            .stage
+                            .model
+                            .workspace_route_label
+                            .as_deref()
+                            .is_some_and(is_featured_route);
+                    if ready {
+                        top_bar_divider(ui, p);
+                        let model = &self.stage.model;
+                        let has_scope_switcher = model.works.len() > 1;
+                        let is_scoped = self.stage.scope_work.is_some();
+                        let expanded_threshold = 740.0_f32
+                            + if has_scope_switcher {
+                                if is_scoped {
+                                    180.0_f32
+                                } else {
+                                    110.0_f32
+                                }
+                            } else {
+                                0.0_f32
+                            }
+                            + if has_route_pill { 130.0_f32 } else { 0.0_f32 };
+                        let studio_mode = if ui.available_width() >= expanded_threshold + 210.0_f32
+                        {
+                            StudioNavMode::Expanded
+                        } else if viewport_w >= 680.0_f32 && ui.available_width() >= 260.0_f32 {
+                            StudioNavMode::CompactMenu
+                        } else {
+                            StudioNavMode::IconMenu
+                        };
+                        paint_focal_studio_nav(
+                            ui,
+                            model,
+                            active_tool,
+                            find_shortcut,
+                            studio_mode,
+                            p,
+                            actions,
+                        );
+                    }
+
                     let left_w = (ui.available_width() - 8.0_f32).max(0.0_f32);
                     if left_w < 16.0_f32 {
                         return;
@@ -1023,12 +1148,26 @@ impl App {
 
                             // ── Zone 1: Left identity (Monogram + SemiBold workspace switcher + Ensemble Pulse Ribbon) ──
                             paint_studio_monogram(ui, p);
-                            let ws_char_cap = if viewport_w < 860.0_f32 {
-                                12
-                            } else if viewport_w < 1140.0_f32 {
-                                16
-                            } else if viewport_w < 1440.0_f32 {
-                                20
+                            // Reserve compact Zone 2 (`Ctrl+K` / `⌘K` + divider) when budgeting
+                            // variable text caps; Zone 3 is already anchored right beside Zone 4.
+                            let zone2_reserve = 78.0_f32;
+                            let zone1_budget = (left_w - zone2_reserve).max(0.0_f32);
+                            let scoped_penalty = if ready && self.stage.scope_work.is_some() {
+                                110.0_f32
+                            } else if ready && self.stage.model.works.len() > 1 {
+                                60.0_f32
+                            } else {
+                                0.0_f32
+                            };
+                            let ws_budget = (zone1_budget - scoped_penalty).max(0.0_f32);
+                            let ws_char_cap = if ws_budget < 360.0_f32 {
+                                11
+                            } else if ws_budget < 520.0_f32 {
+                                15
+                            } else if ws_budget < 680.0_f32 {
+                                19
+                            } else if ws_budget < 880.0_f32 {
+                                22
                             } else {
                                 28
                             };
@@ -1041,11 +1180,18 @@ impl App {
                                 let model = &self.stage.model;
                                 // Quiet work scope switcher (only when multiple works exist).
                                 if model.works.len() > 1 && ui.available_width() >= 96.0_f32 {
+                                    let downstream_zone1_min =
+                                        210.0_f32 + if has_route_pill { 120.0_f32 } else { 0.0_f32 };
+                                    let scope_budget = (ui.available_width()
+                                        - zone2_reserve
+                                        - downstream_zone1_min)
+                                        .max(0.0_f32);
                                     paint_scope_switcher(
                                         ui,
                                         model,
                                         self.stage.scope_work.as_deref(),
                                         viewport_w,
+                                        scope_budget,
                                         p,
                                         dark,
                                         actions,
@@ -1054,8 +1200,11 @@ impl App {
 
                                 top_bar_divider(ui, p);
 
-                                let show_beacon_whisper =
-                                    viewport_w >= 1140.0_f32 && ui.available_width() >= 220.0_f32;
+                                let beacon_whisper_min =
+                                    if has_route_pill { 340.0_f32 } else { 240.0_f32 }
+                                        + zone2_reserve;
+                                let show_beacon_whisper = viewport_w >= 1140.0_f32
+                                    && ui.available_width() >= beacon_whisper_min;
                                 let show_live_rate = ui.available_width() >= 116.0_f32;
                                 if paint_live_status_beacon(
                                     ui,
@@ -1086,7 +1235,7 @@ impl App {
                                 );
 
                                 // Dynamic Local LLM / Google Colab current-instance pill (hidden gracefully when tight).
-                                if viewport_w >= 1060.0_f32 && ui.available_width() >= 96.0_f32 {
+                                if has_route_pill && ui.available_width() >= 160.0_f32 {
                                     if let Some(route) = model
                                         .workspace_route_label
                                         .as_deref()
@@ -1131,19 +1280,6 @@ impl App {
                                 ) {
                                     actions.push(Action::Palette);
                                 }
-                            }
-
-                            // ── Zone 3: Focal Studio navigation ──
-                            if ready && ui.available_width() >= 68.0_f32 {
-                                top_bar_divider(ui, p);
-                                paint_focal_studio_nav(
-                                    ui,
-                                    &self.stage.model,
-                                    active_tool,
-                                    find_shortcut,
-                                    p,
-                                    actions,
-                                );
                             }
                         },
                     );
@@ -1427,11 +1563,16 @@ impl App {
     /// to the current Stage `Focus` without opening any floating sheet.
     fn sync_selection_from_focus(&mut self) {
         let model = self.stage.model.clone();
-        let focus_work = self
-            .focus
-            .work(&model)
-            .filter(|w| !w.is_empty() && *w != self.work)
-            .map(str::to_owned);
+        let focus_work = match (&self.focus, self.stage.scope_work.as_deref()) {
+            (Focus::Persona(_), Some(sw)) if !sw.is_empty() => {
+                (sw != self.work).then(|| sw.to_owned())
+            }
+            _ => self
+                .focus
+                .work(&model)
+                .filter(|w| !w.is_empty() && *w != self.work)
+                .map(str::to_owned),
+        };
         if let Some(work) = focus_work {
             self.select_activity(&work);
         }
@@ -1493,10 +1634,12 @@ impl App {
     /// Change focus and align the per-tool selection (`work`, `persona`,
     /// delivery, inbox) so any deep tool opens on the same thing.
     pub(super) fn set_focus(&mut self, focus: Focus) {
-        let out_of_scope = self.stage.scope_work.as_deref().is_some_and(|sw| {
-            focus
+        let out_of_scope = self.stage.scope_work.as_deref().is_some_and(|sw| match &focus {
+            Focus::None => false,
+            Focus::Persona(id) => !persona_in_work_scope(&self.stage.model, id, sw),
+            other => other
                 .work(&self.stage.model)
-                .is_some_and(|fw| !fw.is_empty() && fw != sw)
+                .is_some_and(|fw| !fw.is_empty() && fw != sw),
         });
         if out_of_scope {
             self.stage.scope_work = None;
@@ -1706,7 +1849,7 @@ impl App {
         let scrim_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(TOOL_SCRIM_ID));
         let sheet_layer = self
             .tool
-            .map(|t| egui::LayerId::new(egui::Order::Middle, egui::Id::new(tool_sheet_id(t))));
+            .map(|t| egui::LayerId::new(egui::Order::Foreground, egui::Id::new(tool_sheet_id(t))));
         !self.stage.palette.open
             && self.dialog.is_none()
             && !self.workspace_find.open
@@ -1784,12 +1927,52 @@ impl App {
                         reason: "Operator paused scheduling from the Stage".into(),
                     },
                 ),
+                Action::Drain => self.command(
+                    ctx,
+                    Command::Control {
+                        scope: "admission".into(),
+                        state: "paused".into(),
+                        reason: "Operator paused new call admission (drain) from the Stage".into(),
+                    },
+                ),
+                Action::CancelGlobal => self.command(
+                    ctx,
+                    Command::Control {
+                        scope: "global".into(),
+                        state: "canceled".into(),
+                        reason: "Operator canceled global scheduling from the Stage".into(),
+                    },
+                ),
+                Action::PauseWork(work) => self.command(
+                    ctx,
+                    Command::Control {
+                        scope: format!("work:{work}"),
+                        state: "paused".into(),
+                        reason: "Operator paused work scheduling from the Stage".into(),
+                    },
+                ),
+                Action::CancelWork(work) => self.command(
+                    ctx,
+                    Command::Control {
+                        scope: format!("work:{work}"),
+                        state: "canceled".into(),
+                        reason: "Operator canceled work scheduling from the Stage".into(),
+                    },
+                ),
                 Action::PausePersona(id) => self.command(
                     ctx,
                     Command::Control {
                         scope: format!("persona:{id}"),
                         state: "paused".into(),
                         reason: "Operator paused persona from Stage".into(),
+                    },
+                ),
+                Action::CancelPersona(id) => self.command(
+                    ctx,
+                    Command::Control {
+                        scope: format!("persona:{id}"),
+                        state: "canceled".into(),
+                        reason: "Operator canceled persona scheduling from Stage".into(),
                     },
                 ),
                 Action::Enable(scope) => self.command(
@@ -1836,12 +2019,6 @@ impl App {
                     }
                     self.review_resume_all();
                 }
-                Action::ResumeWork(work) => {
-                    if !work.is_empty() && self.work != work {
-                        self.select_activity(&work);
-                    }
-                    self.review_resume_all();
-                }
                 Action::ResumePersona => self.dialog = Some(self.resume_dialog()),
                 Action::ResumePersonaIn { work, persona } => {
                     if !work.is_empty() && self.work != work {
@@ -1872,6 +2049,73 @@ impl App {
                     self.dialog = Some(Dialog::persona(&self.persona));
                     ctx.request_repaint();
                 }
+                Action::InviteToWork { work, persona } => {
+                    self.stage.palette.open = false;
+                    let resolved_work = work
+                        .filter(|w| !w.trim().is_empty())
+                        .or_else(|| {
+                            self.stage
+                                .scope_work
+                                .as_deref()
+                                .filter(|wid| {
+                                    self.stage.model.work(*wid).is_some_and(|w| w.is_open())
+                                })
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            self.focus
+                                .work(&self.stage.model)
+                                .filter(|wid| {
+                                    self.stage.model.work(*wid).is_some_and(|w| w.is_open())
+                                })
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            (!self.work.is_empty())
+                                .then_some(self.work.as_str())
+                                .filter(|wid| {
+                                    self.stage.model.work(*wid).is_some_and(|w| w.is_open())
+                                })
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            self.stage
+                                .model
+                                .works
+                                .iter()
+                                .find(|w| w.is_open())
+                                .map(|w| w.id.clone())
+                        });
+                    if let Some(wid) = resolved_work {
+                        if self.work != wid {
+                            self.select_activity(&wid);
+                        }
+                        if persona.is_none() {
+                            if let Focus::Persona(focused_pid) = &self.focus {
+                                self.persona = focused_pid.clone();
+                            }
+                        }
+                        let mut dlg = self.participation_dialog(dialogs::Action::Invite);
+                        if let Dialog::Participation { person, title, .. } = &mut dlg {
+                            if let Some(pid) = persona.filter(|p| !p.trim().is_empty()) {
+                                *person = pid;
+                            }
+                            if title.as_str() == "Your workspace" {
+                                if let Some(w) = self.stage.model.work(&wid) {
+                                    if !w.title.trim().is_empty() {
+                                        *title = w.title.clone();
+                                    }
+                                }
+                            }
+                        }
+                        self.error = None;
+                        self.dialog = Some(dlg);
+                    } else {
+                        self.error =
+                            Some("No open work is available to invite a persona to.".into());
+                    }
+                    ctx.request_repaint();
+                }
                 Action::Message { work, persona } => {
                     self.open_home_message(&work, &persona);
                 }
@@ -1889,21 +2133,31 @@ impl App {
                                 self.error =
                                     Some("No personas have joined this work yet.".into());
                             } else if members.len() == 1 {
+                                let target = members[0].clone();
+                                let start_after_msg = self
+                                    .paused_controls_for_target(&work, Some(&target))
+                                    .is_empty();
                                 self.dispatch(
                                     ctx,
                                     Command::Message {
                                         work,
-                                        persona: members[0].clone(),
+                                        persona: target,
                                         text,
                                         files: Default::default(),
                                         reply_to: None,
                                         delivery: None,
                                     },
                                     None,
-                                    true,
+                                    start_after_msg,
                                 );
                                 self.notice = "Sending message…".into();
                             } else {
+                                let start_after_msg = self
+                                    .paused_controls_for_target(&work, None)
+                                    .is_empty()
+                                    && members.iter().any(|m| {
+                                        self.paused_controls_for_target(&work, Some(m)).is_empty()
+                                    });
                                 let operator = self.operator.trim().to_owned();
                                 self.busy = true;
                                 self.error = None;
@@ -1929,12 +2183,15 @@ impl App {
                                         });
                                     let _ = tx.send(Update::Done {
                                         result,
-                                        start_workspace: true,
+                                        start_workspace: start_after_msg,
                                     });
                                     ctx.request_repaint();
                                 });
                             }
                         } else {
+                            let start_after_msg = self
+                                .paused_controls_for_target(&work, Some(&persona))
+                                .is_empty();
                             self.dispatch(
                                 ctx,
                                 Command::Message {
@@ -1946,7 +2203,7 @@ impl App {
                                     delivery: None,
                                 },
                                 None,
-                                true,
+                                start_after_msg,
                             );
                             self.notice = "Sending message…".into();
                         }
@@ -2025,9 +2282,22 @@ impl App {
                 }
                 Action::SetScope(scope) => {
                     if let Some(ref wid) = scope {
+                        let keep_focus = match &self.focus {
+                            Focus::None => true,
+                            Focus::Persona(id) => {
+                                persona_in_work_scope(&self.stage.model, id, wid)
+                            }
+                            other => other
+                                .work(&self.stage.model)
+                                .is_some_and(|fw| fw == wid.as_str()),
+                        };
+                        if !keep_focus {
+                            self.focus = Focus::None;
+                        }
                         self.select_activity(wid);
                     }
                     self.stage.scope_work = scope;
+                    ctx.request_repaint();
                 }
                 Action::FilterDeliveriesReview => {
                     self.stage.canvas.delivery_filter = canvas::DeliveryFilter::Unreviewed;
@@ -2045,7 +2315,7 @@ impl App {
                     self.open_workspace_settings();
                     ctx.request_repaint();
                 }
-                Action::Library => self.open_library(),
+                Action::Library => self.open_library(ctx),
                 Action::FileViewer => file_desk::request(ctx, false),
                 Action::CommandBench => {
                     self.stage.palette.open = false;
@@ -2060,7 +2330,11 @@ impl App {
                     self.profile_view = people::ProfileView::Connections;
                     ctx.request_repaint();
                 }
-                Action::OperatorDesk => self.operator_desk.open(),
+                Action::OperatorDesk => {
+                    self.stage.palette.open = false;
+                    self.operator_desk.open();
+                    ctx.request_repaint();
+                }
                 Action::ToggleTheme => {
                     self.layout.dark = !self.layout.dark;
                     theme::apply(ctx, self.layout.dark, self.layout.scale);
@@ -2172,9 +2446,9 @@ impl App {
         }
     }
 
-    pub(super) fn open_library(&mut self) {
+    pub(super) fn open_library(&mut self, ctx: &egui::Context) {
         if self.running {
-            if let Err(error) = operator_desk::open_window(None, &self.operator) {
+            if let Err(error) = open_library_window_preserving_viewport(ctx, &self.operator) {
                 self.error = Some(error.to_string());
             }
         } else if !self.busy {
@@ -2229,12 +2503,49 @@ impl App {
         let scrim_id = egui::Id::new(TOOL_SCRIM_ID);
         let sheet_id = egui::Id::new(sheet_id_str);
         let scrim_layer = egui::LayerId::new(egui::Order::Middle, scrim_id);
-        let sheet_layer = egui::LayerId::new(egui::Order::Middle, sheet_id);
+        let sheet_layer = egui::LayerId::new(egui::Order::Foreground, sheet_id);
+        // Detect any open top-level or child modal (including `file_history`, `activity_sources`,
+        // `message_receipt`, `packet_changes`, `encounter`, `requested_activities`, `mesh_profile`,
+        // `package_reviews`, `asset_feedback`, `library_search`, `question_history`,
+        // `character_paths`, `operator_desk`, and `delivery_desk.{compare,cam,origins}`) via
+        // explicit state flags plus dynamic `areas.visible_layer_ids()`, while excluding active
+        // egui popups owned by the sheet.
+        let (top_modal_open, candidate_modal_layers) = ctx.memory(|m| {
+            let areas = m.areas();
+            let layers: Vec<egui::LayerId> = areas
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|&layer| {
+                    matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
+                        && layer != scrim_layer
+                        && layer != sheet_layer
+                        && areas.parent_layer(layer) != Some(sheet_layer)
+                })
+                .collect();
+            (m.top_modal_layer().is_some(), layers)
+        });
+        let child_modal_layer_open = candidate_modal_layers
+            .into_iter()
+            .any(|layer| !egui::Popup::is_id_open(ctx, layer.id));
+        let higher_modal_open = self.stage.palette.open
+            || self.dialog.is_some()
+            || self.workspace_find.open
+            || self.command_bench.open
+            || self.print_preview.is_some()
+            || self.export_dialog.is_some()
+            || self.intake.is_some()
+            || self.finding_notice.is_some()
+            || self.role_receipts.is_some()
+            || self.rejection.is_some()
+            || self.requested_activities.is_open()
+            || top_modal_open
+            || child_modal_layer_open;
         let scrim_color = p.backdrop_scrim();
         let scrim_clicked = egui::Area::new(scrim_id)
             .order(egui::Order::Middle)
             .fixed_pos(sheet_viewport.min)
             .default_size(sheet_viewport.size())
+            .interactable(!higher_modal_open)
             .movable(false)
             .constrain(false)
             .fade_in(false)
@@ -2247,7 +2558,6 @@ impl App {
                 resp.clicked()
             })
             .inner;
-        ctx.set_sublayer(scrim_layer, sheet_layer);
 
         let corner_r: u8 = if maximized { 6 } else { 10 };
         let sheet_frame = egui::Frame::new()
@@ -2315,7 +2625,8 @@ impl App {
         let restoring = !maximized && self.stage.sheet_restore_pending;
         let mut win = egui::Window::new(a11y_title)
             .id(sheet_id)
-            .order(egui::Order::Middle)
+            .order(egui::Order::Foreground)
+            .fade_in(false)
             .title_bar(false)
             .collapsible(false)
             .constrain_to(bounds)
@@ -2349,6 +2660,9 @@ impl App {
                 .default_size(default_size)
                 .default_pos(default_pos)
         };
+        if higher_modal_open {
+            win = win.interactable(false);
+        }
 
         let mut toggle_maximize = false;
         let win_resp = win.show(ctx, |ui| {
@@ -2825,10 +3139,11 @@ pub(crate) fn state_color(state: model::NowState, p: theme::Palette) -> Color32 
     use model::NowState::*;
     match state {
         Thinking | Acting => p.teal,
+        Uncertain => p.coral,
         Ready => p.green,
         Waiting | Invited => p.amber,
-        Paused => p.coral,
-        Stopped | Idle => p.muted,
+        Paused | Canceled => p.coral,
+        Declined | Departed | Stopped | Idle | Retired => p.muted,
     }
 }
 
@@ -3027,18 +3342,31 @@ fn resolve_stage_colab_usage(
     let remaining_cu = tracker
         .workspace_summary
         .colab_live_balance_cu
+        .or_else(|| live_connected.and_then(|s| s.balance_compute_units))
         .or_else(|| colab_hint.and_then(|h| h.live_balance_cu))
         .or_else(|| rollup_colab.and_then(|c| c.live_balance_cu))
         .or_else(|| rollup_colab.and_then(|c| c.cu_balance_last))
         .or(receipt_last_bal)
-        .or_else(|| live_connected.and_then(|s| s.balance_compute_units))
         .filter(|b| b.is_finite());
 
-    let live_rate_hourly = colab_hint
-        .and_then(|h| h.live_consumption_rate_hourly)
-        .or_else(|| rollup_colab.and_then(|c| c.live_consumption_rate_hourly))
-        .or_else(|| live_connected.and_then(|s| s.consumption_rate_hourly))
-        .filter(|r| r.is_finite() && *r > 0.0_f64);
+    let live_confirmed_idle = live_connected.is_some_and(|s| {
+        s.active_assignments == Some(0)
+            || s.consumption_rate_hourly
+                .is_some_and(|r| r.is_finite() && r <= 0.0_f64)
+    });
+    let live_rate_hourly = if live_confirmed_idle {
+        None
+    } else {
+        live_connected
+            .and_then(|s| s.consumption_rate_hourly)
+            .filter(|r| r.is_finite() && *r > 0.0_f64)
+            .or_else(|| {
+                colab_hint
+                    .and_then(|h| h.live_consumption_rate_hourly)
+                    .or_else(|| rollup_colab.and_then(|c| c.live_consumption_rate_hourly))
+                    .filter(|r| r.is_finite() && *r > 0.0_f64)
+            })
+    };
 
     let is_colab = colab_hint.is_some_and(|h| h.colab_only || h.colab_configured_empty)
         || route_is_colab
@@ -3101,6 +3429,12 @@ fn paint_stage_tracker_pill(
     crate::desktop::llm_tracker::register_repaint_ctx(ui.ctx());
     let burned = colab.used_cu.map(format_colab_cu_burned);
     let live_bal = colab.remaining_cu;
+    let unknown_tokens_only = summary.unreported_token_calls > 0 && summary.total_tokens == 0;
+    let unknown_cost_zero = summary.unreported_cost_calls > 0 && summary.actual_usd <= 0.0;
+    let cost_or_tokens_unknown = unknown_tokens_only || unknown_cost_zero;
+    let has_unknown_usage = summary.unreported_cost_calls > 0
+        || summary.unreported_token_calls > 0
+        || summary.uncertain_calls > 0;
 
     let text = if !summary.has_data {
         match (burned.as_deref(), live_bal) {
@@ -3110,76 +3444,157 @@ fn paint_stage_tracker_pill(
             (None, None) => "Colab · 0 tok".to_owned(),
         }
     } else {
-        let tok = crate::desktop::llm_tracker::ui::compact_tokens(summary.total_tokens);
-        let eq = crate::desktop::llm_tracker::ui::fmt_usd_short(summary.market_equiv_usd);
+        let tok = if summary.unreported_token_calls == 0 {
+            crate::desktop::llm_tracker::ui::compact_tokens(summary.total_tokens)
+        } else if summary.total_tokens > 0 {
+            format!(
+                "{} + {} unknown",
+                crate::desktop::llm_tracker::ui::compact_tokens(summary.total_tokens),
+                summary.unreported_token_calls,
+            )
+        } else {
+            "unknown".to_owned()
+        };
+        let unknown_suffix = if unknown_cost_zero && !unknown_tokens_only {
+            " · unknown"
+        } else {
+            ""
+        };
         if compact {
             match (burned.as_deref(), live_bal) {
-                (Some(b), Some(bal)) => format!("Colab · {tok} · ~{b} CU · {bal:.1} left"),
-                (None, Some(bal)) => format!("Colab · {tok} · {bal:.1} CU left"),
-                (Some(b), None) => format!("Colab · {tok} · ~{b} CU"),
-                (None, None) => format!("Colab · {tok} · ~{eq}"),
+                (Some(b), Some(bal)) => {
+                    format!("Colab · {tok} · ~{b} CU · {bal:.1} left{unknown_suffix}")
+                }
+                (None, Some(bal)) => format!("Colab · {tok} · {bal:.1} CU left{unknown_suffix}"),
+                (Some(b), None) => format!("Colab · {tok} · ~{b} CU{unknown_suffix}"),
+                (None, None) => {
+                    if unknown_tokens_only {
+                        "Colab · unknown".to_owned()
+                    } else {
+                        let eq_compact = if cost_or_tokens_unknown {
+                            "unknown".to_owned()
+                        } else if summary.unreported_token_calls > 0
+                            && summary.market_equiv_usd > 1e-9
+                        {
+                            format!(
+                                "~{} + {} unknown",
+                                crate::desktop::llm_tracker::ui::fmt_usd_short(
+                                    summary.market_equiv_usd
+                                ),
+                                summary.unreported_token_calls,
+                            )
+                        } else if summary.unreported_cost_calls > 0 && summary.actual_usd > 1e-9 {
+                            format!(
+                                "{} + {} unknown",
+                                crate::desktop::llm_tracker::ui::fmt_usd_short(summary.actual_usd),
+                                summary.unreported_cost_calls,
+                            )
+                        } else {
+                            format!(
+                                "~{}",
+                                crate::desktop::llm_tracker::ui::fmt_usd_short(
+                                    summary.market_equiv_usd
+                                ),
+                            )
+                        };
+                        format!("Colab · {tok} · {eq_compact}")
+                    }
+                }
             }
         } else {
             let cache_part = summary
                 .cache_hit_pct
                 .map(|pct| format!(" · {:.0}% cache", pct))
                 .unwrap_or_default();
+            let eq_full = || {
+                if cost_or_tokens_unknown {
+                    "unknown".to_owned()
+                } else if summary.unreported_token_calls > 0 && summary.market_equiv_usd > 1e-9 {
+                    format!(
+                        "~{} + {} unknown eq",
+                        crate::desktop::llm_tracker::ui::fmt_usd_short(summary.market_equiv_usd),
+                        summary.unreported_token_calls,
+                    )
+                } else if summary.unreported_cost_calls > 0 && summary.actual_usd > 1e-9 {
+                    format!(
+                        "{} + {} unknown",
+                        crate::desktop::llm_tracker::ui::fmt_usd_short(summary.actual_usd),
+                        summary.unreported_cost_calls,
+                    )
+                } else {
+                    format!(
+                        "~{} eq",
+                        crate::desktop::llm_tracker::ui::fmt_usd_short(summary.market_equiv_usd),
+                    )
+                }
+            };
             match (burned.as_deref(), live_bal) {
                 (Some(b), Some(bal)) => {
-                    format!("Colab · {tok} tok{cache_part} · ~{b} CU · {bal:.1} left")
+                    format!(
+                        "Colab · {tok} tok{cache_part} · ~{b} CU · {bal:.1} left{unknown_suffix}"
+                    )
                 }
                 (None, Some(bal)) => {
-                    format!("Colab · {tok} tok{cache_part} · {bal:.1} CU left")
+                    format!("Colab · {tok} tok{cache_part} · {bal:.1} CU left{unknown_suffix}")
                 }
                 (Some(b), None) => {
-                    format!("Colab · {tok} tok{cache_part} · ~{b} CU · ~{eq} eq")
+                    format!("Colab · {tok} tok{cache_part} · ~{b} CU · {}", eq_full())
                 }
-                (None, None) => format!("Colab · {tok} tok{cache_part} · ~{eq} eq"),
+                (None, None) => format!("Colab · {tok} tok{cache_part} · {}", eq_full()),
             }
         }
     };
 
-    let (fill, border, dot_tone) = match colab_status {
-        ColabTopbarStatus::Running => (
-            if summary.has_data {
-                p.panel
-                    .lerp_to_gamma(p.green, if dark { 0.13_f32 } else { 0.08_f32 })
-            } else {
-                p.field
-            },
-            if summary.has_data {
-                p.green.gamma_multiply(0.50_f32)
-            } else {
-                p.border
-            },
-            p.green,
-        ),
-        ColabTopbarStatus::Provisioning => (
+    let (fill, border, dot_tone) = if summary.has_data && has_unknown_usage {
+        (
             p.panel
-                .lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.09_f32 }),
-            p.accent.gamma_multiply(0.55_f32),
-            p.accent,
-        ),
-        ColabTopbarStatus::Stopping => (
-            p.panel
-                .lerp_to_gamma(p.amber, if dark { 0.12_f32 } else { 0.08_f32 }),
-            p.amber.gamma_multiply(0.45_f32),
+                .lerp_to_gamma(p.amber, if dark { 0.16_f32 } else { 0.10_f32 }),
+            p.amber.gamma_multiply(0.55_f32),
             p.amber,
-        ),
-        ColabTopbarStatus::Stopped => (
-            if summary.has_data {
+        )
+    } else {
+        match colab_status {
+            ColabTopbarStatus::Running => (
+                if summary.has_data {
+                    p.panel
+                        .lerp_to_gamma(p.green, if dark { 0.13_f32 } else { 0.08_f32 })
+                } else {
+                    p.field
+                },
+                if summary.has_data {
+                    p.green.gamma_multiply(0.50_f32)
+                } else {
+                    p.border
+                },
+                p.green,
+            ),
+            ColabTopbarStatus::Provisioning => (
                 p.panel
-                    .lerp_to_gamma(p.amber, if dark { 0.07_f32 } else { 0.045_f32 })
-            } else {
-                p.field
-            },
-            if summary.has_data {
-                p.amber.gamma_multiply(0.32_f32)
-            } else {
-                p.border
-            },
-            p.amber,
-        ),
+                    .lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.09_f32 }),
+                p.accent.gamma_multiply(0.55_f32),
+                p.accent,
+            ),
+            ColabTopbarStatus::Stopping => (
+                p.panel
+                    .lerp_to_gamma(p.amber, if dark { 0.12_f32 } else { 0.08_f32 }),
+                p.amber.gamma_multiply(0.45_f32),
+                p.amber,
+            ),
+            ColabTopbarStatus::Stopped => (
+                if summary.has_data {
+                    p.panel
+                        .lerp_to_gamma(p.amber, if dark { 0.07_f32 } else { 0.045_f32 })
+                } else {
+                    p.field
+                },
+                if summary.has_data {
+                    p.amber.gamma_multiply(0.32_f32)
+                } else {
+                    p.border
+                },
+                p.amber,
+            ),
+        }
     };
     let label_for_a11y = text.clone();
     let galley = ui.painter().layout_no_wrap(
@@ -3201,7 +3616,9 @@ fn paint_stage_tracker_pill(
     } else {
         fill
     };
-    let ink = if summary.has_data {
+    let ink = if summary.has_data && cost_or_tokens_unknown {
+        p.ink_on(p.amber, bg)
+    } else if summary.has_data {
         p.ink_on(p.text, bg)
     } else {
         p.ink_on(p.muted, bg)
@@ -3253,13 +3670,60 @@ fn paint_stage_tracker_pill(
                 ColabTopbarStatus::Stopping => "Google Colab Tracker · Stopping…",
                 ColabTopbarStatus::Stopped => "Google Colab Tracker · Stopped",
             };
+            let call_word = |n: u64| if n == 1 { "call" } else { "calls" };
+            let tokens_tip = if summary.unreported_token_calls > 0 && summary.total_tokens == 0 {
+                format!(
+                    "unknown ({} {} unreported)",
+                    summary.unreported_token_calls,
+                    call_word(summary.unreported_token_calls),
+                )
+            } else if summary.unreported_token_calls > 0 {
+                format!(
+                    "{} (+ {} {} unreported)",
+                    crate::desktop::llm_tracker::ui::fmt_int(summary.total_tokens),
+                    summary.unreported_token_calls,
+                    call_word(summary.unreported_token_calls),
+                )
+            } else {
+                crate::desktop::llm_tracker::ui::fmt_int(summary.total_tokens)
+            };
+            let actual_tip = if summary.unreported_cost_calls == 0 {
+                crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd)
+            } else if summary.actual_usd > 1e-9 {
+                format!(
+                    "{} + {} unknown",
+                    crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd),
+                    summary.unreported_cost_calls,
+                )
+            } else {
+                "unknown".to_owned()
+            };
+            let market_tip = if summary.unreported_token_calls == 0 {
+                format!(
+                    "~{}",
+                    crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd)
+                )
+            } else if summary.total_tokens > 0 && summary.market_equiv_usd > 1e-9 {
+                format!(
+                    "~{} + {} unknown",
+                    crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd),
+                    summary.unreported_token_calls,
+                )
+            } else {
+                "unknown".to_owned()
+            };
             let mut tip = format!(
-                "{status_hdr} ({} calls)\nWorkspace tokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
+                "{status_hdr} ({} {})\nWorkspace tokens: {tokens_tip}\nActual paid: {actual_tip}\nCommercial API market value: {market_tip}",
                 crate::desktop::llm_tracker::ui::fmt_int(summary.calls),
-                crate::desktop::llm_tracker::ui::fmt_int(summary.total_tokens),
-                crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd),
-                crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd),
+                call_word(summary.calls),
             );
+            if summary.uncertain_calls > 0 {
+                tip.push_str(&format!(
+                    "\nUncertain (Lane C): {} {} dispatched before crash — remote tokens & cost unknown",
+                    summary.uncertain_calls,
+                    call_word(summary.uncertain_calls),
+                ));
+            }
             if let Some(accel) = &colab.accelerator_label {
                 tip.push_str(&format!("\nColab runtime: {accel}"));
             }
@@ -3396,11 +3860,15 @@ fn paint_workspace_switcher(
 }
 
 /// Quiet breadcrumb work scope switcher (only shown when multiple works exist).
+/// When scoped to a single work, renders an unmistakable active-scope pill with an inline `×`
+/// quick-reset button (in addition to `Esc` dismissal).
+#[allow(clippy::too_many_arguments)]
 fn paint_scope_switcher(
     ui: &mut Ui,
     model: &StageModel,
     scoped: Option<&str>,
     viewport_w: f32,
+    scope_budget: f32,
     p: theme::Palette,
     dark: bool,
     actions: &mut Actions,
@@ -3415,98 +3883,226 @@ fn paint_scope_switcher(
     );
     let popup_id = egui::Id::new("stage-top-scope-menu");
     let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let scope_label = match scoped {
-        Some(id) => model::clip(
-            model.work_title(id),
-            if viewport_w < 1200.0_f32 { 12 } else { 20 },
-        ),
-        None if viewport_w < 1320.0_f32 => format!("All ({})", model.works.len()),
+    let scoped_full_title = scoped.map(|id| model.work_title(id));
+    let scope_label = match scoped_full_title {
+        Some(title) => {
+            let max_chars = if scope_budget < 120.0_f32 || ui.available_width() < 220.0_f32 {
+                12
+            } else if scope_budget < 170.0_f32 {
+                16
+            } else if scope_budget < 235.0_f32 {
+                20
+            } else if scope_budget < 310.0_f32 {
+                26
+            } else {
+                32
+            };
+            model::clip(title, max_chars)
+        }
+        None if viewport_w < 1140.0_f32 || scope_budget < 140.0_f32 => {
+            format!("All ({})", model.works.len())
+        }
         None => format!("All works ({})", model.works.len()),
     };
-    let galley = egui::WidgetText::from(
-        design::medium(&scope_label, 12.0_f32).color(Color32::PLACEHOLDER),
-    )
-    .into_galley(
+    let label_rt = if scoped.is_some() {
+        design::semibold(&scope_label, 12.0_f32).color(Color32::PLACEHOLDER)
+    } else {
+        design::medium(&scope_label, 12.0_f32).color(Color32::PLACEHOLDER)
+    };
+    let galley = egui::WidgetText::from(label_rt).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
         egui::FontSelection::Default,
     );
     let gsz = galley.size();
-    let pad_x = 7.0_f32;
-    let chev_gap = 4.0_f32;
+    let pad_x = 9.0_f32;
+    let dot_zone = if scoped.is_some() { 10.0_f32 } else { 0.0_f32 };
+    let chev_gap = 5.0_f32;
     let chev_sz = 8.5_f32;
-    let btn_w = (pad_x * 2.0_f32 + gsz.x + chev_gap + chev_sz).ceil();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, 26.0_f32), egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            true,
-            format!("Work scope: {scope_label}"),
-        )
-    });
-    let hovered = resp.hovered() || resp.has_focus() || popup_open;
-    let (bg, fg) = if scoped.is_some() {
-        let mix = if hovered {
-            if dark { 0.19_f32 } else { 0.13_f32 }
-        } else if dark {
-            0.13_f32
+    let main_w = (pad_x + dot_zone + gsz.x + chev_gap + chev_sz + pad_x).ceil();
+    let clear_w = if scoped.is_some() { 22.0_f32 } else { 0.0_f32 };
+    let total_w = main_w + clear_w;
+    let btn_h = 26.0_f32;
+
+    let menu_resp = if let Some(full_title) = scoped_full_title {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, btn_h), egui::Sense::hover());
+        let split_x = rect.right() - clear_w;
+        let main_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.bottom()));
+        let clear_rect = egui::Rect::from_min_max(egui::pos2(split_x, rect.top()), rect.max);
+
+        let mut main_resp =
+            ui.interact(main_rect, ui.id().with("stage-top-scope-main"), egui::Sense::click());
+        main_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("Work scope: {full_title}"),
+            )
+        });
+        let mut clear_resp =
+            ui.interact(clear_rect, ui.id().with("stage-top-scope-clear"), egui::Sense::click());
+        clear_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                "Clear work scope (Show all works)",
+            )
+        });
+
+        let main_hov = main_resp.hovered() || main_resp.has_focus() || popup_open;
+        let clear_hov = clear_resp.hovered() || clear_resp.has_focus();
+        let any_focus = main_resp.has_focus() || clear_resp.has_focus();
+        let base_mix = if dark { 0.14_f32 } else { 0.09_f32 };
+        let hov_mix = if dark { 0.22_f32 } else { 0.15_f32 };
+        let base_bg = p.panel.lerp_to_gamma(p.accent, base_mix);
+        let hov_bg = p.panel.lerp_to_gamma(p.accent, hov_mix);
+        let fg = p.ink_on(p.accent, if main_hov { hov_bg } else { base_bg });
+        let clear_fg = p.ink_on(p.accent, if clear_hov { hov_bg } else { base_bg });
+        let border = if any_focus {
+            Stroke::new(1.15_f32, p.accent)
         } else {
-            0.08_f32
+            Stroke::new(0.9_f32, p.border_for(p.accent))
         };
-        let fill = p.panel.lerp_to_gamma(p.accent, mix);
-        (fill, p.ink_on(p.accent, fill))
-    } else if hovered {
-        (p.hover, p.text)
-    } else {
-        (Color32::TRANSPARENT, p.muted)
-    };
-    let painter = ui.painter();
-    if bg != Color32::TRANSPARENT {
-        painter.rect_filled(rect, egui::CornerRadius::same(7), bg);
-    }
-    if resp.has_focus() {
-        painter.rect_stroke(
-            rect,
-            egui::CornerRadius::same(7),
-            Stroke::new(1.1_f32, p.accent),
-            egui::StrokeKind::Inside,
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(7), base_bg);
+        if main_hov {
+            painter.rect_filled(
+                main_rect,
+                egui::CornerRadius {
+                    nw: 7,
+                    sw: 7,
+                    ne: 0,
+                    se: 0,
+                },
+                hov_bg,
+            );
+        }
+        if clear_hov {
+            painter.rect_filled(
+                clear_rect,
+                egui::CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: 7,
+                    se: 7,
+                },
+                hov_bg,
+            );
+        }
+        painter.rect_stroke(rect, egui::CornerRadius::same(7), border, egui::StrokeKind::Inside);
+        painter.line_segment(
+            [
+                egui::pos2(split_x, rect.top() + 5.0_f32),
+                egui::pos2(split_x, rect.bottom() - 5.0_f32),
+            ],
+            Stroke::new(0.75_f32, fg.gamma_multiply(0.30_f32)),
         );
-    }
-    let cy = rect.center().y;
-    painter.galley(
-        egui::pos2(rect.left() + pad_x, cy - gsz.y * 0.5_f32),
-        galley,
-        fg,
-    );
-    let chev_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - pad_x - chev_sz * 0.5_f32, cy + 0.5_f32),
-        egui::Vec2::splat(chev_sz),
-    );
-    theme::paint_icon(painter, chev_rect, Icon::ChevronDown, fg);
 
-    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if !popup_open {
-        resp = resp.on_hover_text("Filter Stage by work");
-    }
+        let cy = rect.center().y;
+        let dot_c = egui::pos2(main_rect.left() + pad_x + 2.5_f32, cy);
+        painter.circle_filled(dot_c, 2.5_f32, fg);
+        painter.galley(
+            egui::pos2(main_rect.left() + pad_x + dot_zone, cy - gsz.y * 0.5_f32),
+            galley,
+            fg,
+        );
+        let chev_rect = egui::Rect::from_center_size(
+            egui::pos2(main_rect.right() - pad_x - chev_sz * 0.5_f32, cy + 0.5_f32),
+            egui::Vec2::splat(chev_sz),
+        );
+        theme::paint_icon(painter, chev_rect, Icon::ChevronDown, fg);
 
-    egui::Popup::menu(&resp)
+        let close_rect = egui::Rect::from_center_size(
+            egui::pos2(clear_rect.center().x, cy),
+            egui::Vec2::splat(8.5_f32),
+        );
+        theme::paint_icon(painter, close_rect, Icon::Close, clear_fg);
+
+        clear_resp = clear_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Show all works (Esc)");
+        if clear_resp.clicked() {
+            actions.push(Action::SetScope(None));
+        }
+        main_resp = main_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !popup_open {
+            main_resp = main_resp.on_hover_text(format!(
+                "Scoped to: {full_title}\nClick to switch work · Esc or × to show all works"
+            ));
+        }
+        main_resp
+    } else {
+        let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(main_w, btn_h), egui::Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("Work scope: {scope_label}"),
+            )
+        });
+        let hovered = resp.hovered() || resp.has_focus() || popup_open;
+        let (bg, fg) = if hovered {
+            (p.hover, p.text)
+        } else {
+            (Color32::TRANSPARENT, p.muted)
+        };
+        let painter = ui.painter();
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, egui::CornerRadius::same(7), bg);
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(7),
+                Stroke::new(1.1_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        } else if hovered {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(7),
+                Stroke::new(0.75_f32, p.hairline),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let cy = rect.center().y;
+        painter.galley(
+            egui::pos2(rect.left() + pad_x, cy - gsz.y * 0.5_f32),
+            galley,
+            fg,
+        );
+        let chev_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - pad_x - chev_sz * 0.5_f32, cy + 0.5_f32),
+            egui::Vec2::splat(chev_sz),
+        );
+        theme::paint_icon(painter, chev_rect, Icon::ChevronDown, fg);
+
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !popup_open {
+            resp = resp.on_hover_text("Filter Stage by work");
+        }
+        resp
+    };
+
+    egui::Popup::menu(&menu_resp)
         .id(popup_id)
         .align(egui::RectAlign::BOTTOM_START)
         .gap(5.0_f32)
         .frame(top_menu_frame(ui, p))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(248.0_f32);
+            ui.set_width(280.0_f32);
             ui.spacing_mut().item_spacing.y = 2.0_f32;
             let all_label = format!("All works ({})", model.works.len());
             if paint_top_menu_item(
                 ui,
                 &all_label,
                 None,
-                scoped.is_none().then_some("✓"),
+                if scoped.is_none() { Some("✓") } else { Some("Esc") },
                 scoped.is_none(),
-                Some(p.accent),
+                scoped.is_none().then_some(p.accent),
                 p,
             ) {
                 actions.push(Action::SetScope(None));
@@ -3522,7 +4118,7 @@ fn paint_scope_switcher(
                     ui.spacing_mut().item_spacing.y = 2.0_f32;
                     for w in &model.works {
                         let active = scoped == Some(w.id.as_str());
-                        let title = model::clip(&w.title, 34);
+                        let title = model::clip(&w.title, 42);
                         let sub = if !w.is_open() {
                             Some("Dissolved")
                         } else if !w.need.trim().is_empty() {
@@ -3576,40 +4172,30 @@ fn paint_live_status_beacon(
         total_personas,
         live_n,
         paused_n,
+        control_paused,
+        uncertain_n,
         ready_n,
         waiting_n,
         stopped_n,
+        retired_n,
+        live_elsewhere,
         bps,
         total_stream_bytes,
         any_streaming,
     ) = if let Some(wid) = scope_work {
-        let member_ids: BTreeSet<&str> = model
-            .work(wid)
-            .map(|w| w.members.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        let delivery_owners: BTreeSet<&str> = model
-            .deliveries
-            .iter()
-            .filter(|d| d.work == wid)
-            .map(|d| d.owner.as_str())
-            .collect();
+        let scoped = model.personas_for_scope(Some(wid));
         let mut total = 0usize;
         let mut live = 0usize;
         let mut paused = 0usize;
+        let mut uncertain = 0usize;
         let mut ready = 0usize;
         let mut waiting = 0usize;
         let mut stopped = 0usize;
+        let mut retired = 0usize;
         let mut sum_bps = 0.0_f32;
         let mut sum_bytes = 0u64;
         let mut streaming = false;
-        for pr in &model.personas {
-            let in_scope = pr.work.as_deref() == Some(wid)
-                || pr.works.iter().any(|w| w == wid)
-                || member_ids.contains(pr.id.as_str())
-                || delivery_owners.contains(pr.id.as_str());
-            if !in_scope {
-                continue;
-            }
+        for pr in &scoped {
             total += 1;
             match pr.state {
                 model::NowState::Thinking | model::NowState::Acting => {
@@ -3624,26 +4210,54 @@ fn paint_live_status_beacon(
                         }
                     }
                 }
-                model::NowState::Paused => paused += 1,
-                model::NowState::Ready => ready += 1,
+                model::NowState::Paused | model::NowState::Canceled => paused += 1,
+                model::NowState::Uncertain => uncertain += 1,
+                model::NowState::Ready | model::NowState::Invited => ready += 1,
                 model::NowState::Waiting => waiting += 1,
                 model::NowState::Stopped => stopped += 1,
-                model::NowState::Idle | model::NowState::Invited => {}
+                model::NowState::Retired => retired += 1,
+                model::NowState::Idle | model::NowState::Declined | model::NowState::Departed => {}
             }
         }
+        let mut live_elsewhere_ids: BTreeSet<&str> = BTreeSet::new();
+        for (other_wid, list) in &model.personas_by_work {
+            if other_wid.as_str() == wid {
+                continue;
+            }
+            for pr in list {
+                if pr.state.is_live() {
+                    live_elsewhere_ids.insert(pr.id.as_str());
+                }
+            }
+        }
+        for pr in &model.personas {
+            if pr.state.is_live() && pr.work.as_deref() != Some(wid) {
+                live_elsewhere_ids.insert(pr.id.as_str());
+            }
+        }
+        let scoped_ctrl_paused = model.pulse_for_scope(Some(wid)).paused > 0;
         (
             total,
             live,
             paused,
+            scoped_ctrl_paused,
+            uncertain,
             ready,
             waiting,
             stopped,
+            retired,
+            live_elsewhere_ids.len(),
             sum_bps,
             sum_bytes,
             streaming,
         )
     } else {
         let live = stream::StreamMonitorState::live_count(model).max(pulse.live);
+        let paused_personas = model
+            .personas
+            .iter()
+            .filter(|pr| matches!(pr.state, model::NowState::Paused | model::NowState::Canceled))
+            .count();
         let sum_bps = stream.total_bytes_per_sec(model);
         let sum_bytes: u64 = model
             .personas
@@ -3658,10 +4272,14 @@ fn paint_live_status_beacon(
         (
             model.personas.len(),
             live,
-            pulse.paused,
+            paused_personas,
+            pulse.paused > 0,
+            pulse.uncertain,
             pulse.ready,
             pulse.waiting,
             pulse.stopped,
+            pulse.retired,
+            0usize,
             sum_bps,
             sum_bytes,
             streaming,
@@ -3670,28 +4288,87 @@ fn paint_live_status_beacon(
     let hydration = &model.hydration;
     let syncing = !hydration.events_complete && hydration.total_events > hydration.loaded_events;
 
+    let elsewhere_suffix = if live_elsewhere > 0 {
+        format!(" · {live_elsewhere} live elsewhere")
+    } else {
+        String::new()
+    };
     let (mark_kind, status_text, tone, live_pulse) = if paused_n > 0 {
         let text = if live_n > 0 {
-            format!("{paused_n} paused · {live_n} live")
+            format!("{paused_n} paused · {live_n} live{elsewhere_suffix}")
         } else {
-            format!("{paused_n} paused")
+            format!("{paused_n} paused{elsewhere_suffix}")
         };
         (PulseMark::Paused, text, p.coral, false)
     } else if live_n > 0 {
-        (PulseMark::Solid, format!("{live_n} live"), p.teal, true)
+        (
+            PulseMark::Solid,
+            format!("{live_n} live{elsewhere_suffix}"),
+            p.teal,
+            true,
+        )
+    } else if control_paused {
+        (
+            PulseMark::Paused,
+            format!("Paused{elsewhere_suffix}"),
+            p.coral,
+            false,
+        )
     } else if pulse.finishing && (pulse.runner || running) {
-        (PulseMark::Solid, "Finishing…".to_owned(), p.teal, false)
+        (
+            PulseMark::Solid,
+            format!("Finishing…{elsewhere_suffix}"),
+            p.teal,
+            false,
+        )
+    } else if uncertain_n > 0 {
+        (
+            PulseMark::Half,
+            format!("{uncertain_n} uncertain{elsewhere_suffix}"),
+            p.coral,
+            false,
+        )
     } else if ready_n > 0 && (pulse.runner || running) {
-        (PulseMark::Solid, "Starting…".to_owned(), p.teal, false)
+        (
+            PulseMark::Solid,
+            format!("Starting…{elsewhere_suffix}"),
+            p.teal,
+            false,
+        )
     } else if ready_n > 0 {
-        (PulseMark::Solid, format!("{ready_n} ready"), p.green, false)
+        (
+            PulseMark::Solid,
+            format!("{ready_n} ready{elsewhere_suffix}"),
+            p.green,
+            false,
+        )
     } else if waiting_n > 0 || stopped_n > 0 {
         let text = match (waiting_n, stopped_n) {
-            (w, s) if w > 0 && s > 0 => format!("{w} wait · {s} stop"),
-            (w, _) if w > 0 => format!("{w} waiting"),
-            (_, s) => format!("{s} stopped"),
+            (w, s) if w > 0 && s > 0 => format!("{w} wait · {s} stop{elsewhere_suffix}"),
+            (w, _) if w > 0 => format!("{w} waiting{elsewhere_suffix}"),
+            (_, s) => format!("{s} stopped{elsewhere_suffix}"),
         };
         (PulseMark::Half, text, p.amber, false)
+    } else if live_elsewhere > 0 {
+        let text = if total_personas == 0 {
+            format!("{live_elsewhere} live elsewhere")
+        } else if retired_n > 0 && retired_n == total_personas {
+            format!("{retired_n} retired{elsewhere_suffix}")
+        } else {
+            let idle_n = total_personas.saturating_sub(retired_n);
+            format!("{idle_n} idle{elsewhere_suffix}")
+        };
+        (PulseMark::Solid, text, p.teal, true)
+    } else if retired_n > 0 && retired_n == total_personas {
+        (PulseMark::Hollow, format!("{retired_n} retired"), p.muted, false)
+    } else if retired_n > 0 {
+        let idle_n = total_personas.saturating_sub(retired_n);
+        (
+            PulseMark::Hollow,
+            format!("{idle_n} idle · {retired_n} retired"),
+            p.muted,
+            false,
+        )
     } else {
         (PulseMark::Hollow, format!("{total_personas} idle"), p.muted, false)
     };
@@ -3908,13 +4585,14 @@ fn paint_live_status_beacon(
         let active_sum = live_n
             .saturating_add(ready_n)
             .saturating_add(waiting_n)
-            .saturating_add(paused_n);
+            .saturating_add(paused_n)
+            .saturating_add(uncertain_n);
         let idle_n = total_personas.saturating_sub(active_sum);
         let segments: [(usize, Option<Color32>); 5] = [
             (live_n, Some(p.teal)),
             (ready_n, Some(p.green)),
             (waiting_n, Some(p.amber)),
-            (paused_n, Some(p.coral)),
+            (paused_n.saturating_add(uncertain_n), Some(p.coral)),
             (idle_n, None),
         ];
         let mut sx = inner.left();
@@ -3967,9 +4645,24 @@ fn paint_live_status_beacon(
         } else {
             String::new()
         };
+        let uncertain_note = if uncertain_n > 0 {
+            format!(" · Uncertain: {uncertain_n}")
+        } else {
+            String::new()
+        };
+        let retired_note = if retired_n > 0 {
+            format!(" · Retired: {retired_n}")
+        } else {
+            String::new()
+        };
         let mut tip = format!(
-            "Ensemble Pulse · {scope_prefix}Live: {live_n}{rate_note} · Ready: {ready_n} · Waiting: {waiting_n} · Paused: {paused_n} · Stopped: {stopped_n}"
+            "Ensemble Pulse · {scope_prefix}Live: {live_n}{rate_note} · Ready: {ready_n} · Waiting: {waiting_n} · Paused: {paused_n}{uncertain_note} · Stopped: {stopped_n}{retired_note}"
         );
+        if live_elsewhere > 0 {
+            tip.push_str(&format!(
+                "\nLive in other works: {live_elsewhere} (press Esc or switch scope to All works)"
+            ));
+        }
         if syncing {
             tip.push_str(&format!(
                 "\nHistory backfill: {} of {} events loaded",
@@ -3981,26 +4674,46 @@ fn paint_live_status_beacon(
             tip.push_str(&format!("\nRoute: {route}"));
         }
         if let Some(ts) = tucked_tracker {
+            let token_summary = if ts.unreported_token_calls > 0 && ts.total_tokens == 0 {
+                format!(
+                    "tokens unknown ({} unreported)",
+                    number(ts.unreported_token_calls)
+                )
+            } else if ts.unreported_token_calls > 0 {
+                format!(
+                    "{} tokens + {} unknown",
+                    number(ts.total_tokens),
+                    number(ts.unreported_token_calls),
+                )
+            } else {
+                format!("{} tokens", number(ts.total_tokens))
+            };
             if ts.has_actionable_quota_alert(false) {
                 if ts.colab_low_cu_alert {
-                    tip.push_str(&format!(
-                        "\nLLM Tracker: Low Colab CU · {} tokens",
-                        number(ts.total_tokens)
-                    ));
+                    tip.push_str(&format!("\nLLM Tracker: Low Colab CU · {token_summary}"));
                 } else {
-                    tip.push_str(&format!(
-                        "\nLLM Tracker: Quota 429 · {} tokens",
-                        number(ts.total_tokens)
-                    ));
+                    tip.push_str(&format!("\nLLM Tracker: Quota 429 · {token_summary}"));
                 }
             } else if ts.has_data {
                 tip.push_str(&format!(
-                    "\nLLM Tracker: {} tokens · {} calls",
-                    number(ts.total_tokens),
+                    "\nLLM Tracker: {token_summary} · {} calls",
                     number(ts.calls)
                 ));
+            } else if ts.uncertain_calls > 0 {
+                tip.push_str("\nLLM Tracker: tokens unknown");
             } else {
                 tip.push_str("\nLLM Tracker: 0 tokens logged");
+            }
+            if ts.uncertain_calls > 0 {
+                let call_word = if ts.uncertain_calls == 1 {
+                    "call"
+                } else {
+                    "calls"
+                };
+                tip.push_str(&format!(
+                    "\nUncertain (Lane C): {} {call_word} dispatched before crash — remote tokens & cost unknown",
+                    ts.uncertain_calls,
+                ));
             }
         }
         tip.push_str(if open {
@@ -4231,27 +4944,31 @@ fn build_colab_live_tooltip(
     tip.push_str(&format!("\nServing: {}", serving_parts.join(" · ")));
 
     let live_snap = colab_live.filter(|s| s.connected);
-    let cu_rate = live_snap
+    let live_idle = live_snap.is_some_and(|s| s.active_assignments == Some(0));
+    let cu_rate = if let Some(r) = live_snap
         .and_then(|s| s.consumption_rate_hourly)
-        .filter(|r| r.is_finite() && *r > 0.0_f64)
-        .map(|r| format!("{r:.2} CU/hr"))
-        .or_else(|| {
-            ms.cu_rate_hourly
-                .filter(|r| r.is_finite() && *r > 0.0_f64)
-                .map(|r| {
-                    if ms.cu_rate_is_live {
-                        format!("{r:.2} CU/hr")
-                    } else {
-                        format!("~{r:.2} CU/hr")
-                    }
-                })
-        })
-        .unwrap_or_else(|| {
-            format!(
-                "~{:.2} CU/hr",
-                ms.accelerator.ref_cu_per_hour(ms.high_mem)
-            )
-        });
+        .filter(|r| r.is_finite() && (*r > 0.0_f64 || (live_idle && *r >= 0.0_f64)))
+    {
+        format!("{r:.2} CU/hr")
+    } else if live_idle {
+        "0.00 CU/hr".to_owned()
+    } else {
+        ms.cu_rate_hourly
+            .filter(|r| r.is_finite() && *r > 0.0_f64)
+            .map(|r| {
+                if ms.cu_rate_is_live {
+                    format!("{r:.2} CU/hr")
+                } else {
+                    format!("~{r:.2} CU/hr")
+                }
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "~{:.2} CU/hr",
+                    ms.accelerator.ref_cu_per_hour(ms.high_mem)
+                )
+            })
+    };
     let mut compute_parts = vec![cu_rate];
     if let Some(bal) = live_snap
         .and_then(|s| s.balance_compute_units)
@@ -5387,6 +6104,11 @@ fn paint_smart_transport(
         return;
     }
     let pulse = &model.pulse;
+    let global_canceled = model.needs.iter().any(|n| {
+        n.kind == model::NeedKind::Paused
+            && n.reference == "global"
+            && n.title.ends_with("canceled")
+    });
     if pulse.paused > 0 {
         let scope = model
             .needs
@@ -5407,6 +6129,17 @@ fn paint_smart_transport(
         if resp.clicked() {
             actions.push(Action::Enable(scope));
         }
+        if !global_canceled
+            && (pulse.runner || running || pulse.live > 0)
+            && ui.available_width() >= 68.0_f32
+        {
+            if transport_button(ui, "Cancel", p.coral, !busy, p, dark)
+                .on_hover_text("Cancel global scheduling and abort in-flight work.")
+                .clicked()
+            {
+                actions.push(Action::CancelGlobal);
+            }
+        }
     } else if (pulse.runner || running) && (pulse.live > 0 || pulse.ready > 0) {
         let label = if pulse.finishing {
             "Finishing…"
@@ -5416,7 +6149,7 @@ fn paint_smart_transport(
         if transport_button(
             ui,
             label,
-            if pulse.finishing { p.muted } else { p.coral },
+            if pulse.finishing { p.muted } else { p.amber },
             !busy && !pulse.finishing,
             p,
             dark,
@@ -5425,6 +6158,22 @@ fn paint_smart_transport(
         .clicked()
         {
             actions.push(Action::Pause);
+        }
+        if !pulse.finishing && ui.available_width() >= 116.0_f32 {
+            if transport_button(ui, "Drain", p.amber, !busy, p, dark)
+                .on_hover_text("Pause new call admission while in-flight work settles.")
+                .clicked()
+            {
+                actions.push(Action::Drain);
+            }
+        }
+        if ui.available_width() >= 68.0_f32 {
+            if transport_button(ui, "Cancel", p.coral, !busy, p, dark)
+                .on_hover_text("Cancel global scheduling and abort in-flight work.")
+                .clicked()
+            {
+                actions.push(Action::CancelGlobal);
+            }
         }
     } else if pulse.ready > 0 && has_open_work && can_start_run {
         if transport_button(ui, "Run", p.teal, true, p, dark)
@@ -5502,8 +6251,8 @@ fn paint_command_trigger(
         .ceil()
         .max(118.0_f32);
 
-    let tier_full = viewport_w >= 1260.0_f32 && avail_w >= full_pill_w + 202.0_f32;
-    let tier_med = !tier_full && viewport_w >= 1000.0_f32 && avail_w >= med_pill_w + 84.0_f32;
+    let tier_full = viewport_w >= 1260.0_f32 && avail_w >= full_pill_w + 4.0_f32;
+    let tier_med = !tier_full && viewport_w >= 1000.0_f32 && avail_w >= med_pill_w + 4.0_f32;
     let compact_label = if cfg!(target_os = "macos") {
         "⌘K"
     } else {
@@ -5657,13 +6406,32 @@ fn paint_command_trigger(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StudioNavMode {
+    Expanded,
+    CompactMenu,
+    IconMenu,
+}
+
+fn persona_in_work_scope(model: &StageModel, persona_id: &str, work_id: &str) -> bool {
+    model
+        .persona(persona_id)
+        .is_some_and(|person| person.works.iter().any(|w| w == work_id))
+        || model
+            .work(work_id)
+            .is_some_and(|work| work.members.iter().any(|m| m == persona_id))
+        || model.persona_in_work(persona_id, work_id).is_some()
+}
+
 /// Borderless focal Studio navigation: clean typographic room triggers on wide viewports,
-/// collapsing gracefully into a single calm `Studio` menu when narrow.
+/// collapsing gracefully into a single calm `Studio` menu (and compact icon+chevron button
+/// at ultra-tight widths) without ever disappearing.
 fn paint_focal_studio_nav(
     ui: &mut Ui,
     model: &StageModel,
     active_tool: Option<Tool>,
     find_shortcut: &str,
+    mode: StudioNavMode,
     p: theme::Palette,
     actions: &mut Actions,
 ) {
@@ -5680,192 +6448,227 @@ fn paint_focal_studio_nav(
     let files_active = active_tool == Some(Tool::Artifacts);
     let secondary_active = matches!(active_tool, Some(Tool::Delivery | Tool::Inbox));
 
-    if ui.available_width() >= 190.0_f32 {
-        ui.spacing_mut().item_spacing.x = 2.0_f32;
-        if paint_studio_nav_link(
-            ui,
-            "Work",
-            work_active,
-            if work_active {
-                "Return to Stage (close Activity board)"
+    if mode == StudioNavMode::Expanded {
+        let measure_link_w = |label: &str, active: bool| -> f32 {
+            let g = egui::WidgetText::from(if active {
+                design::semibold(label, 12.5_f32).color(Color32::PLACEHOLDER)
             } else {
-                "Activity board, responsibilities & agreements"
-            },
-            p,
-        ) {
-            if work_active {
-                actions.push(Action::CloseTool);
-            } else {
-                actions.push(Action::OpenTool(Tool::Activity));
-            }
-        }
-        if paint_studio_nav_link(
-            ui,
-            "Characters",
-            chars_active,
-            if chars_active {
-                "Return to Stage (close Characters)"
-            } else {
-                "Character Atlas, Character Lab & persona profiles"
-            },
-            p,
-        ) {
-            if chars_active {
-                actions.push(Action::CloseTool);
-            } else {
-                actions.push(Action::OpenTool(Tool::Atlas));
-            }
-        }
-        if paint_studio_nav_link(
-            ui,
-            "Files",
-            files_active,
-            if files_active {
-                "Return to Stage (close Files)"
-            } else {
-                "Workspace files & artifacts"
-            },
-            p,
-        ) {
-            if files_active {
-                actions.push(Action::CloseTool);
-            } else {
-                actions.push(Action::OpenTool(Tool::Artifacts));
-            }
-        }
-
-        // Calm borderless overflow trigger (`⋯`) for secondary spaces.
-        let popup_id = egui::Id::new("stage-top-studio-more");
-        let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(24.0_f32, 26.0_f32), egui::Sense::click());
-        resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More Studio tools")
-        });
-        let hovered = resp.hovered() || resp.has_focus() || popup_open;
-        let painter = ui.painter();
-        if hovered {
-            painter.rect_filled(rect, egui::CornerRadius::same(7), p.hover);
-        }
-        if resp.has_focus() {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::same(7),
-                Stroke::new(1.1_f32, p.accent),
-                egui::StrokeKind::Inside,
+                design::medium(label, 12.5_f32).color(Color32::PLACEHOLDER)
+            })
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
             );
-        }
-        let dot_fg = if secondary_active {
-            p.ink_on(p.accent, if hovered { p.hover } else { p.panel })
-        } else if hovered {
-            p.text
-        } else {
-            p.muted
+            (g.size().x + 13.0_f32).ceil()
         };
-        let c = rect.center();
-        for dx in [-4.5_f32, 0.0_f32, 4.5_f32] {
-            painter.circle_filled(egui::pos2(c.x + dx, c.y), 1.35_f32, dot_fg);
-        }
-        if needs_count > 0 {
-            painter.circle_filled(
-                egui::pos2(rect.right() - 5.0_f32, rect.top() + 5.5_f32),
-                2.2_f32,
-                p.ink_on(p.amber, p.panel),
-            );
-        }
-        let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if !popup_open {
-            resp = resp.on_hover_text("More Studio rooms & tools");
-        }
-        egui::Popup::menu(&resp)
-            .id(popup_id)
-            .align(egui::RectAlign::BOTTOM_START)
-            .gap(5.0_f32)
-            .frame(top_menu_frame(ui, p))
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_width(228.0_f32);
-                ui.spacing_mut().item_spacing.y = 2.0_f32;
-                if paint_top_menu_item(
+        let expanded_w = measure_link_w("Work", work_active)
+            + measure_link_w("Characters", chars_active)
+            + measure_link_w("Files", files_active)
+            + 24.0_f32
+            + 7.0_f32;
+        ui.allocate_ui_with_layout(
+            egui::vec2(expanded_w, 26.0_f32),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0_f32;
+                if paint_studio_nav_link(
                     ui,
-                    "Delivery desk",
-                    None,
-                    None,
-                    active_tool == Some(Tool::Delivery),
-                    None,
+                    "Work",
+                    work_active,
+                    if work_active {
+                        "Return to Stage (close Activity board)"
+                    } else {
+                        "Activity board, responsibilities & agreements"
+                    },
                     p,
                 ) {
-                    if active_tool == Some(Tool::Delivery) {
+                    if work_active {
                         actions.push(Action::CloseTool);
                     } else {
-                        actions.push(Action::OpenTool(Tool::Delivery));
+                        actions.push(Action::OpenTool(Tool::Activity));
                     }
-                    ui.close();
                 }
-                if paint_top_menu_item(
+                if paint_studio_nav_link(
                     ui,
-                    "Needs you",
-                    None,
-                    needs_badge.as_deref(),
-                    active_tool == Some(Tool::Inbox),
-                    Some(p.amber),
+                    "Characters",
+                    chars_active,
+                    if chars_active {
+                        "Return to Stage (close Characters)"
+                    } else {
+                        "Character Atlas, Character Lab & persona profiles"
+                    },
                     p,
                 ) {
-                    if active_tool == Some(Tool::Inbox) {
+                    if chars_active {
                         actions.push(Action::CloseTool);
                     } else {
-                        actions.push(Action::OpenTool(Tool::Inbox));
+                        actions.push(Action::OpenTool(Tool::Atlas));
                     }
-                    ui.close();
                 }
-                if paint_top_menu_item(ui, "Relationships", None, None, false, None, p) {
-                    actions.push(Action::OpenRelationships);
-                    ui.close();
-                }
-                if paint_top_menu_item(ui, "Command bench", None, None, false, None, p) {
-                    actions.push(Action::CommandBench);
-                    ui.close();
-                }
-                ui.add_space(2.0_f32);
-                design::divider_h(ui);
-                ui.add_space(2.0_f32);
-                if paint_top_menu_item(
+                if paint_studio_nav_link(
                     ui,
-                    "Find in workspace…",
-                    None,
-                    Some(find_shortcut),
-                    false,
-                    None,
+                    "Files",
+                    files_active,
+                    if files_active {
+                        "Return to Stage (close Files)"
+                    } else {
+                        "Workspace files & artifacts"
+                    },
                     p,
                 ) {
-                    actions.push(Action::Find);
-                    ui.close();
+                    if files_active {
+                        actions.push(Action::CloseTool);
+                    } else {
+                        actions.push(Action::OpenTool(Tool::Artifacts));
+                    }
                 }
-                if paint_top_menu_item(ui, "Operator desk…", None, None, false, None, p) {
-                    actions.push(Action::OperatorDesk);
-                    ui.close();
+
+                // Calm borderless overflow trigger (`⋯`) for secondary spaces.
+                let popup_id = egui::Id::new("stage-top-studio-more");
+                let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(24.0_f32, 26.0_f32), egui::Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "More Studio tools",
+                    )
+                });
+                let hovered = resp.hovered() || resp.has_focus() || popup_open;
+                let painter = ui.painter();
+                if hovered {
+                    painter.rect_filled(rect, egui::CornerRadius::same(7), p.hover);
                 }
-            });
+                if resp.has_focus() {
+                    painter.rect_stroke(
+                        rect,
+                        egui::CornerRadius::same(7),
+                        Stroke::new(1.1_f32, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let dot_fg = if secondary_active {
+                    p.ink_on(p.accent, if hovered { p.hover } else { p.panel })
+                } else if hovered {
+                    p.text
+                } else {
+                    p.muted
+                };
+                let c = rect.center();
+                for dx in [-4.5_f32, 0.0_f32, 4.5_f32] {
+                    painter.circle_filled(egui::pos2(c.x + dx, c.y), 1.35_f32, dot_fg);
+                }
+                if needs_count > 0 {
+                    painter.circle_filled(
+                        egui::pos2(rect.right() - 5.0_f32, rect.top() + 5.5_f32),
+                        2.2_f32,
+                        p.ink_on(p.amber, p.panel),
+                    );
+                }
+                let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if !popup_open {
+                    resp = resp.on_hover_text("More Studio rooms & tools");
+                }
+                egui::Popup::menu(&resp)
+                    .id(popup_id)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .gap(5.0_f32)
+                    .frame(top_menu_frame(ui, p))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_width(228.0_f32);
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        if paint_top_menu_item(
+                            ui,
+                            "Delivery desk",
+                            None,
+                            None,
+                            active_tool == Some(Tool::Delivery),
+                            None,
+                            p,
+                        ) {
+                            if active_tool == Some(Tool::Delivery) {
+                                actions.push(Action::CloseTool);
+                            } else {
+                                actions.push(Action::OpenTool(Tool::Delivery));
+                            }
+                            ui.close();
+                        }
+                        if paint_top_menu_item(
+                            ui,
+                            "Needs you",
+                            None,
+                            needs_badge.as_deref(),
+                            active_tool == Some(Tool::Inbox),
+                            Some(p.amber),
+                            p,
+                        ) {
+                            if active_tool == Some(Tool::Inbox) {
+                                actions.push(Action::CloseTool);
+                            } else {
+                                actions.push(Action::OpenTool(Tool::Inbox));
+                            }
+                            ui.close();
+                        }
+                        if paint_top_menu_item(ui, "Relationships", None, None, false, None, p) {
+                            actions.push(Action::OpenRelationships);
+                            ui.close();
+                        }
+                        if paint_top_menu_item(ui, "Command bench", None, None, false, None, p) {
+                            actions.push(Action::CommandBench);
+                            ui.close();
+                        }
+                        ui.add_space(2.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(2.0_f32);
+                        if paint_top_menu_item(
+                            ui,
+                            "Find in workspace…",
+                            None,
+                            Some(find_shortcut),
+                            false,
+                            None,
+                            p,
+                        ) {
+                            actions.push(Action::Find);
+                            ui.close();
+                        }
+                        if paint_top_menu_item(ui, "Operator desk…", None, None, false, None, p) {
+                            actions.push(Action::OperatorDesk);
+                            ui.close();
+                        }
+                    });
+            },
+        );
     } else {
-        // Compact single borderless `Studio` menu trigger for narrow widths.
+        // Compact single borderless `Studio ▾` menu trigger (or compact ~38px icon+chevron
+        // trigger at ultra-tight widths) so Studio navigation is always reachable.
         let popup_id = egui::Id::new("stage-top-studio-compact");
         let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
         let any_space_active = work_active || chars_active || files_active || secondary_active;
-        let galley = egui::WidgetText::from(if any_space_active {
-            design::semibold("Studio", 12.0_f32).color(Color32::PLACEHOLDER)
-        } else {
-            design::medium("Studio", 12.0_f32).color(Color32::PLACEHOLDER)
-        })
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::FontSelection::Default,
-        );
-        let gsz = galley.size();
-        let pad_x = 8.0_f32;
+        let icon_only = mode == StudioNavMode::IconMenu;
         let chev_sz = 8.5_f32;
-        let btn_w = (pad_x * 2.0_f32 + gsz.x + 4.0_f32 + chev_sz).ceil();
+        let label_galley = (!icon_only).then(|| {
+            egui::WidgetText::from(if any_space_active {
+                design::semibold("Studio", 12.0_f32).color(Color32::PLACEHOLDER)
+            } else {
+                design::medium("Studio", 12.0_f32).color(Color32::PLACEHOLDER)
+            })
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+        });
+        let pad_x = if icon_only { 7.0_f32 } else { 8.0_f32 };
+        let btn_w = match &label_galley {
+            Some(g) => (pad_x * 2.0_f32 + g.size().x + 4.0_f32 + chev_sz).ceil(),
+            None => (pad_x * 2.0_f32 + 10.0_f32 + 4.0_f32 + chev_sz).ceil(),
+        };
         let (rect, resp) =
             ui.allocate_exact_size(egui::vec2(btn_w, 26.0_f32), egui::Sense::click());
         resp.widget_info(|| {
@@ -5892,11 +6695,32 @@ fn paint_focal_studio_nav(
             p.muted
         };
         let cy = rect.center().y;
-        painter.galley(
-            egui::pos2(rect.left() + pad_x, cy - gsz.y * 0.5_f32),
-            galley,
-            fg,
-        );
+        if let Some(galley) = label_galley {
+            let gsz = galley.size();
+            painter.galley(
+                egui::pos2(rect.left() + pad_x, cy - gsz.y * 0.5_f32),
+                galley,
+                fg,
+            );
+        } else {
+            let grid_left = rect.left() + pad_x;
+            let grid_top = cy - 5.0_f32;
+            for (dx, dy) in [
+                (0.0_f32, 0.0_f32),
+                (6.0_f32, 0.0_f32),
+                (0.0_f32, 6.0_f32),
+                (6.0_f32, 6.0_f32),
+            ] {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(grid_left + dx, grid_top + dy),
+                        egui::Vec2::splat(4.0_f32),
+                    ),
+                    egui::CornerRadius::same(1),
+                    fg,
+                );
+            }
+        }
         let chev_rect = egui::Rect::from_center_size(
             egui::pos2(rect.right() - pad_x - chev_sz * 0.5_f32, cy + 0.5_f32),
             egui::Vec2::splat(chev_sz),
@@ -5915,7 +6739,7 @@ fn paint_focal_studio_nav(
         }
         egui::Popup::menu(&resp)
             .id(popup_id)
-            .align(egui::RectAlign::BOTTOM_START)
+            .align(egui::RectAlign::BOTTOM_END)
             .gap(5.0_f32)
             .frame(top_menu_frame(ui, p))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -6171,12 +6995,13 @@ fn paint_theme_icon_button(ui: &mut Ui, dark: bool, p: theme::Palette) -> bool {
 }
 
 /// Primary split CTA: crisp `13.5pt` SemiBold `+ Brief` (one-click new brief) seamlessly
-/// joined with a compact `▾` menu chevron (Persona, Conversation, optional Amend Brief).
+/// joined with a compact `▾` menu chevron (Persona, Evening Tea, Invite, optional Amend Brief).
 #[allow(clippy::too_many_arguments)]
 fn paint_new_menu_button(
     ui: &mut Ui,
     ready: bool,
     has_open_work: bool,
+    invite_work: Option<&str>,
     viewport_w: f32,
     disabled_tip: &str,
     p: theme::Palette,
@@ -6330,7 +7155,7 @@ fn paint_new_menu_button(
         }
         chev_resp = chev_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if !popup_open {
-            chev_resp = chev_resp.on_hover_text("New brief, persona, or conversation");
+            chev_resp = chev_resp.on_hover_text("New brief, persona, Evening Tea, or invite");
         }
         chev_resp
     } else {
@@ -6360,7 +7185,7 @@ fn paint_new_menu_button(
         }
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if !popup_open {
-            resp = resp.on_hover_text("Create a new brief, persona, or conversation");
+            resp = resp.on_hover_text("Create a new brief, persona, Evening Tea, or invite");
         }
         resp
     };
@@ -6400,8 +7225,8 @@ fn paint_new_menu_button(
             }
             if paint_top_menu_item(
                 ui,
-                "New conversation",
-                Some("Open a shared social room"),
+                "Evening Tea",
+                Some("Open a shared social conversation"),
                 None,
                 false,
                 None,
@@ -6414,6 +7239,23 @@ fn paint_new_menu_button(
                 ui.add_space(2.0_f32);
                 design::divider_h(ui);
                 ui.add_space(2.0_f32);
+                if let Some(wid) = invite_work {
+                    if paint_top_menu_item(
+                        ui,
+                        "Invite persona to work…",
+                        Some("Bring a colleague into active work"),
+                        None,
+                        false,
+                        None,
+                        p,
+                    ) {
+                        actions.push(Action::InviteToWork {
+                            work: Some(wid.to_owned()),
+                            persona: None,
+                        });
+                        ui.close();
+                    }
+                }
                 if paint_top_menu_item(
                     ui,
                     "Amend active brief",
@@ -6892,6 +7734,59 @@ fn compact_event_count(n: usize) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// Launch a separate Workspaces Folio window while the current workspace runner remains active,
+/// preserving the current window's maximized/fullscreen posture and inner dimensions so returning
+/// to the Folio never shrinks the user's window.
+fn open_library_window_preserving_viewport(
+    ctx: &egui::Context,
+    operator: &str,
+) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg(format!("--operator={operator}"));
+    let zoom = ctx.zoom_factor().max(0.1_f32);
+    let content_size = ctx.content_rect().size();
+    let (maximized, fullscreen, logical_size) = ctx.input(|i| {
+        let vp = i.viewport();
+        let pts = vp
+            .inner_rect
+            .map(|r| r.size())
+            .filter(|s| s.x.is_finite() && s.y.is_finite() && s.x >= 320.0_f32 && s.y >= 240.0_f32)
+            .unwrap_or(content_size);
+        (
+            vp.maximized.unwrap_or(false),
+            vp.fullscreen.unwrap_or(false),
+            egui::vec2(pts.x * zoom, pts.y * zoom),
+        )
+    });
+    if logical_size.x.is_finite()
+        && logical_size.y.is_finite()
+        && logical_size.x >= 780.0_f32
+        && logical_size.y >= 560.0_f32
+    {
+        command.env(
+            "AI_PERSONAS_INHERIT_INNER_SIZE",
+            format!("{:.1}x{:.1}", logical_size.x, logical_size.y),
+        );
+    } else {
+        command.env_remove("AI_PERSONAS_INHERIT_INNER_SIZE");
+    }
+    if maximized {
+        command.env("AI_PERSONAS_INHERIT_MAXIMIZED", "1");
+    } else {
+        command.env_remove("AI_PERSONAS_INHERIT_MAXIMIZED");
+    }
+    if fullscreen {
+        command.env("AI_PERSONAS_INHERIT_FULLSCREEN", "1");
+    } else {
+        command.env_remove("AI_PERSONAS_INHERIT_FULLSCREEN");
+    }
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn workspace_name(path: &std::path::Path) -> String {

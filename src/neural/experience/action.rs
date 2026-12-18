@@ -1,7 +1,7 @@
 //! An event someone considered is not necessarily the consequence of the choice
 //! that considered it. Recover an earlier *acting* decision from an explicit link.
 use super::{metadata, responses_to_call};
-use crate::neural::{context::Snapshot, failure, provider_evidence, store, Result};
+use crate::neural::{context::Snapshot, failure, provider_evidence, store, tray, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -16,23 +16,6 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
         end -= 1;
     }
     (&text[..end], true)
-}
-
-fn is_routine_in_transaction_receipt(view: &Value) -> bool {
-    view["return_kind"] == "in_transaction_receipt"
-        && view.get("forecasts_before_action").is_none()
-        && matches!(
-            view["performed"]["endpoint"]["tool"].as_str(),
-            Some(
-                "asset.read"
-                    | "asset.search"
-                    | "asset.list"
-                    | "tools.search"
-                    | "tools.describe"
-                    | "asset.save"
-                    | "asset.register"
-            )
-        )
 }
 
 /// Recover the owner's performed operation, reviewed issue or communication
@@ -59,9 +42,14 @@ pub(in crate::neural) fn origin(
         )
     };
     let envelope = body(&meta)?;
-    let check = if meta["kind"] == "delivery_check" && meta["target"] == owner {
-        Some(super::receiving::link(db, &item, &envelope)?)
-    } else { None };
+    let check = if meta["kind"] == "delivery_check"
+        && (meta["target"] == owner || meta["target"] == "*")
+    {
+        let linked = super::receiving::link(db, &item, &envelope)?;
+        (linked.issuer == owner).then_some(linked)
+    } else {
+        None
+    };
     let review = if meta["kind"] == "package_review" {
         super::finding_on_issue(db, owner, &item)?
     } else { None };
@@ -126,7 +114,7 @@ pub(in crate::neural) fn origin(
     let accepted = provider_evidence::accepted(db, owner, &call, true)?;
     let s = &accepted.snapshot;
     let r = &accepted.response;
-    if s.work != work || s.model.is_none() || !s.data["context_recovery"].is_null() {
+    if s.work != work || s.model.is_none() || tray::has_context_recovery(&s.data) {
         return Ok(None);
     }
     let choice = format!("experience:{call}@1");
@@ -242,7 +230,6 @@ pub(in crate::neural) fn origin(
             json!({"endpoint":{"kind":"operation","id":op["id"],"tool":op["tool"]}}),
         )
     };
-    let ctx = &s.data["last_contextual_evaluation"];
     let (judgment_before, judgment_truncated) = match r["work"]["reason"].as_str() {
         Some(reason) => {
             let (preview, truncated) = truncate_utf8(reason, MAX_PREVIEW_BYTES);
@@ -251,8 +238,13 @@ pub(in crate::neural) fn origin(
         None => (r["work"]["reason"].clone(), false),
     };
     let words_truncated = performed.get("truncated") == Some(&json!(true));
+    let basis = if tray::is_contextual_basis(&s.data) {
+        "contextual"
+    } else {
+        "baseline"
+    };
     let mut view = json!({"decision":choice,"outcome":event,"relation":relation,"owner":owner,"work":work,"performed":performed,
-        "judgment_before":judgment_before,"character_then":{"model":s.model,"epoch":s.epoch,"basis":if ctx["outputs"].is_object(){"contextual"}else{"baseline"}},
+        "judgment_before":judgment_before,"character_then":{"model":s.model,"epoch":s.epoch,"basis":basis},
         "source_response":boundary.body["response"],"response_binding":accepted.binding});
     if judgment_truncated || words_truncated {
         view["truncated"] = json!(true);
@@ -272,105 +264,14 @@ pub(in crate::neural) fn origin(
     } else {
         "in_transaction_receipt"
     });
-    let endpoint = &performed["endpoint"];
-    if s.development_version >= 9 {
-        let matches = |a: &Value| a["kind"] == endpoint["kind"] && a["id"] == endpoint["id"];
-        let mut forecasts = Vec::new();
-        let b = &r["behavior"];
-        if b["kind"] == "practice" && matches(&b["action"]) {
-            forecasts.push(json!({"new_plan_then":b["plan"]}));
-        }
-        for e in r["examining"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|e| matches(&e["action"]))
-        {
-            forecasts.push(json!({"question_then":e["question"],"watch_for":e["watch_for"]}));
-        }
-        if !forecasts.is_empty() {
-            view["forecasts_before_action"] = json!(forecasts);
-        }
-    }
     Ok(Some(view))
 }
 
-pub(in crate::neural) fn arrivals(
-    db: &Connection,
-    owner: &str,
-    work: &str,
-    events: &[Value],
-) -> Vec<Value> {
-    events
-        .iter()
-        .filter_map(|e| {
-            let addr = e["experience"].as_str()?;
-            if e["kind"] != "tool_result" && e["kind"] != "delivery_check" && e["kind"] != "package_review" && !e["body"]["reply_to"].is_string() {
-                return None;
-            }
-            // This is an optional addition. If historical evidence is unavailable,
-            // present the real arrival, never a guessed source or invented judgment.
-            origin(db, owner, work, addr)
-                .ok()
-                .flatten()
-                .filter(|v| !is_routine_in_transaction_receipt(v))
-        })
-        .collect()
-}
-
-/// A return can arrive after its issuer stops. To use it in another activity,
-/// the owner must have read both the outcome and the actual acting decision.
-pub(in crate::neural) fn acting_from_reads(
-    db: &Connection, s: &Snapshot, outcome: &str,
-) -> Result<Option<String>> {
-    if !outcome.starts_with("experience:event-") {
-        return Ok(None);
-    }
-    let verified_read = |reference: &str| -> Result<Option<&Value>> {
-        let Some(record) = super::recall::whole_read(s, reference) else { return Ok(None) };
-        let meta = metadata(db, Some(&s.actor), reference)?;
-        let digest = meta["source"].as_str().and_then(|r| r.strip_prefix("object:"))
-            .ok_or_else(|| failure("Missing experience source"))?;
-        let body: Value = store::object(db, digest)?;
-        if !meta.as_object().is_some_and(|m| m.iter().all(|(k, v)| record.get(k) == Some(v)))
-            || record["body"] != body
-        {
-            return Err(failure("The supplied experience does not match its original record"));
-        }
-        Ok(Some(record))
-    };
-    let Some(event) = verified_read(outcome)? else { return Ok(None) };
-    let work = event["work"].as_str().ok_or_else(|| failure("Missing outcome activity"))?;
-    let mut selected = None;
-    if let Some(episode) = origin(db, &s.actor, work, outcome)? {
-        let acting = episode["decision"].as_str().ok_or_else(|| failure("Missing acting decision"))?;
-        selected = verified_read(acting)?.map(|_| acting.to_owned());
-    }
-    // Edition feedback need not be a reply to a message. Verify the actual
-    // result.deliver operation and its issue, not the last reader of the return.
-    if event["kind"] == "user_message" && event["invocation"].is_null() && event["target"] == s.actor {
-        if let Some(reference) = event["body"]["delivery"].as_str() {
-            let edition = crate::neural::activity_sources::delivery::edition(db, reference)?;
-            let seq = outcome.strip_prefix("experience:event-").and_then(|v| v.strip_suffix("@1"))
-                .and_then(|v| v.parse::<i64>().ok()).ok_or_else(|| failure("Missing feedback event sequence"))?;
-            edition.issue.check_message(&event["body"], work, &s.actor, seq)?;
-            let acting = format!("experience:{}@1", edition.issue.invocation);
-            if verified_read(&acting)?.is_some() {
-                if selected.as_ref().is_some_and(|other| other != &acting) {
-                    return Err(failure("This feedback addresses a message and a different issuing decision. Select the outcome and the one earlier decision you mean."));
-                }
-                selected = Some(acting);
-            }
-        }
-    }
-    Ok(selected)
-}
-
 pub(in crate::neural) fn observed(s: &Snapshot, reference: &str) -> bool {
-    if s.development_version < 8 || s.model.is_none() || !s.data["context_recovery"].is_null() {
+    if s.model.is_none() || tray::has_context_recovery(&s.data) {
         return false;
     }
-    s.data["development"]["action_results"]
+    tray::development_view(&s.data)["action_results"]
         .as_array()
         .into_iter()
         .flatten()
@@ -379,8 +280,8 @@ pub(in crate::neural) fn observed(s: &Snapshot, reference: &str) -> bool {
                 && v["work"] == s.work
                 && v["decision"] == reference
                 && v["performed"].is_object()
-                && s.data["new_events"]
-                    .as_array()
-                    .is_some_and(|es| es.iter().any(|e| e["experience"] == v["outcome"]))
+                && tray::new_events(&s.data)
+                    .iter()
+                    .any(|e| e["experience"] == v["outcome"])
         })
 }

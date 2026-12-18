@@ -3,7 +3,7 @@
 mod inputs;
 use super::{context::Snapshot, Event};
 use crate::neural::{
-    accepted_choice::Choice, development, failure, provider_evidence, store, Result,
+    accepted_choice::Choice, development, failure, provider_evidence, store, tray, Result,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -70,18 +70,17 @@ fn proposal(r: &Value) -> Value {
     });
     json!({"named_invocation":r["invocation"].as_str(),"status":r["work"]["status"].as_str(),"continuation":r["continuation"]["kind"].as_str(),
         "next_step":r["continuation"]["purpose"].as_str().or(r["continuation"]["reason"].as_str()),"operations":operations,
-        "asset_maintenance":r.get("asset_maintenance")})
+        "maintenance":r.get("maintenance"),"persona_maintenance":r.get("persona_maintenance"),"asset_maintenance":r.get("asset_maintenance")})
 }
 
 fn received(input: &Snapshot, event: &Event) -> Result<bool> {
     if input.work != event.work || input.actor != event.target {
         return Err(failure("Later input belongs to another participation"));
     }
-    if !input.data["context_recovery"].is_null() {
+    if tray::has_context_recovery(&input.data) {
         return Ok(false);
     }
-    let events = input.data["new_events"]
-        .as_array()
+    let events = tray::new_events_opt(&input.data)
         .ok_or_else(|| failure("Later input has no inbox register"))?;
     let reference = event.reference();
     let mut named = events
@@ -154,25 +153,65 @@ fn report(db: &Connection, seq: i64) -> Result<Value> {
     let a = Refused::load(db, &e)?;
     let s = &a.input;
     let prior_evidence =
-        s.data["decision_continuity"]["previous_work_decision"]["judgment"]["evidence"].as_array();
-    let citations = a.response.as_ref().and_then(|r| r["considered_experience"].as_array()).map(|rs| rs.iter().map(|v| {
-        let reference = v.as_str();
-        json!({"reference":reference,"observation":reference.and_then(|r| development::experience_basis(s,r)),
-            "in_previous_judgment":reference.is_some() && prior_evidence.is_some_and(|items| items.contains(v))})
-    }).collect::<Vec<_>>());
-    let selected = s.data["selected_resources"].as_array().map(|rows| rows.iter().map(|v| {
-        let form = if !s.data["context_recovery"].is_null() { "recovery_metadata" }
-            else if v["text"].is_string() { "text" } else if v["record"].is_object() { "record" }
-            else if s.image_blobs.iter().any(|(id,mime)| v["image_blob"]==*id && v["mime"]==*mime) { "image" }
-            else if v["binary"]==true { "binary_metadata" }
-            else if v["supplied_in"].is_string() { "pointer" } else { "other" };
-        json!({"reference":v["reference"].as_str(),"path":v["workspace_path"].as_str().or(v["metadata"]["path"].as_str()),
-            "form":form,"range":matches!(form,"text"|"image").then_some(&v["range"]),"bytes":v["bytes"].as_u64()})
-    }).collect::<Vec<_>>());
+        tray::decision_continuity(&s.data)["previous_work_decision"]["judgment"]["evidence"]
+            .as_array();
+    let citations = a
+        .response
+        .as_ref()
+        .and_then(|r| {
+            let considered = tray::decision_considered_experience(r);
+            let has_field = !considered.is_empty()
+                || tray::decision_character_maintenance(r)
+                    .get("considered_experience")
+                    .is_some_and(Value::is_array)
+                || r.get("considered_experience").is_some_and(Value::is_array)
+                || r.get("maintenance").is_some_and(Value::is_object);
+            has_field.then_some(considered)
+        })
+        .map(|rs| {
+            rs.iter()
+                .map(|v| {
+                    let reference = v.as_str();
+                    json!({"reference":reference,"observation":reference.and_then(|r| development::experience_basis(s,r)),
+                        "in_previous_judgment":reference.is_some() && prior_evidence.is_some_and(|items| items.contains(v))})
+                })
+                .collect::<Vec<_>>()
+        });
+    let has_selected = s.data["tray_3_chosen_pages"]["selected_resources"].is_array()
+        || s.data["selected_resources"].is_array();
+    let in_recovery = tray::has_context_recovery(&s.data);
+    let selected = has_selected.then(|| {
+        tray::selected_resources(&s.data)
+            .iter()
+            .map(|v| {
+                let form = if in_recovery {
+                    "recovery_metadata"
+                } else if v["text"].is_string() {
+                    "text"
+                } else if v["record"].is_object() {
+                    "record"
+                } else if s
+                    .image_blobs
+                    .iter()
+                    .any(|(id, mime)| v["image_blob"] == *id && v["mime"] == *mime)
+                {
+                    "image"
+                } else if v["binary"] == true {
+                    "binary_metadata"
+                } else if v["supplied_in"].is_string() {
+                    "pointer"
+                } else {
+                    "other"
+                };
+                json!({"reference":v["reference"].as_str(),"path":v["workspace_path"].as_str().or(v["metadata"]["path"].as_str()),
+                    "form":form,"range":matches!(form,"text"|"image").then_some(&v["range"]),"bytes":v["bytes"].as_u64()})
+            })
+            .collect::<Vec<_>>()
+    });
     let roster = a.response.as_ref().map(|r| inputs::roster_selections(db,s,r)).unwrap_or_default();
     let mut view = json!({"event":seq,"notice":e.reference(),"source":format!("object:{}",e.digest),"reason":e.body["reason"],
         "work":e.work,"persona":e.target,"invocation":s.invocation,"records":a.links,"proposed":a.response.as_ref().map(proposal),
-        "cited_for_character":citations,"selected":selected,"incoming_count":s.data["new_events"].as_array().map(Vec::len),
+        "cited_for_character":citations,"selected":selected,"incoming_count":tray::new_events_opt(&s.data).map(<[Value]>::len),
         "following":following(db,&e,s)?});
     if !roster.is_empty() { view["proposed_roster_selections"] = json!(roster); }
     Ok(view)

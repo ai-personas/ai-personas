@@ -1,20 +1,339 @@
 //! Browse a character generation or try an authored candidate on exact recorded inputs.
 use super::*;
-use ai_personas::neural::{
-    character_paths,
-    revision_uses::{inspect, Basis, Query},
+use ai_personas::{
+    neural::{
+        character_paths,
+        revision_uses::{inspect, Basis, Query},
+    },
+    persona_model::ModelPackage,
 };
 use std::{
     path::Path,
     sync::mpsc::{Receiver, TryRecvError},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Clone)]
+struct WeightDiffEntry {
+    tensor_symbol: &'static str,
+    coordinate: String,
+    kind: DiffKind,
+    before: f64,
+    after: f64,
+    delta: f64,
+}
+
+#[derive(Clone)]
+struct WeightDiff {
+    before_label: String,
+    after_label: String,
+    before_wrapper: String,
+    after_wrapper: String,
+    before_numerical: Option<String>,
+    after_numerical: Option<String>,
+    before_hidden: usize,
+    after_hidden: usize,
+    added: usize,
+    removed: usize,
+    changed: usize,
+    per_tensor: [usize; 5],
+    entries: Vec<WeightDiffEntry>,
+}
+
+fn tensor_slot(tensor: Tensor) -> (usize, &'static str) {
+    match tensor {
+        Tensor::Hidden => (0, "U"),
+        Tensor::HiddenBias => (1, "c"),
+        Tensor::Bias => (2, "b"),
+        Tensor::Direct => (3, "W"),
+        Tensor::Output => (4, "V"),
+    }
+}
+
+fn format_coordinate(
+    tensor: Tensor,
+    row: usize,
+    column: usize,
+    contract: &FeatureContract,
+) -> String {
+    let input_col = |c: usize| -> String {
+        let axis = contract
+            .inputs
+            .get(c / 2)
+            .map(|a| a.id.as_str())
+            .unwrap_or("?");
+        let chan = if c % 2 == 0 { "val" } else { "known" };
+        format!("{axis}.{chan}")
+    };
+    let output_row = |r: usize| -> &str {
+        contract
+            .outputs
+            .get(r)
+            .map(|a| a.id.as_str())
+            .unwrap_or("?")
+    };
+    match tensor {
+        Tensor::Hidden => format!("U[h{}, {}]", row + 1, input_col(column)),
+        Tensor::HiddenBias => format!("c[h{}]", row + 1),
+        Tensor::Bias => format!("b[{}]", output_row(row)),
+        Tensor::Direct => format!("W[{}, {}]", output_row(row), input_col(column)),
+        Tensor::Output => format!("V[{}, h{}]", output_row(row), column + 1),
+    }
+}
+
+fn compute_weight_diff(
+    before: &ModelPackage,
+    after: &ModelPackage,
+    before_label: impl Into<String>,
+    after_label: impl Into<String>,
+    contract: &FeatureContract,
+) -> WeightDiff {
+    let mut before_map: BTreeMap<(Tensor, usize, usize), f64> = BTreeMap::new();
+    for p in &before.parameters {
+        if p.value.is_finite() && p.value != 0.0_f64 {
+            before_map.insert((p.tensor, p.row, p.column), p.value);
+        }
+    }
+    let mut after_map: BTreeMap<(Tensor, usize, usize), f64> = BTreeMap::new();
+    for p in &after.parameters {
+        if p.value.is_finite() && p.value != 0.0_f64 {
+            after_map.insert((p.tensor, p.row, p.column), p.value);
+        }
+    }
+    let mut all_coords: BTreeSet<(Tensor, usize, usize)> = BTreeSet::new();
+    all_coords.extend(before_map.keys().copied());
+    all_coords.extend(after_map.keys().copied());
+
+    let mut entries = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut changed = 0usize;
+    let mut per_tensor = [0usize; 5];
+
+    for (tensor, row, column) in all_coords {
+        let bv = before_map.get(&(tensor, row, column)).copied();
+        let av = after_map.get(&(tensor, row, column)).copied();
+        let (kind, b_val, a_val) = match (bv, av) {
+            (None, Some(a)) => {
+                added += 1;
+                (DiffKind::Added, 0.0_f64, a)
+            }
+            (Some(b), None) => {
+                removed += 1;
+                (DiffKind::Removed, b, 0.0_f64)
+            }
+            (Some(b), Some(a)) if (a - b).abs() > 1e-12_f64 => {
+                changed += 1;
+                (DiffKind::Changed, b, a)
+            }
+            _ => continue,
+        };
+        let (slot, sym) = tensor_slot(tensor);
+        per_tensor[slot] += 1;
+        entries.push(WeightDiffEntry {
+            tensor_symbol: sym,
+            coordinate: format_coordinate(tensor, row, column, contract),
+            kind,
+            before: b_val,
+            after: a_val,
+            delta: a_val - b_val,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.delta
+            .abs()
+            .total_cmp(&a.delta.abs())
+            .then_with(|| a.coordinate.cmp(&b.coordinate))
+    });
+
+    WeightDiff {
+        before_label: before_label.into(),
+        after_label: after_label.into(),
+        before_wrapper: before.digest().unwrap_or_default(),
+        after_wrapper: after.digest().unwrap_or_default(),
+        before_numerical: before.numerical_digest(contract).ok(),
+        after_numerical: after.numerical_digest(contract).ok(),
+        before_hidden: before.hidden_units,
+        after_hidden: after.hidden_units,
+        added,
+        removed,
+        changed,
+        per_tensor,
+        entries,
+    }
+}
+
+fn render_weight_diff_card(ui: &mut Ui, id_salt: impl std::hash::Hash, diff: &WeightDiff) {
+    let p = theme::palette(ui);
+    let total = diff.entries.len();
+    let hidden_changed = diff.before_hidden != diff.after_hidden;
+    let weights_equal = diff
+        .before_numerical
+        .as_deref()
+        .zip(diff.after_numerical.as_deref())
+        .is_some_and(|(a, b)| a == b)
+        || (total == 0 && !hidden_changed);
+
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let heading = format!(
+                "Literal coordinate weight diff · {} → {} (U, c, b, W, V)",
+                diff.before_label, diff.after_label
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                ui.label(design::semibold(&heading, 12.5_f32).color(p.text));
+                if weights_equal {
+                    theme::badge(ui, "0 weight changes · metadata rewrap", p.amber);
+                } else {
+                    if diff.changed > 0 {
+                        theme::badge(ui, &format!("~{} changed", diff.changed), PURPLE);
+                    }
+                    if diff.added > 0 {
+                        theme::badge(ui, &format!("+{} added", diff.added), TEAL);
+                    }
+                    if diff.removed > 0 {
+                        theme::badge(ui, &format!("−{} removed", diff.removed), theme::ACCENT);
+                    }
+                }
+                if hidden_changed {
+                    theme::badge(
+                        ui,
+                        &format!("hidden {} → {}", diff.before_hidden, diff.after_hidden),
+                        PURPLE,
+                    );
+                }
+            });
+            ui.add_space(3.0_f32);
+            character::paint_identity_triptych(
+                ui,
+                &diff.after_wrapper,
+                diff.after_numerical.as_deref(),
+                if weights_equal {
+                    "Weight diff: 0 coords"
+                } else {
+                    "Weight diff: nonzero (input-dependent out Δ)"
+                },
+                if weights_equal { p.amber } else { TEAL },
+                Some(&format!(
+                    "Before wrapper: {}\nBefore weights: {}",
+                    character::short_digest(&diff.before_wrapper),
+                    diff.before_numerical
+                        .as_deref()
+                        .map(character::short_digest)
+                        .unwrap_or_else(|| "—".to_owned())
+                )),
+                p,
+            );
+            if weights_equal {
+                ui.add_space(2.0_f32);
+                ui.weak("Every sparse coordinate in U, c, b, W, V is identical. Any difference in outer package hash is metadata/intent/evidence only.");
+                return;
+            }
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
+                for (sym, count) in [
+                    ("U", diff.per_tensor[0]),
+                    ("c", diff.per_tensor[1]),
+                    ("b", diff.per_tensor[2]),
+                    ("W", diff.per_tensor[3]),
+                    ("V", diff.per_tensor[4]),
+                ] {
+                    ui.label(
+                        RichText::new(format!("{sym}: {count}"))
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(if count > 0 { p.text } else { p.muted }),
+                    );
+                }
+            });
+            ui.add_space(3.0_f32);
+            egui::CollapsingHeader::new(format!(
+                "Inspect {} changed coordinates (sorted by |Δ|)",
+                total
+            ))
+            .id_salt(("weight-coord-diff", id_salt))
+            .default_open(total <= 12)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("weight-coord-diff-scroll", &diff.after_wrapper, total))
+                    .max_height(220.0_f32)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("weight-coord-diff-grid", &diff.after_wrapper))
+                            .striped(true)
+                            .spacing([10.0_f32, 3.0_f32])
+                            .show(ui, |ui| {
+                                ui.small("Tensor");
+                                ui.small("Coordinate");
+                                ui.small("Change");
+                                ui.small("Before → After");
+                                ui.small("Δ");
+                                ui.end_row();
+                                for entry in &diff.entries {
+                                    let (kind_lbl, kind_col) = match entry.kind {
+                                        DiffKind::Added => ("+ added", TEAL),
+                                        DiffKind::Removed => ("− removed", theme::ACCENT),
+                                        DiffKind::Changed => ("~ edited", PURPLE),
+                                    };
+                                    ui.label(
+                                        design::mono_bold(entry.tensor_symbol, 11.0_f32)
+                                            .color(p.ink(kind_col)),
+                                    );
+                                    ui.label(
+                                        RichText::new(&entry.coordinate)
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(p.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(kind_lbl)
+                                            .size(10.5_f32)
+                                            .color(p.ink(kind_col)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:+.4} → {:+.4}",
+                                            entry.before, entry.after
+                                        ))
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                    );
+                                    ui.label(
+                                        design::mono_bold(format!("{:+.4}", entry.delta), 11.0_f32)
+                                            .color(if entry.delta >= 0.0 {
+                                                p.ink(TEAL)
+                                            } else {
+                                                p.ink(theme::ACCENT)
+                                            }),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        });
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     owner: String,
     query: Option<Query>,
-    pending: Option<Receiver<Result<Value, String>>>,
+    pending: Option<Receiver<Result<(Value, Option<WeightDiff>), String>>>,
     report: Option<Result<Value, String>>,
+    weight_diff: Option<WeightDiff>,
     selected: usize,
     question: Option<question_history::Return>,
 }
@@ -74,9 +393,53 @@ impl App {
             return;
         }
         let mut inspect = None;
+        let mut open_ref: Option<String> = None;
+        let contract = super::radar::standard_contract();
+        let active_epoch = self.selected_person()["epoch"].as_u64().unwrap_or(0);
         egui::ScrollArea::vertical()
             .id_salt(("revision-history", &self.persona))
             .show(ui, |ui| {
+                let p = theme::palette(ui);
+                if let Some(prev_model) = &character.previous {
+                    let prev_epoch_lbl = if active_epoch > 1 {
+                        format!("Epoch {}", active_epoch - 1)
+                    } else {
+                        "Previous".to_owned()
+                    };
+                    let cur_epoch_lbl = if active_epoch > 0 {
+                        format!("Epoch {active_epoch}")
+                    } else {
+                        "Active".to_owned()
+                    };
+                    let diff = compute_weight_diff(
+                        prev_model,
+                        &character.model,
+                        prev_epoch_lbl,
+                        cur_epoch_lbl,
+                        contract,
+                    );
+                    render_weight_diff_card(ui, ("active-vs-prev", &character.numerical), &diff);
+                    ui.add_space(6.0_f32);
+                }
+                if let Some(e1_model) = &character.epoch1 {
+                    let same_as_prev = character
+                        .previous
+                        .as_ref()
+                        .and_then(|m| m.digest().ok())
+                        .zip(e1_model.digest().ok())
+                        .is_some_and(|(a, b)| a == b);
+                    if active_epoch > 1 && !same_as_prev {
+                        let diff = compute_weight_diff(
+                            e1_model,
+                            &character.model,
+                            "Epoch 1",
+                            format!("Epoch {active_epoch}"),
+                            contract,
+                        );
+                        render_weight_diff_card(ui, ("active-vs-e1", &character.numerical), &diff);
+                        ui.add_space(6.0_f32);
+                    }
+                }
                 section(ui, "Activation history", "Newest first");
                 let events: Vec<_> = self
                     .events
@@ -90,6 +453,12 @@ impl App {
                 for event in events {
                     let body = &event["body"];
                     let reference = format!("experience:event-{}@1", event["event"]);
+                    let ev_epoch = body["epoch"].as_u64().unwrap_or(0);
+                    let adoption = character::find_adoption(
+                        self.records("adoptions"),
+                        &self.persona,
+                        ev_epoch,
+                    );
                     let change = if body["choice"]["kind"] == "rollback" {
                         "Rollback"
                     } else if body["epoch"] == 1 {
@@ -110,10 +479,48 @@ impl App {
                                     design::semibold(change, 14.0_f32)
                                         .color(theme::palette(ui).text),
                                 );
+                                if let Some(adoption) = adoption {
+                                    character::paint_adoption_status_badge(ui, adoption, p);
+                                }
                                 ui.small(time_label(event["created"].as_i64().unwrap_or(0)));
                             });
                             if let Some(reason) = body["choice"]["reason"].as_str() {
                                 document::message_markdown(ui, reason);
+                            }
+                            ui.add_space(3.0_f32);
+                            let (diff_lbl, diff_tone) = match body["numerical_change"].as_bool() {
+                                Some(true) => ("Weights moved", TEAL),
+                                Some(false) => ("Metadata rewrap · weights unchanged", p.amber),
+                                None => ("Output diff input-dependent", p.muted),
+                            };
+                            character::paint_identity_triptych(
+                                ui,
+                                s(body, "model"),
+                                body["numerical"].as_str(),
+                                diff_lbl,
+                                diff_tone,
+                                body["prior_numerical"].as_str().map(|pn| {
+                                    format!("Prior weight digest: {pn}")
+                                }).as_deref(),
+                                p,
+                            );
+                            if change == "Rollback" {
+                                ui.add_space(2.0_f32);
+                                ui.label(
+                                    RichText::new(
+                                        "Rollback preserved memories, open commitments, and sleeping stops intact.",
+                                    )
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                                );
+                            }
+                            if let Some(adoption) = adoption {
+                                character::paint_adoption_details(
+                                    ui,
+                                    adoption,
+                                    p,
+                                    &mut open_ref,
+                                );
                             }
                             ui.add_space(4.0_f32);
                             ui.horizontal_wrapped(|ui| {
@@ -122,7 +529,6 @@ impl App {
                                 }
                             });
                             ui.add_space(5.0_f32);
-                            let p = theme::palette(ui);
                             egui::Frame::new()
                                 .fill(p.field)
                                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -167,6 +573,25 @@ impl App {
                                 if active { TEAL } else { PURPLE },
                             );
                             document::message_markdown(ui, s(b, "intent"));
+                            ui.add_space(3.0_f32);
+                            let (cand_diff_lbl, cand_diff_tone) =
+                                match b["numerical_change"].as_bool() {
+                                    Some(true) => ("Weights differ from predecessor", TEAL),
+                                    Some(false) => ("Same weights as predecessor (rewrap)", p.amber),
+                                    None => ("Output diff input-dependent", p.muted),
+                                };
+                            character::paint_identity_triptych(
+                                ui,
+                                s(b, "model"),
+                                b["numerical"].as_str(),
+                                cand_diff_lbl,
+                                cand_diff_tone,
+                                b["prior_numerical"].as_str().map(|pn| {
+                                    format!("Predecessor weight digest: {pn}")
+                                }).as_deref(),
+                                p,
+                            );
+                            ui.add_space(3.0_f32);
                             ui.horizontal_wrapped(|ui| {
                                 if b["predecessor"].is_string()
                                     && ui.button("Try on recorded inputs").clicked()
@@ -187,10 +612,24 @@ impl App {
                     ui.add_space(6.);
                 }
                 ui.add_space(10.);
-                section(ui, "Active package", "Immutable fingerprints");
-                design::code_block(ui, Some("Package"), &character.baseline.model, true);
+                section(
+                    ui,
+                    "Active package",
+                    "Wrapper Hash ≠ Weight Digest ≠ Output Diff",
+                );
+                character::paint_identity_triptych(
+                    ui,
+                    &character.baseline.model,
+                    Some(&character.numerical),
+                    "Output diff depends on input",
+                    p.muted,
+                    Some("Wrapper hash covers metadata, intent, and evidence; weight digest covers canonical sparse (U, c, b, W, V) math only; output diff depends on the supplied situational input."),
+                    p,
+                );
                 ui.add_space(6.0_f32);
-                design::code_block(ui, Some("Numerical model"), &character.numerical, true);
+                design::code_block(ui, Some("Wrapper hash (package)"), &character.baseline.model, true);
+                ui.add_space(6.0_f32);
+                design::code_block(ui, Some("Weight digest (canonical U, c, b, W, V)"), &character.numerical, true);
                 ui.add_space(6.0_f32);
                 if ui.small_button("Inspect model JSON").clicked() {
                     self.open_resource(ui.ctx(), format!("object:{}", character.baseline.model));
@@ -208,6 +647,8 @@ impl App {
                     page_size: 12,
                 },
             );
+        } else if let Some(reference) = open_ref {
+            self.open_resource(ui.ctx(), reference);
         }
     }
 }
@@ -216,12 +657,42 @@ impl Panel {
     fn load(&mut self, ctx: &egui::Context, root: &Path, query: Query) {
         self.query = Some(query.clone());
         self.report = None;
+        self.weight_diff = None;
         self.selected = 0;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let (ctx, root, owner) = (ctx.clone(), root.to_owned(), self.owner.clone());
         std::thread::spawn(move || {
-            let result = data::open(&root).and_then(|db| inspect(&db, Some(&owner), &query));
+            let result = data::open(&root).and_then(|db| {
+                let report = inspect(&db, Some(&owner), &query)?;
+                let diff = (|| -> Option<WeightDiff> {
+                    fn strip_obj(val: &Value) -> Option<&str> {
+                        let raw = val.as_str()?.trim();
+                        let d = raw.strip_prefix("object:").unwrap_or(raw);
+                        (!d.is_empty()).then_some(d)
+                    }
+                    let after_digest = strip_obj(&report["supplied_package"])?;
+                    let before_digest = strip_obj(&report["comparison_package"])?;
+                    let before_pkg: ModelPackage =
+                        ai_personas::neural::store::object(&db, before_digest).ok()?;
+                    let after_pkg: ModelPackage =
+                        ai_personas::neural::store::object(&db, after_digest).ok()?;
+                    let contract = super::radar::standard_contract();
+                    let (before_lbl, after_lbl) = match report["subject"]["kind"].as_str() {
+                        Some("candidate") => ("Predecessor", "Candidate"),
+                        Some("rollback") => ("Replaced", "Restored"),
+                        _ => ("Previous", "Adopted"),
+                    };
+                    Some(compute_weight_diff(
+                        &before_pkg,
+                        &after_pkg,
+                        before_lbl,
+                        after_lbl,
+                        contract,
+                    ))
+                })();
+                Ok((report, diff))
+            });
             let _ = tx.send(result.map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
@@ -240,17 +711,25 @@ impl Panel {
             self.question = None;
             self.query = None;
             self.report = None;
+            self.weight_diff = None;
             self.pending = None;
             return None;
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(report) => {
-                    self.report = Some(report);
+                Ok(Ok((report, diff))) => {
+                    self.report = Some(Ok(report));
+                    self.weight_diff = diff;
+                    self.pending = None;
+                }
+                Ok(Err(err)) => {
+                    self.report = Some(Err(err));
+                    self.weight_diff = None;
                     self.pending = None;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.report = Some(Err("The revision reader stopped.".into()));
+                    self.weight_diff = None;
                     self.pending = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -260,7 +739,11 @@ impl Panel {
         let mut refresh = false;
         let mut action = None;
         if let Some(Ok(report)) = &self.report {
-            subject_header(ui, report);
+            subject_header(ui, report, self.weight_diff.as_ref());
+            if let Some(diff) = &self.weight_diff {
+                ui.add_space(4.0_f32);
+                render_weight_diff_card(ui, ("panel-diff", &query.reference), diff);
+            }
         }
         ui.add_space(6.0_f32);
         let old_basis = query.basis;
@@ -401,7 +884,12 @@ impl Panel {
                                                     );
                                                 }
                                                 ui.add_space(6.0_f32);
-                                                model_transition_records(ui, report, &mut action);
+                                                model_transition_records(
+                                                    ui,
+                                                    report,
+                                                    self.weight_diff.as_ref(),
+                                                    &mut action,
+                                                );
                                             });
                                     },
                                 );
@@ -423,7 +911,12 @@ impl Panel {
                                         }
                                     }
                                     ui.add_space(6.0_f32);
-                                    model_transition_records(ui, report, &mut action);
+                                    model_transition_records(
+                                        ui,
+                                        report,
+                                        self.weight_diff.as_ref(),
+                                        &mut action,
+                                    );
                                 });
                         }
                     }
@@ -437,8 +930,46 @@ impl Panel {
     }
 }
 
-fn model_transition_records(ui: &mut Ui, report: &Value, action: &mut Option<Action>) {
+fn model_transition_records(
+    ui: &mut Ui,
+    report: &Value,
+    weight_diff: Option<&WeightDiff>,
+    action: &mut Option<Action>,
+) {
     ui.collapsing("Model and transition records", |ui| {
+        let p = theme::palette(ui);
+        let supplied_wrapper = s(report, "supplied_package");
+        let weight_digest = weight_diff
+            .and_then(|d| d.after_numerical.as_deref())
+            .or_else(|| report["numerical_digest"].as_str())
+            .or_else(|| report["subject"]["numerical_digest"].as_str())
+            .or_else(|| report["subject"]["numerical"].as_str());
+        let page = &report["on_page"];
+        let out_lbl = if report["comparison_package"].is_string() {
+            format!(
+                "Out Δ {} changed / {} equal",
+                page["different_outputs"], page["equal_outputs"]
+            )
+        } else {
+            "Out Δ single package".to_owned()
+        };
+        character::paint_identity_triptych(
+            ui,
+            supplied_wrapper,
+            weight_digest,
+            &out_lbl,
+            if page["different_outputs"].as_u64().unwrap_or(0) > 0 {
+                TEAL
+            } else {
+                p.muted
+            },
+            weight_diff
+                .and_then(|d| d.before_numerical.as_deref())
+                .map(|bn| format!("Comparison weight digest: {bn}"))
+                .as_deref(),
+            p,
+        );
+        ui.add_space(4.0_f32);
         for (label, reference) in [
             ("Origin", &report["subject"]["reference"]),
             ("Supplied package", &report["supplied_package"]),
@@ -451,7 +982,8 @@ fn model_transition_records(ui: &mut Ui, report: &Value, action: &mut Option<Act
     });
 }
 
-fn subject_header(ui: &mut Ui, report: &Value) {
+fn subject_header(ui: &mut Ui, report: &Value, weight_diff: Option<&WeightDiff>) {
+    let p = theme::palette(ui);
     let subject = &report["subject"];
     let (label, summary) = match s(subject, "kind") {
         "candidate" => (
@@ -476,8 +1008,31 @@ fn subject_header(ui: &mut Ui, report: &Value) {
         if let Some(epoch) = subject["epoch"].as_u64() {
             theme::badge(ui, &format!("Epoch {epoch}"), TEAL);
         }
+        if let Some(status) = subject["adoption_status"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let (status_lbl, status_tone) = character::adoption_status_badge(status, p);
+            theme::badge(ui, &status_lbl, status_tone);
+        }
     });
     ui.label(summary);
+    if weight_diff.is_none() {
+        ui.add_space(3.0_f32);
+        character::paint_identity_triptych(
+            ui,
+            s(report, "supplied_package"),
+            report["numerical_digest"]
+                .as_str()
+                .or_else(|| subject["numerical_digest"].as_str())
+                .or_else(|| subject["numerical"].as_str()),
+            "Output diff per recorded input",
+            p.muted,
+            None,
+            p,
+        );
+    }
 }
 
 fn page_controls(ui: &mut Ui, report: &Value, rows: usize, query: &mut Query) -> bool {
@@ -645,7 +1200,29 @@ fn decision(ui: &mut Ui, report: &Value, row: &Value, status: &Value, action: &m
     if let Some(changes) = row["changed_outputs"].as_array() {
         ui.add_space(6.);
         if changes.is_empty() {
-            ui.weak("All twelve inclination values agree on this input.");
+            if s(row, "basis") == "baseline" {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "All twelve inclination values agree on this all-unknown baseline input (0.00, known=0). Zero baseline diff does not imply identical weights — input-driven U, W, and V changes only activate when situational inputs are known (known=1).",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(theme::palette(ui).ink(theme::palette(ui).amber)),
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "All twelve inclination values agree on this recorded input. Equal outputs on one input do not guarantee identical weights on other situations.",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(theme::palette(ui).muted),
+                    )
+                    .wrap(),
+                );
+            }
         } else {
             ui.horizontal_wrapped(|ui| {
                 let p = theme::palette(ui);

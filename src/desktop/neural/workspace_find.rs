@@ -104,6 +104,8 @@ impl App {
             }
             FindOutcome::Open(kind, reference, work) => (kind, reference, work),
         };
+        self.command_bench.open = false;
+        self.file_history = Default::default();
         match kind {
             Kind::Person => {
                 self.show_person(&reference);

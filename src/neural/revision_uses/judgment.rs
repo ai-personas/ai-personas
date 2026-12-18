@@ -29,10 +29,8 @@ fn outcome(db: &Connection, snapshot: &Snapshot, reference: &str) -> Result<Valu
         .and_then(|r| r.strip_suffix("@1"))
         .and_then(|r| r.parse::<i64>().ok())
         .ok_or_else(|| failure("Expected an exact outcome event"))?;
-    let incoming = snapshot.data["new_events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let incoming = crate::neural::tray::new_events(&snapshot.data)
+        .iter()
         .any(|e| {
             e["experience"] == reference
                 && e["event"] == seq
@@ -175,7 +173,7 @@ pub fn inspect_follow_up(
     let snapshot = &author.snapshot;
     let base = previous.reference.handle();
     if snapshot.model.is_none()
-        || !snapshot.data["context_recovery"].is_null()
+        || crate::neural::tray::has_context_recovery(&snapshot.data)
         || entry["decision"] != call
         || entry["work"] != snapshot.work
         || !supplied_record(snapshot, &base, &previous.body)
@@ -204,7 +202,13 @@ pub fn inspect_follow_up(
             "Ambiguous follow-up updates in the accepted decision",
         ));
     }
-    let update: Update = serde_json::from_value(op["input"].clone())?;
+    let mut update: Update = serde_json::from_value(op["input"].clone())?;
+    if let Some(revisit) = update.revisit.as_mut() {
+        if let Some(work) = revisit.work.as_mut() {
+            let normalized = development::normalize_revisit_work(work).to_owned();
+            *work = normalized;
+        }
+    }
     let stored_update: Update = serde_json::from_value(written.body["interpretation"].clone())?;
     let interpretation = update
         .follow_up
@@ -241,11 +245,28 @@ pub fn inspect_follow_up(
         .as_object()
         .ok_or_else(|| failure("Missing original follow-up observation"))?
         .clone();
-    if stored
-        .remove("numerical_comparison")
-        .is_some_and(|v| v != comparison)
-        || Value::Object(stored) != reconstructed
-    {
+    let comparison_mismatch = if let Some(stored_comp) = stored.remove("numerical_comparison") {
+        let mut expected_comp = comparison.clone();
+        if let (Some(stored_obj), Some(expected_obj)) =
+            (stored_comp.as_object(), expected_comp.as_object_mut())
+        {
+            for key in [
+                "wrapper_digest",
+                "numerical_digest",
+                "prior_wrapper_digest",
+                "prior_numerical_digest",
+                "numerical_change",
+            ] {
+                if !stored_obj.contains_key(key) {
+                    expected_obj.remove(key);
+                }
+            }
+        }
+        stored_comp != expected_comp
+    } else {
+        true
+    };
+    if comparison_mismatch || Value::Object(stored) != reconstructed {
         return Err(failure(
             "The original observation differs from its reconstructed evidence",
         ));

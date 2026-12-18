@@ -257,12 +257,13 @@ impl FileRenderer for DiagramRenderer {
     }
 
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
-        let (source, _truncated) = input.read_text_capped(MAX_DIAGRAM_BYTES)?;
+        let (source, truncated) = input.read_text_capped(MAX_DIAGRAM_BYTES)?;
         let diagram = PreparedDiagram::from_source(&source, &input.probe.ext)?;
 
         Ok(Box::new(DiagramView {
             diagram,
             source,
+            truncated,
             hosted_chrome: true,
             fit_mode: true,
             auto_orient_checked: false,
@@ -282,6 +283,7 @@ impl FileRenderer for DiagramRenderer {
 struct DiagramView {
     diagram: PreparedDiagram,
     source: String,
+    truncated: bool,
     hosted_chrome: bool,
     fit_mode: bool,
     auto_orient_checked: bool,
@@ -513,10 +515,34 @@ impl RenderedView for DiagramView {
                 }
             }
         }
+        if self.truncated {
+            chips.push(MetadataChip::tinted(
+                "Truncated at 4 MiB",
+                super::super::chrome_kit::AMBER_TONE,
+            ));
+        }
         chips
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        if self.truncated {
+            Some(
+                "Diagram source truncated at 4 MiB — trailing nodes, edges, or sections are omitted."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+        if self.truncated
+            && !crate::desktop::renderers::shell::shell_truncation_banner_active(ui.ctx())
+        {
+            if let Some(msg) = self.truncation_notice() {
+                super::super::chrome_kit::amber_notice_banner(ui, &msg);
+            }
+        }
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
         let is_graph = matches!(self.diagram.model, DiagramModel::Graph(_));
@@ -855,6 +881,38 @@ impl RenderedView for DiagramView {
         // Render parsed diagram title neatly above the diagram when present.
         if let Some(ref title) = title_owned {
             paint_diagram_title(&painter, rect, title, safe.top_right_inset, p, dark);
+        }
+
+        if self.truncated {
+            let badge_fill = if dark {
+                Color32::from_rgba_unmultiplied(64, 46, 14, 236)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 246, 224, 240)
+            };
+            let badge_border = p.amber.gamma_multiply(if dark { 0.72 } else { 0.85 });
+            let badge_ink = if dark {
+                Color32::from_rgb(252, 212, 114)
+            } else {
+                Color32::from_rgb(138, 82, 0)
+            };
+            let galley = painter.layout_no_wrap(
+                "! Truncated at 4 MiB".to_owned(),
+                FontId::proportional(11.0_f32),
+                badge_ink,
+            );
+            let pad = egui::vec2(8.0_f32, 3.0_f32);
+            let badge_rect = Rect::from_min_size(
+                egui::pos2(rect.left() + 10.0_f32, rect.top() + 10.0_f32),
+                galley.size() + pad * 2.0_f32,
+            );
+            painter.rect_filled(badge_rect, CornerRadius::same(5), badge_fill);
+            painter.rect_stroke(
+                badge_rect,
+                CornerRadius::same(5),
+                Stroke::new(0.9_f32, badge_border),
+                StrokeKind::Inside,
+            );
+            painter.galley(badge_rect.min + pad, galley, badge_ink);
         }
 
         // Outer canvas frame & specular chrome

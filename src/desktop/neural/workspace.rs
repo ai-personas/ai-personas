@@ -9,6 +9,32 @@ const COLLAB_MAP_CACHE_ID: &str = "workspace-collab-map-cache";
 const ASSET_PROBES_CACHE_ID: &str = "workspace-asset-probes-cache";
 const BREAKDOWN_CACHE_ID: &str = "workspace-artifact-breakdown-cache";
 const ARTIFACTS_TAB_SESSION_ID: &str = "workspace-artifacts-tab-session";
+const ACTIVE_ASSET_WARNINGS_CACHE_ID: &str = "workspace-active-asset-warnings-cache";
+
+#[derive(Clone)]
+struct CachedSelectedWarnings {
+    root: PathBuf,
+    assets_version: u64,
+    reference: String,
+    warnings: Vec<Value>,
+}
+
+fn asset_id_from_ref(reference: &str) -> &str {
+    let stripped = reference.strip_prefix("asset:").unwrap_or(reference);
+    stripped.rsplit_once('@').map_or(stripped, |(id, _)| id)
+}
+
+fn join_pegboard_field(peg: &Value, key: &str) -> String {
+    peg[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 #[derive(Clone, Default)]
 struct ArtifactsTabSession {
@@ -141,6 +167,13 @@ struct SpecimenCard {
     ext_tag: &'static str,
     ext_col: Color32,
     ext_hover: String,
+    has_pegboard: bool,
+    pegboard_purpose: String,
+    pegboard_deps: String,
+    pegboard_tests: String,
+    pegboard_limits: String,
+    adapted_from: Option<String>,
+    active_warnings: Vec<Value>,
     author_id: String,
     author_color_base: Color32,
     author_is_persona: bool,
@@ -234,30 +267,6 @@ fn compact_artifact_badge_lazy(
     lazy_hover_text(resp, hover);
 }
 
-fn room_broadcast_badge(ui: &mut Ui) -> egui::Response {
-    let p = theme::palette(ui);
-    let tint = p.ink(theme::BLUE);
-    let dark = ui.visuals().dark_mode;
-    let fill = tint.gamma_multiply(if dark { 0.10_f32 } else { 0.14_f32 });
-    let ink = p.ink_on(theme::BLUE, fill);
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(0.8_f32, tint.gamma_multiply(0.42_f32)))
-        .inner_margin(egui::Margin::symmetric(7, 2))
-        .corner_radius(6)
-        .show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.add(
-                egui::Label::new(
-                    design::semibold("Room broadcast", theme::SMALL_TEXT).color(ink),
-                )
-                .selectable(false),
-            );
-        })
-        .response
-        .on_hover_text("Broadcast to all active and invited participants in this activity")
-}
-
 fn ribbon_divider(ui: &mut Ui, p: theme::Palette) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 18.0_f32), egui::Sense::hover());
     ui.painter().line_segment(
@@ -334,8 +343,12 @@ impl App {
                 );
                 let ownership = &self.snapshot.status["outcome_ownership"][&reference];
                 let withdrawn = ownership["state"] == "withdrawn" || s(b, "state") == "withdrawn";
-                let gap = !withdrawn && ownership["state"] == "follow_through_gap";
                 let unowned = !withdrawn && ownership["state"] == "unowned";
+                let gap = !withdrawn
+                    && matches!(
+                        ownership["state"].as_str(),
+                        Some("follow_through_gap" | "unowned")
+                    );
                 let description = s(b, "description");
                 let prefix = if withdrawn {
                     "Withdrawn · "
@@ -531,6 +544,15 @@ impl App {
         let breakdown_filter = (!raw_filter.is_empty())
             .then(|| artifact_library::BreakdownFilter::parse(raw_filter));
         let show_work = self.home_index.activities.len() > 1 && self.asset_work.is_empty();
+        let needs_live_warnings = self
+            .snapshot
+            .assets
+            .iter()
+            .any(|a| !a["active_warnings"].is_array());
+        let live_db = needs_live_warnings
+            .then(|| data::open(&self.root).ok())
+            .flatten();
+        let mut live_warnings_cache: HashMap<String, Vec<Value>> = HashMap::new();
 
         for (asset, probe) in self.snapshot.assets.iter().zip(probe_cache.probes.iter()) {
             let b = &asset["body"];
@@ -582,6 +604,7 @@ impl App {
                     probe.ext_discipline,
                     probe.ext_display_name,
                     b["cues"].as_array().map(Vec::as_slice),
+                    b.get("pegboard"),
                 ) {
                     continue;
                 }
@@ -665,6 +688,37 @@ impl App {
                 String::new()
             };
 
+            let peg = &b["pegboard"];
+            let has_pegboard = peg.is_object();
+            let pegboard_purpose = peg["purpose"].as_str().unwrap_or("").trim().to_owned();
+            let pegboard_deps = join_pegboard_field(peg, "dependencies");
+            let pegboard_tests = join_pegboard_field(peg, "test_evidence");
+            let pegboard_limits = join_pegboard_field(peg, "failure_limits");
+            let adapted_from = peg["adapted_from"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let active_warnings = if let Some(arr) = asset["active_warnings"].as_array() {
+                arr.clone()
+            } else if let Some(db) = live_db.as_ref() {
+                let reference = s(asset, "reference");
+                let aid = asset_id_from_ref(reference);
+                if aid.is_empty() {
+                    Vec::new()
+                } else {
+                    live_warnings_cache
+                        .entry(aid.to_owned())
+                        .or_insert_with(|| {
+                            ai_personas::neural::asset_feedback::active_warnings(db, aid)
+                                .unwrap_or_default()
+                        })
+                        .clone()
+                }
+            } else {
+                Vec::new()
+            };
+
             specimens.push(SpecimenCard {
                 reference: s(asset, "reference").to_owned(),
                 path: path.to_owned(),
@@ -672,6 +726,13 @@ impl App {
                 ext_tag: probe.ext_tag,
                 ext_col: probe.ext_col,
                 ext_hover,
+                has_pegboard,
+                pegboard_purpose,
+                pegboard_deps,
+                pegboard_tests,
+                pegboard_limits,
+                adapted_from,
+                active_warnings,
                 author_id: author.to_owned(),
                 author_color_base: self.color(author),
                 author_is_persona,
@@ -833,12 +894,6 @@ impl App {
         }
     }
 
-    fn is_room_broadcast(event: &Value) -> bool {
-        let published_to_operator =
-            event["kind"] == "asset_feedback" && event["body"]["recipient_kind"] == "operator";
-        !published_to_operator && Self::message_recipient(event) == "*"
-    }
-
     pub(super) fn studio(&mut self, ui: &mut Ui) {
         if self.show_activity_view(ui) {
             return;
@@ -875,10 +930,9 @@ impl App {
                             document::message_markdown(ui, &outcome.description);
                         }
                         if outcome.unowned {
-                            ui.label("The former participant released this duty. A volunteer can explicitly accept it.");
-                        }
-                        if outcome.gap {
-                            ui.label("The named owner stopped or has no accepted participation. This outcome remains unfinished.");
+                            ui.label("Follow-through gap: the former participant released this duty. A volunteer can explicitly accept it.");
+                        } else if outcome.gap {
+                            ui.label("Follow-through gap: the named owner stopped or has no accepted participation. This outcome remains unfinished.");
                         }
                         if let Some(accepted) = outcome.accepted_handoff.as_deref() {
                             if ui.small_button("Accepted handoff ↗").clicked() {
@@ -1131,7 +1185,6 @@ impl App {
         let published = event["kind"] == "asset_feedback";
         let published_to_operator = published && event["body"]["recipient_kind"] == "operator";
         let operator = operator_desk::author(event);
-        let broadcast = Self::is_room_broadcast(event);
         let from: Cow<'_, str> = match operator {
             None => Cow::Borrowed(self.label(actor)),
             Some(name) => Cow::Owned(format!("Operator · {name}")),
@@ -1143,7 +1196,7 @@ impl App {
             } else {
                 Cow::Owned(format!("Operator · {recipient}"))
             }
-        } else if broadcast || target.is_empty() {
+        } else if target.is_empty() || target == "*" {
             Cow::Borrowed("")
         } else if target == "user" {
             Cow::Borrowed("Workspace inbox")
@@ -1151,17 +1204,17 @@ impl App {
             Cow::Borrowed(self.label(target))
         };
         let actor_color = self.color(actor);
-        let target_color = (!broadcast
-            && !published_to_operator
+        let target_color = (!published_to_operator
             && target != "user"
-            && !target.is_empty())
+            && !target.is_empty()
+            && target != "*")
         .then(|| palette.ink(self.color(target)));
         let mut select_actor = false;
         let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
         let actor_is_persona = operator.is_none() && self.is_persona_fast(actor);
-        let target_is_persona = !broadcast
-            && !published_to_operator
+        let target_is_persona = !published_to_operator
             && target != "user"
+            && target != "*"
             && self.is_persona_fast(target);
         ui.horizontal_wrapped(|ui| {
             let ink = if operator.is_some() {
@@ -1194,10 +1247,7 @@ impl App {
             } else {
                 ui.label(design::safe_display(from.as_ref(), 20.0_f32, ink));
             }
-            if broadcast || to == "*" {
-                ui.label(RichText::new("→").color(palette.muted_subtle()));
-                room_broadcast_badge(ui);
-            } else if !to.is_empty() {
+            if !to.is_empty() {
                 ui.label(RichText::new("→").color(palette.muted_subtle()));
                 if target == "user" || published_to_operator {
                     ui.label(
@@ -1380,6 +1430,27 @@ impl App {
                                         None => fmt.display_name.to_owned(),
                                     }
                                 });
+                                if b["pegboard"].is_object() {
+                                    compact_artifact_badge(
+                                        ui,
+                                        "Pegboard",
+                                        TEAL,
+                                        "Community Pegboard shared craft tool / jig",
+                                    );
+                                }
+                                if let Some(warns) =
+                                    asset["active_warnings"].as_array().filter(|w| !w.is_empty())
+                                {
+                                    compact_artifact_badge(
+                                        ui,
+                                        &format!("Warn {}", warns.len()),
+                                        theme::CORAL,
+                                        warns
+                                            .first()
+                                            .and_then(|w| w["text"].as_str())
+                                            .unwrap_or("Active warning on this asset"),
+                                    );
+                                }
                                 if !compact && self.is_persona_fast(author) {
                                     let (a_rect, _) = ui.allocate_exact_size(
                                         egui::Vec2::splat(16.0_f32),
@@ -2430,6 +2501,7 @@ impl App {
                                     .on_hover_text(&self.selected_reference);
                                 });
                         }
+                        self.paint_selected_asset_pegboard_and_warnings(ui);
                         self.viewer.embedded_ui_with_header(ui, true);
                     }
                 }
@@ -2480,6 +2552,9 @@ impl App {
                     }
                     if !raw_filter.is_empty() {
                         let fd = artifact_library::describe_filter(raw_filter);
+                        if fd.pegboard_only {
+                            theme::badge(ui, "Pegboard Jigs", TEAL);
+                        }
                         if let Some(disc_lbl) = fd.disc_label {
                             theme::badge(
                                 ui,
@@ -2510,6 +2585,14 @@ impl App {
                     RichText::new(&breakdown.summary_text)
                         .size(12.5_f32)
                         .color(palette.muted),
+                );
+                ui.add_space(3.0_f32);
+                ui.label(
+                    RichText::new(
+                        "Studio Archive & Community Pegboard holds shared craft tools, jigs, and notes — separate from each persona's private Character Weights.",
+                    )
+                    .size(11.5_f32)
+                    .color(palette.muted),
                 );
                 ui.add_space(12.0_f32);
 
@@ -2627,6 +2710,28 @@ impl App {
                                                                 card.ext_col,
                                                                 &card.ext_hover,
                                                             );
+                                                            if card.has_pegboard {
+                                                                compact_artifact_badge(
+                                                                    ui,
+                                                                    "Pegboard",
+                                                                    TEAL,
+                                                                    "Community Pegboard Jig",
+                                                                );
+                                                            }
+                                                            if !card.active_warnings.is_empty() {
+                                                                compact_artifact_badge(
+                                                                    ui,
+                                                                    &format!(
+                                                                        "Active warning ({})",
+                                                                        card.active_warnings.len()
+                                                                    ),
+                                                                    theme::CORAL,
+                                                                    card.active_warnings
+                                                                        .first()
+                                                                        .and_then(|w| w["text"].as_str())
+                                                                        .unwrap_or("Enduring active warning"),
+                                                                );
+                                                            }
                                                             let shown =
                                                                 theme::elide_filename_to_width(
                                                                     ui,
@@ -2676,6 +2781,95 @@ impl App {
                                                 .truncate()
                                                 .selectable(false),
                                             );
+                                        }
+                                        if card.has_pegboard {
+                                            if !card.pegboard_purpose.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Purpose: {}",
+                                                            excerpt(&card.pegboard_purpose, 110)
+                                                        ))
+                                                        .size(11.0_f32)
+                                                        .color(card_text_ink),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            }
+                                            if !card.pegboard_deps.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Dependencies: {}",
+                                                            excerpt(&card.pegboard_deps, 96)
+                                                        ))
+                                                        .size(10.5_f32)
+                                                        .color(card_muted_ink),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            }
+                                            if !card.pegboard_limits.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Failure limits: {}",
+                                                            excerpt(&card.pegboard_limits, 96)
+                                                        ))
+                                                        .size(10.5_f32)
+                                                        .color(palette.ink_on(palette.amber, card_fill)),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            }
+                                            if !card.pegboard_tests.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Test evidence: {}",
+                                                            excerpt(&card.pegboard_tests, 96)
+                                                        ))
+                                                        .size(10.5_f32)
+                                                        .color(card_muted_ink),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            }
+                                            if let Some(ancestor) = &card.adapted_from {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Adapted from {ancestor}"
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(palette.ink_on(TEAL, card_fill)),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            }
+                                        }
+                                        if let Some(first_warn) = card.active_warnings.first() {
+                                            let w_text = s(first_warn, "text");
+                                            if !w_text.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Active warning: {}",
+                                                            excerpt(w_text, 110)
+                                                        ))
+                                                        .size(11.0_f32)
+                                                        .color(palette.ink_on(theme::CORAL, card_fill)),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            }
                                         }
 
                                         // Row 3: 18px author Astrolabe (or operator crest) + attribution | right: timestamp
@@ -2814,6 +3008,194 @@ impl App {
         }
         if let Some(reference) = open_ref {
             self.open_resource(ui.ctx(), reference);
+        }
+    }
+
+    fn paint_selected_asset_pegboard_and_warnings(&mut self, ui: &mut Ui) {
+        if !self.selected_reference.starts_with("asset:") {
+            return;
+        }
+        let selected_ref = self.selected_reference.clone();
+        let asset_opt = self
+            .snapshot
+            .assets
+            .iter()
+            .find(|a| a["reference"].as_str() == Some(selected_ref.as_str()))
+            .cloned();
+        let pegboard = asset_opt
+            .as_ref()
+            .and_then(|a| a["body"].get("pegboard"))
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                self.preview_metadata
+                    .get("pegboard")
+                    .filter(|v| v.is_object())
+            })
+            .cloned();
+
+        let warnings: Vec<Value> = if let Some(arr) = asset_opt
+            .as_ref()
+            .and_then(|a| a["active_warnings"].as_array())
+        {
+            arr.clone()
+        } else {
+            let cache_id = egui::Id::new(ACTIVE_ASSET_WARNINGS_CACHE_ID);
+            let cached = ui
+                .ctx()
+                .data(|d| d.get_temp::<CachedSelectedWarnings>(cache_id));
+            if let Some(hit) = cached.filter(|c| {
+                c.root == self.root
+                    && c.assets_version == self.snapshot.assets_version
+                    && c.reference == selected_ref
+            }) {
+                hit.warnings
+            } else {
+                let loaded = data::open(&self.root)
+                    .ok()
+                    .and_then(|db| {
+                        ai_personas::neural::asset_feedback::active_warnings(&db, &selected_ref)
+                            .ok()
+                    })
+                    .unwrap_or_default();
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        cache_id,
+                        CachedSelectedWarnings {
+                            root: self.root.clone(),
+                            assets_version: self.snapshot.assets_version,
+                            reference: selected_ref.clone(),
+                            warnings: loaded.clone(),
+                        },
+                    );
+                });
+                loaded
+            }
+        };
+
+        let p = theme::palette(ui);
+        let mut open_ancestor: Option<String> = None;
+        let mut open_feedback = false;
+
+        if !warnings.is_empty() {
+            let wash = p.wash(theme::CORAL);
+            let ink = p.ink_on(theme::CORAL, wash);
+            egui::Frame::new()
+                .fill(wash)
+                .stroke(Stroke::new(0.9_f32, p.border_for(theme::CORAL)))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(1.0_f32));
+                    ui.horizontal_wrapped(|ui| {
+                        design::pill_tag(
+                            ui,
+                            &format!("Enduring Active Warnings ({})", warnings.len()),
+                            theme::CORAL,
+                            false,
+                            true,
+                        );
+                        ui.label(
+                            RichText::new("Persists across all revisions until resolved")
+                                .size(11.0_f32)
+                                .color(ink),
+                        );
+                        if ui
+                            .small_button("Inspect / Resolve…")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            open_feedback = true;
+                        }
+                    });
+                    for w in warnings.iter().take(3) {
+                        let w_author = self.label(s(w, "author"));
+                        let w_text = s(w, "text");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{w_author}: {}",
+                                    excerpt(w_text, 180)
+                                ))
+                                .size(11.5_f32)
+                                .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        }
+
+        if let Some(peg) = pegboard {
+            let wash = p.wash(TEAL);
+            let ink = p.ink_on(TEAL, wash);
+            let purpose = peg["purpose"].as_str().unwrap_or("").trim();
+            let deps = join_pegboard_field(&peg, "dependencies");
+            let tests = join_pegboard_field(&peg, "test_evidence");
+            let limits = join_pegboard_field(&peg, "failure_limits");
+            let adapted = peg["adapted_from"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            egui::Frame::new()
+                .fill(wash)
+                .stroke(Stroke::new(0.8_f32, p.border_for(TEAL)))
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(1.0_f32));
+                    ui.horizontal_wrapped(|ui| {
+                        design::pill_tag(ui, "Community Pegboard", TEAL, false, true);
+                        if !purpose.is_empty() {
+                            ui.label(
+                                RichText::new(purpose)
+                                    .size(11.5_f32)
+                                    .color(ink),
+                            );
+                        }
+                        if let Some(ancestor) = adapted {
+                            if ui
+                                .link(format!("Adapted from {ancestor}"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Open ancestor lineage reference\n{ancestor}"))
+                                .clicked()
+                            {
+                                open_ancestor = Some(ancestor.to_owned());
+                            }
+                        }
+                    });
+                    let mut details: Vec<String> = Vec::new();
+                    if !deps.is_empty() {
+                        details.push(format!("Dependencies: {deps}"));
+                    }
+                    if !tests.is_empty() {
+                        details.push(format!("Test evidence: {tests}"));
+                    }
+                    if !limits.is_empty() {
+                        details.push(format!("Failure limits: {limits}"));
+                    }
+                    if !details.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(details.join("  ·  "))
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        }
+
+        if open_feedback {
+            let work = asset_opt
+                .as_ref()
+                .and_then(|a| a["body"]["work"].as_str())
+                .filter(|w| !w.is_empty())
+                .unwrap_or(self.work.as_str())
+                .to_owned();
+            self.asset_feedback
+                .open(ui.ctx(), &self.root, &selected_ref, &work);
+        }
+        if let Some(ancestor) = open_ancestor {
+            self.open_resource(ui.ctx(), ancestor);
         }
     }
 }

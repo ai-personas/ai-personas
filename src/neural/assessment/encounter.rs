@@ -2,7 +2,7 @@
 //! appraisal hypothesis, candidate, original response or subsequent observations.
 use crate::neural::{
     context::{Snapshot, SuppliedResource},
-    failure, protocol::PendingResume, Result,
+    failure, protocol::PendingResume, tray, Result,
 };
 use serde_json::{json, Value};
 
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 /// private instruction. Only project what was in the authenticated input.
 pub(super) fn decision_position(snapshot: &Snapshot, scenario: &mut Value) -> Result<()> {
     let data = &snapshot.data;
-    let part = &data["participation"];
+    let part = tray::participation(data);
     // In particular, being invited and already having agreed to a contribution
     // are different occasions. A peer's visible commitment is not an assignment.
     let membership = |actor: &str, view: &Value| {
@@ -23,7 +23,7 @@ pub(super) fn decision_position(snapshot: &Snapshot, scenario: &mut Value) -> Re
     };
     let mut members = Vec::new();
     if part["accepted"].is_boolean() { members.push(membership(&snapshot.actor, part)); }
-    for peer in data["participants"].as_array().into_iter().flatten() {
+    for peer in tray::peers_or_participants(data) {
         if let Some(other) = peer["persona"].as_str().filter(|id| *id != snapshot.actor) {
             members.push(membership(other, peer));
         }
@@ -34,7 +34,8 @@ pub(super) fn decision_position(snapshot: &Snapshot, scenario: &mut Value) -> Re
     }
     if let Some(pending) = part.get("pending_resume").filter(|p| !p.is_null()) {
         let request: PendingResume = serde_json::from_value(pending.clone())?;
-        let mut notices = data["new_events"].as_array().into_iter().flatten()
+        let mut notices = tray::new_events(data)
+            .iter()
             .filter(|e| e["experience"] == request.event);
         let e = notices.next().ok_or_else(|| failure("Resume request absent from the frozen inbox"))?;
         if notices.next().is_some()
@@ -54,10 +55,12 @@ pub(super) fn decision_position(snapshot: &Snapshot, scenario: &mut Value) -> Re
     // A register edition or a peer settling can matter even with no new
     // message. Do not resolve an address to today's status or a report body.
     for field in ["open_human_requests", "followed_peer_choices"] {
-        if let Some(value) = data.get(field) { scenario[field] = value.clone(); }
+        let value = tray::commission_field(data, field);
+        if !value.is_null() { scenario[field] = value.clone(); }
     }
+    let outside = tray::outside_steps(data);
     for field in ["followed_editions", "unchanged_followed", "followed_comparison_unavailable_count", "status_unavailable_count"] {
-        if let Some(value) = data["outside_steps"].get(field) {
+        if let Some(value) = outside.get(field) {
             scenario["outside_step_status"][field] = value.clone();
         }
     }
@@ -70,7 +73,9 @@ const PEER_REPORT: &str = "peer_report_to_user";
 /// Unlike opening a raw object, this grants no access to the sender's history,
 /// reply parent or attachments; it does not even look them up.
 pub(super) fn peer_reports(snapshot: &Snapshot) -> impl Iterator<Item = SuppliedResource<'_>> {
-    snapshot.data["participants"].as_array().into_iter().flatten().filter_map(|participant| {
+    tray::peers_or_participants(&snapshot.data)
+        .iter()
+        .filter_map(|participant| {
         let note = &participant["latest_user_communication"];
         let author = participant["persona"].as_str()?;
         let seq = note["event"].as_i64()?;
@@ -95,10 +100,8 @@ pub(super) fn attribute_view(item: &SuppliedResource<'_>, view: &mut Value) {
 /// choice turned. Preserve an excerpt as an excerpt. In particular, never open a
 /// stream handle here: a source can be binary, partial or reference-only.
 pub(super) fn command_results(snapshot: &Snapshot, projection: u64) -> Vec<Value> {
-    snapshot.data["new_events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    tray::new_events(&snapshot.data)
+        .iter()
         .filter_map(|event| {
             if event["kind"] != "tool_result" || event["body"]["tool"] != "command.local" {
                 return None;
@@ -162,7 +165,7 @@ pub(super) fn edition_feedback(snapshot: &Snapshot) -> crate::neural::Result<Vec
     use std::collections::BTreeMap;
     let mut own_returns = BTreeMap::new();
     let mut observations = Vec::new();
-    for event in snapshot.data["new_events"].as_array().into_iter().flatten() {
+    for event in tray::new_events(&snapshot.data) {
         let notice = &event["body"];
         let supplied = &event["supplied_result"];
         let run = &supplied["result"];
@@ -200,7 +203,7 @@ pub(super) fn edition_feedback(snapshot: &Snapshot) -> crate::neural::Result<Vec
                 item["reviewed_subject"] = subject.clone();
             }
         } else {
-            if event["target"] != snapshot.actor {
+            if event["target"] != snapshot.actor && event["target"] != "*" {
                 return Err(failure("Receiving notice addressed to another persona"));
             }
             // Even a notice with no supplied stream body can identify the

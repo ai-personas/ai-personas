@@ -41,6 +41,17 @@ const PIP_INSTALL_COLAB_CMD: &str = "pip install google-colab-cli";
 const UV_INSTALL_URL: &str = "https://docs.astral.sh/uv/getting-started/installation/";
 const DEFER_LIFECYCLE_TOOLTIP: &str = "A turn is currently active. Use \"Finish Turn & Switch\" to apply Colab VM changes safely after the turn finishes.";
 
+fn scrub_secrets(input: &str) -> String {
+    let live = ai_personas::secret_hygiene::collect_live_secrets(&[]);
+    ai_personas::secret_hygiene::redact_text(input, &live).text
+}
+
+fn zeroize_string(slot: &mut String) {
+    let mut bytes = std::mem::take(slot).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StartedTargetSpec {
     accelerator: ColabAccelerator,
@@ -64,7 +75,11 @@ enum SortMode {
     Smallest,
 }
 
+const FRESH_USAGE_CACHE_TTL_SECS: u64 = 1800;
+
 static LAST_KNOWN_SIGNED_IN_AUTH: OnceLock<Mutex<Option<(ColabAuthMode, ColabAuthStatus)>>> =
+    OnceLock::new();
+static LAST_KNOWN_USAGE_INFO: OnceLock<Mutex<Option<(ColabAuthMode, ColabUsageInfo)>>> =
     OnceLock::new();
 
 #[derive(serde::Deserialize)]
@@ -91,6 +106,56 @@ fn clear_remembered_signed_in_auth() {
             *guard = None;
         }
     }
+}
+
+fn remember_usage_info(auth_mode: ColabAuthMode, info: &ColabUsageInfo) {
+    if !info.balance_compute_units.is_finite() {
+        return;
+    }
+    let cache = LAST_KNOWN_USAGE_INFO.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        let should_replace = guard.as_ref().is_none_or(|(prev_mode, prev)| {
+            *prev_mode != auth_mode || info.probed_unix >= prev.probed_unix
+        });
+        if should_replace {
+            *guard = Some((auth_mode, info.clone()));
+        }
+    }
+}
+
+fn clear_remembered_usage_info() {
+    if let Some(cache) = LAST_KNOWN_USAGE_INFO.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn load_remembered_usage_info_fast(auth_mode: ColabAuthMode) -> Option<ColabUsageInfo> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    LAST_KNOWN_USAGE_INFO
+        .get()
+        .and_then(|cache| cache.lock().ok())
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(m, info)| {
+                    *m == auth_mode
+                        && info.balance_compute_units.is_finite()
+                        && info.probed_unix > 0
+                        && now.saturating_sub(info.probed_unix) <= FRESH_USAGE_CACHE_TTL_SECS
+                })
+                .map(|(_, info)| info.clone())
+        })
+}
+
+/// True strictly when `session.json` is owned by THIS running Persona Studio process
+/// (never a CLI-owned or dead-PID `session.json`).
+fn is_owned_by_current_studio(state: &ManagedColabState) -> bool {
+    state.owner_pid == Some(std::process::id())
 }
 
 fn load_cached_auth_status_fast(auth_mode: ColabAuthMode) -> Option<ColabAuthStatus> {
@@ -209,8 +274,8 @@ enum WorkerMsg {
     },
     UsageSessionsRefreshed {
         seq: u64,
-        usage: Option<ColabUsageInfo>,
-        sessions: Vec<ColabSessionEntry>,
+        usage: Result<ColabUsageInfo, String>,
+        sessions: Result<Vec<ColabSessionEntry>, String>,
     },
     Probed {
         seq: u64,
@@ -250,7 +315,10 @@ enum WorkerMsg {
 pub struct ColabPanel {
     auth_status: Option<ColabAuthStatus>,
     usage_info: Option<ColabUsageInfo>,
+    usage_probe_error: Option<String>,
+    usage_error_streak: u32,
     sessions: Vec<ColabSessionEntry>,
+    sessions_probe_error: Option<String>,
     detected_binary: Option<PathBuf>,
     server_status: Option<ColabServerStatus>,
     cached_live_state: Option<ManagedColabState>,
@@ -338,6 +406,8 @@ impl Drop for ColabPanel {
     fn drop(&mut self) {
         self.cancel_start();
         self.cancel_login();
+        zeroize_string(&mut self.hf_token_input);
+        zeroize_string(&mut self.login_code_input);
     }
 }
 
@@ -379,7 +449,14 @@ impl ColabPanel {
                 live.auth_mode,
                 live.endpoint_base.clone(),
                 live.colab_session_name.clone(),
-                live.auto_stop_on_exit,
+                // Never copy `auto_stop_on_exit: false` from a CLI-owned or dead-PID
+                // `session.json` into default workspace UI config (keep default `true`
+                // unless this Studio process owns the session or the user toggles it off).
+                if is_owned_by_current_studio(live) {
+                    live.auto_stop_on_exit
+                } else {
+                    true
+                },
                 if fell_back {
                     live.requested_accelerator
                 } else {
@@ -413,11 +490,22 @@ impl ColabPanel {
         );
         sanitize_colab_suggested_best(&mut ranked);
         let initial_auth = load_cached_auth_status_fast(auth_mode);
+        let initial_usage = if initial_auth
+            .as_ref()
+            .is_some_and(ColabAuthStatus::is_signed_in)
+        {
+            load_remembered_usage_info_fast(auth_mode)
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::channel();
         let mut panel = Self {
             auth_status: initial_auth,
-            usage_info: None,
+            usage_info: initial_usage,
+            usage_probe_error: None,
+            usage_error_streak: 0,
             sessions: Vec::new(),
+            sessions_probe_error: None,
             detected_binary: None,
             server_status: None,
             cached_live_state: live_state.clone(),
@@ -432,7 +520,7 @@ impl ColabPanel {
             session_name,
             colab_binary: String::new(),
             auto_stop_on_exit,
-            allow_low_tier_fallback: true,
+            allow_low_tier_fallback: false,
             last_requested_accelerator,
             last_requested_high_mem,
             selected_model_id: String::new(),
@@ -568,6 +656,17 @@ impl ColabPanel {
         self.allow_low_tier_fallback = cfg.allow_low_tier_fallback;
         if self.auth_mode != prev_auth_mode {
             self.auth_status = load_cached_auth_status_fast(self.auth_mode);
+            self.usage_info = if self
+                .auth_status
+                .as_ref()
+                .is_some_and(ColabAuthStatus::is_signed_in)
+            {
+                load_remembered_usage_info_fast(self.auth_mode)
+            } else {
+                None
+            };
+            self.usage_probe_error = None;
+            self.usage_error_streak = 0;
         } else if self.auth_status.as_ref().is_none_or(|st| !st.is_signed_in()) {
             if let Some(cached) = load_cached_auth_status_fast(self.auth_mode) {
                 self.auth_status = Some(cached);
@@ -887,6 +986,31 @@ impl ColabPanel {
             .or(self.cached_live_state.as_ref())
     }
 
+    /// Cached live managed Colab state (zero per-frame disk I/O; refreshed by
+    /// construction, `apply_workspace_config`, and background probes).
+    pub fn live_state(&self) -> Option<&ManagedColabState> {
+        self.active_managed_state()
+    }
+
+    /// Seed initial live Compute Units telemetry from an already-probed snapshot
+    /// (such as `app.llm_tracker.colab_live`) so Frame 1 shows the exact live balance
+    /// matching the topbar before the panel's background usage probe finishes.
+    pub fn seed_usage_info(&mut self, info: ColabUsageInfo) {
+        if !info.balance_compute_units.is_finite() {
+            return;
+        }
+        let should_replace = self
+            .usage_info
+            .as_ref()
+            .is_none_or(|prev| info.probed_unix >= prev.probed_unix);
+        if should_replace {
+            remember_usage_info(self.auth_mode, &info);
+            self.usage_info = Some(info);
+            self.usage_probe_error = None;
+            self.usage_error_streak = 0;
+        }
+    }
+
     pub fn running_instance_label(&self) -> Option<String> {
         self.active_managed_state()
             .or(self.cached_live_state.as_ref())
@@ -895,7 +1019,6 @@ impl ColabPanel {
 
     pub fn is_live_bridge_ready(&self) -> bool {
         self.server_status.as_ref().is_some_and(|s| s.healthy)
-            || self.cached_live_state.is_some()
     }
 
     fn running_model_matches_selection(&self, ms: &ManagedColabState) -> bool {
@@ -989,7 +1112,9 @@ impl ColabPanel {
             self.auth_mode = ms.auth_mode;
             self.endpoint_base = ms.endpoint_base.clone();
             self.session_name = ms.colab_session_name.clone();
-            self.auto_stop_on_exit = ms.auto_stop_on_exit;
+            if is_owned_by_current_studio(&ms) {
+                self.auto_stop_on_exit = ms.auto_stop_on_exit;
+            }
             self.ensure_live_model_in_extra_models(&ms);
             self.rebuild_ranked();
             if !ms.model_id.trim().is_empty() {
@@ -1034,6 +1159,14 @@ impl ColabPanel {
         if let Some(usage) = self.usage_info.as_ref() {
             if usage.consumption_rate_hourly.is_finite() && usage.consumption_rate_hourly > 0.0 {
                 return Some((usage.consumption_rate_hourly, true));
+            }
+            // Live `colab usage` explicitly reported zero active assignments and 0.0 CU/hr:
+            // never fall back to a stale `session.json` rate from an exited/dead VM.
+            if usage.active_assignments == 0
+                && (!usage.consumption_rate_hourly.is_finite()
+                    || usage.consumption_rate_hourly <= 0.0)
+            {
+                return None;
             }
         }
         if let Some(ms) = self.active_managed_state() {
@@ -1099,6 +1232,12 @@ impl ColabPanel {
                     && usage.consumption_rate_hourly > 0.0
                 {
                     return (usage.consumption_rate_hourly, true);
+                }
+                if usage.active_assignments == 0
+                    && (!usage.consumption_rate_hourly.is_finite()
+                        || usage.consumption_rate_hourly <= 0.0)
+                {
+                    return (accelerator.ref_cu_per_hour(eff_high_mem), false);
                 }
             }
             if let Some(ms) = active_ms.filter(|_| ms_matches) {
@@ -1394,7 +1533,7 @@ impl ColabPanel {
                 }
                 runtime::set_session_hf_token(Some(tok));
                 self.session_hf_token_set = true;
-                self.hf_token_input.clear();
+                zeroize_string(&mut self.hf_token_input);
                 self.notice = Some(
                     "Applied HF_TOKEN for this Studio session (stored in memory only).".into(),
                 );
@@ -1403,7 +1542,7 @@ impl ColabPanel {
             HfTokenAction::Clear => {
                 runtime::set_session_hf_token(None);
                 self.session_hf_token_set = false;
-                self.hf_token_input.clear();
+                zeroize_string(&mut self.hf_token_input);
                 self.notice = Some(if runtime::has_effective_hf_token() {
                     "Cleared session HF_TOKEN (environment HF_TOKEN remains active).".into()
                 } else {
@@ -2088,8 +2227,12 @@ impl ColabPanel {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
+        // Run Phase 1 (loopback bridge probe) and Phase 2 (auth + live CU usage +
+        // remote sessions) on separate parallel threads so a slow/dead-VM 10-20s
+        // bridge probe NEVER blocks fresh auth & Compute Unit balance hydration.
+        let probe_tx = tx.clone();
+        let probe_ctx = ctx.clone();
         std::thread::spawn(move || {
-            // Phase 1 (<0.3s): fast local session.json + loopback bridge probe
             let live_state = runtime::load_live_colab_state();
             let probe_target = if keep_endpoint {
                 requested_endpoint
@@ -2101,18 +2244,22 @@ impl ColabPanel {
             };
             let status = runtime::probe_colab_server_blocking(&probe_target);
             let final_live = live_state.or_else(|| status.managed_state.clone());
-            let effective_auth_mode = final_live
-                .as_ref()
-                .filter(|_| !keep_endpoint)
-                .map(|s| s.auth_mode)
-                .unwrap_or(auth_mode);
-            let _ = tx.send(WorkerMsg::Probed {
+            let _ = probe_tx.send(WorkerMsg::Probed {
                 seq,
                 status,
                 live_state: final_live,
             });
-            ctx.request_repaint();
+            probe_ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
 
+        std::thread::spawn(move || {
+            let effective_auth_mode = if keep_endpoint {
+                auth_mode
+            } else {
+                runtime::load_live_colab_state()
+                    .map(|s| s.auth_mode)
+                    .unwrap_or(auth_mode)
+            };
             // Phase 2a: fast cached/CLI auth status so controls unlock immediately
             let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
             let auth = cli_bridge::probe_auth(bin_override.as_deref(), effective_auth_mode);
@@ -2124,24 +2271,30 @@ impl ColabPanel {
                 detected_binary,
                 public_api,
             });
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
 
             // Phase 2b: slower Compute Units usage & remote sessions in background
             if is_signed_in {
-                let u = cli_bridge::probe_usage(bin_override.as_deref(), effective_auth_mode).ok();
+                let u = cli_bridge::probe_usage(bin_override.as_deref(), effective_auth_mode);
+                if let Ok(ref info) = u {
+                    colab_cli::record_live_usage_snapshot(
+                        Some(info.balance_compute_units),
+                        Some(info.consumption_rate_hourly),
+                        Some(info.active_assignments),
+                    );
+                }
                 let cfg_path = colab_cli::sessions_config_path();
                 let s = cli_bridge::list_sessions(
                     bin_override.as_deref(),
                     effective_auth_mode,
                     cfg_path.as_deref(),
-                )
-                .unwrap_or_default();
+                );
                 let _ = tx.send(WorkerMsg::UsageSessionsRefreshed {
                     seq: auth_seq,
                     usage: u,
                     sessions: s,
                 });
-                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         });
     }
@@ -2173,14 +2326,20 @@ impl ColabPanel {
             ctx.request_repaint();
 
             if is_signed_in {
-                let u = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode).ok();
+                let u = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode);
+                if let Ok(ref info) = u {
+                    colab_cli::record_live_usage_snapshot(
+                        Some(info.balance_compute_units),
+                        Some(info.consumption_rate_hourly),
+                        Some(info.active_assignments),
+                    );
+                }
                 let cfg_path = colab_cli::sessions_config_path();
                 let s = cli_bridge::list_sessions(
                     bin_override.as_deref(),
                     auth_mode,
                     cfg_path.as_deref(),
-                )
-                .unwrap_or_default();
+                );
                 let _ = tx.send(WorkerMsg::UsageSessionsRefreshed {
                     seq,
                     usage: u,
@@ -2341,10 +2500,11 @@ impl ColabPanel {
         let login_cancel = Arc::clone(&self.login_cancel);
         self.error = None;
         self.notice = None;
-        self.login_code_input.clear();
+        zeroize_string(&mut self.login_code_input);
         self.busy_login_start = true;
         if needs_logout {
             clear_remembered_signed_in_auth();
+            clear_remembered_usage_info();
             self.auth_seq = self.auth_seq.wrapping_add(1);
             self.busy_auth = false;
             self.auth_status = Some(ColabAuthStatus::SignedOut {
@@ -2354,7 +2514,10 @@ impl ColabPanel {
                 hint: "Signing out and starting Google Colab sign-in…".into(),
             });
             self.usage_info = None;
+            self.usage_probe_error = None;
+            self.usage_error_streak = 0;
             self.sessions.clear();
+            self.sessions_probe_error = None;
         }
         let (cmd_tx, cmd_rx) = mpsc::channel::<LoginWorkerCmd>();
         self.login_cmd_tx = Some(cmd_tx);
@@ -2408,8 +2571,9 @@ impl ColabPanel {
                     });
                     ctx.request_repaint();
                     match cmd_rx.recv() {
-                        Ok(LoginWorkerCmd::SubmitCode(code)) => {
+                        Ok(LoginWorkerCmd::SubmitCode(mut code)) => {
                             let res = session.submit_code(&code);
+                            zeroize_string(&mut code);
                             let _ = tx.send(WorkerMsg::LoginFinished {
                                 seq: login_seq,
                                 result: res,
@@ -2435,17 +2599,22 @@ impl ColabPanel {
     }
 
     fn trigger_submit_login_code(&mut self) {
-        let code = self.login_code_input.trim().to_owned();
+        let mut code = self.login_code_input.trim().to_owned();
         if code.is_empty() {
             self.error = Some("Paste the Google authorization code from your browser first.".into());
             return;
         }
-        self.login_code_input.clear();
+        zeroize_string(&mut self.login_code_input);
         if let Some(cmd_tx) = self.login_cmd_tx.take() {
             self.busy_login_submit = true;
             self.error = None;
-            let _ = cmd_tx.send(LoginWorkerCmd::SubmitCode(code));
+            if let Err(err) = cmd_tx.send(LoginWorkerCmd::SubmitCode(code)) {
+                if let LoginWorkerCmd::SubmitCode(mut unsent) = err.0 {
+                    zeroize_string(&mut unsent);
+                }
+            }
         } else {
+            zeroize_string(&mut code);
             self.error = Some("Sign-in session expired. Click 'Sign in' to start again.".into());
         }
     }
@@ -2461,7 +2630,7 @@ impl ColabPanel {
             let _ = cmd_tx.send(LoginWorkerCmd::Cancel);
         }
         self.login_prompt = None;
-        self.login_code_input.clear();
+        zeroize_string(&mut self.login_code_input);
         self.busy_login_start = false;
         self.busy_login_submit = false;
         if was_active
@@ -2483,7 +2652,10 @@ impl ColabPanel {
                     .into(),
             });
             self.usage_info = None;
+            self.usage_probe_error = None;
+            self.usage_error_streak = 0;
             self.sessions.clear();
+            self.sessions_probe_error = None;
         }
     }
 
@@ -3244,8 +3416,12 @@ impl ColabPanel {
                         remember_signed_in_auth(mode, &auth);
                     } else {
                         clear_remembered_signed_in_auth();
+                        clear_remembered_usage_info();
                         self.usage_info = None;
+                        self.usage_probe_error = None;
+                        self.usage_error_streak = 0;
                         self.sessions.clear();
+                        self.sessions_probe_error = None;
                     }
                     let cli_missing = matches!(auth, ColabAuthStatus::CliMissing { .. });
                     self.auth_status = Some(auth);
@@ -3268,8 +3444,42 @@ impl ColabPanel {
                     if seq != self.auth_seq {
                         continue;
                     }
-                    self.usage_info = usage;
-                    self.sessions = sessions;
+                    match usage {
+                        Ok(info) => {
+                            self.usage_error_streak = 0;
+                            remember_usage_info(self.auth_mode, &info);
+                            self.usage_info = Some(info);
+                            self.usage_probe_error = None;
+                        }
+                        Err(err) => {
+                            self.usage_error_streak = self.usage_error_streak.saturating_add(1);
+                            let now_unix = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let keep_fresh_cache = self.usage_error_streak == 1
+                                && self.usage_info.as_ref().is_some_and(|prev| {
+                                    prev.balance_compute_units.is_finite()
+                                        && prev.probed_unix > 0
+                                        && now_unix.saturating_sub(prev.probed_unix)
+                                            <= FRESH_USAGE_CACHE_TTL_SECS
+                                });
+                            if !keep_fresh_cache {
+                                self.usage_info = None;
+                            }
+                            self.usage_probe_error = Some(scrub_secrets(&err));
+                        }
+                    }
+                    match sessions {
+                        Ok(list) => {
+                            self.sessions = list;
+                            self.sessions_probe_error = None;
+                        }
+                        Err(err) => {
+                            self.sessions.clear();
+                            self.sessions_probe_error = Some(scrub_secrets(&err));
+                        }
+                    }
                 }
                 WorkerMsg::Probed {
                     seq,
@@ -3297,7 +3507,9 @@ impl ColabPanel {
                             };
                             self.auth_mode = live.auth_mode;
                             self.session_name = live.colab_session_name.clone();
-                            self.auto_stop_on_exit = live.auto_stop_on_exit;
+                            if is_owned_by_current_studio(live) {
+                                self.auto_stop_on_exit = live.auto_stop_on_exit;
+                            }
                         }
                         let fell_back = live.requested_accelerator.is_some_and(|ra| {
                             ra != live.accelerator
@@ -3388,7 +3600,10 @@ impl ColabPanel {
                             .into(),
                     });
                     self.usage_info = None;
+                    self.usage_probe_error = None;
+                    self.usage_error_streak = 0;
                     self.sessions.clear();
+                    self.sessions_probe_error = None;
                     self.login_prompt = Some(prompt);
                 }
                 WorkerMsg::LoginPromptFailed { seq, error } => {
@@ -3408,7 +3623,7 @@ impl ColabPanel {
                     self.busy_login_submit = false;
                     self.login_cmd_tx = None;
                     self.login_prompt = None;
-                    self.login_code_input.clear();
+                    zeroize_string(&mut self.login_code_input);
                     match result {
                         Ok(status) => {
                             let summary = status.summary();
@@ -3778,7 +3993,9 @@ impl ColabPanel {
                                 self.endpoint_base = state.endpoint_base.clone();
                                 self.auth_mode = state.auth_mode;
                                 self.session_name = state.colab_session_name.clone();
-                                self.auto_stop_on_exit = state.auto_stop_on_exit;
+                                if is_owned_by_current_studio(&state) {
+                                    self.auto_stop_on_exit = state.auto_stop_on_exit;
+                                }
                                 // Sync to the actually running accelerator so `is_selected_running()`
                                 // stays true for active dialog connection flows; when a fallback
                                 // occurred, `last_requested_accelerator` surfaces a prominent amber
@@ -3848,6 +4065,7 @@ impl ColabPanel {
                             self.server_status = Some(ColabServerStatus {
                                 endpoint_base: state.endpoint_base.clone(),
                                 healthy: true,
+                                busy_but_alive: false,
                                 managed: true,
                                 active_model: Some(state.model_id.clone()),
                                 served_models: vec![state.model_id.clone()],
@@ -4146,11 +4364,19 @@ impl ColabPanel {
                             if let Some(usage) = &self.usage_info {
                                 let bal = usage.balance_compute_units;
                                 let active_n = usage.active_assignments;
+                                let no_active_vm = active_n == 0
+                                    && (!usage.consumption_rate_hourly.is_finite()
+                                        || usage.consumption_rate_hourly <= 0.0);
+                                let rate_unreported = active_n > 0
+                                    && (!usage.consumption_rate_hourly.is_finite()
+                                        || usage.consumption_rate_hourly <= 0.0);
                                 let (rate, rate_is_live, rate_has_active) =
                                     if usage.consumption_rate_hourly.is_finite()
                                         && usage.consumption_rate_hourly > 0.0
                                     {
                                         (usage.consumption_rate_hourly, true, true)
+                                    } else if no_active_vm {
+                                        (0.0, false, false)
                                     } else if let Some((ms_rate, ms_live)) = self.active_cu_rate() {
                                         (ms_rate, ms_live, true)
                                     } else {
@@ -4160,8 +4386,10 @@ impl ColabPanel {
                                     format!("{bal:.1} CU · {rate:.2} CU/hr live")
                                 } else if rate_has_active {
                                     format!("{bal:.1} CU · ~{rate:.2} CU/hr ref")
+                                } else if rate_unreported {
+                                    format!("{bal:.1} CU · rate unreported")
                                 } else {
-                                    format!("{bal:.1} CU · 0.00 CU/hr")
+                                    format!("{bal:.1} CU · 0.00 CU/hr (no active VM)")
                                 };
                                 let cu_tone = if bal < 5.0 {
                                     p.coral
@@ -4181,10 +4409,19 @@ impl ColabPanel {
                                             )
                                             .color(tp.text),
                                         );
-                                        let rate_desc = if rate_has_active {
-                                            format_cu_rate_label(rate, rate_is_live)
+                                        let rate_desc = if rate_has_active && rate_is_live {
+                                            format_cu_rate_label(rate, true)
+                                        } else if rate_has_active && rate_unreported {
+                                            format!(
+                                                "{} (live rate unreported)",
+                                                format_cu_rate_label(rate, false)
+                                            )
+                                        } else if rate_has_active {
+                                            format_cu_rate_label(rate, false)
+                                        } else if rate_unreported {
+                                            "rate unreported".to_owned()
                                         } else {
-                                            "0.00 CU/hr (idle)".to_owned()
+                                            "0.00 CU/hr (no active VM)".to_owned()
                                         };
                                         ui.label(
                                             RichText::new(format!(
@@ -4221,10 +4458,13 @@ impl ColabPanel {
                                 if bal_opt.is_some() || rate_opt.is_some() {
                                     let cu_text = match (bal_opt, rate_opt) {
                                         (Some(bal), Some((r, live))) => {
-                                            format!("{bal:.1} CU · {}", format_cu_rate_label(r, live))
+                                            format!(
+                                                "~{bal:.1} CU (at boot) · {}",
+                                                format_cu_rate_label(r, live)
+                                            )
                                         }
                                         (None, Some((r, live))) => format_cu_rate_label(r, live),
-                                        (Some(bal), None) => format!("{bal:.1} CU"),
+                                        (Some(bal), None) => format!("~{bal:.1} CU (at boot)"),
                                         (None, None) => String::new(),
                                     };
                                     let cu_tone = match bal_opt {
@@ -4234,9 +4474,31 @@ impl ColabPanel {
                                     };
                                     design::pill_tag(ui, &cu_text, cu_tone, true, false)
                                         .on_hover_text(
-                                            "Compute Unit rate from active Colab runtime state (refreshing live usage…).",
+                                            "Boot-time balance snapshot from session.json while live Colab usage is probing…",
                                         );
                                 }
+                            }
+                            if self.usage_probe_error.is_some()
+                                || self.sessions_probe_error.is_some()
+                            {
+                                let warn_lbl = match (
+                                    self.usage_probe_error.is_some(),
+                                    self.sessions_probe_error.is_some(),
+                                ) {
+                                    (true, true) => "USAGE & VM PROBE FAILED",
+                                    (true, false) => "USAGE PROBE FAILED",
+                                    (false, true) => "VM LIST FAILED",
+                                    (false, false) => "",
+                                };
+                                let mut hover_parts = Vec::new();
+                                if let Some(err) = self.usage_probe_error.as_deref() {
+                                    hover_parts.push(format!("Usage probe error: {err}"));
+                                }
+                                if let Some(err) = self.sessions_probe_error.as_deref() {
+                                    hover_parts.push(format!("Session listing error: {err}"));
+                                }
+                                design::pill_tag(ui, warn_lbl, p.amber, true, true)
+                                    .on_hover_text(hover_parts.join("\n\n"));
                             }
                             if self.busy_auth
                                 || self.busy_installing
@@ -4300,7 +4562,7 @@ impl ColabPanel {
                                     )
                                 }
                             }
-                            Some(ColabAuthStatus::Error { detail, .. }) => detail.clone(),
+                            Some(ColabAuthStatus::Error { detail, .. }) => scrub_secrets(detail),
                             None => {
                                 "Probing local `colab` CLI, Google account auth, and Compute Units…"
                                     .to_owned()
@@ -4672,6 +4934,17 @@ impl ColabPanel {
                 self.cancel_login();
             }
             self.auth_status = load_cached_auth_status_fast(self.auth_mode);
+            self.usage_info = if self
+                .auth_status
+                .as_ref()
+                .is_some_and(ColabAuthStatus::is_signed_in)
+            {
+                load_remembered_usage_info_fast(self.auth_mode)
+            } else {
+                None
+            };
+            self.usage_probe_error = None;
+            self.usage_error_streak = 0;
             self.user_edited = true;
             changed = true;
             self.trigger_auth_refresh(ctx);
@@ -5427,11 +5700,11 @@ impl ColabPanel {
                             can_edit,
                             egui::Checkbox::new(
                                 &mut strict_high_end,
-                                "Strict high-end only (do not downgrade to T4 / CPU)",
+                                "Strict high-end only — do not downgrade to T4 / CPU (default)",
                             ),
                         )
                         .on_hover_text(
-                            "When Google Colab returns 503 or lacks capacity for G4 / H100 / A100 / L4 / TPU, fail cleanly instead of silently downgrading to T4 or CPU.",
+                            "Enabled by default: when Google Colab returns 503 or lacks capacity for G4 / H100 / A100 / L4 / TPU, fail cleanly instead of silently downgrading to T4 or CPU. Uncheck only if you explicitly want automatic low-tier fallback.",
                         )
                         .changed()
                     {
@@ -7228,6 +7501,7 @@ impl ColabPanel {
 
         // 5c. Calm Notice
         if let Some(notice) = &self.notice {
+            let notice = scrub_secrets(notice);
             ui.add_space(5.0_f32);
             ui.add(
                 egui::Label::new(
@@ -7355,11 +7629,11 @@ impl ColabPanel {
                         can_edit,
                         egui::Checkbox::new(
                             &mut strict_high_end,
-                            "Strict high-end only (do not downgrade to T4 / CPU)",
+                            "Strict high-end only — do not downgrade to T4 / CPU (default)",
                         ),
                     )
                     .on_hover_text(
-                        "When Google Colab returns 503 for G4 / H100 / A100 / L4 / TPU, fail cleanly instead of silently downgrading to T4 or CPU.",
+                        "Enabled by default: when Google Colab returns 503 for G4 / H100 / A100 / L4 / TPU, fail cleanly instead of silently downgrading to T4 or CPU. Uncheck only if you explicitly want automatic low-tier fallback.",
                     )
                     .changed()
                 {
@@ -7543,9 +7817,10 @@ impl ColabPanel {
         p: theme::Palette,
         id_salt: &str,
     ) -> bool {
-        let Some(err) = self.error.clone() else {
+        let Some(raw_err) = self.error.clone() else {
             return false;
         };
+        let err = scrub_secrets(&raw_err);
         ui.add_space(7.0_f32);
         let kind = classify_colab_error_kind(&err);
         let (diag_title, diag_hint) = diagnose_colab_error(&err);
@@ -8314,7 +8589,9 @@ fn paint_auto_stop_warning(
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true);
+                design::pill_tag(ui, "STAYS ON AT EXIT", p.amber, true, true).on_hover_text(
+                    "Exit auto-stop is off: closing Persona Studio will NOT stop this Colab VM. (Controls Studio-exit shutdown only — Google Colab's own remote idle timeout applies separately.)",
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(warn_text)
@@ -8401,6 +8678,18 @@ struct RunningInstanceAction {
     retry_requested: Option<(ColabAccelerator, bool)>,
 }
 
+fn colab_status_is_unverified_busy(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    low.contains("busy")
+        || low.contains("deferred")
+        || low.contains("unverified")
+        || low.contains("timed out")
+}
+
+fn colab_status_verified_live(st: &ColabServerStatus) -> bool {
+    st.healthy && !st.served_models.is_empty() && !colab_status_is_unverified_busy(&st.detail)
+}
+
 fn paint_running_instance_card(
     ui: &mut Ui,
     card: RunningInstanceCard<'_>,
@@ -8426,31 +8715,31 @@ fn paint_running_instance_card(
     let live_ms = status
         .and_then(|st| st.managed_state.as_ref())
         .or(live_state);
-    let healthy = status.is_some_and(|st| st.healthy);
-    let status_detail = status
-        .map(|st| st.detail.trim())
+    let status_detail: Option<String> = status
+        .map(|st| scrub_secrets(st.detail.trim()))
         .filter(|d| !d.is_empty());
-    let detail_busy = status_detail.is_some_and(|d| d.to_ascii_lowercase().contains("busy"));
 
-    let (spine_tone, badge_label, status_note): (Color32, &str, Option<&str>) = if healthy {
-        if detail_busy {
-            (p.green, "LIVE · BUSY", status_detail)
-        } else {
-            (p.green, "LIVE", None)
-        }
-    } else if probing_bridge || status.is_none() {
-        (
-            p.teal,
-            "LIVE · CHECKING",
-            Some("Verifying loopback bridge health…"),
-        )
-    } else {
-        let note = status_detail.filter(|d| !d.to_ascii_lowercase().contains("not running"));
-        (
+    let (spine_tone, badge_label, status_note): (Color32, &str, Option<&str>) = match status {
+        Some(st) if colab_status_verified_live(st) => (p.green, "LIVE", None),
+        Some(st) if colab_status_is_unverified_busy(&st.detail) => (
             p.amber,
-            "LIVE · BUSY",
-            note.or(Some("Bridge process is active; server is busy or warming up.")),
-        )
+            "BUSY (UNVERIFIED)",
+            status_detail
+                .as_deref()
+                .or(Some("Model list probe timed out; runtime liveness is unverified.")),
+        ),
+        None => (
+            p.teal,
+            "CHECKING SESSION…",
+            Some("Verifying loopback bridge health…"),
+        ),
+        Some(_) => (
+            p.coral,
+            "BRIDGE UNREACHABLE",
+            status_detail
+                .as_deref()
+                .or(Some("Loopback bridge health check failed.")),
+        ),
     };
 
     let hw_short = live_ms.map(|ms| ms.accelerator.short_label(ms.high_mem));
@@ -8538,13 +8827,22 @@ fn paint_running_instance_card(
         let mut parts = Vec::new();
         if let Some((rate, is_live)) = live_cu_rate.filter(|(r, _)| r.is_finite() && *r > 0.0) {
             parts.push(format_cu_rate_label(rate, is_live));
+        } else if usage_info.is_some_and(|u| {
+            u.active_assignments == 0
+                && (!u.consumption_rate_hourly.is_finite() || u.consumption_rate_hourly <= 0.0)
+        }) {
+            parts.push("0.00 CU/hr (no active VM)".to_owned());
         }
-        let balance_opt = usage_info
+        if let Some(bal) = usage_info
             .map(|u| u.balance_compute_units)
-            .or_else(|| live_ms.and_then(|ms| ms.cu_balance_snapshot))
-            .filter(|b| b.is_finite());
-        if let Some(bal) = balance_opt {
+            .filter(|b| b.is_finite())
+        {
             parts.push(format!("{bal:.1} CU left"));
+        } else if let Some(bal) = live_ms
+            .and_then(|ms| ms.cu_balance_snapshot)
+            .filter(|b| b.is_finite())
+        {
+            parts.push(format!("~{bal:.1} CU (at boot)"));
         }
         if let Some(started) = live_ms
             .map(|ms| ms.vm_started_unix.unwrap_or(ms.started_unix))
@@ -8598,8 +8896,8 @@ fn paint_running_instance_card(
                     design::inline_calm_spinner(ui, 11.0_f32, spine_tone);
                 }
                 if !auto_stop_on_exit {
-                    design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true).on_hover_text(
-                        "Colab VM stays running & burning Compute Units after Studio exits.",
+                    design::pill_tag(ui, "STAYS ON AT EXIT", p.amber, true, true).on_hover_text(
+                        "Exit auto-stop is off: closing Persona Studio will NOT stop this Colab VM, so it keeps burning Compute Units until stopped. (Controls Studio-exit shutdown only — Google Colab's own remote idle timeout applies separately.)",
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -8904,7 +9202,7 @@ fn paint_session_status_strip(
         if let Some(prog) = boot_progress {
             let msg = prog.message.trim();
             if !msg.is_empty() {
-                parts.push(msg.to_owned());
+                parts.push(scrub_secrets(msg));
             } else {
                 parts.push("Provisioning Colab runtime & local bridge…".to_owned());
             }
@@ -8933,12 +9231,19 @@ fn paint_session_status_strip(
                 {
                     parts.push(model.to_owned());
                 }
-                let lbl = if st.detail.to_ascii_lowercase().contains("busy") {
-                    "LIVE · BUSY"
+                if colab_status_verified_live(st) {
+                    (p.green, "LIVE", parts)
                 } else {
-                    "LIVE"
-                };
-                (p.green, lbl, parts)
+                    let trimmed_detail = scrub_secrets(st.detail.trim());
+                    if !trimmed_detail.is_empty() {
+                        parts.push(trimmed_detail);
+                    }
+                    if colab_status_is_unverified_busy(&st.detail) {
+                        (p.amber, "BUSY (UNVERIFIED)", parts)
+                    } else {
+                        (p.coral, "BRIDGE UNREACHABLE", parts)
+                    }
+                }
             }
             Some(st) if live_state.is_some() => {
                 let mut parts = Vec::new();
@@ -8958,16 +9263,14 @@ fn paint_session_status_strip(
                         parts.push(ms.model_id.clone());
                     }
                 }
-                let trimmed_detail = st.detail.trim();
-                if !trimmed_detail.is_empty()
-                    && !trimmed_detail.to_ascii_lowercase().contains("not running")
-                {
-                    parts.push(trimmed_detail.to_owned());
+                let trimmed_detail = scrub_secrets(st.detail.trim());
+                if !trimmed_detail.is_empty() {
+                    parts.push(trimmed_detail);
                 }
-                if probing_bridge {
-                    (p.teal, "LIVE (probing…)", parts)
+                if colab_status_is_unverified_busy(&st.detail) {
+                    (p.amber, "BUSY (UNVERIFIED)", parts)
                 } else {
-                    (p.amber, "LIVE · BUSY", parts)
+                    (p.coral, "BRIDGE UNREACHABLE", parts)
                 }
             }
             None if live_state.is_some() => {
@@ -8988,14 +9291,15 @@ fn paint_session_status_strip(
                         parts.push(ms.model_id.clone());
                     }
                 }
-                (p.teal, "LIVE (probing…)", parts)
+                (p.teal, "CHECKING SESSION…", parts)
             }
             Some(st) => {
                 let mut parts = vec![endpoint_base.to_owned()];
-                if !st.detail.trim().is_empty() {
-                    parts.push(st.detail.clone());
+                let trimmed_detail = scrub_secrets(st.detail.trim());
+                if !trimmed_detail.is_empty() {
+                    parts.push(trimmed_detail);
                 }
-                (p.amber, "STOPPED", parts)
+                (p.amber, "DISCONNECTED", parts)
             }
             None => (
                 p.teal,
@@ -9085,8 +9389,8 @@ fn paint_session_status_strip(
             });
         }
         if !auto_stop_on_exit {
-            design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true).on_hover_text(
-                "Colab VM stays running & keeps burning compute units after Studio exits — remember to stop when idle.",
+            design::pill_tag(ui, "STAYS ON AT EXIT", p.amber, true, true).on_hover_text(
+                "Exit auto-stop is off: closing Persona Studio will NOT stop this Colab VM, so it keeps burning Compute Units until stopped. (Controls Studio-exit shutdown only — Google Colab's own remote idle timeout applies separately.)",
             );
         }
     });
@@ -10645,7 +10949,7 @@ fn paint_provisioning_progress_card(
                     ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&prog.message)
+                                RichText::new(scrub_secrets(&prog.message))
                                     .monospace()
                                     .size(11.0_f32)
                                     .color(p.text),
@@ -10664,7 +10968,7 @@ fn paint_provisioning_progress_card(
                 };
                 ui.add(
                     egui::Label::new(
-                        RichText::new(detail)
+                        RichText::new(scrub_secrets(detail))
                             .monospace()
                             .size(10.5_f32)
                             .color(detail_col),
@@ -10745,7 +11049,7 @@ fn paint_hf_token_input_row(
                 if session_token_set {
                     action = HfTokenAction::Clear;
                 } else {
-                    token_input.clear();
+                    zeroize_string(token_input);
                 }
             }
             if ui

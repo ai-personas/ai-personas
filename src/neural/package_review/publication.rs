@@ -2,7 +2,7 @@
 //! words and the basis of the publication, not just the review's handle.
 use super::{after_issue, members, target, version_order, Package, Review, Subject, Verdict};
 use crate::neural::{
-    accepted_choice::Choice, activity_sources::delivery::Edition, failure, store, Result,
+    accepted_choice::Choice, activity_sources::delivery::Edition, failure, store, tray, Result,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -87,9 +87,15 @@ pub(super) fn verify(
         "evidence",
     ];
     let attachments = super::files::manifest(r)?;
-    if !r
-        .as_object()
-        .is_some_and(|o| o.len() == fields.len() + usize::from(!attachments.is_empty()) && fields.iter().all(|k| o.contains_key(*k)))
+    let reviewer_independent = r.get("reviewer_independent");
+    if reviewer_independent.is_some_and(|v| !v.is_boolean())
+        || !r.as_object().is_some_and(|o| {
+            o.len()
+                == fields.len()
+                    + usize::from(!attachments.is_empty())
+                    + usize::from(reviewer_independent.is_some())
+                && fields.iter().all(|k| o.contains_key(*k))
+        })
         || r["reference"] != reference
         || package.delivery != edition
         || ["criterion", "finding"]
@@ -174,10 +180,16 @@ pub(super) fn verify(
         let address = returned
             .as_ref()
             .map(|(seq, _)| format!("experience:event-{seq}@1"));
+        let snap_data = &choice.accepted.snapshot.data;
+        let snapshot_work_ref = snap_data["work"]["reference"]
+            .as_str()
+            .or_else(|| tray::commission_field(snap_data, "work")["reference"].as_str())
+            .or_else(|| snap_data["commission"]["work"]["reference"].as_str())
+            .or_else(|| snap_data["commission"]["reference"].as_str());
         if !choice.contains(sequence)
             || !choice.contains(last)
             || last >= receipt_seq
-            || r["reporting_mandate"] != choice.accepted.snapshot.data["work"]["reference"]
+            || snapshot_work_ref.is_none_or(|w| r["reporting_mandate"] != w)
             || review.subject.delivery != edition
             || edition.is_some()
                 && !(review.subject.artifacts.is_empty() && review.subject.inputs.is_empty())
@@ -193,12 +205,13 @@ pub(super) fn verify(
             || receipt["issuer_notice"] != json!(address)
             || receipt["reviewed_mandate"] != r["subject"]["mandate"]
             || receipt["verdict"] != r["verdict"]
+            || reviewer_independent != receipt.get("reviewer_independent")
         {
             return Err(failure(
                 "Finding, subject or notice differs from the accepted reviewing decision",
             ));
         }
-        author_label = choice.accepted.snapshot.data["identity"]["label"]
+        author_label = snap_data["identity"]["label"]
             .as_str()
             .filter(|l| !l.trim().is_empty())
             .map(str::to_owned);

@@ -3,11 +3,14 @@
 //! and shared usage cards/pills.
 
 use super::super::{
-    card, counted, design, excerpt, number, persona_color, s, section, theme, widgets, TEAL,
+    card, counted, design, excerpt, number, persona_color, s, section, theme, widgets, PURPLE, TEAL,
 };
 use super::{
     calls::{call_list, CallFilterCache, CallListData, CallListState},
-    stats::{connection, counted_value, persona_name, ActivityStats, PersonaIndex},
+    stats::{
+        connection, counted_value, format_measure, format_measure_json, format_ms,
+        format_usd_micro, human_bytes, persona_name, ActivityStats, KindStats, PersonaIndex,
+    },
 };
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Ui};
 use serde_json::Value;
@@ -162,12 +165,12 @@ fn reasoning_receipts(
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(row["reported_model"].as_str().unwrap_or("Model unreported"));
+                            ui.label(row["reported_model"].as_str().unwrap_or("Model unknown"));
                             theme::badge(
                                 ui,
                                 row["reported_effort"]
                                     .as_str()
-                                    .unwrap_or("Effort unreported"),
+                                    .unwrap_or("Effort unknown"),
                                 theme::palette(ui).muted,
                             );
                             ui.small(connection(row))
@@ -318,19 +321,18 @@ fn paint_audit_integrity_strip(
     } else {
         p.coral
     };
-    let (charge_val, charge_tone) = if let Some(micro) = cost_sum {
-        let usd = micro as f64 / 1_000_000.0_f64;
-        let usd_s = if usd >= 1.0_f64 {
-            format!("${usd:.2}")
+    let (charge_val, charge_tone) = {
+        let formatted = format_measure_json(cost, format_usd_micro);
+        if cost_sum.is_some() && cost_reported > 0 {
+            let suffix = if cost_missing == 0 && sampled_calls > 0 {
+                format!(" ({}/{})", number(cost_reported), number(sampled_calls))
+            } else {
+                String::new()
+            };
+            (format!("{formatted}{suffix}"), p.amber)
         } else {
-            format!("${usd:.4}")
-        };
-        (
-            format!("{usd_s} ({}/{})", number(cost_reported), number(call_count)),
-            p.amber,
-        )
-    } else {
-        ("Unreported".to_owned(), p.muted)
+            (formatted, p.muted)
+        }
     };
 
     let strip = card(ui)
@@ -419,11 +421,19 @@ fn paint_audit_integrity_strip(
             } else {
                 String::new()
             };
+            let legacy_suffix = if stats.legacy_appraisals.count > 0 {
+                format!(
+                    " · Legacy pre-decision appraisals {}",
+                    number(stats.legacy_appraisals.count)
+                )
+            } else {
+                String::new()
+            };
             let kinds_str = format!(
-                "Decisions {} · Appraisals {} · Comparisons {}{ab_suffix}",
-                number(stats.decisions.count),
-                number(stats.appraisals.count),
-                number(stats.comparisons.count),
+                "Turns {} · Init {} · Blind Twin {}{legacy_suffix}{ab_suffix}",
+                number(stats.ordinary_turns.count),
+                number(stats.birth_init.count),
+                number(stats.blind_twin.count),
             );
 
             let metric_job = |label: &str, val: &str, tone: Color32| {
@@ -499,17 +509,18 @@ fn paint_audit_integrity_strip(
                         .color(p.muted.gamma_multiply(0.55_f32)),
                 );
 
-                ui.label(metric_job("Charge provenance", &charge_val, charge_tone))
+                ui.label(metric_job("Billed USD", &charge_val, charge_tone))
                     .on_hover_ui(|ui| {
-                        if let Some(micro) = cost_sum {
+                        if let Some(micro) = cost_sum.filter(|_| cost_reported > 0) {
                             let usd = micro as f64 / 1_000_000.0_f64;
                             ui.label(format!(
-                                "Provider-reported billed charge: ${usd:.6} USD\nReported on {} · Unreported on {}.",
+                                "Provider-reported billed charge: ${usd:.6} USD\nReported on {} of {} sampled · Unmeasured on {}.",
                                 counted(cost_reported, "call", "calls"),
+                                number(sampled_calls),
                                 counted(cost_missing, "call", "calls"),
                             ));
                         } else {
-                            ui.label("Provider receipts did not report per-call monetary charge (does not mean calls were free).");
+                            ui.label("Provider receipts did not report per-call monetary charge (unknown — does not mean calls were $0).");
                         }
                     });
 
@@ -526,40 +537,36 @@ fn paint_audit_integrity_strip(
                         .color(p.text),
                 )
                 .on_hover_ui(|ui| {
+                    let kind_line = |label: &str, ks: &KindStats| -> String {
+                        format!(
+                            "{label}: {} · Bytes {} · Tokens {} · Time {} · USD {}",
+                            counted(ks.count, "call", "calls"),
+                            format_measure(&ks.request_bytes, human_bytes),
+                            format_measure(&ks.total_tokens, |n| format!("{} tok", number(n))),
+                            format_measure(&ks.elapsed_ms, format_ms),
+                            format_measure(&ks.cost_microusd, format_usd_micro),
+                        )
+                    };
                     let mut lines = vec![
-                        format!(
-                            "Ordinary decisions: {} ({} tok across {} reported{})",
-                            number(stats.decisions.count),
-                            number(stats.decisions.tokens),
-                            number(stats.decisions.reported_tokens),
-                            if stats.init_calls > 0 {
-                                format!(", incl. {} init", number(stats.init_calls))
-                            } else {
-                                String::new()
-                            },
-                        ),
-                        format!(
-                            "Pre-decision appraisals: {} ({} tok across {} reported)",
-                            number(stats.appraisals.count),
-                            number(stats.appraisals.tokens),
-                            number(stats.appraisals.reported_tokens),
-                        ),
-                        format!(
-                            "Behavioral comparisons: {} ({} tok across {} reported)",
-                            number(stats.comparisons.count),
-                            number(stats.comparisons.tokens),
-                            number(stats.comparisons.reported_tokens),
-                        ),
+                        kind_line("Ordinary turns", &stats.ordinary_turns),
+                        kind_line("Birth init", &stats.birth_init),
+                        kind_line("Blind Twin", &stats.blind_twin),
                     ];
+                    if stats.legacy_appraisals.count > 0 {
+                        lines.push(kind_line(
+                            "Legacy pre-decision appraisals",
+                            &stats.legacy_appraisals,
+                        ));
+                    }
                     if stats.abandoned_count > 0 {
                         lines.push(format!(
                             "Abandoned / incomplete calls: {}",
                             number(stats.abandoned_count)
                         ));
                     }
-                    if stats.comparisons.count == 0 && workspace_assessments > 0 {
+                    if stats.blind_twin.count == 0 && workspace_assessments > 0 {
                         lines.push(format!(
-                            "Workspace-wide assessments: {} (inspect in Character Lab)",
+                            "Workspace-wide Blind Twin rehearsals: {} (inspect in Character Lab)",
                             number(workspace_assessments as u64)
                         ));
                     }
@@ -609,6 +616,310 @@ fn paint_audit_integrity_strip(
     );
 }
 
+fn paint_four_unit_meter(ui: &mut Ui, report: &Value, stats: &ActivityStats, verifying: bool) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let totals = &report["totals"];
+    let sampled_calls = if verifying && stats.loaded_calls < stats.call_count {
+        stats.loaded_calls
+    } else {
+        stats.call_count
+    };
+
+    let req_bytes = &totals["request_bytes"];
+    let prompt_bytes = &totals["prompt_bytes"];
+    let schema_bytes = &totals["response_schema_bytes"];
+    let total_tokens = &totals["total_tokens"];
+    let input_tokens = &totals["input_tokens"];
+    let cached_tokens = &totals["cached_input_tokens"];
+    let output_tokens = &totals["output_tokens"];
+    let elapsed_ms = &totals["elapsed_ms"];
+    let cost = &totals["actual_cost_microusd"];
+
+    let bytes_val = format_measure_json(req_bytes, human_bytes);
+    let bytes_sub = format!(
+        "Prompt: {} · Schema: {}",
+        format_measure_json(prompt_bytes, human_bytes),
+        format_measure_json(schema_bytes, human_bytes),
+    );
+    let tok_val = format_measure_json(total_tokens, |n| format!("{} tok", number(n)));
+    let tok_sub = format!(
+        "In: {} · Cached: {} · Out: {}",
+        format_measure_json(input_tokens, number),
+        format_measure_json(cached_tokens, number),
+        format_measure_json(output_tokens, number),
+    );
+    let ms_val = format_measure_json(elapsed_ms, format_ms);
+    let ms_rep = elapsed_ms["reported"].as_u64().unwrap_or(0);
+    let ms_sub = if sampled_calls == 0 {
+        "No calls yet".to_owned()
+    } else {
+        format!(
+            "Measured on {}/{} sampled",
+            number(ms_rep),
+            number(sampled_calls)
+        )
+    };
+    let usd_val = format_measure_json(cost, format_usd_micro);
+    let usd_rep = cost["reported"].as_u64().unwrap_or(0);
+    let usd_sub = if usd_rep == 0 {
+        "Provider-reported only (unknown ≠ $0)".to_owned()
+    } else {
+        format!(
+            "Provider-reported · {}/{} sampled",
+            number(usd_rep),
+            number(sampled_calls)
+        )
+    };
+
+    let avail_w = ui.available_width();
+    if avail_w >= 760.0_f32 {
+        ui.columns(4, |cols| {
+            fact(&mut cols[0], "Raw bytes", bytes_val.clone(), TEAL, Some(&bytes_sub));
+            fact(&mut cols[1], "Tokens", tok_val.clone(), theme::BLUE, Some(&tok_sub));
+            fact(&mut cols[2], "Wall-clock ms", ms_val.clone(), PURPLE, Some(&ms_sub));
+            fact(&mut cols[3], "Billed USD", usd_val.clone(), p.amber, Some(&usd_sub));
+        });
+    } else if avail_w >= 420.0_f32 {
+        ui.columns(2, |cols| {
+            fact(&mut cols[0], "Raw bytes", bytes_val.clone(), TEAL, Some(&bytes_sub));
+            fact(&mut cols[1], "Tokens", tok_val.clone(), theme::BLUE, Some(&tok_sub));
+        });
+        ui.add_space(6.0_f32);
+        ui.columns(2, |cols| {
+            fact(&mut cols[0], "Wall-clock ms", ms_val.clone(), PURPLE, Some(&ms_sub));
+            fact(&mut cols[1], "Billed USD", usd_val.clone(), p.amber, Some(&usd_sub));
+        });
+    } else {
+        fact(ui, "Raw bytes", bytes_val, TEAL, Some(&bytes_sub));
+        ui.add_space(6.0_f32);
+        fact(ui, "Tokens", tok_val, theme::BLUE, Some(&tok_sub));
+        ui.add_space(6.0_f32);
+        fact(ui, "Wall-clock ms", ms_val, PURPLE, Some(&ms_sub));
+        ui.add_space(6.0_f32);
+        fact(ui, "Billed USD", usd_val, p.amber, Some(&usd_sub));
+    }
+
+    ui.add_space(8.0_f32);
+    let mut rows: Vec<(&str, &str, Color32, &KindStats)> = vec![
+        ("Turn", "Ordinary turns", TEAL, &stats.ordinary_turns),
+        ("Init", "Birth init", theme::BLUE, &stats.birth_init),
+        ("Blind Twin", "Blind Twin", PURPLE, &stats.blind_twin),
+    ];
+    if stats.legacy_appraisals.count > 0 {
+        rows.push((
+            "Legacy",
+            "Legacy pre-decision appraisals",
+            p.muted,
+            &stats.legacy_appraisals,
+        ));
+    }
+
+    let attr_card = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            section(
+                ui,
+                "4-unit attribution by call kind",
+                "Separate units: raw bytes, tokens, wall-clock ms, and billed USD",
+            );
+            for (idx, (tag, label, tone, ks)) in rows.into_iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(4.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(4.0_f32);
+                }
+                let bytes_s = format_measure(&ks.request_bytes, human_bytes);
+                let tok_s = format_measure(&ks.total_tokens, |n| format!("{} tok", number(n)));
+                let ms_s = format_measure(&ks.elapsed_ms, format_ms);
+                let usd_s = format_measure(&ks.cost_microusd, format_usd_micro);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                    design::pill_tag(ui, tag, tone, false, true);
+                    ui.label(design::semibold(label, 12.5_f32).color(p.text));
+                    ui.label(
+                        RichText::new(counted(ks.count, "call", "calls"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Bytes: {bytes_s}  ·  Tokens: {tok_s}  ·  Time: {ms_s}  ·  USD: {usd_s}"
+                        ))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(if ks.count > 0 { p.text } else { p.muted }),
+                    );
+                });
+            }
+        });
+    design::specimen_card_chrome(
+        ui.painter(),
+        attr_card.response.rect,
+        8.0_f32,
+        None,
+        p,
+        dark,
+    );
+}
+
+fn paint_four_tray_card(ui: &mut Ui, report: &Value, verifying: bool, work: &str) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let verified_opt = report["verified_completed_inputs"].as_u64();
+    let tray_measures = report["verified_tray_measures"].as_object();
+    let components = report["verified_component_json_bytes"].as_object();
+
+    const CANONICAL: [(&str, &str); 5] = [
+        ("tray_1_compass", "Tray 1 · Compass"),
+        ("tray_2_commission", "Tray 2 · Commission"),
+        ("tray_3_chosen_pages", "Tray 3 · Chosen Pages"),
+        ("tray_4_receipt", "Tray 4 · Receipt"),
+        ("developer_prefix_bytes", "Developer prefix"),
+    ];
+    let tones = [TEAL, theme::BLUE, PURPLE, p.amber, p.muted];
+
+    let mut row_sums: Vec<Option<u64>> = Vec::with_capacity(CANONICAL.len());
+    for &(key, _) in &CANONICAL {
+        let sum = tray_measures
+            .and_then(|m| m.get(key))
+            .and_then(|v| {
+                let rep = v["reported"].as_u64().unwrap_or(0);
+                v["sum"].as_u64().filter(|_| rep > 0)
+            })
+            .or_else(|| components.and_then(|c| c.get(key)).and_then(Value::as_u64));
+        row_sums.push(sum);
+    }
+    let max_bytes = row_sums.iter().flatten().copied().max().unwrap_or(0);
+
+    let extra_legacy: Vec<(&str, u64)> = components
+        .map(|obj| {
+            let mut extras: Vec<(&str, u64)> = obj
+                .iter()
+                .filter(|(k, _)| !CANONICAL.iter().any(|(ck, _)| ck == &k.as_str()))
+                .filter_map(|(k, v)| v.as_u64().map(|b| (k.as_str(), b)))
+                .collect();
+            extras.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            extras
+        })
+        .unwrap_or_default();
+
+    let comp_card = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            section(
+                ui,
+                "4-Tray prompt breakdown",
+                if verifying && verified_opt.is_none() {
+                    "Measuring verified snapshot trays…"
+                } else {
+                    "Canonical Recessed Tray serialized bytes across verified calls"
+                },
+            );
+            for (idx, ((&(key, label), &tone), &sum_opt)) in CANONICAL
+                .iter()
+                .zip(tones.iter())
+                .zip(row_sums.iter())
+                .enumerate()
+            {
+                if idx > 0 {
+                    ui.add_space(5.0_f32);
+                }
+                let measure_val = tray_measures.and_then(|m| m.get(key));
+                let display = if let Some(mv) = measure_val.filter(|v| {
+                    v["reported"].as_u64().unwrap_or(0) > 0
+                        || v["missing"].as_u64().unwrap_or(0) > 0
+                }) {
+                    format_measure_json(mv, |b| {
+                        format!("{} ({})", human_bytes(b), counted(b, "byte", "bytes"))
+                    })
+                } else if let Some(b) = sum_opt {
+                    format!("{} ({})", human_bytes(b), counted(b, "byte", "bytes"))
+                } else if verifying && verified_opt.is_none() {
+                    "Measuring…".to_owned()
+                } else {
+                    "unknown".to_owned()
+                };
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(&display)
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(if sum_opt.is_some() { p.text } else { p.muted }),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            design::pill_tag(ui, label, tone, true, false);
+                        });
+                    });
+                });
+                let (bar, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(40.0_f32), 4.5_f32),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(bar, 2.0_f32, p.field);
+                if let Some(b) = sum_opt.filter(|&b| b > 0 && max_bytes > 0) {
+                    let frac = (b as f64 / max_bytes as f64) as f32;
+                    let fill_w = (bar.width() * frac).max(3.0_f32).min(bar.width());
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(bar.min, egui::vec2(fill_w, bar.height())),
+                        2.0_f32,
+                        p.ink(tone).gamma_multiply(0.84_f32),
+                    );
+                }
+            }
+            if !extra_legacy.is_empty() {
+                ui.add_space(6.0_f32);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "Additional legacy snapshot keys ({})",
+                        extra_legacy.len()
+                    ))
+                    .size(12.0_f32)
+                    .color(p.muted),
+                )
+                .id_salt(("usage-verified-legacy-components", work))
+                .show(ui, |ui| {
+                    for (idx, &(component, bytes)) in extra_legacy.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(3.0_f32);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            design::pill_tag(ui, component, p.muted, true, false);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({})",
+                                    human_bytes(bytes),
+                                    counted(bytes, "byte", "bytes")
+                                ))
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(p.muted),
+                            );
+                        });
+                    }
+                });
+            }
+        });
+    design::specimen_card_chrome(
+        ui.painter(),
+        comp_card.response.rect,
+        8.0_f32,
+        None,
+        p,
+        dark,
+    );
+}
+
 pub(super) fn activity_view(
     ui: &mut Ui,
     ctx: &ActivityViewCtx<'_>,
@@ -629,8 +940,11 @@ pub(super) fn activity_view(
         .unwrap_or_default();
     let call_count = stats.call_count;
 
-    // ONE compact, uniquely purposeful Audit Coverage & Integrity Strip (replaces 520px Observatory duplication)
+    // ONE compact, uniquely purposeful Audit Coverage & Integrity Strip
     paint_audit_integrity_strip(ui, ctx, state, calls);
+
+    ui.add_space(10.0_f32);
+    paint_four_unit_meter(ui, report, stats, verifying);
 
     ui.add_space(10.0_f32);
     if *state.gaps_only {
@@ -662,9 +976,10 @@ pub(super) fn activity_view(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let images = report["verified_image_bytes_with_repeats"]
-        .as_u64()
-        .unwrap_or_default();
+    let img_measure = &report["verified_image_bytes"];
+    let img_reported = img_measure["reported"].as_u64().unwrap_or(0);
+    let img_missing = img_measure["missing"].as_u64().unwrap_or(0);
+    let legacy_images = report["verified_image_bytes_with_repeats"].as_u64();
     let sources_card = card(ui)
         .corner_radius(8)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -771,19 +1086,26 @@ pub(super) fn activity_view(
                         }
                     });
             }
-            if images > 0 {
+            if img_reported > 0 || img_missing > 0 || legacy_images.is_some_and(|n| n > 0) {
                 ui.add_space(6.0_f32);
                 design::divider_h(ui);
                 ui.add_space(4.0_f32);
-                ui.label(
-                    RichText::new(counted(
-                        images,
-                        "image byte supplied",
-                        "image bytes supplied",
-                    ))
-                    .size(12.0_f32)
-                    .color(p.muted),
-                );
+                let img_label = if img_reported > 0 || img_missing > 0 {
+                    format!(
+                        "Image bytes supplied: {}",
+                        format_measure_json(img_measure, |b| {
+                            format!("{} ({})", human_bytes(b), counted(b, "byte", "bytes"))
+                        })
+                    )
+                } else {
+                    let b = legacy_images.unwrap_or(0);
+                    format!(
+                        "Image bytes supplied: {} ({})",
+                        human_bytes(b),
+                        counted(b, "byte", "bytes")
+                    )
+                };
+                ui.label(RichText::new(img_label).size(12.0_f32).color(p.muted));
             }
         });
     design::specimen_card_chrome(
@@ -794,6 +1116,9 @@ pub(super) fn activity_view(
         p,
         dark,
     );
+
+    ui.add_space(10.0_f32);
+    paint_four_tray_card(ui, report, verifying, work);
 
     if let Some(tools) = report["tool_results"].as_object().filter(|o| !o.is_empty()) {
         ui.add_space(10.0_f32);
@@ -841,30 +1166,76 @@ pub(super) fn activity_view(
                                     "revision examined",
                                     "revisions examined",
                                 ),
+                                (
+                                    "retrieved_bytes",
+                                    "byte fetched",
+                                    "bytes fetched",
+                                ),
+                                (
+                                    "retrieved_text_bytes",
+                                    "text byte browsed",
+                                    "text bytes browsed",
+                                ),
+                                (
+                                    "screenshot_bytes",
+                                    "screenshot byte",
+                                    "screenshot bytes",
+                                ),
+                                (
+                                    "links_extracted",
+                                    "link extracted",
+                                    "links extracted",
+                                ),
+                                (
+                                    "results_returned",
+                                    "search result",
+                                    "search results",
+                                ),
+                                (
+                                    "files_searched",
+                                    "file searched",
+                                    "files searched",
+                                ),
+                                (
+                                    "matches_returned",
+                                    "match found",
+                                    "matches found",
+                                ),
+                                (
+                                    "entries_listed",
+                                    "entry listed",
+                                    "entries listed",
+                                ),
+                                (
+                                    "output_bytes",
+                                    "output byte",
+                                    "output bytes",
+                                ),
+                                (
+                                    "result_bytes",
+                                    "result byte",
+                                    "result bytes",
+                                ),
+                                (
+                                    "elapsed_seconds",
+                                    "second elapsed",
+                                    "seconds elapsed",
+                                ),
                             ] {
                                 if let Some(measure) = result.get(key) {
+                                    let missing = measure["missing"].as_u64().unwrap_or(0);
+                                    let label = format_measure_json(measure, |n| {
+                                        counted(n, singular, plural)
+                                    });
                                     ui.label(
-                                        RichText::new(counted_value(
-                                            &measure["sum"],
-                                            singular,
-                                            plural,
-                                        ))
-                                        .size(11.5_f32)
-                                        .color(p.muted),
-                                    );
-                                    if let Some(missing) =
-                                        measure["missing"].as_u64().filter(|&n| n > 0)
-                                    {
-                                        ui.label(
-                                            RichText::new(counted(
-                                                missing,
-                                                "missing count",
-                                                "missing counts",
-                                            ))
+                                        RichText::new(label)
                                             .size(11.5_f32)
-                                            .color(p.ink(theme::ACCENT)),
-                                        );
-                                    }
+                                            .color(if missing > 0 {
+                                                p.ink(theme::ACCENT)
+                                            } else {
+                                                p.muted
+                                            }),
+                                    );
                                 }
                             }
                         });

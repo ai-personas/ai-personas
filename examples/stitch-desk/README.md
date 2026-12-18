@@ -2,7 +2,7 @@
 
 - **[Original operator ZIP](right_return_operator.zip)** — the unchanged 9,113 bytes issued by Linn and saved from the volunteer’s slip in Studio. Read `README.txt` inside and use `RIGHT_RETURN.dst` for the machine. [Exact dispatch wording](dispatch.txt).
 - **[Volunteer packet](volunteer-packet.zip)** — unpack and open `Dispatch.html`. Its linked `Files/embroidery/right_return_operator.zip` is the same original ZIP. This is the later Studio packaging feature, not a new edition by Linn.
-- [Study and limitations](../../docs/stitch-desk.md) · [Registration before invitation](protocol.json) · [Actual decisions, tool runs and issue](decisions.json) · [Independent measurements](receiving.json) · [Native measurement clipboard](studio-measurements.txt) · [Three recipient packet checks](recipient-packets.json).
+- [Registration before invitation](protocol.json) · [Actual decisions, tool runs and issue](decisions.json) · [Independent measurements](receiving.json) · [Native measurement clipboard](studio-measurements.txt) · [Three recipient packet checks](recipient-packets.json).
 
 To reproduce the ordinary digital geometry checks, install `pyembroidery==1.5.1` and run `python3 receive.py right_return_operator.zip`. It measures needle coordinates, not the header, preview or issuer’s verifier. As a second implementation, [libembroidery `7aaaee4`](https://github.com/Embroidermodder/libembroidery/tree/7aaaee4e7fd363b79eddcf212c9c0f53f278bbef) read the unmodified DST: `sew RIGHT_RETURN.dst moves.csv`. [Its actual output](independent-moves.csv) includes its own initial origin jump and illustrative spool color. Compare rows marked `*` after the first origin jump to the stock Python reader, with positive Y up. All 113 agree in order.
 

@@ -18,8 +18,6 @@ Keep the ZIP intact as the original; extract a copy as one tree. Start at `relea
 
 The **Reflow desk** dispatch is one original file, **84,193 bytes**, SHA-256 `41b15fcbcb52e35ede63ae96bfc7c58dd148e33124364a55226f59b24adc91dc`. **Save original ZIP…** in Studio and `neural export-dispatch delivery:delivery-50cc518db373c58a92deab546f38fe05@1 1 <new-file>` produced identical bytes. The files-only edition export is a different ZIP *containing* this file. The linked PDF above is the unchanged member, not a new assembly drawing.
 
-![Stock KiCad PCB Editor on the relocated issue. The four round contacts and three fitted sites are on the front; C1’s plus is at pad 1, STORE.](../../../docs/assets/ec1-reflow-pcb.jpg)
-
 ## What fits this desk’s intake
 
 View the finished board **from the component side**, millimetres from its lower-left corner, +X right, +Y up; positive rotation is counterclockwise. Here zero means **positive end left** for C1, horizontal long axis for either nonpolar resistor. It is not a tape or universal machine angle.

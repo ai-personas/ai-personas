@@ -5,7 +5,7 @@ use reqwest::{header, redirect, Client};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +16,9 @@ pub struct Fetch {
     /// A header match does not verify a document's contents.
     #[serde(default)]
     pub expect: Option<Signature>,
+    /// Bypass cached responses and perform a live HTTP fetch (default false).
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
@@ -85,6 +88,21 @@ impl Fetch {
     }
 }
 
+pub fn cache_key(input: &Fetch) -> Option<String> {
+    if input.fresh {
+        return None;
+    }
+    let mut parsed = crate::http_fetch::parse_url(&input.url).ok()?;
+    parsed.set_fragment(None);
+    let canonical = json!({
+        "url": parsed.as_str(),
+        "expect": input.expect,
+    });
+    let bytes = serde_json::to_vec(&canonical).ok()?;
+    let digest = crate::store::sha256_bytes(&bytes);
+    Some(format!("web.fetch:v1:{digest}"))
+}
+
 pub(super) struct Body {
     pub media: &'static str,
     pub bytes: Vec<u8>,
@@ -94,8 +112,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_REDIRECTS: usize = 10;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const INLINE_FETCH_EXCERPT_BYTES: usize = 2048;
-const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const INLINE_FETCH_EXCERPT_BYTES: usize = 4 * 1024;
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
 fn starts_with_tag(bytes: &[u8], pos: usize, name: &[u8]) -> bool {
     bytes
@@ -338,8 +356,11 @@ pub(super) async fn fetch(
     mut stopped: impl FnMut() -> bool,
 ) -> Result<(Value, Option<Body>)> {
     let url = input.validate()?;
+    let started_instant = Instant::now();
     let mut receipt = json!({"requested_url":input.url, "expected_signature":input.expect,
-        "started":now(), "success":false, "body_complete":false, "received_bytes":0,
+        "started":now(), "success":false, "capture_complete":false, "inline_complete":false,
+        "body_complete":false, "body_supplied":false, "lead_only_not_full_read":true,
+        "received_bytes":Value::Null, "total_bytes":0,
         "request_attempted":false, "automatic_retry":false});
     let operation = async {
         let mut current_url = url;
@@ -414,11 +435,19 @@ pub(super) async fn fetch(
         let identity = encoding
             .as_deref()
             .is_none_or(|v| v.trim().eq_ignore_ascii_case("identity"));
-        receipt["final_url"] = json!(response.url().as_str());
+        let final_url = crate::secret_hygiene::strip_url_userinfo(response.url().as_str())
+            .unwrap_or_else(|| response.url().as_str().to_owned());
+        receipt["final_url"] = json!(final_url);
         receipt["http_status"] = json!(status.as_u16());
         receipt["http_success"] = json!(status.is_success());
         receipt["content_type"] = json!(field(header::CONTENT_TYPE));
         receipt["content_encoding"] = json!(encoding);
+        if !identity {
+            let enc_label = encoding.as_deref().unwrap_or("unknown").trim();
+            receipt["content_encoding_note"] = json!(format!(
+                "Server returned Content-Encoding: {enc_label} despite Accept-Encoding: identity; retained raw encoded bytes without decompressing, so signature inspection and inline text preview were skipped."
+            ));
+        }
         if let Some(declared) = response
             .content_length()
             .filter(|&len| len > MAX_BODY_BYTES as u64)
@@ -440,15 +469,17 @@ pub(super) async fn fetch(
             }
             bytes.try_reserve(chunk.len())?;
             bytes.extend_from_slice(&chunk);
-            receipt["received_bytes"] = json!(bytes.len());
         }
+        let capture_complete = true;
+        receipt["received_bytes"] = json!(bytes.len());
         let signature = if identity {
             Signature::identify(&bytes)
         } else {
             None
         };
         let matched = input.expect.map(|expected| signature == Some(expected));
-        receipt["body_complete"] = json!(true);
+        receipt["capture_complete"] = json!(capture_complete);
+        receipt["total_bytes"] = json!(bytes.len());
         receipt["observed_signature"] = json!(signature);
         receipt["signature_matches"] = json!(matched);
         receipt["success"] = json!(status.is_success() && matched != Some(false));
@@ -464,6 +495,7 @@ pub(super) async fn fetch(
                 "application/octet-stream"
             }
         });
+        let mut inline_complete = identity && bytes.is_empty();
         if identity {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 if signature == Some(Signature::Html) {
@@ -471,16 +503,26 @@ pub(super) async fn fetch(
                         html_visible_preview(text, INLINE_FETCH_EXCERPT_BYTES);
                     receipt["text_excerpt"] = json!(preview);
                     receipt["text_truncated"] = json!(truncated);
+                    // HTML previews strip markup, scripts, attributes, and link hrefs;
+                    // never mark a tag-stripped HTML preview as a full inline read.
+                    inline_complete = false;
                 } else {
                     let mut end = text.len().min(INLINE_FETCH_EXCERPT_BYTES);
                     while end > 0 && !text.is_char_boundary(end) {
                         end -= 1;
                     }
+                    let truncated = end < text.len();
                     receipt["text_excerpt"] = json!(&text[..end]);
-                    receipt["text_truncated"] = json!(end < text.len());
+                    receipt["text_truncated"] = json!(truncated);
+                    inline_complete = !truncated;
                 }
             }
         }
+        let lead_only_not_full_read = !inline_complete || !capture_complete;
+        receipt["inline_complete"] = json!(inline_complete);
+        receipt["body_complete"] = json!(inline_complete);
+        receipt["body_supplied"] = json!(inline_complete);
+        receipt["lead_only_not_full_read"] = json!(lead_only_not_full_read);
         Ok::<_, super::Error>(Body { media, bytes })
     };
     let cancellation = async {
@@ -494,11 +536,14 @@ pub(super) async fn fetch(
         outcome = operation => Some(outcome),
     };
     receipt["finished"] = json!(now());
+    receipt["elapsed_ms"] = json!(started_instant.elapsed().as_millis() as u64);
     let body = match result {
         Some(Ok(body)) => Some(body),
         Some(Err(error)) => {
+            let live = crate::secret_hygiene::collect_live_secrets(&[]);
+            let detail = crate::secret_hygiene::redact_text(&error.to_string(), &live).text;
             receipt["failure"] = json!("retrieval_failed");
-            receipt["detail"] = json!(error.to_string());
+            receipt["detail"] = json!(detail);
             None
         }
         None => {

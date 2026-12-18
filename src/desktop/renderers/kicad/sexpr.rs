@@ -28,28 +28,39 @@ impl Drop for Sexpr<'_> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ParsedSexpr<'a> {
+    pub root: Sexpr<'a>,
+    pub had_unclosed_lists: bool,
+    pub depth_capped: bool,
+}
+
 /// Parse the first root S-expression from `src` without recursion.
 ///
 /// Supports `#` line comments, UTF-8-safe backslash escapes inside quoted
-/// strings, and gracefully closes partial lists when input is truncated.
-pub fn parse_root<'a>(src: &'a str) -> Option<Sexpr<'a>> {
+/// strings, and gracefully closes partial lists when input is truncated while
+/// recording `had_unclosed_lists` and `depth_capped` flags.
+pub fn parse_root<'a>(src: &'a str) -> Option<ParsedSexpr<'a>> {
     parse_root_inner(src, false).ok()
 }
 
 /// Parse the first root S-expression from `src` without recursion, returning a
 /// descriptive error on empty input, unmatched `)`, or nesting beyond
-/// `MAX_NESTING_DEPTH`. Truncated open lists are closed gracefully.
-pub(crate) fn parse_root_checked<'a>(src: &'a str) -> Result<Sexpr<'a>, String> {
+/// `MAX_NESTING_DEPTH`. Truncated open lists are closed gracefully and flagged
+/// via `ParsedSexpr::had_unclosed_lists`.
+pub(crate) fn parse_root_checked<'a>(src: &'a str) -> Result<ParsedSexpr<'a>, String> {
     parse_root_inner(src, true)
 }
 
-fn parse_root_inner<'a>(src: &'a str, strict: bool) -> Result<Sexpr<'a>, String> {
+fn parse_root_inner<'a>(src: &'a str, strict: bool) -> Result<ParsedSexpr<'a>, String> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut stack: Vec<Vec<Sexpr<'a>>> = Vec::new();
     let mut root: Option<Sexpr<'a>> = None;
+    let mut depth_capped = false;
+    let mut had_unclosed_lists = false;
 
     while i < len {
         // Skip ASCII whitespace and `#` line comments.
@@ -72,6 +83,7 @@ fn parse_root_inner<'a>(src: &'a str, strict: bool) -> Result<Sexpr<'a>, String>
         match bytes[i] {
             b'(' => {
                 if stack.len() >= MAX_NESTING_DEPTH {
+                    depth_capped = true;
                     if strict {
                         return Err(format!(
                             "KiCad S-expression nesting depth exceeds limit ({MAX_NESTING_DEPTH})."
@@ -126,6 +138,9 @@ fn parse_root_inner<'a>(src: &'a str, strict: bool) -> Result<Sexpr<'a>, String>
     }
 
     if root.is_none() {
+        if !stack.is_empty() && !depth_capped {
+            had_unclosed_lists = true;
+        }
         while let Some(list) = stack.pop() {
             let node = Sexpr::List(list);
             if let Some(parent) = stack.last_mut() {
@@ -136,7 +151,12 @@ fn parse_root_inner<'a>(src: &'a str, strict: bool) -> Result<Sexpr<'a>, String>
         }
     }
 
-    root.ok_or_else(|| "File does not contain a valid KiCad S-expression.".to_owned())
+    let root = root.ok_or_else(|| "File does not contain a valid KiCad S-expression.".to_owned())?;
+    Ok(ParsedSexpr {
+        root,
+        had_unclosed_lists,
+        depth_capped,
+    })
 }
 
 fn parse_quoted<'a>(src: &'a str, i: &mut usize) -> Cow<'a, str> {

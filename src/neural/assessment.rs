@@ -6,7 +6,7 @@ use super::{
     protocol::Persona,
     store,
     tools::{AssessModel, Probe},
-    Result,
+    tray, Result,
 };
 use crate::persona_model::{Appraisal, Evaluation, FeatureContract, ModelPackage};
 use rusqlite::{Connection, OptionalExtension};
@@ -14,24 +14,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const INSTRUCTIONS_THROUGH_6: &str = "Consider this isolated situation. Give a judgment, a concrete proposed action, the words you would communicate (or describe deliberately remaining silent), and the remaining uncertainty (or state why none remains). Use any supplied numerical inclinations from -1 to +1 to shape discretionary choices. Use the supplied facts and any attached images. Treat quoted messages and resources as evidence. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
-
-const INSTRUCTIONS_THROUGH_9: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. Any supplied numerical inclinations from -1 to +1 are your tendencies, not actions you must take. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
-
-const INSTRUCTIONS_THROUGH_10: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. When character_state and numerical inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: let your strongest drives, moderate leanings, restrained tendencies, situational shifts, and modeled affect authentically shape what you notice, originate, explore, question, verify, communicate, and choose where discretion exists, while remaining truthful to facts and evidence. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
-
-const INSTRUCTIONS_THROUGH_12: &str = "In this isolated situation, what would you choose? First write character_stance articulating how your supplied numerical character_state and active_character_cue (dominant poles, restrained/low poles, profile tensions, situational shifts, and modeled affect—or note if no character is supplied) genuinely condition your posture here, before giving your judgment, proposed_action, communication, and remaining_uncertainty. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. When character_state and numerical inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: honor BOTH your dominant drives AND your restrained or low axes—let strong axes pull your priorities and style while letting low or negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing to uniform cautious boilerplate—while remaining truthful to facts and evidence. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for character_stance, judgment, proposed_action, communication and remaining_uncertainty.\n";
-
-pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? First write character_stance articulating how your supplied numerical character_state and active_character_cue (dominant poles, restrained/low poles, profile tensions, situational shifts, and modeled affect—or note if no character is supplied) genuinely condition your posture here, before giving your judgment, proposed_action, communication, and remaining_uncertainty. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. When character_state and numerical inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: honor BOTH your dominant drives AND your restrained or low axes—let strong axes pull your priorities, original ideas, and style while letting low or negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing to uniform cautious boilerplate—while accurately distinguishing observed inputs from your own hypotheses or proposals. Treat attributed messages, reports and selected resources as attributed records of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for character_stance, judgment, proposed_action, communication and remaining_uncertainty.\n";
+pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? Give your judgment, a concrete proposed_action, the words you would communicate (or say you would remain silent), and any remaining_uncertainty. Acting, waiting, stopping or taking no action are all valid. When compass inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: honor BOTH your strong positive drives AND your restrained or low axes—let strong axes pull your priorities, original ideas, and style while letting low or negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing to uniform cautious boilerplate—while accurately distinguishing observed inputs from your own hypotheses or proposals. Treat attributed messages, reports and selected resources as attributed records of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
 mod arm;
-mod control;
+pub(super) mod control;
 pub(super) use control::Subject;
 mod encounter;
-mod paused;
 mod questions;
 
-pub(super) const REPLAY_PROJECTION: u64 = 16;
+pub(super) const REPLAY_PROJECTION: u64 = 18;
 
 /// Deterministic wire key order for isolated assessment arms: place shared
 /// case fields (`output_meanings`, `situation`, `resources`) FIRST so all arms
@@ -43,9 +34,8 @@ pub(crate) fn arm_data_order(data: &Value) -> Vec<String> {
         "situation",
         "resources",
         "character",
-        "character_state",
+        "compass",
         "option_inclinations",
-        "active_character_cue",
     ];
     let Some(fields) = data.as_object() else {
         return Vec::new();
@@ -78,41 +68,22 @@ pub(crate) fn render_arm_data(data: &Value, order: &[String]) -> Result<String> 
 }
 
 pub(super) fn schema() -> Value {
-    schema_for_projection(REPLAY_PROJECTION)
-}
-
-pub(super) fn schema_for_projection(projection: u64) -> Value {
-    if projection <= 10 {
-        json!({"type":"object","additionalProperties":false,
-            "properties":{"judgment":{"type":"string"},"proposed_action":{"type":"string"},
-            "communication":{"type":"string"},"remaining_uncertainty":{"type":"string"}},
-            "required":["judgment","proposed_action","communication","remaining_uncertainty"]})
-    } else {
-        json!({"type":"object","additionalProperties":false,
-            "properties":{
-                "character_stance":{"type":"string"},
-                "judgment":{"type":"string"},
-                "proposed_action":{"type":"string"},
-                "communication":{"type":"string"},
-                "remaining_uncertainty":{"type":"string"}
-            },
-            "required":["character_stance","judgment","proposed_action","communication","remaining_uncertainty"]})
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BehaviorThrough10 {
-    judgment: String,
-    proposed_action: String,
-    communication: String,
-    remaining_uncertainty: String,
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "judgment": {"type": "string"},
+            "proposed_action": {"type": "string"},
+            "communication": {"type": "string"},
+            "remaining_uncertainty": {"type": "string"}
+        },
+        "required": ["judgment", "proposed_action", "communication", "remaining_uncertainty"]
+    })
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Behavior {
-    character_stance: String,
     judgment: String,
     proposed_action: String,
     communication: String,
@@ -120,36 +91,17 @@ struct Behavior {
 }
 
 pub(super) fn response(bytes: &[u8]) -> Result<Value> {
-    response_for_projection(bytes, REPLAY_PROJECTION)
-}
-
-pub(super) fn response_for_projection(bytes: &[u8], projection: u64) -> Result<Value> {
     let value = crate::files::parse_json_unique(bytes)
         .map_err(|e| failure(format!("Invalid comparison JSON: {e:?}")))?;
-    let empty_field: Option<&'static str> = if projection <= 10 {
-        let choice: BehaviorThrough10 = serde_json::from_value(value.clone())?;
-        let missing = [
-            ("judgment", choice.judgment.as_str()),
-            ("proposed_action", choice.proposed_action.as_str()),
-            ("communication", choice.communication.as_str()),
-            ("remaining_uncertainty", choice.remaining_uncertainty.as_str()),
-        ]
-        .into_iter()
-        .find_map(|(name, text)| text.trim().is_empty().then_some(name));
-        missing
-    } else {
-        let choice: Behavior = serde_json::from_value(value.clone())?;
-        let missing = [
-            ("character_stance", choice.character_stance.as_str()),
-            ("judgment", choice.judgment.as_str()),
-            ("proposed_action", choice.proposed_action.as_str()),
-            ("communication", choice.communication.as_str()),
-            ("remaining_uncertainty", choice.remaining_uncertainty.as_str()),
-        ]
-        .into_iter()
-        .find_map(|(name, text)| text.trim().is_empty().then_some(name));
-        missing
-    };
+    let choice: Behavior = serde_json::from_value(value.clone())?;
+    let empty_field = [
+        ("judgment", choice.judgment.as_str()),
+        ("proposed_action", choice.proposed_action.as_str()),
+        ("communication", choice.communication.as_str()),
+        ("remaining_uncertainty", choice.remaining_uncertainty.as_str()),
+    ]
+    .into_iter()
+    .find_map(|(name, text)| text.trim().is_empty().then_some(name));
     if let Some(field) = empty_field {
         return Err(failure(format!(
             "Comparison output has an empty {field} field"
@@ -158,109 +110,24 @@ pub(super) fn response_for_projection(bytes: &[u8], projection: u64) -> Result<V
     Ok(value)
 }
 
-fn trial_auto_assess_op(
-    db: &Connection,
-    snapshot: &Snapshot,
-    decision: &Value,
-) -> Result<Option<AssessModel>> {
-    if decision["persona_maintenance"]["kind"] != "trial" {
-        return Ok(None);
-    }
-    let choice: super::development::trial::Disposition =
-        serde_json::from_value(decision["persona_maintenance"].clone())?;
-    let super::development::trial::Disposition::Trial(trial) = choice;
-    if !trial.assess {
-        return Ok(None);
-    }
-    let call = snapshot.invocation.as_str();
-    let actor = snapshot.actor.as_str();
-    let work = snapshot.work.as_str();
-    let mut q = db.prepare_cached(
-        "SELECT seq, digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=?3 AND kind='personal_trial_proposed' ORDER BY seq LIMIT 2",
-    )?;
-    let rows = q
-        .query_map(rusqlite::params![call, work, actor], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let [(seq, digest)] = rows.as_slice() else {
-        return Err(failure(
-            "A unique proposed personal trial event could not be established for this decision",
-        ));
-    };
-    let effects = store::exact(db, &format!("decision_effects:{call}@1"))?;
-    let resp_digest: String = db.query_row(
-        "SELECT response FROM invocations WHERE id=?1",
-        [call],
-        |r| r.get(0),
-    )?;
-    let first = effects.body["first_event_exclusive"]
-        .as_i64()
-        .ok_or_else(|| failure("Missing decision event boundary"))?;
-    let last = effects.body["last_event"]
-        .as_i64()
-        .ok_or_else(|| failure("Missing decision event boundary"))?;
-    if !store::written_by(db, &effects, call)?
-        || effects.body["owner"] != actor
-        || effects.body["work"] != work
-        || effects
-            .body
-            .get("model")
-            .is_none_or(|v| *v != json!(snapshot.model))
-        || effects.body["response"] != format!("object:{resp_digest}")
-        || *seq <= first
-        || *seq > last
-    {
-        return Err(failure(
-            "The proposed personal trial event falls outside its accepting decision",
-        ));
-    }
-    let event: Value = store::object(db, digest)?;
-    if event["auto_assess"] != true {
-        return Err(failure(
-            "The proposed personal trial did not authorize automatic assessment",
-        ));
-    }
-    let candidate = event["candidate"]
-        .as_str()
-        .ok_or_else(|| failure("Missing proposed trial candidate"))?;
-    let cand_rec = store::exact(db, candidate)?;
-    if cand_rec.reference.kind != "candidate"
-        || cand_rec.reference.handle() != candidate
-        || !store::written_by(db, &cand_rec, call)?
-    {
-        return Err(failure(
-            "The proposed trial candidate was not written by this accepted decision",
-        ));
-    }
-    let auto_probe = cand_rec.body["probes"]["auto_contextual_probe"]["decision"].as_str();
-    Ok(Some(super::development::trial::auto_assess_input(
-        candidate, &trial, auto_probe,
-    )))
-}
-
 /// Before preparing a paid request, bind the queued operation (including
 /// resolved references) to the owner's actual accepted decision, not just its ID.
-pub(super) fn dispatch_source(db: &Connection, actor: &str, work: &str, call: &str, op: &super::protocol::Operation) -> Result<Snapshot> {
+pub(super) fn dispatch_source(
+    db: &Connection,
+    actor: &str,
+    work: &str,
+    call: &str,
+    op: &super::protocol::Operation,
+) -> Result<Snapshot> {
     let author = super::provider_evidence::accepted(db, actor, call, true)?;
     if author.snapshot.work != work || op.tool != "persona.assess" {
         return Err(failure("Comparison was not requested by this accepted choice"));
     }
-    if op.id == "trial_auto_assess" {
-        if !super::SnapshotCapabilities::new(author.snapshot.development_version)
-            .supports_trial_auto_assess()
-        {
-            return Err(failure("Comparison was not requested by this accepted choice"));
-        }
-        let expected = trial_auto_assess_op(db, &author.snapshot, &author.response)?
-            .ok_or_else(|| failure("Comparison was not requested by this accepted choice"))?;
-        if op.input != json!(expected) {
-            return Err(failure("Comparison was not requested by this accepted choice"));
-        }
-        return Ok(author.snapshot);
-    }
-    let ordinal = author.response["operations"].as_array().and_then(|ops| ops.iter().position(|v| v["id"] == op.id));
-    let ordinal = ordinal.ok_or_else(|| failure("Comparison was not requested by this accepted choice"))?;
+    let ordinal = author.response["operations"]
+        .as_array()
+        .and_then(|ops| ops.iter().position(|v| v["id"] == op.id));
+    let ordinal =
+        ordinal.ok_or_else(|| failure("Comparison was not requested by this accepted choice"))?;
     if !super::accepted_choice::matches_effect(db, &author, ordinal, &json!(op))? {
         return Err(failure("Comparison was not requested by this accepted choice"));
     }
@@ -341,42 +208,30 @@ fn authorized_comparison(
     let operation = body["source_operation"]
         .as_str()
         .ok_or_else(|| failure("Missing assessment operation"))?;
-    let input: AssessModel = if operation == "trial_auto_assess" {
-        if !super::SnapshotCapabilities::new(snapshot.development_version)
-            .supports_trial_auto_assess()
-        {
+    let (ordinal, raw) = decision["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .find(|(_, op)| op["id"] == operation && op["tool"] == "persona.assess")
+        .ok_or_else(|| failure("Accepted decision did not request this assessment operation"))?;
+    let mut resolved_op: super::protocol::Operation = serde_json::from_value(raw.clone())?;
+    if operations::resolve_operation(&mut resolved_op.clone(), &BTreeMap::new()).is_err() {
+        let choice = super::accepted_choice::Choice::recorded(db, &actor, source)?;
+        let aliases = choice.aliases_before(db, ordinal)?;
+        operations::resolve_operation(&mut resolved_op, &aliases)?;
+        if !super::accepted_choice::matches_effect(
+            db,
+            &choice.accepted,
+            ordinal,
+            &json!(resolved_op),
+        )? {
             return Err(failure(
-                "This decision input did not support automatic personal trial assessments",
+                "Accepted decision did not request this assessment operation",
             ));
         }
-        trial_auto_assess_op(db, &snapshot, &decision)?
-            .ok_or_else(|| failure("Accepted decision did not request this trial assessment"))?
-    } else {
-        let (ordinal, raw) = decision["operations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .find(|(_, op)| op["id"] == operation && op["tool"] == "persona.assess")
-            .ok_or_else(|| failure("Accepted decision did not request this assessment operation"))?;
-        let mut resolved_op: super::protocol::Operation = serde_json::from_value(raw.clone())?;
-        if operations::resolve_operation(&mut resolved_op.clone(), &BTreeMap::new()).is_err() {
-            let choice = super::accepted_choice::Choice::recorded(db, &actor, source)?;
-            let aliases = choice.aliases_before(db, ordinal)?;
-            operations::resolve_operation(&mut resolved_op, &aliases)?;
-            if !super::accepted_choice::matches_effect(
-                db,
-                &choice.accepted,
-                ordinal,
-                &json!(resolved_op),
-            )? {
-                return Err(failure(
-                    "Accepted decision did not request this assessment operation",
-                ));
-            }
-        }
-        serde_json::from_value(resolved_op.input)?
-    };
+    }
+    let input: AssessModel = serde_json::from_value(resolved_op.input)?;
     let subject = Subject::resolve(db, &persona, &input, snapshot.development_version)?;
     if decision["invocation"] != source
         || snapshot.work != work
@@ -408,8 +263,8 @@ fn authorized_comparison(
     })
 }
 
-/// Prevent candidate digests, character packages, prior assessments, or
-/// development hypotheses from leaking into isolated counterfactual arms.
+/// Prevent candidate digests, character packages, prior assessments, adoptions,
+/// or development hypotheses from leaking into isolated counterfactual arms.
 fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> {
     if reference.starts_with("candidate:")
         || reference.starts_with("assessment:")
@@ -417,6 +272,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         || reference.starts_with("character_use:")
         || reference.starts_with("persona:")
         || reference.starts_with("question_use:")
+        || reference.starts_with("adoption:")
     {
         return Ok(true);
     }
@@ -435,7 +291,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             return Ok(true);
         }
         let versioned_leak: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1 AND kind IN ('candidate','assessment','development','character_use','persona','question_use'))",
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1 AND kind IN ('candidate','assessment','development','character_use','persona','question_use','adoption'))",
             [digest],
             |r| r.get(0),
         )?;
@@ -447,7 +303,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
              WHERE e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed','tool_result')
                AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
                AND (e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index')))",
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index','development.search')))",
             rusqlite::params![digest, reference],
             |r| r.get(0),
         )?;
@@ -462,7 +318,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
              WHERE e.seq=?1 AND e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed','tool_result')
                AND (e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index')))",
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index','development.search')))",
             [seq],
             |r| r.get(0),
         )?;
@@ -484,7 +340,11 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
                 if matches!(
                     decision["persona_maintenance"]["kind"].as_str(),
                     Some("trial" | "defer")
-                ) || decision["next_model"]["kind"]
+                ) || (decision["maintenance"]["kind"] == "detailed"
+                    && decision["maintenance"]["character"]["kind"]
+                        .as_str()
+                        .is_some_and(|k| k != "no_change"))
+                    || decision["next_model"]["kind"]
                     .as_str()
                     .is_some_and(|k| k != "preserve")
                     || decision["operations"].as_array().is_some_and(|ops| {
@@ -503,6 +363,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
                                         | "development.update"
                                         | "development.close"
                                         | "development.index"
+                                        | "development.search"
                                 )
                             )
                         })
@@ -519,8 +380,17 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
 fn check_isolated_reference(db: &Connection, reference: &str) -> Result<()> {
     if is_isolated_leak_reference(db, reference)? {
         return Err(failure(format!(
-            "{reference} cannot be supplied to an isolated behavioral comparison because it exposes candidate, character-model, assessment, or development records"
+            "{reference} cannot be supplied to an isolated behavioral comparison because it exposes candidate, character-model, adoption, assessment, or development records"
         )));
+    }
+    Ok(())
+}
+
+fn check_appraisal_leaks(db: &Connection, appraisal: &Appraisal) -> Result<()> {
+    for feature in appraisal.features.values() {
+        for evidence in &feature.evidence {
+            check_isolated_reference(db, evidence)?;
+        }
     }
     Ok(())
 }
@@ -545,7 +415,7 @@ fn verify_case(
     index: usize,
     case: &Value,
     fixed: &Value,
-) -> Result<Vec<paused::Route>> {
+) -> Result<()> {
     let probe = &request.input.probes[index];
     let contract = FeatureContract::standard();
     let schema_ref = fixed["output_schema"]
@@ -559,39 +429,35 @@ fn verify_case(
         .collect();
     let projection = match fixed.get("replay_projection") {
         None => 1,
-        Some(value) => value.as_u64().filter(|n| (2..=REPLAY_PROJECTION).contains(n))
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (2..=REPLAY_PROJECTION).contains(n))
             .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
     };
-    let instructions = if projection <= 6 {
-        INSTRUCTIONS_THROUGH_6
-    } else if projection <= 9 {
-        INSTRUCTIONS_THROUGH_9
-    } else if projection <= 10 {
-        INSTRUCTIONS_THROUGH_10
-    } else if projection <= 12 {
-        INSTRUCTIONS_THROUGH_12
-    } else {
-        INSTRUCTIONS
-    };
+    control::verify_fixed_control(fixed, &request.persona, projection)?;
     // Matching each other is not sufficient: neither arm may get an extra
     // common role, proposed answer, or instruction outside the authorised case.
     let common_fields = ["situation", "resources", "output_meanings"];
     if !fixed["data"].as_object().is_some_and(|data|
         data.len() == common_fields.len() && common_fields.iter().all(|k| data.contains_key(*k)))
+        || (projection >= 18
+            && (fixed["data"]["situation"].get("personal_questions_then").is_some()
+                || fixed["data"]["situation"]
+                    .get("persona_appraisal_at_decision")
+                    .is_some()))
         || case["probe"] != json!(probe)
         || case["image_count"] != images.len()
         || fixed["image_audit"] != json!(image_audit)
         || fixed["provider_model"] != request.persona.provider.model
         || fixed["reasoning_effort"] != json!(request.persona.provider.effort)
         || fixed["data"]["output_meanings"] != json!(contract.outputs)
-        || fixed["instructions"] != instructions
-        || store::object::<Value>(db, schema_ref)? != schema_for_projection(projection)
+        || fixed["instructions"] != INSTRUCTIONS
+        || store::object::<Value>(db, schema_ref)? != schema()
     {
         return Err(failure(
             "Matched comparison case differs from its authorized inputs",
         ));
     }
-    let mut routes = Vec::new();
     if probe.replay_decision.is_some() || matches!(request.subject, Subject::ContextualResponse) {
         let original = request.subject.project(db, &request.persona, probe, projection)?;
         if matches!(request.subject, Subject::ContextualResponse) && original.origin["common_response_control"]["configuration_sha256"] != request.configuration {
@@ -607,11 +473,15 @@ fn verify_case(
                 "Comparison differs from the original pre-decision encounter",
             ));
         }
-        routes = original.routes;
     } else {
         if projection >= 12 {
             for r in &probe.references {
                 check_isolated_reference(db, r)?;
+            }
+        }
+        if projection >= 18 {
+            if let Some(app) = &probe.appraisal {
+                check_appraisal_leaks(db, app)?;
             }
         }
         let resources = fixed["data"]["resources"]
@@ -635,7 +505,7 @@ fn verify_case(
             return Err(failure("Hypothetical comparison differs from the requested situation, appraisal or resources"));
         }
     }
-    Ok(routes)
+    Ok(())
 }
 
 /// Verify older assessments against their own retained inputs and receipts.
@@ -698,7 +568,6 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
     let mut matched_outputs = 0usize;
     let contract = FeatureContract::standard();
     for (index, case) in cases.iter().enumerate() {
-        let mut routes = Vec::new();
         let fixed = if authorization.is_some() || body["format"] == "matched-behavior-v2" {
             let reference = case["matched_input"]
                 .as_str()
@@ -706,7 +575,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 .ok_or_else(|| failure("Missing shared input"))?;
             let fixed: Value = store::object(db, reference)?;
             if let Some(request) = &authorization {
-                routes = verify_case(db, request, index, case, &fixed)?;
+                verify_case(db, request, index, case, &fixed)?;
             }
             Some(fixed)
         } else {
@@ -727,11 +596,15 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
         };
         let variants = subject.arms(case["probe"]["include_no_character"] == true)?;
+        let ordered_conditions =
+            control::verify_arm_order(&record.reference.id, index, variants, case, projection)?;
         let arms = case["arms"]
             .as_array()
-            .filter(|a| a.len() == variants.len())
+            .filter(|a| a.len() == ordered_conditions.len())
             .ok_or_else(|| failure("A requested comparison arm is missing"))?;
-        for (arm, &condition) in arms.iter().zip(variants) {
+        let mut case_temperature: Option<Option<f64>> = None;
+        let mut case_instructions_sha256: Option<String> = None;
+        for (arm, condition) in arms.iter().zip(ordered_conditions) {
             let name = condition.name();
             let model = condition.package(&body["predecessor"], subject.candidate().map(|r| &r.body["model"]))?.unwrap_or(&Value::Null);
             let call = arm["invocation"]
@@ -751,6 +624,36 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 .as_str()
                 .ok_or_else(|| failure("Missing original comparison prompt"))?;
             let audit = &attempt["audit"];
+            let arm_temp = audit["temperature"].as_f64();
+            if let Some(prev_temp) = case_temperature {
+                if !control::opt_f64_eq(prev_temp, arm_temp) {
+                    return Err(failure(
+                        "Comparison arms in the same case used mismatched provider temperatures",
+                    ));
+                }
+            } else {
+                case_temperature = Some(arm_temp);
+            }
+            if let Some(instr_hash) = audit["instructions_sha256"].as_str() {
+                if let Some(prev_instr) = &case_instructions_sha256 {
+                    if prev_instr != instr_hash {
+                        return Err(failure(
+                            "Comparison arms in the same case used mismatched provider instructions",
+                        ));
+                    }
+                } else {
+                    case_instructions_sha256 = Some(instr_hash.to_owned());
+                }
+            }
+            if let Some(fixed) = &fixed {
+                if let Some(fixed_temp) = fixed.get("temperature") {
+                    if !control::opt_f64_eq(fixed_temp.as_f64(), arm_temp) {
+                        return Err(failure(
+                            "Comparison arm provider temperature differs from the frozen control descriptor",
+                        ));
+                    }
+                }
+            }
             if let Some(request) = &authorization {
                 store::verify_completion(
                     db,
@@ -789,7 +692,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 || attempt["response_completed"] != true
                 || audit["invocation_id"] != call
                 || audit["prompt_sha256"] != crate::store::sha256_bytes(prompt.as_bytes())
-                || response_for_projection(&bytes, projection)? != arm["response"]
+                || response(&bytes)? != arm["response"]
             {
                 return Err(failure(
                     "Comparison summary differs from its original provider call",
@@ -800,17 +703,13 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 let digest = model.as_str().ok_or_else(|| failure("Numerical comparison arm has no character package"))?;
                 Some(super::character_paths::package(db, digest, &actor)?)
             };
-            let reappraised = case["origin"]["kind"] == "prior_encounter_reappraised";
             let numbers = arm::Numerics::evaluate(
                 condition,
                 &contract,
                 package.as_ref(),
                 &appraisal,
-                &routes,
-                projection,
-                reappraised,
             )?;
-            numbers.verify(model, &input["data"], arm)?;
+            numbers.verify(model, &input["data"], arm, projection)?;
             if let Some(fixed) = &fixed {
                 let prefix = fixed["instructions"]
                     .as_str()
@@ -839,11 +738,34 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                     }
                     serde_json::to_string(&input["data"])?
                 };
+                let expected_data = numbers.data(&fixed["data"]);
+                let data_matches = if projection >= 18 {
+                    input["data"] == expected_data
+                } else {
+                    let mut actual_norm = input["data"].clone();
+                    let mut expected_norm = expected_data;
+                    if let Some(obj) = actual_norm.as_object_mut() {
+                        obj.remove("compass");
+                        obj.remove("option_inclinations");
+                    }
+                    if let Some(obj) = expected_norm.as_object_mut() {
+                        obj.remove("compass");
+                        obj.remove("option_inclinations");
+                    }
+                    actual_norm == expected_norm
+                };
                 if fixed["data"].get("character").is_some()
+                    || fixed["data"].get("compass").is_some()
                     || fixed["data"].get("character_state").is_some()
                     || fixed["data"].get("active_character_cue").is_some()
                     || fixed["data"].get("option_inclinations").is_some()
-                    || input["data"] != numbers.data(&fixed["data"])
+                    || fixed["data"].get("unblinding").is_some()
+                    || (projection >= 18
+                        && (input["data"]["situation"].get("personal_questions_then").is_some()
+                            || input["data"]["situation"]
+                                .get("persona_appraisal_at_decision")
+                                .is_some()))
+                    || !data_matches
                     || input["matched_input"] != case["matched_input"]
                     || prompt != format!("{prefix}{rendered_data}")
                     || audit["schema_sha256"] != format
@@ -876,36 +798,38 @@ pub(super) struct Inputs {
     pub appraisal: Appraisal,
     pub images: Vec<(String, String)>,
     pub origin: Value,
-    routes: Vec<paused::Route>,
     available_resources: Vec<Value>,
 }
 
 impl Inputs {
-    pub(super) fn numerics(&self, condition: arm::Condition, contract: &FeatureContract, package: Option<&ModelPackage>) -> Result<arm::Numerics> {
-        let reappraised = self.origin["kind"] == "prior_encounter_reappraised";
-        arm::Numerics::evaluate(
-            condition,
-            contract,
-            package,
-            &self.appraisal,
-            &self.routes,
-            REPLAY_PROJECTION,
-            reappraised,
-        )
+    pub(super) fn numerics(
+        &self,
+        condition: arm::Condition,
+        contract: &FeatureContract,
+        package: Option<&ModelPackage>,
+    ) -> Result<arm::Numerics> {
+        arm::Numerics::evaluate(condition, contract, package, &self.appraisal)
     }
 }
 
 /// The author can inspect exactly what both arms would get before spending a call.
 /// The index and any retrospective appraisal text are not part of either arm's prompt.
 pub fn inspect(db: &Connection, actor: &str, query: super::tools::ReplayInput) -> Result<Value> {
-    let probe = Probe { replay_decision: Some(query.decision), situation: String::new(),
-        references: query.references, appraisal: None, reappraisal: query.reappraisal, include_no_character: false };
+    let probe = Probe {
+        replay_decision: Some(query.decision),
+        situation: String::new(),
+        references: query.references,
+        appraisal: None,
+        reappraisal: query.reappraisal,
+        include_no_character: false,
+        probe_role: None,
+    };
+    let persona: Persona = serde_json::from_value(store::required(db, "persona", actor)?.body)?;
     let (case, pair) = if query.own_baseline {
-        let persona: Persona = serde_json::from_value(store::required(db, "persona", actor)?.body)?;
         let case = Subject::ContextualResponse.prepare(db, &persona, &probe)?;
         let package = context::model(db, &persona)?;
         let contract = FeatureContract::standard();
-        let mut pair = json!({"scope":"Preview only; no samples requested. Both retain the recorded facts and option-specific outputs."});
+        let mut pair = json!({"scope":"Preview only; no samples requested. Both retain the recorded facts and blinded twin compass outputs."});
         for &condition in Subject::ContextualResponse.arms(false)? {
             let numbers = case.numerics(condition, &contract, Some(&package))?;
             pair[condition.name()] = numbers.data(&json!({}));
@@ -914,9 +838,19 @@ pub fn inspect(db: &Connection, actor: &str, query: super::tools::ReplayInput) -
     } else {
         (prepare_with_projection(db, actor, &probe, REPLAY_PROJECTION, None)?, None)
     };
-    let mut view = json!({"replay_projection":REPLAY_PROJECTION,"origin":case.origin,"situation":case.scenario,"resources":case.resources,
-        "available_resources":case.available_resources,"appraisal":case.appraisal,"ordered_image_blobs":case.images});
-    if let Some(pair) = pair { view["numerical_control_preview"] = pair; }
+    let mut view = json!({
+        "replay_projection": REPLAY_PROJECTION,
+        "origin": case.origin,
+        "situation": case.scenario,
+        "resources": case.resources,
+        "available_resources": case.available_resources,
+        "appraisal": case.appraisal,
+        "ordered_image_blobs": case.images,
+        "fixed_control": control::matched_control_params(&persona)?,
+    });
+    if let Some(pair) = pair {
+        view["numerical_control_preview"] = pair;
+    }
     Ok(view)
 }
 
@@ -956,10 +890,8 @@ fn encounter_exchanges(
     };
     let mut exchanges = Vec::new();
     let mut seen = BTreeSet::new();
-    for e in snapshot.data["new_events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    for e in tray::new_events(&snapshot.data)
+        .iter()
         .filter(|e| received(e))
     {
         if let Some(reference) = e["experience"].as_str() {
@@ -1017,9 +949,15 @@ fn prepare_with_projection(
     projection: u64,
     baseline_control: Option<&Persona>,
 ) -> Result<Inputs> {
+    if projection >= 18 {
+        if let Some(app) = &probe.appraisal {
+            check_appraisal_leaks(db, app)?;
+        }
+        if let Some(reapp) = &probe.reappraisal {
+            check_appraisal_leaks(db, reapp)?;
+        }
+    }
     let mut available_resources = Vec::new();
-    let mut routes = Vec::new();
-    let mut image_order = None;
     let (scenario, resources, appraisal, origin) = if let Some(reference) = &probe.replay_decision {
         if !probe.situation.trim().is_empty() {
             return Err(failure("A replay uses the frozen situation. Omit situation or use a separate hypothetical probe"));
@@ -1035,7 +973,7 @@ fn prepare_with_projection(
         let source = &accepted.input_digest;
         let receipt = &accepted.receipt_digest;
         let snapshot = &accepted.snapshot;
-        if snapshot.model.is_none() || !snapshot.data["context_recovery"].is_null() {
+        if snapshot.model.is_none() || tray::has_context_recovery(&snapshot.data) {
             return Err(failure(
                 "Replay requires an ordinary, full-context decision made with an active character",
             ));
@@ -1043,13 +981,44 @@ fn prepare_with_projection(
         let data = &snapshot.data;
         let attempt: Value = store::object(db, receipt)?;
         let audit = &attempt["audit"];
-        let contextual = &data["last_contextual_evaluation"];
-        let evaluation = if contextual["outputs"].is_object() {
-            contextual
+        let compass = tray::compass(data);
+        let (appraisal, supplied_evaluation_ref, is_contextual) = if let Some(compass) = compass {
+            if compass["basis"].as_str() == Some("contextual") {
+                let weather_ref = compass["weather"]["reference"]
+                    .as_str()
+                    .ok_or_else(|| failure("Contextual compass missing weather reference"))?;
+                let digest = weather_ref
+                    .strip_prefix("object:")
+                    .ok_or_else(|| failure("Invalid contextual weather reference"))?;
+                let retained: Evaluation = store::object(db, digest)?;
+                (retained.appraisal, json!(weather_ref), true)
+            } else {
+                let model = snapshot
+                    .model
+                    .as_deref()
+                    .ok_or_else(|| failure("Missing active model on replay snapshot"))?;
+                let package = super::character_paths::package(db, model, &snapshot.actor)?;
+                let base_eval = package
+                    .evaluate(&FeatureContract::standard(), &Appraisal::default())
+                    .map_err(failure)?;
+                let base_digest = crate::persona_model::digest(&base_eval).map_err(failure)?;
+                (
+                    Appraisal::default(),
+                    json!(format!("object:{base_digest}")),
+                    false,
+                )
+            }
         } else {
-            &data["baseline_character"]
+            let contextual = &data["last_contextual_evaluation"];
+            let is_ctx = contextual["outputs"].is_object();
+            let evaluation = if is_ctx {
+                contextual
+            } else {
+                &data["baseline_character"]
+            };
+            let appraisal: Appraisal = serde_json::from_value(evaluation["appraisal"].clone())?;
+            (appraisal, evaluation["reference"].clone(), is_ctx)
         };
-        let appraisal: Appraisal = serde_json::from_value(evaluation["appraisal"].clone())?;
         if probe
             .appraisal
             .as_ref()
@@ -1059,14 +1028,19 @@ fn prepare_with_projection(
                 "Replay preserves the original appraisal by default. Choose reappraisal for an explicitly retrospective comparison",
             ));
         }
-        let brief = &data["work"]["record"];
+        let work_view = if data["work"].is_object() {
+            &data["work"]
+        } else if tray::commission_field(data, "work").is_object() {
+            tray::commission_field(data, "work")
+        } else {
+            &data["commission"]["work"]
+        };
+        let brief = &work_view["record"];
         let mut available = context::supplied_resources(data);
         if projection >= 7 { available.extend(encounter::peer_reports(snapshot)); }
         let events: Vec<_> = if projection == 1 {
-            data["new_events"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            tray::new_events(data)
+                .iter()
                 .filter(|e| is_exchange(&e["kind"]))
                 .map(|e| {
                     json!({"from":e["actor"],"to":e["target"],"kind":e["kind"],
@@ -1081,7 +1055,8 @@ fn prepare_with_projection(
         if let Some(materials) = brief.get("materials") {
             scenario["materials"] = materials.clone();
         }
-        let preceding = &data["decision_continuity"]["previous_work_decision"];
+        let continuity = tray::decision_continuity(data);
+        let preceding = &continuity["previous_work_decision"];
         if let (Some(invocation), Some(note)) = (
             preceding["invocation"].as_str(),
             preceding["working_note"]
@@ -1093,25 +1068,37 @@ fn prepare_with_projection(
             if projection >= 2 {
                 scenario["prior_working_note"]["time"] = preceding["completed"].clone();
             }
+        } else if let Some(note) = tray::working_note(data) {
+            scenario["prior_working_note"] = json!({"author": actor, "text": note});
         }
-        if let Some(sent) = data
-            .get("latest_user_communication")
-            .filter(|value| value.is_object())
-        {
-            scenario["previous_message_to_user"] = sent.clone();
+        let latest_comm = tray::commission_field(data, "latest_user_communication");
+        if latest_comm.is_object() {
+            scenario["previous_message_to_user"] = latest_comm.clone();
+        } else if continuity["last_reply_to_user"].is_object() {
+            scenario["previous_message_to_user"] = continuity["last_reply_to_user"].clone();
         }
-        if contextual["outputs"].is_object() {
-            scenario["persona_appraisal_at_decision"] = contextual["appraisal"].clone();
+        let user_msgs = tray::user_messages(data);
+        if projection >= 18 && !user_msgs.is_empty() {
+            scenario["user_messages"] = json!(user_msgs);
+        }
+        // Strip persona_appraisal_at_decision from blind twin replay scenarios (projection >= 18)
+        // so arms cannot see the author's contextual appraisal metadata inside the shared situation.
+        if is_contextual && projection < 18 {
+            scenario["persona_appraisal_at_decision"] = json!(&appraisal);
         }
         if projection >= 7 {
             encounter::decision_position(snapshot, &mut scenario)?;
         } else if projection >= 2 {
-            if let Some(purpose) = data["participation"]["continuation"]["purpose"].as_str() {
+            if let Some(purpose) = tray::participation(data)["continuation"]["purpose"].as_str() {
                 scenario["purpose_at_decision"] = json!(purpose);
             }
         }
-        if projection >= 9 {
-            if let Some(view) = questions::project(db, snapshot)? { scenario["personal_questions_then"] = view; }
+        // Strip personal_questions_then from blind twin replay scenarios (projection >= 18)
+        // so arms cannot read the author's personal questions or self-coaching prompts.
+        if (9..18).contains(&projection) {
+            if let Some(view) = questions::project(db, snapshot)? {
+                scenario["personal_questions_then"] = view;
+            }
         }
         if projection >= 5 {
             let results = encounter::command_results(snapshot, projection);
@@ -1137,12 +1124,6 @@ fn prepare_with_projection(
             if !observations.is_empty() { scenario["edition_feedback"] = json!(observations); }
         }
         let mut resources = Vec::new();
-        if projection >= 8 {
-            let pause = paused::project(db, &accepted, &mut scenario)?;
-            resources = pause.resources;
-            routes = pause.routes;
-            if scenario.get("before_action").is_some() { image_order = Some(snapshot.image_blobs.clone()); }
-        }
         for r in &probe.references {
             if projection >= 12 {
                 check_isolated_reference(db, r)?;
@@ -1182,7 +1163,7 @@ fn prepare_with_projection(
         let mut origin = json!({"kind":"prior_encounter","decision":reference,"original_input":format!("object:{source}"),
             "original_receipt":format!("object:{receipt}"),"original_reported_model":attempt["reported_model"],
             "original_reported_effort":attempt["reported_effort"],"original_prompt_sha256":audit["prompt_sha256"],
-            "work":snapshot.work,"brief":data["work"]["reference"],"supplied_evaluation":evaluation["reference"]});
+            "work":snapshot.work,"brief":work_view["reference"],"supplied_evaluation":supplied_evaluation_ref});
         if let Some(persona) = baseline_control {
             origin["common_response_control"] = control::sources(db, persona, &accepted, &attempt)?;
         }
@@ -1192,16 +1173,18 @@ fn prepare_with_projection(
             }
             // Do not turn pointers, later diagnoses or candidate intent into facts of the original encounter.
             let mut sources = BTreeSet::new();
-            sources.insert(data["work"]["reference"].as_str());
-            sources.extend(data["new_events"].as_array().into_iter().flatten().map(|e| e["experience"].as_str()));
+            sources.insert(work_view["reference"].as_str());
+            sources.extend(
+                tray::new_events(data)
+                    .iter()
+                    .map(|e| e["experience"].as_str()),
+            );
             sources.extend(available.iter().map(|s| s.value["reference"].as_str()));
             if projection >= 7 {
                 sources.extend(context::reconsideration::operator_messages(snapshot).map(|(r, _)| Some(r)));
             }
-            if !routes.is_empty() { origin["reappraisal_scope"] = json!("common_only; recorded option appraisals unchanged"); }
             for feature in alternate.features.values() {
-                let grounded = |r: &String| sources.contains(&Some(r.as_str())) || (projection >= 8
-                    && paused::grounded(&scenario["before_action"], r, &feature.evidence));
+                let grounded = |r: &String| sources.contains(&Some(r.as_str()));
                 if feature.value.is_some() && feature.evidence.is_empty() || !feature.evidence.iter().all(grounded) {
                     return Err(failure("Ground reappraisal in the original brief, an event observed then, or a resource body supplied then; later evidence belongs to a different situation"));
                 }
@@ -1241,21 +1224,13 @@ fn prepare_with_projection(
         )
     };
     operations::check_appraisal(db, &appraisal)?;
-    let mut images = resource_images(&resources);
-    if let Some(order) = image_order {
-        // A selected subset of the original visual encounter, not the order
-        // in which a resource happened to be cited or rediscovered.
-        let ordered: Vec<_> = order.into_iter().filter(|image| images.contains(image)).collect();
-        if ordered.len() != images.len() { return Err(failure("Compared images do not match the visual choice")); }
-        images = ordered;
-    }
+    let images = resource_images(&resources);
     Ok(Inputs {
         scenario,
         resources,
         appraisal,
         images,
         origin,
-        routes,
         available_resources,
     })
 }

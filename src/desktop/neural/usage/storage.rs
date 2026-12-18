@@ -9,39 +9,6 @@ use eframe::egui::{self, Color32, RichText, Stroke, Ui};
 use serde_json::Value;
 use std::path::Path;
 
-/// Largest-remainder (Hamilton) rounding in tenths of a percent (`1000 == 100.0%`)
-/// so displayed storage category shares always sum cleanly to `100.0%`.
-fn reconciled_pct_tenths(values: &[u64]) -> Vec<u32> {
-    let total: u64 = values.iter().sum();
-    if total == 0 {
-        return vec![0; values.len()];
-    }
-    let mut floors = Vec::with_capacity(values.len());
-    let mut remainders = Vec::with_capacity(values.len());
-    let mut sum_floor = 0_u32;
-    for (idx, &v) in values.iter().enumerate() {
-        if v == 0 {
-            floors.push(0);
-            continue;
-        }
-        let exact = (v as f64 * 1000.0_f64) / (total as f64);
-        let f = (exact.floor() as u32).min(1000);
-        floors.push(f);
-        sum_floor += f;
-        remainders.push((idx, exact - f as f64));
-    }
-    remainders.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mut need = 1000_u32.saturating_sub(sum_floor);
-    for (idx, _) in remainders {
-        if need == 0 {
-            break;
-        }
-        floors[idx] += 1;
-        need -= 1;
-    }
-    floors
-}
-
 pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
@@ -53,13 +20,13 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
     let private_receipts = outputs["receipts"].as_u64().unwrap_or(0);
     let private_bytes = outputs["payload_bytes"].as_u64().unwrap_or(0);
 
-    let known_display = known_bytes.map(human_bytes).unwrap_or_else(|| "Unreported".into());
+    let known_display = known_bytes.map(human_bytes).unwrap_or_else(|| "unknown".into());
     let known_sub = known_bytes.map(|b| format!("{} bytes on disk", number(b)));
     let payload_display = payload_bytes.map(human_bytes).unwrap_or_else(|| {
         if verifying {
             "Measuring…".into()
         } else {
-            "Unreported".into()
+            "unknown".into()
         }
     });
     let payload_sub = match (payload_bytes, distinct_objects) {
@@ -183,7 +150,7 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
             .filter(|&o| o > 0);
         role_entries.push((
             "other_workspace_records",
-            "Other workspace records",
+            "Other workspace records (lower bound)",
             p.muted,
             Some(other_bytes),
             other_objs,
@@ -193,7 +160,14 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
         .iter()
         .map(|e| e.3.unwrap_or(0))
         .collect();
-    let role_pct_tenths = reconciled_pct_tenths(&role_byte_vals);
+    let role_pct_of_distinct: Vec<Option<f64>> = role_byte_vals
+        .iter()
+        .map(|&b| {
+            payload_bytes
+                .filter(|&total| total > 0)
+                .map(|total| (b as f64 * 100.0_f64) / (total as f64))
+        })
+        .collect();
     let role_sum: u64 = role_byte_vals.iter().sum();
     let role_max: u64 = role_byte_vals.iter().copied().max().unwrap_or(0);
 
@@ -205,15 +179,15 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
             ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
             section(
                 ui,
-                "Retained payload allocation",
+                "Overlapping payload roles",
                 if verifying && payload_bytes.is_none() {
                     "Verifying details…"
                 } else {
-                    "Current head assets shown as a subset of all retained asset contents"
+                    "Shared content-addressed digests may appear in multiple roles (percentages are vs distinct retained bytes and may overlap)"
                 },
             );
 
-            // Segmented proportion strip across non-zero roles (excluding `head_asset_content` subset)
+            // Segmented relative comparison strip across non-zero roles (excluding `head_asset_content` subset)
             let strip_h = 11.0_f32;
             let strip_r = 4_u8;
             let (strip_rect, strip_resp) = ui.allocate_exact_size(
@@ -221,11 +195,11 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                 egui::Sense::hover(),
             );
             ui.painter().rect_filled(strip_rect, strip_r, p.field);
-            let nonzero: Vec<(u64, u32, Color32, &str)> = role_entries
+            let nonzero: Vec<(u64, Option<f64>, Color32, &str)> = role_entries
                 .iter()
-                .zip(role_pct_tenths.iter().copied())
-                .filter_map(|(&(_, label, tone, bytes, _), pct_t)| {
-                    bytes.filter(|&b| b > 0).map(|b| (b, pct_t, tone, label))
+                .zip(role_pct_of_distinct.iter().copied())
+                .filter_map(|(&(_, label, tone, bytes, _), pct_opt)| {
+                    bytes.filter(|&b| b > 0).map(|b| (b, pct_opt, tone, label))
                 })
                 .collect();
             if !nonzero.is_empty() && role_sum > 0 && strip_rect.width() > 0.0_f32 {
@@ -281,10 +255,12 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
             );
             if !nonzero.is_empty() {
                 strip_resp.on_hover_ui(|ui| {
-                    for &(b, pct_t, _, label) in &nonzero {
-                        let pct = pct_t as f64 / 10.0_f64;
+                    for &(b, pct_opt, _, label) in &nonzero {
+                        let pct_str = pct_opt
+                            .map(|pct| format!(" ({pct:.1}% of distinct retained)"))
+                            .unwrap_or_default();
                         ui.label(
-                            RichText::new(format!("{label}: {} ({pct:.1}%)", human_bytes(b)))
+                            RichText::new(format!("{label}: {}{pct_str}", human_bytes(b)))
                                 .monospace()
                                 .size(11.0_f32),
                         );
@@ -292,13 +268,24 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                     ui.add_space(2.0_f32);
                     ui.label(
                         RichText::new(format!(
-                            "Total retained payload: {} (100.0%)",
+                            "Sum of overlapping role totals: {}",
                             human_bytes(role_sum)
                         ))
                         .monospace()
                         .size(11.0_f32)
                         .color(p.text),
                     );
+                    if let Some(pb) = payload_bytes {
+                        ui.label(
+                            RichText::new(format!(
+                                "Distinct retained object payload: {} (deduplicated)",
+                                human_bytes(pb)
+                            ))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(p.muted),
+                        );
+                    }
                     if let Some(hb) = head_asset_bytes {
                         ui.label(
                             RichText::new(format!(
@@ -319,18 +306,18 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                              tone: Color32,
                              bytes: Option<u64>,
                              objs: Option<u64>,
-                             pct_tenths: u32| {
+                             pct_opt: Option<f64>| {
                 let ink = p.ink(tone);
                 let active_bytes = bytes.unwrap_or(0);
                 let has_bytes = active_bytes > 0;
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let human = match bytes {
-                            Some(b) if role_sum > 0 => {
-                                format!("{} · {:.1}%", human_bytes(b), pct_tenths as f64 / 10.0)
+                        let human = match (bytes, pct_opt) {
+                            (Some(b), Some(pct)) => {
+                                format!("{} · {pct:.1}% of distinct", human_bytes(b))
                             }
-                            Some(b) => human_bytes(b),
-                            None => "—".into(),
+                            (Some(b), None) => human_bytes(b),
+                            (None, _) => "unknown".into(),
                         };
                         ui.label(
                             design::mono_bold(human, 11.5_f32)
@@ -339,18 +326,14 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                         .on_hover_ui(|ui| {
                             ui.label(
                                 bytes
-                                    .map(|b| {
-                                        if role_sum > 0 {
-                                            format!(
-                                                "{} B ({:.1}% of retained payload)",
-                                                number(b),
-                                                pct_tenths as f64 / 10.0,
-                                            )
-                                        } else {
-                                            format!("{} B", number(b))
-                                        }
+                                    .map(|b| match pct_opt {
+                                        Some(pct) => format!(
+                                            "{} B ({pct:.1}% of distinct retained payload; roles may overlap)",
+                                            number(b),
+                                        ),
+                                        None => format!("{} B", number(b)),
                                     })
-                                    .unwrap_or_else(|| "Unreported".into()),
+                                    .unwrap_or_else(|| "unknown".into()),
                             );
                         });
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -410,7 +393,7 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                     }
                     (Some(b), None) => format!("{} bytes", number(b)),
                     _ if verifying => "Measuring…".to_owned(),
-                    _ => "Unreported".to_owned(),
+                    _ => "unknown".to_owned(),
                 };
                 bar_resp.on_hover_ui(|ui| {
                     ui.label(format!("{label}\n{meta_str}"));
@@ -470,7 +453,7 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
 
             let indexed_roles: Vec<_> = role_entries
                 .iter()
-                .zip(role_pct_tenths.iter().copied())
+                .zip(role_pct_of_distinct.iter().copied())
                 .collect();
             let two_cols = ui.available_width() >= 680.0_f32;
             if two_cols {
@@ -601,7 +584,7 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                                             );
                                         } else {
                                             ui.label(
-                                                RichText::new("Unreported")
+                                                RichText::new("unknown")
                                                     .monospace()
                                                     .size(11.0_f32)
                                                     .color(p.muted),

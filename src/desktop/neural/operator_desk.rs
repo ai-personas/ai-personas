@@ -8,7 +8,7 @@ pub(super) fn open_window(root: Option<&Path>, operator: &str) -> io::Result<()>
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg(format!("--operator={operator}"));
     if let Some(root) = root {
-        command.arg("--progress").arg(root);
+        command.arg("--state-root").arg(root);
     }
     // The child opens Studio normally. No run, invitation, restore or draft
     // transfer. Reap it if it closes while the original desk remains open.
@@ -142,7 +142,9 @@ pub(super) fn author(event: &Value) -> Option<&str> {
         | "explicit_resume"
         | "activity_dissolved"
         | "activity_reopened"
-        | "operator_render" => Some(actor),
+        | "operator_render"
+        | "persona_retired"
+        | "workspace_connection_changed" => Some(actor),
         "human_role_changed" | "asset_feedback" | "package_review" | "agreement_proposed"
         | "agreement_response" => actor.strip_prefix("operator:"),
         _ => None,

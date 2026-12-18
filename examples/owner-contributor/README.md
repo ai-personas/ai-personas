@@ -1,6 +1,6 @@
 # Can a second person take over the outside step?
 
-**Facilitator’s protocol.** Run once with two different people, one activity owner and one outside contributor. The earlier [pickup](../../docs/field-packet-trial.md) and [shift](../../docs/shift-intake.md) trials used evaluator-operated windows. This trial measures what people discover and where they need help.
+**Facilitator’s protocol.** Run once with two different people, one activity owner and one outside contributor. The earlier pickup and shift trials used evaluator-operated windows. This trial measures what people discover and where they need help.
 
 **Waiting for two independent participants.** Neither person has issued a brief, declared a task role or taken a request. There are no participant timings, difficulties or exported bytes. Two facilitator-operated window checks are recorded below; they are not two participant sessions.
 
@@ -17,7 +17,7 @@ sh examples/owner-contributor/open-studio.sh owner "/path/to/private station"
 sh examples/owner-contributor/open-studio.sh contributor "/path/to/private station"
 ```
 
-[Owner card](owner.md) · [Contributor card](contributor.md). Each window opens at the ordinary workspace entry point. A desk name is attribution, not authentication. Outside the study, [**+ New → Operator desk…**](../../docs/desktop.md#working-under-another-operator-name) also opens a named window; it does not check the study observer, declare a role or take a request.
+[Owner card](owner.md) · [Contributor card](contributor.md). Each window opens at the ordinary workspace entry point. A desk name is attribution, not authentication. Outside the study, **+ New → Operator desk…** also opens a named window; it does not check the study observer, declare a role or take a request.
 
 ### Station checks (no participant actions)
 
@@ -39,6 +39,6 @@ sh examples/owner-contributor/open-studio.sh contributor "/path/to/private stati
 - Match the native invitation, requesting persona’s accepted decision, unanswered interval, claimant and progress against `neural intake-history` and `neural request-correspondence`. Use one request ID across its revisions. Compare the owner’s readback with the report, including anything the contributor explicitly left pending. Distinguish a saved report from its receipt by a persona. Record whether the two people actually operated their own desks; actor labels cannot answer that question.
 - Keep the contributor’s original **on-disk download** and issuing reference. Compare its length and SHA-256 with the immutable issued file. For a field packet, compare the enclosed original members at their issued paths and the printable directions against the exact request edition; the wrapper ZIP is a different object. Record the actual reader and visible rows. Independently inspect the unmodified PDF for one A4 page, the four named cases and space to enter expected and actual counts. A matching digest alone does not establish legibility.
 - Audit `neural usage` and the [stored terminal response and input bindings](../stitch-desk/receipt_audit.py) for the new work and any activities it generated. Preserve rejected choices, partial delivery, waits and failures alongside successes.
-- After draining, end the observer with the station’s `finish-observation` file. Check every switch. A provider setting, initialization, practice note or contextual appraisal is not an eligible revision. Only consider the [registered held-out comparison](../stitch-desk/protocol.json) for the first freely adopted post-initialization numerical change with **both** authentic active histories, under the matched conditions for that resident. Otherwise leave it unused. [How to distinguish changed values from beneficial behavior](../../docs/maturation-transfer.md).
+- After draining, end the observer with the station’s `finish-observation` file. Check every switch. A provider setting, initialization, practice note or contextual appraisal is not an eligible revision. Only consider the [registered held-out comparison](../stitch-desk/protocol.json) for the first freely adopted post-initialization numerical change with **both** authentic active histories, under the matched conditions for that resident. Otherwise leave it unused (see [AI Personas Design](https://github.com/ai-personas/ai-personas-design) on distinguishing changed numerical values from beneficial behavior).
 
 The observation concerns this handoff on one prepared desktop. Report where each person needed help even when the bytes and the persona’s work check out.

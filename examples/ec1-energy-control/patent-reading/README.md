@@ -27,4 +27,4 @@ A separate receiver saved the Studio ZIP, compared it byte for byte with an inde
 | `source-check/reading-note.pdf` | 249,601 | `f9c06590134bd7b59385d613b33a1a3e2a26c63be09548424905895397095937` |
 | `source-check/figure-23B.csv` | 641 | `f888e955506e21b0fc3221009f8808e93d2d09bdaf58c1b22fe0e7aa30e72bca` |
 
-Edition: `delivery:delivery-5ec75b163a472626e1fb730064837181@1`. [How to turn a sheet in Studio](../../../docs/desktop.md#read-a-sideways-pdf-sheet).
+Edition: `delivery:delivery-5ec75b163a472626e1fb730064837181@1`.

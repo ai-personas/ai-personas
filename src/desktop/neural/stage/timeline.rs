@@ -501,6 +501,60 @@ impl State {
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(n)
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn is_local_cancellation_entry(e: &Entry) -> bool {
+    if !matches!(e.kind.as_str(), "provider_failure" | "runner_failure")
+        && !e.kind.contains("failure")
+    {
+        return false;
+    }
+    contains_ascii_ci(&e.summary, "local cancellation")
+        || contains_ascii_ci(&e.full_text, "local cancellation")
+}
+
+fn muted_amber_tone(p: theme::Palette) -> Color32 {
+    p.amber.lerp_to_gamma(p.muted, 0.25_f32)
+}
+
+fn format_entry_summary(view: &View, e: &Entry) -> String {
+    let raw = if !e.summary.is_empty() {
+        e.summary.as_str()
+    } else {
+        e.full_text.as_str()
+    };
+    let sanitized =
+        stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(raw, view.root));
+    if !is_local_cancellation_entry(e) {
+        return sanitized;
+    }
+    let stripped = sanitized
+        .strip_prefix("Provider failure · ")
+        .or_else(|| sanitized.strip_prefix("Runner failure · "))
+        .or_else(|| sanitized.strip_prefix("Provider failure"))
+        .or_else(|| sanitized.strip_prefix("Runner failure"))
+        .unwrap_or(&sanitized)
+        .trim();
+    let detail = stripped
+        .strip_prefix("direct provider attempt failed:")
+        .unwrap_or(stripped)
+        .trim();
+    if detail.is_empty() {
+        "Call cancelled (paused)".to_owned()
+    } else {
+        format!("Call cancelled (paused) · {detail}")
+    }
+}
+
 fn is_error_pause_control(e: &Entry) -> bool {
     if e.kind != "control_changed" || e.actor != "runtime" {
         return false;
@@ -508,6 +562,7 @@ fn is_error_pause_control(e: &Entry) -> bool {
     let check = |s: &str| {
         let low = s.to_ascii_lowercase();
         low.contains("pause")
+            || low.contains("cancel")
             || low.contains("fail")
             || low.contains("error")
             || low.contains("exception")
@@ -519,13 +574,16 @@ fn is_error_pause_control(e: &Entry) -> bool {
 }
 
 fn is_error_entry(e: &Entry) -> bool {
+    if is_local_cancellation_entry(e) {
+        return false;
+    }
     matches!(
         e.kind.as_str(),
         "decision_rejected"
             | "provider_failure"
             | "runner_failure"
             | "appraisal_skipped"
-            | "pre_decision_appraisal_skipped"
+            | "recovered_invocation"
     ) || e.kind.contains("failure")
         || e.kind.contains("error")
         || (e.kind == "delivery_check" && e.summary.starts_with("Check failed"))
@@ -630,11 +688,12 @@ fn live_scoped_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
                 .personas
                 .iter()
                 .filter(|pr| {
-                    pr.state.is_live()
-                        && (pr.work.as_deref() == Some(wid)
-                            || pr.works.iter().any(|w| w == wid)
-                            || member_ids.contains(pr.id.as_str()))
+                    pr.work.as_deref() == Some(wid)
+                        || pr.works.iter().any(|w| w == wid)
+                        || member_ids.contains(pr.id.as_str())
                 })
+                .map(|pr| model.persona_for_scope(&pr.id, Some(wid)).unwrap_or(pr))
+                .filter(|pr| pr.state.is_live())
                 .collect()
         }
         None => model.personas.iter().filter(|pr| pr.state.is_live()).collect(),
@@ -1174,13 +1233,7 @@ fn entry_hover_tip(
     } else {
         String::new()
     };
-    let raw_body = if !e.summary.is_empty() {
-        e.summary.as_str()
-    } else {
-        e.full_text.as_str()
-    };
-    let sanitized =
-        stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(raw_body, view.root));
+    let sanitized = format_entry_summary(view, e);
     let body = document::excerpt(&sanitized, 280);
     let seq_label = if grouped_indices.is_empty() {
         format!("#{}", e.seq)
@@ -1196,6 +1249,12 @@ fn entry_hover_tip(
         tip.push_str(&format!("\nRecipients: {}", names.join(", ")));
     }
     tip.push_str(&format!("\n{body}"));
+    if is_local_cancellation_entry(e) {
+        tip.push_str(&format!(
+            "\nProtocol event: {} (aborted locally while paused)",
+            e.kind
+        ));
+    }
     if let Some(pause) = paired_pause {
         tip.push_str(&format!(
             "\nAlso paused persona (#{} · control changed)",
@@ -1797,9 +1856,7 @@ fn scrubber(
             resp.on_hover_ui(move |ui| {
                 let count_word = if count == 1 { "event" } else { "events" };
                 let who = view.model.label(&latest.actor);
-                let clean_sum = stream::sanitize_single_line_preview(
-                    &stream::strip_workspace_prefixes(&latest.summary, view.root),
-                );
+                let clean_sum = format_entry_summary(view, latest);
                 let sum = document::excerpt(&clean_sum, 68);
                 let tone = actor_color(view, &latest.actor, p);
                 ui.horizontal(|ui| {
@@ -1941,23 +1998,10 @@ fn row(
                             .color(p.ink_on(p.accent, base_bg)),
                     );
                 } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
-                    ui.label(
-                        design::medium(format!("→ {}", model.label(&e.target)), 11.5_f32)
-                            .color(time_col),
-                    );
+                    paint_target_label(ui, view, &e.target, base_bg, time_col, p);
                 }
             } else if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
-                if e.target.eq_ignore_ascii_case("user") {
-                    ui.label(
-                        design::semibold(format!("→ {}", model.label(&e.target)), 11.5_f32)
-                            .color(p.ink_on(p.accent, base_bg)),
-                    );
-                } else {
-                    ui.label(
-                        design::medium(format!("→ {}", model.label(&e.target)), 11.5_f32)
-                            .color(time_col),
-                    );
-                }
+                paint_target_label(ui, view, &e.target, base_bg, time_col, p);
             }
 
             // Deterministic distinct hue per work pill ONLY when the workspace has more than one work.
@@ -1968,16 +2012,17 @@ fn row(
             }
 
             // Crisp Markdown-stripped truncated summary.
+            let is_local_cancel = is_local_cancellation_entry(e);
             let summary_color = if selected {
                 p.text
+            } else if is_local_cancel {
+                p.ink_on(muted_amber_tone(p), base_bg)
             } else if is_error_entry(e) {
                 p.ink_on(CORAL, base_bg)
             } else {
                 p.text.lerp_to_gamma(p.muted, 0.25_f32)
             };
-            let sanitized_summary = stream::sanitize_single_line_preview(
-                &stream::strip_workspace_prefixes(&e.summary, view.root),
-            );
+            let sanitized_summary = format_entry_summary(view, e);
             let clean_summary = document::excerpt(&sanitized_summary, 240);
             ui.add(
                 egui::Label::new(
@@ -2040,13 +2085,129 @@ fn row(
     false
 }
 
+fn paint_target_label(
+    ui: &mut egui::Ui,
+    view: &View,
+    target: &str,
+    base_bg: Color32,
+    muted_col: Color32,
+    p: theme::Palette,
+) {
+    let label = format!("→ {}", view.model.label(target));
+    if target.eq_ignore_ascii_case("user") {
+        ui.label(design::semibold(label, 11.5_f32).color(p.ink_on(p.accent, base_bg)));
+    } else if matches!(target, "runtime" | "system" | "System") {
+        ui.label(design::medium(label, 11.5_f32).color(muted_col));
+    } else {
+        let raw_target = actor_color(view, target, p);
+        ui.label(design::medium(label, 11.5_f32).color(p.ink_on(raw_target, base_bg)));
+    }
+}
+
 fn kind_tag(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
     match e.kind.as_str() {
         "reply" | "request_reply" => return ("REPLY", p.accent),
+        "message"
+            if !e.actor.is_empty()
+                && !e.actor.eq_ignore_ascii_case("user")
+                && !e.actor.starts_with("operator:")
+                && !e.target.is_empty()
+                && !e.target.eq_ignore_ascii_case("user")
+                && !matches!(e.target.as_str(), "*" | "runtime" | "system" | "System")
+                && !e.target.starts_with("operator:")
+                && e.target != e.actor =>
+        {
+            return ("PEER", p.blue);
+        }
+        "package_review" => {
+            let head = e
+                .summary
+                .split('·')
+                .next()
+                .unwrap_or(&e.summary)
+                .to_ascii_lowercase();
+            let tone = if head.contains("concern")
+                || head.contains("contradict")
+                || head.contains("fail")
+                || head.contains("reject")
+                || head.contains("defect")
+                || head.contains("insufficient")
+            {
+                CORAL
+            } else if head.contains("inconclusive") {
+                p.amber
+            } else {
+                theme::GREEN
+            };
+            return ("REVIEW", tone);
+        }
+        "invitation" => return ("INVITE", p.amber),
+        "invitation_response" => {
+            let head = e
+                .summary
+                .split('·')
+                .next()
+                .unwrap_or(&e.summary)
+                .trim()
+                .to_ascii_lowercase();
+            let txt_head = e
+                .full_text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if head.contains("declin") || txt_head.contains("declin") {
+                return ("DECLINED", CORAL);
+            }
+            if head.contains("join")
+                || head.contains("accept")
+                || txt_head.contains("join")
+                || txt_head.contains("accept")
+            {
+                return ("JOINED", theme::GREEN);
+            }
+            return ("RSVP", p.amber);
+        }
+        "contribution_proposal" => return ("PROPOSE", p.amber),
+        "agreement_proposed" => return ("AGREE", INDIGO),
+        "agreement_response" => {
+            let head = e
+                .summary
+                .split('·')
+                .next()
+                .unwrap_or(&e.summary)
+                .to_ascii_lowercase();
+            let tone = if head.contains("dissent") {
+                CORAL
+            } else if head.contains("endorse") {
+                theme::GREEN
+            } else if head.contains("withdraw") {
+                p.muted
+            } else {
+                INDIGO
+            };
+            return ("AGREE", tone);
+        }
         "decision_rejected" => return ("REJECTED", CORAL),
+        _ if is_local_cancellation_entry(e) => return ("CANCELLED", muted_amber_tone(p)),
         "provider_failure" | "runner_failure" => return ("ERROR", CORAL),
-        "appraisal_skipped" | "pre_decision_appraisal_skipped" => return ("SKIPPED", p.amber),
-        "control_changed" if is_error_pause_control(e) => return ("PAUSED", CORAL),
+        "recovered_invocation" => {
+            let is_uncertain = e.summary.to_ascii_lowercase().contains("uncertain")
+                || e.full_text.to_ascii_lowercase().contains("uncertain");
+            return if is_uncertain {
+                ("UNCERTAIN", CORAL)
+            } else {
+                ("RECOVERED", p.amber)
+            };
+        }
+        "inference_recovery_scheduled" => return ("RETRY", p.amber),
+        "appraisal_skipped" => return ("SKIPPED", p.amber),
+        "control_changed" if is_error_pause_control(e) => {
+            let is_canceled = e.summary.to_ascii_lowercase().contains("cancel")
+                || e.full_text.to_ascii_lowercase().contains("cancel");
+            return (if is_canceled { "CANCELED" } else { "PAUSED" }, CORAL);
+        }
         "delivery_check" => {
             let tone = if e.summary.starts_with("Check failed") {
                 CORAL

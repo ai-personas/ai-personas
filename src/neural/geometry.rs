@@ -2,7 +2,7 @@
 pub mod history;
 mod member;
 pub mod profile;
-use super::{failure, operations, store, workspace::{byte_digest, controlled}, Result};
+use super::{context, failure, operations, store, workspace::controlled, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -18,6 +18,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         OnceLock,
     },
+    time::Duration,
 };
 
 const PACKAGE: &str = "openscad-wasm-0.0.4";
@@ -26,6 +27,9 @@ const MODULE_SHA256: &str = "129a861c3acc1070ea88d8806fa3c1f286fc5a6cb96d9252fd6
 const MODULE_OBJECT: &str =
     "object:129a861c3acc1070ea88d8806fa3c1f286fc5a6cb96d9252fd6e4f27a88079ab";
 const WORKER: &str = include_str!("openscad_worker.mjs");
+const MAX_WORKER_STDOUT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_WORKER_STDERR_BYTES: u64 = 4 * 1024 * 1024;
+const RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -486,8 +490,17 @@ pub(super) fn validate_render(db: &Connection, input: &Render) -> Result<()> {
 }
 
 pub(super) fn validate_install(db: &Connection, input: &Install) -> Result<()> {
+    validate_install_for(db, None, input)
+}
+
+pub(super) fn validate_install_for(
+    db: &Connection,
+    actor: Option<&str>,
+    input: &Install,
+) -> Result<()> {
     if let Some(source) = &input.source {
-        if byte_digest(db, source)? != MODULE_SHA256 {
+        let res = context::byte_resource_for(db, actor, source)?;
+        if res.digest != MODULE_SHA256 {
             return Err(failure(
                 "Compiler bytes differ from the pinned openscad-wasm 0.0.4 release",
             ));
@@ -496,8 +509,58 @@ pub(super) fn validate_install(db: &Connection, input: &Install) -> Result<()> {
     Ok(())
 }
 
+struct ProcessGroupKillGuard {
+    #[cfg(any(unix, windows))]
+    pgid: Option<u32>,
+    active: bool,
+}
+
+impl ProcessGroupKillGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        #[cfg(not(any(unix, windows)))]
+        let _ = pgid;
+        Self {
+            #[cfg(any(unix, windows))]
+            pgid,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProcessGroupKillGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .pgid
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&p| p > 1)
+        {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(pid) = self.pgid {
+            let mut tk = std::process::Command::new("taskkill");
+            tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::platform::configure_no_window(&mut tk);
+            let _ = tk.status();
+        }
+    }
+}
+
 async fn worker(payload: Vec<u8>, stopped: &mut impl FnMut() -> bool) -> Result<Value> {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let node = super::workspace::node_executable()?;
     controlled(
         async move {
@@ -506,6 +569,7 @@ async fn worker(payload: Vec<u8>, stopped: &mut impl FnMut() -> bool) -> Result<
             allow_read.push(script.launch_path.as_os_str());
             let mut command = tokio::process::Command::new(&node);
             crate::platform::configure_tokio_no_window(&mut command);
+            crate::platform::configure_process_group(command.as_std_mut());
             command.env_clear();
             #[cfg(windows)]
             for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -522,29 +586,121 @@ async fn worker(payload: Vec<u8>, stopped: &mut impl FnMut() -> bool) -> Result<
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()?;
+            let child_pgid = child.id();
+            let mut pg_guard = ProcessGroupKillGuard::new(child_pgid);
             let mut stdin = child
                 .stdin
                 .take()
                 .ok_or_else(|| failure("OpenSCAD worker input unavailable"))?;
+            let stdout_pipe = child
+                .stdout
+                .take()
+                .ok_or_else(|| failure("OpenSCAD worker stdout unavailable"))?;
+            let mut stderr_pipe = child
+                .stderr
+                .take()
+                .ok_or_else(|| failure("OpenSCAD worker stderr unavailable"))?;
             let send = async move {
                 let res = stdin.write_all(&payload).await;
                 drop(stdin);
                 drop(payload);
                 res
             };
-            let (sent, output) = tokio::join!(send, child.wait_with_output());
+            let read_stdout = async move {
+                let mut buf = Vec::new();
+                let mut limited = stdout_pipe.take(MAX_WORKER_STDOUT_BYTES + 1);
+                limited.read_to_end(&mut buf).await?;
+                drop(limited);
+                Ok::<_, std::io::Error>(buf)
+            };
+            let read_stderr = async move {
+                let mut buf = Vec::new();
+                let mut truncated = false;
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = stderr_pipe.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    let rem = (MAX_WORKER_STDERR_BYTES as usize).saturating_sub(buf.len());
+                    if rem > 0 {
+                        let take = rem.min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Ok::<_, std::io::Error>((buf, truncated))
+            };
+            let timed_outcome = {
+                let io_and_wait = async {
+                    tokio::join!(send, read_stdout, read_stderr, child.wait())
+                };
+                tokio::time::timeout(RENDER_TIMEOUT, io_and_wait).await
+            };
+            let (sent, stdout_res, stderr_res, status_res) = match timed_outcome {
+                Ok(tuple) => {
+                    pg_guard.disarm();
+                    tuple
+                }
+                Err(_) => {
+                    #[cfg(unix)]
+                    if let Some(pid) = child_pgid
+                        .and_then(|id| i32::try_from(id).ok())
+                        .filter(|&p| p > 1)
+                    {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                    #[cfg(windows)]
+                    if let Some(pid) = child_pgid {
+                        let mut tk = tokio::process::Command::new("taskkill");
+                        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        crate::platform::configure_tokio_no_window(&mut tk);
+                        let _ = tk.status().await;
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    pg_guard.disarm();
+                    drop(script);
+                    return Err(failure(format!(
+                        "OpenSCAD render timed out after {}s",
+                        RENDER_TIMEOUT.as_secs()
+                    )));
+                }
+            };
             drop(script);
-            let output = output?;
-            if !output.status.success() {
+            let status = status_res?;
+            let stdout = stdout_res?;
+            let (stderr, stderr_truncated) = stderr_res?;
+            if !status.success() {
+                let mut err_text = String::from_utf8_lossy(&stderr).into_owned();
+                if stderr_truncated {
+                    err_text.push_str(" ... [stderr truncated]");
+                }
                 return Err(failure(format!(
-                    "OpenSCAD worker exited with {}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
+                    "OpenSCAD worker exited with {status}: {err_text}"
+                )));
+            }
+            if (stdout.len() as u64) > MAX_WORKER_STDOUT_BYTES {
+                return Err(failure(format!(
+                    "OpenSCAD worker stdout exceeded {} MiB cap",
+                    MAX_WORKER_STDOUT_BYTES / (1024 * 1024)
                 )));
             }
             sent?;
-            let mut report: Value = serde_json::from_slice(&output.stdout)?;
+            let mut report: Value = serde_json::from_slice(&stdout)?;
             report["host_executable"] = json!(node);
+            if stderr_truncated {
+                report["stderr_truncated"] = json!(true);
+            }
             Ok(report)
         },
         stopped,
@@ -574,14 +730,16 @@ pub async fn install(
     mut stopped: impl FnMut() -> bool,
 ) -> Result<Value> {
     let mut store = store::Store::open(root)?;
-    validate_install(&store.db, input)?;
+    let actor_scope = invocation.map(|_| actor);
+    validate_install_for(&store.db, actor_scope, input)?;
     if let Some(mut installed) = existing(&store.db)? {
         store::bytes(&store.db, MODULE_SHA256)?;
         installed["already_installed"] = json!(true);
         return Ok(installed);
     }
     let (module, source) = if let Some(reference) = &input.source {
-        (store::bytes(&store.db, MODULE_SHA256)?, reference.as_str())
+        let res = context::byte_resource_for(&store.db, actor_scope, reference)?;
+        (res.bytes, reference.as_str())
     } else {
         let bytes = controlled(
             async {
@@ -657,12 +815,18 @@ pub fn measure(bytes: &[u8]) -> Result<Value> {
 }
 
 pub async fn inspect(root: &Path, input: Inspect) -> Result<Value> {
+    inspect_for(root, None, input).await
+}
+
+pub async fn inspect_for(root: &Path, actor: Option<&str>, input: Inspect) -> Result<Value> {
     let root = root.to_owned();
+    let actor = actor.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
         let mut store = store::Store::open(&root)?;
         let source = store.snapshot(|db| {
-            member::MeshInput::read(
+            member::MeshInput::read_for(
                 db,
+                actor.as_deref(),
                 &input.reference,
                 input.member.as_deref(),
                 input.edition.as_deref(),
@@ -681,7 +845,8 @@ pub async fn inspect(root: &Path, input: Inspect) -> Result<Value> {
         }
         let finish = |db: &rusqlite::Transaction<'_>| -> Result<_> {
             source.retain(db, &mut result)?;
-            result["render_history"] = history::lookup(db, &history::Lookup::first(lookup))?;
+            result["render_history"] =
+                history::lookup_for(db, actor.as_deref(), &history::Lookup::first(lookup))?;
             Ok(result)
         };
         if source.member.is_some() {
@@ -695,6 +860,15 @@ pub async fn inspect(root: &Path, input: Inspect) -> Result<Value> {
 
 pub async fn render(
     root: &Path,
+    input: &Render,
+    stopped: impl FnMut() -> bool,
+) -> Result<Value> {
+    render_for(root, None, input, stopped).await
+}
+
+pub async fn render_for(
+    root: &Path,
+    actor: Option<&str>,
     input: &Render,
     mut stopped: impl FnMut() -> bool,
 ) -> Result<Value> {
@@ -713,8 +887,9 @@ pub async fn render(
     let mut supplied = Vec::with_capacity(project_paths.len());
     let mut entry = None;
     for (index, (path, reference)) in project_paths.into_iter().enumerate() {
-        let digest = byte_digest(&store.db, &reference)?;
-        let bytes = store::bytes_arc(&store.db, &digest)?;
+        let resource = context::byte_resource_for(&store.db, actor, &reference)?;
+        let digest = resource.digest;
+        let bytes = resource.bytes;
         if reference == input.reference {
             entry = Some(path.clone());
         }
@@ -802,6 +977,15 @@ pub async fn render(
             "node_options":run["node_options"],"environment_keys":run["environment_keys"],"compiler_arguments":run["compiler_arguments"],
             "exit_code":run["exit_code"],"worker_error":run["error"],"diagnostics":format!("object:{log}"),"warnings":warnings,"errors":errors,
             "dependencies":dependencies.map(|d|format!("object:{d}")),"success":false});
+        if run["stderr_truncated"] == true {
+            result["stderr_truncated"] = json!(true);
+        }
+        if run["messages_truncated"] == true {
+            result["messages_truncated"] = json!(true);
+        }
+        if let Some(dropped) = run.get("messages_dropped").filter(|v| !v.is_null()) {
+            result["messages_dropped"] = dropped.clone();
+        }
         if let Some((bytes,geometry))=output {
             let digest=store::put_bytes(db,"model/stl",&bytes)?;
             result["mesh"]=json!(format!("object:{digest}"));result["bytes"]=json!(bytes.len());

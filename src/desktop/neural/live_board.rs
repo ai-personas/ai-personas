@@ -527,42 +527,6 @@ impl TurnVoice {
     }
 }
 
-fn is_peer_coordination_wake(body: &Value) -> bool {
-    for key in ["kind", "wake_kind"] {
-        if let Some(kind) = body[key].as_str() {
-            if kind.eq_ignore_ascii_case("peer_coordination")
-                || kind.eq_ignore_ascii_case("user_wait_grace")
-            {
-                return true;
-            }
-        }
-    }
-    let reason = s(body, "reason");
-    if reason.is_empty() {
-        return false;
-    }
-    [
-        "peer coordination",
-        "peer-coordination",
-        "grace period",
-        "no user reply",
-        "no user response",
-        "unanswered",
-        "waiting for a user",
-        "waiting for user",
-        "waiting for the user",
-        "waiting on user",
-        "awaiting user",
-        "awaiting a user",
-        "answer each other",
-        "advance conditional",
-        "conditional craft",
-        "user_message",
-    ]
-    .iter()
-    .any(|needle| desktop_fmt::contains_ascii_ci(reason, needle))
-}
-
 fn timeline_accent(event: &Value, p: theme::Palette) -> Option<Color32> {
     if is_problem_event(event) {
         return Some(p.ink(PEER_CONCERN_COLOR));
@@ -582,11 +546,6 @@ fn timeline_accent(event: &Value, p: theme::Palette) -> Option<Color32> {
         } else {
             p.ink(theme::ACCENT)
         }),
-        "room_quiescent_wake" => Some(p.ink(if is_peer_coordination_wake(&event["body"]) {
-            TEAL
-        } else {
-            theme::BLUE
-        })),
         _ => None,
     }
 }
@@ -1106,24 +1065,69 @@ enum SwimlaneAction {
     FilterPersona(String),
 }
 
-fn stance_whisper_drives(decisions: &[Value], invocation: &str) -> Vec<String> {
-    if invocation.is_empty() {
+fn stance_whisper_drives(
+    decisions: &[Value],
+    invocation: &str,
+    actor: &str,
+    work: &str,
+    participations: &[Value],
+    evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
+    characters: &BTreeMap<String, data::Character>,
+) -> Vec<String> {
+    if !invocation.is_empty() {
+        if let Some(d) = decisions
+            .iter()
+            .rev()
+            .find(|d| d["invocation"].as_str() == Some(invocation))
+        {
+            let from_legacy: Vec<String> = d
+                .get("character_stance")
+                .and_then(|st| st.get("leading_drives"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(journal::clean_axis_label)
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect();
+            if !from_legacy.is_empty() {
+                return from_legacy;
+            }
+            let from_state: Vec<String> = d
+                .get("character_state")
+                .and_then(|st| st.get("dominant_poles"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.get("axis").and_then(Value::as_str).or_else(|| item.as_str()))
+                .map(journal::clean_axis_label)
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect();
+            if !from_state.is_empty() {
+                return from_state;
+            }
+        }
+    }
+    if actor.is_empty() {
         return Vec::new();
     }
-    decisions
+    let eval = participations
         .iter()
-        .rev()
-        .find(|d| d["invocation"].as_str() == Some(invocation))
-        .and_then(|d| d.get("character_stance"))
-        .and_then(|st| st.get("leading_drives"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(journal::clean_axis_label)
-        .filter(|s| !s.is_empty())
-        .take(3)
-        .collect()
+        .map(|r| &r["body"])
+        .find(|b| b["work"] == work && b["persona"] == actor)
+        .and_then(|b| b["last_evaluation"].as_str())
+        .and_then(|eref| evaluations.get(eref))
+        .or_else(|| characters.get(actor).map(|c| &c.baseline));
+    eval.map(|ev| {
+        widgets::top_drives(ev, 3)
+            .into_iter()
+            .map(|(axis, _)| journal::clean_axis_label(&axis))
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 impl App {
@@ -1425,7 +1429,15 @@ impl App {
                 tip.push_str(&format!(" · {heading}"));
             }
             if is_persona {
-                let drives = stance_whisper_drives(&self.character_decisions, s(ev, "invocation"));
+                let drives = stance_whisper_drives(
+                    &self.character_decisions,
+                    s(ev, "invocation"),
+                    actor,
+                    &self.work,
+                    self.records("participation"),
+                    &self.snapshot.evaluations,
+                    &self.snapshot.characters,
+                );
                 if !drives.is_empty() {
                     tip.push_str(&format!("\nStance: ↑ {}", drives.join(" · ↑ ")));
                 }
@@ -1704,15 +1716,22 @@ impl App {
             .iter()
             .filter(|r| open_activity && r["body"]["work"] == self.work && work_status::current_wait(&r["body"]))
             .count();
-        let paused_personas: Vec<String> = people
+        let stopped_count = self
+            .records("participation")
             .iter()
-            .filter(|id| {
-                self.records("controls").iter().any(|c| {
-                    c["state"] != "running"
-                        && s(c, "scope").strip_prefix("persona:") == Some(id.as_str())
-                })
+            .filter(|r| open_activity && r["body"]["work"] == self.work && work_status::current_stop(&r["body"]))
+            .count();
+        let paused_personas: Vec<(String, bool)> = people
+            .iter()
+            .filter_map(|id| {
+                self.records("controls")
+                    .iter()
+                    .find(|c| {
+                        c["state"] != "running"
+                            && s(c, "scope").strip_prefix("persona:") == Some(id.as_str())
+                    })
+                    .map(|c| (id.clone(), s(c, "state") == "canceled"))
             })
-            .cloned()
             .collect();
         let stream = calls
             .iter()
@@ -1774,9 +1793,25 @@ impl App {
         } else if let Some((_, control, _)) = &blocked {
             (format!("Scheduling {control}"), PEER_CONCERN_COLOR)
         } else if !paused_personas.is_empty() {
+            let any_canceled = paused_personas.iter().any(|(_, c)| *c);
+            let label = if any_canceled {
+                counted(
+                    paused_personas.len() as u64,
+                    "persona held (canceled)",
+                    "personas held (canceled)",
+                )
+            } else {
+                counted(
+                    paused_personas.len() as u64,
+                    "persona paused",
+                    "personas paused",
+                )
+            };
+            (label, PEER_CONCERN_COLOR)
+        } else if waiting_count > 0 && stopped_count > 0 {
             (
-                counted(paused_personas.len() as u64, "persona paused", "personas paused"),
-                PEER_CONCERN_COLOR,
+                format!("{waiting_count} waiting · {stopped_count} stopped"),
+                theme::ACCENT,
             )
         } else if waiting_count > 0 {
             (
@@ -1785,6 +1820,14 @@ impl App {
                     counted(waiting_count as u64, "persona", "personas")
                 ),
                 theme::ACCENT,
+            )
+        } else if stopped_count > 0 {
+            (
+                format!(
+                    "{} stopped",
+                    counted(stopped_count as u64, "persona", "personas")
+                ),
+                p.muted,
             )
         } else if !retained.is_empty() {
             (
@@ -1818,6 +1861,7 @@ impl App {
 
         let mut filter_person: Option<String> = None;
         let mut enable_scope: Option<String> = None;
+        let mut set_work_control: Option<(&'static str, &'static str)> = None;
         let mut review_choice = None;
         let mut swimlane_action: Option<SwimlaneAction> = None;
         let can_review = self.dialog.is_none() && !self.busy;
@@ -1845,7 +1889,8 @@ impl App {
                     }
                     ui.separator();
                     self.live_shortcuts(ui, people);
-                    if let Some((scope, _, _)) = &blocked {
+                    if let Some((scope, ctrl_state, _)) = &blocked {
+                        let is_canceled = ctrl_state == "canceled";
                         if ui
                             .add_enabled(
                                 !self.busy,
@@ -1861,7 +1906,29 @@ impl App {
                         {
                             enable_scope = Some(scope.clone());
                         }
-                    } else if let Some(first_paused) = paused_personas.first() {
+                        if !ended
+                            && !is_canceled
+                            && ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(
+                                        RichText::new("Cancel")
+                                            .size(12.0_f32)
+                                            .color(p.ink(PEER_CONCERN_COLOR)),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(
+                                    "Cancel scheduling for this activity and abort in-flight work",
+                                )
+                                .clicked()
+                        {
+                            set_work_control = Some((
+                                "canceled",
+                                "Operator canceled activity scheduling in Live Command Room",
+                            ));
+                        }
+                    } else if let Some((first_paused, _)) = paused_personas.first() {
                         let label = if paused_personas.len() == 1 {
                             format!("Enable {}", self.label(first_paused))
                         } else {
@@ -1881,13 +1948,70 @@ impl App {
                                 )
                                 .small(),
                             )
-                            .on_hover_text("Re-enable scheduling for paused persona")
+                            .on_hover_text("Re-enable scheduling for held persona")
                             .clicked()
                         {
                             enable_scope = Some(format!("persona:{first_paused}"));
                         }
                     }
-                    if self.has_resumable_participants() && self.resume_all_button(ui) {
+                    if !ended && blocked.is_none() {
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new("Pause")
+                                        .size(12.0_f32)
+                                        .color(p.ink(theme::ACCENT)),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text("Pause scheduling for this activity (in-flight calls settle)")
+                            .clicked()
+                        {
+                            set_work_control = Some((
+                                "paused",
+                                "Operator paused activity scheduling in Live Command Room",
+                            ));
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new("Cancel")
+                                        .size(12.0_f32)
+                                        .color(p.ink(PEER_CONCERN_COLOR)),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(
+                                "Cancel scheduling for this activity and abort in-flight work",
+                            )
+                            .clicked()
+                        {
+                            set_work_control = Some((
+                                "canceled",
+                                "Operator canceled activity scheduling in Live Command Room",
+                            ));
+                        }
+                    }
+                    if blocked.is_none()
+                        && self.has_resumable_participants()
+                        && ui
+                            .add_enabled(
+                                !self.busy && self.dialog.is_none(),
+                                egui::Button::new(
+                                    RichText::new("Resume all…").size(12.0_f32),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(
+                                "Review everyone waiting or stopped in this activity before requesting new decisions.",
+                            )
+                            .on_disabled_hover_text(
+                                "Finish the current action or close its form first.",
+                            )
+                            .clicked()
+                    {
                         self.review_resume_all();
                     }
                     if following {
@@ -1908,14 +2032,14 @@ impl App {
                         if ui
                             .add_enabled(
                                 self.can_start_run(),
-                                theme::primary("Run activity"),
+                                theme::primary("Run workspace"),
                             )
                             .on_hover_text(
-                                "Run eligible turns in this activity and listen for live updates",
+                                "Run eligible turns across this workspace and listen for live updates",
                             )
                             .clicked()
                         {
-                            self.follow_activity(ui.ctx());
+                            self.start_follow(ui.ctx(), None);
                         }
                     }
                     if wide && ui.available_width() >= 180.0_f32 {
@@ -1956,7 +2080,7 @@ impl App {
                             let is_active = has_worker
                                 || active_call.is_some()
                                 || active_effect.is_some();
-                            let is_paused = paused_personas.iter().any(|id| id == person);
+                            let is_paused = paused_personas.iter().any(|(id, _)| id == person);
                             let part_rec = self.records("participation").iter().find(|r| {
                                 r["body"]["work"] == self.work && r["body"]["persona"] == *person
                             });
@@ -2212,6 +2336,15 @@ impl App {
                     reason: format!("Operator enabled scheduling for {scope} in Live Command Room"),
                 },
             );
+        } else if let Some((state, reason)) = set_work_control {
+            self.command(
+                ui.ctx(),
+                Command::Control {
+                    scope: format!("work:{}", self.work),
+                    state: state.into(),
+                    reason: reason.into(),
+                },
+            );
         }
         if let Some(choice) = review_choice {
             self.review_continuation(choice);
@@ -2256,14 +2389,20 @@ impl App {
             })
             .map(|c| {
                 let scope = s(c, "scope");
+                let is_canceled = s(c, "state") == "canceled";
+                let verb = if is_canceled { "canceled" } else { "paused" };
                 let label = if scope == "global" {
-                    "All scheduling paused".to_owned()
+                    format!("All scheduling {verb}")
                 } else if scope == "admission" {
-                    "New calls paused".to_owned()
+                    if is_canceled {
+                        "New calls canceled".to_owned()
+                    } else {
+                        "Draining (new calls paused)".to_owned()
+                    }
                 } else if let Some(pid) = scope.strip_prefix("persona:") {
-                    format!("{} paused", self.label(pid))
+                    format!("{} {verb}", self.label(pid))
                 } else if scope == work_scope {
-                    "Activity scheduling paused".to_owned()
+                    format!("Activity scheduling {verb}")
                 } else {
                     format!("{} {}", scope.replace(':', " "), s(c, "state"))
                 };
@@ -2576,7 +2715,13 @@ impl App {
             .iter()
             .find(|r| r["body"]["work"] == self.work && r["body"]["persona"] == person)
             .cloned();
-        let can_message = part_rec.is_some();
+        let can_message = part_rec.as_ref().is_some_and(|r| {
+            let b = &r["body"];
+            b["declined"] != true
+                && !b["departure"].is_string()
+                && !b["departure"].is_object()
+                && !b["closed_by_activity"].is_string()
+        });
         let is_paused = self.records("controls").iter().any(|c| {
             c["state"] != "running" && s(c, "scope").strip_prefix("persona:") == Some(person)
         });
@@ -3165,6 +3310,12 @@ impl App {
                             .selected_text(selected_label)
                             .show_ui(ui, |ui| {
                                 for (filter, _) in Filter::OPTIONS {
+                                    if filter == Filter::Broadcasts
+                                        && broadcast_count == 0
+                                        && self.live_board.filter != Filter::Broadcasts
+                                    {
+                                        continue;
+                                    }
                                     let text = option_label(filter);
                                     let rich = if filter == Filter::Problems && problem_count > 0 {
                                         RichText::new(text).color(p.ink(PEER_CONCERN_COLOR))
@@ -3851,9 +4002,7 @@ impl App {
                                                 (
                                                     format!("→ {lbl}"),
                                                     self.color(to),
-                                                    format!(
-                                                        "Addressed to {lbl} ({to}) · visible to peers in this work"
-                                                    ),
+                                                    format!("Addressed to {lbl} ({to})"),
                                                 )
                                             } else {
                                                 (
@@ -3897,7 +4046,15 @@ impl App {
                             });
                             if persona {
                                 let inv = s(event, "invocation");
-                                let drives = stance_whisper_drives(&self.character_decisions, inv);
+                                let drives = stance_whisper_drives(
+                                    &self.character_decisions,
+                                    inv,
+                                    actor,
+                                    &self.work,
+                                    self.records("participation"),
+                                    &self.snapshot.evaluations,
+                                    &self.snapshot.characters,
+                                );
                                 if !drives.is_empty() {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0_f32;
@@ -4031,15 +4188,6 @@ impl App {
                                         }
                                         ui.label(design::semibold(&who, 14.0_f32).color(tint))
                                             .on_hover_text(actor);
-                                        if kind == "room_quiescent_wake" {
-                                            let (wake_badge, wake_color) =
-                                                if is_peer_coordination_wake(body) {
-                                                    ("Peer coordination wake", TEAL)
-                                                } else {
-                                                    ("Mutual-wait recovery", theme::BLUE)
-                                                };
-                                            theme::badge(ui, wake_badge, wake_color);
-                                        }
                                         if !heading.is_empty() {
                                             ui.label(
                                                 RichText::new(&heading)
@@ -4625,7 +4773,13 @@ impl App {
                     "message" | "reply" | "request_reply" | "requester_message"
                 )
                 && self.records("participation").iter().any(|r| {
-                    r["body"]["work"] == self.work && r["body"]["persona"] == actor
+                    let b = &r["body"];
+                    b["work"] == self.work
+                        && b["persona"] == actor
+                        && b["declined"] != true
+                        && !b["departure"].is_string()
+                        && !b["departure"].is_object()
+                        && !b["closed_by_activity"].is_string()
                 })
             {
                 has_primary = true;
@@ -4842,49 +4996,6 @@ impl App {
             "provider_failure" => format!("reported a provider failure for {target}"),
             "decision_rejected" => format!("rejected a decision from {target}"),
             "explicit_resume" => format!("requested a decision from {target}"),
-            "room_quiescent_wake" => {
-                let waiting = body["waiting_participants"]
-                    .as_array()
-                    .map_or(0, Vec::len);
-                let unfinished = body["unfinished_outcomes_count"].as_u64().unwrap_or(0);
-                if is_peer_coordination_wake(body) {
-                    match (waiting, unfinished) {
-                        (0, 0) => {
-                            "woke waiting peers to coordinate while awaiting user reply".into()
-                        }
-                        (w, 0) => format!(
-                            "woke {} to coordinate while awaiting user reply",
-                            counted(w as u64, "waiting peer", "waiting peers")
-                        ),
-                        (0, u) => format!(
-                            "woke waiting peers to coordinate · {} unfinished",
-                            counted(u, "outcome", "outcomes")
-                        ),
-                        (w, u) => format!(
-                            "woke {} to coordinate · {} unfinished",
-                            counted(w as u64, "waiting peer", "waiting peers"),
-                            counted(u, "outcome", "outcomes")
-                        ),
-                    }
-                } else {
-                    match (waiting, unfinished) {
-                        (0, 0) => "woke waiting participants to break a mutual wait".into(),
-                        (w, 0) => format!(
-                            "woke {} to break a mutual wait",
-                            counted(w as u64, "waiting participant", "waiting participants")
-                        ),
-                        (0, u) => format!(
-                            "woke waiting participants · {} unfinished",
-                            counted(u, "outcome", "outcomes")
-                        ),
-                        (w, u) => format!(
-                            "woke {} · {} unfinished",
-                            counted(w as u64, "waiting participant", "waiting participants"),
-                            counted(u, "outcome", "outcomes")
-                        ),
-                    }
-                }
-            }
             "requirements_amended" => "amended the brief".into(),
             "activity_dissolved" => "ended the activity".into(),
             "activity_reopened" => "reopened the activity".into(),

@@ -24,7 +24,7 @@ enum Filter {
     #[default]
     All,
     FullQuestion,
-    Practice,
+    Trials,
     Switch,
 }
 
@@ -140,7 +140,7 @@ impl History {
                             .iter()
                             .filter(|r| r["full_question_supplied"] == true)
                             .count();
-                        let practice_count = all_rows
+                        let trial_count = all_rows
                             .iter()
                             .filter(|r| {
                                 r["application"].is_string()
@@ -186,7 +186,7 @@ impl History {
                         let filter_items = [
                             (Filter::All, "All decisions", Some(all_rows.len())),
                             (Filter::FullQuestion, "Full question inputs", Some(full_q_count)),
-                            (Filter::Practice, "Practice trail", Some(practice_count)),
+                            (Filter::Trials, "Trial & application trail", Some(trial_count)),
                             (Filter::Switch, "Switch choices", Some(switch_count)),
                         ];
                         if design::segmented_tabs(
@@ -204,7 +204,7 @@ impl History {
                             .filter(|r| match self.filter {
                                 Filter::All => true,
                                 Filter::FullQuestion => r["full_question_supplied"] == true,
-                                Filter::Practice => {
+                                Filter::Trials => {
                                     r["application"].is_string()
                                         || ["application_reads", "revisions_written"]
                                             .iter()
@@ -225,11 +225,11 @@ impl History {
                             Filter::FullQuestion => {
                                 ui.weak("These inputs contained the question itself. Receiving it is not an explicit use.");
                             }
-                            Filter::Practice if rows.is_empty() => {
-                                ui.weak("No practice entry on this timeline.");
+                            Filter::Trials if rows.is_empty() => {
+                                ui.weak("No trial or application entry on this timeline.");
                             }
-                            Filter::Practice => {
-                                ui.weak("Newest first · What was tried, what came back, and what the owner concluded.");
+                            Filter::Trials => {
+                                ui.weak("Newest first · What was trialed or applied, what came back, and what the owner concluded.");
                             }
                             Filter::Switch if rows.is_empty() => {
                                 ui.weak("No decision on this timeline chose activation or rollback.");
@@ -306,15 +306,15 @@ impl History {
                                         if self.filter == Filter::Switch {
                                             model::switch_heading(ui, row);
                                             ui.small(excerpt(activity, 92)).on_hover_text(activity);
-                                        } else if self.filter == Filter::Practice {
+                                        } else if self.filter == Filter::Trials {
                                             let phase = if !findings.is_empty() {
                                                 "Judged the outcome"
                                             } else if row["application_detail"]["action"].is_object() {
-                                                "Tried a practice"
+                                                "Trialed a concrete action"
                                             } else if row["application"].is_string() {
                                                 "Applied the question"
                                             } else if !app_reads.is_empty() {
-                                                "Received an earlier application"
+                                                "Received an earlier trial record"
                                             } else if revisions.iter().any(|r| r.ends_with("@1")) {
                                                 "Opened the question"
                                             } else {
@@ -477,8 +477,8 @@ impl History {
                                                             Some("search_result") => {
                                                                 "Found in search"
                                                             }
-                                                            Some("practice_receipt") => {
-                                                                "Full practice plan supplied"
+                                                            Some("trial_receipt" | "practice_receipt") => {
+                                                                "Full trial plan supplied"
                                                             }
                                                             Some("selected_record") => {
                                                                 "Selected full record"

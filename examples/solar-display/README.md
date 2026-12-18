@@ -1,6 +1,6 @@
 # Solar display plate and receiving card
 
-These are the unchanged files issued by the Studio personas in the [field-packet trial](../../docs/field-packet-trial.md).
+These are the unchanged files issued by the Studio personas in the field-packet trial.
 
 **[Take the volunteer field packet](volunteer-field-packet.zip)** — the original Studio download from Ada’s still-open pickup request. Open `Request.html` for Ada’s instructions and take the SVG in `Files.zip` to the shop.
 

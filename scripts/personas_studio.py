@@ -129,6 +129,8 @@ def session(root, operator):
                 continue
             if line in ("task", "social"):
                 text = ask("Desired result" if line == "task" else "Opening topic (optional)")
+                if line == "task" and not text:
+                    raise ValueError("Enter a desired result for a task.")
                 invited = ask("Invite persona IDs, separated by commas")
                 args = ["request", text] if line == "task" else ["social", "--topic", text]
                 call(root, operator, [*args, "--invite", invited])
@@ -141,7 +143,7 @@ def session(root, operator):
 
 def main():
     parser = argparse.ArgumentParser(description="Open a numerical Personas Studio workspace.")
-    parser.add_argument("--progress", "--state-root", dest="root", type=Path)
+    parser.add_argument("--state-root", "--progress", dest="root", type=Path)
     parser.add_argument("--operator", default="user")
     options = parser.parse_args()
     print("PERSONAS  /  STUDIO")

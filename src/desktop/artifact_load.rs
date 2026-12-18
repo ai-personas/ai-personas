@@ -3,20 +3,18 @@ use super::*;
 use crate::desktop::renderers::{
     self, FileProbe, ProbeConfidence, RenderInput, RenderProfile, RendererGroup, RendererRegistry,
 };
-use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, Write};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ARCHIVE_LIST_ENTRIES: usize = 100_000;
 const ARTIFACT_CACHE_MAX_ENTRIES: usize = 32;
 const ARTIFACT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ArtifactCacheKey {
@@ -143,10 +141,6 @@ fn with_artifact_cache<R>(f: impl FnOnce(&mut ArtifactBlobCache) -> R) -> R {
     f(&mut guard)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 fn canonicalize_cache_path(path: &Path) -> Option<PathBuf> {
     ai_personas::platform::canonicalize(path)
         .or_else(|_| std::fs::canonicalize(path))
@@ -169,110 +163,6 @@ fn file_stat_unchanged(file: &File, expected_modified: SystemTime, expected_size
     })
 }
 
-fn normalize_sha256_digest(digest: &str) -> Option<String> {
-    let bare = digest.strip_prefix("object:").unwrap_or(digest).trim();
-    if bare.len() != 64 || !bare.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(bare.to_ascii_lowercase())
-}
-
-fn decompress_zstd_slice_capped(compressed: &[u8], limit: u64) -> Result<Vec<u8>, String> {
-    let mut decoder = zstd::stream::Decoder::new(Cursor::new(compressed))
-        .map_err(|e| format!("Could not initialize Zstandard decoder: {e}"))?;
-    read_capped(&mut decoder, limit)
-}
-
-fn decode_verified_sqlite_object_bytes(
-    raw: Vec<u8>,
-    expected_digest: &str,
-) -> Result<Vec<u8>, String> {
-    if sha256_hex(&raw) == expected_digest {
-        return Ok(raw);
-    }
-    // Support transparent Zstandard compression in `neural.sqlite` `objects.bytes`
-    // (either a raw Zstandard frame or a short magic envelope header followed by a frame).
-    let header_window = &raw[..raw.len().min(28)];
-    if let Some(frame_offset) = header_window
-        .windows(4)
-        .position(|w| w == ZSTD_FRAME_MAGIC)
-    {
-        if let Ok(decompressed) =
-            decompress_zstd_slice_capped(&raw[frame_offset..], MAX_DECODE_BYTES)
-        {
-            if sha256_hex(&decompressed) == expected_digest {
-                return Ok(decompressed);
-            }
-        }
-    }
-    Err("Retained object digest mismatch.".into())
-}
-
-/// Read an immutable content-addressed `objects.bytes` payload from SQLite by SHA-256
-/// digest (or `object:<sha256>` reference), using `prepare_cached`, transparent Zstandard
-/// decompression, SHA-256 verification, and the bounded 32-entry / 32 MiB LRU cache.
-#[allow(dead_code)]
-pub(crate) fn read_sqlite_object_shared(
-    db: &rusqlite::Connection,
-    digest: &str,
-) -> Result<Arc<[u8]>, String> {
-    let normalized = normalize_sha256_digest(digest)
-        .ok_or_else(|| format!("Invalid SQLite object digest: {digest}"))?;
-    let key = ArtifactCacheKey::ObjectDigest(normalized.clone());
-    if let Some(cached) = with_artifact_cache(|cache| cache.get(&key)) {
-        let mut exists_stmt = db
-            .prepare_cached("SELECT 1 FROM objects WHERE digest = ?1")
-            .map_err(|e| e.to_string())?;
-        if exists_stmt
-            .exists([normalized.as_str()])
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(cached);
-        }
-    }
-    let raw_len: i64 = {
-        let mut len_stmt = db
-            .prepare_cached("SELECT length(bytes) FROM objects WHERE digest = ?1")
-            .map_err(|e| e.to_string())?;
-        len_stmt
-            .query_row([normalized.as_str()], |row| row.get(0))
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("Missing retained object: object:{normalized}"))?
-    };
-    let raw_len_u64 =
-        u64::try_from(raw_len).map_err(|_| "Invalid negative SQLite object size.".to_owned())?;
-    if raw_len_u64 > MAX_DECODE_BYTES {
-        return Err(format!(
-            "File ({}) exceeds the {} preview memory limit.",
-            size_label(raw_len_u64),
-            size_label(MAX_DECODE_BYTES)
-        ));
-    }
-    let raw: Vec<u8> = {
-        let mut blob_stmt = db
-            .prepare_cached("SELECT bytes FROM objects WHERE digest = ?1")
-            .map_err(|e| e.to_string())?;
-        blob_stmt
-            .query_row([normalized.as_str()], |row| row.get(0))
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("Missing retained object: object:{normalized}"))?
-    };
-    let decoded = decode_verified_sqlite_object_bytes(raw, &normalized)?;
-    Ok(with_artifact_cache(|cache| {
-        cache.intern_digest(normalized, decoded)
-    }))
-}
-
-#[allow(dead_code)]
-pub(crate) fn read_sqlite_object(
-    db: &rusqlite::Connection,
-    digest: &str,
-) -> Result<Vec<u8>, String> {
-    Ok(read_sqlite_object_shared(db, digest)?.as_ref().to_vec())
-}
-
 fn open_regular_local_file(
     path: &Path,
     not_regular_msg: &'static str,
@@ -293,48 +183,6 @@ fn open_regular_local_file(
         return Err(not_regular_msg.into());
     }
     Ok((file, meta))
-}
-
-#[allow(dead_code)]
-pub(crate) fn read_file_shared(path: &Path) -> Result<Arc<[u8]>, String> {
-    let (mut file, meta) = open_regular_local_file(path, "This path is not a regular file.")?;
-    if meta.len() > MAX_DECODE_BYTES {
-        return Err(format!(
-            "File ({}) exceeds the {} preview memory limit.",
-            size_label(meta.len()),
-            size_label(MAX_DECODE_BYTES)
-        ));
-    }
-    let cache_key = file_cache_key(path, &meta);
-    if let Some(ref key) = cache_key {
-        if let Some(cached) = with_artifact_cache(|cache| cache.get(key)) {
-            return Ok(cached);
-        }
-    }
-    let bytes = read_capped_with_hint(&mut file, MAX_DECODE_BYTES, Some(meta.len()))?;
-    let shared: Arc<[u8]> = Arc::from(bytes);
-    if shared.len() <= ARTIFACT_CACHE_MAX_BYTES {
-        if let Some(ArtifactCacheKey::FileStat {
-            canonical_path,
-            modified,
-            size,
-        }) = cache_key
-        {
-            if shared.len() as u64 == size && file_stat_unchanged(&file, modified, size) {
-                with_artifact_cache(|cache| {
-                    cache.insert(
-                        ArtifactCacheKey::FileStat {
-                            canonical_path,
-                            modified,
-                            size,
-                        },
-                        Arc::clone(&shared),
-                    );
-                });
-            }
-        }
-    }
-    Ok(shared)
 }
 
 pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
@@ -400,15 +248,6 @@ fn read_capped_with_hint(
         ));
     }
     Ok(bytes)
-}
-
-fn read_capped(reader: &mut impl Read, limit: u64) -> Result<Vec<u8>, String> {
-    read_capped_with_hint(reader, limit, None)
-}
-
-#[allow(dead_code)]
-fn read_all(reader: &mut impl Read) -> Result<Vec<u8>, String> {
-    read_capped(reader, MAX_DECODE_BYTES)
 }
 
 struct OpenedInput {
@@ -680,23 +519,6 @@ impl Source {
         opened.load_shared_capped(MAX_DECODE_BYTES)
     }
 
-    #[allow(dead_code)]
-    pub(super) fn bytes(&self, cancel: &native_preview::Cancellation) -> Result<Vec<u8>, String> {
-        let mut opened = self.open_input_cached(cancel)?;
-        if opened.len > MAX_DECODE_BYTES {
-            return Err(format!(
-                "File ({}) exceeds the {} preview memory limit.",
-                size_label(opened.len),
-                size_label(MAX_DECODE_BYTES)
-            ));
-        }
-        if opened.cached.is_some() || opened.len <= ARTIFACT_CACHE_MAX_BYTES as u64 {
-            return Ok(opened.load_shared_capped(MAX_DECODE_BYTES)?.as_ref().to_vec());
-        }
-        opened.file.rewind().map_err(|e| e.to_string())?;
-        read_capped_with_hint(&mut opened.file, MAX_DECODE_BYTES, Some(opened.len))
-    }
-
     fn companion(&self, cancel: &native_preview::Cancellation) -> Option<Self> {
         match self {
             Self::File(p) => {
@@ -859,7 +681,6 @@ pub(super) fn scan(root: &Path, show_hidden: bool) -> Result<Catalog, String> {
                     size: meta.len(),
                     source: Source::File(path),
                     details: None,
-                    citation_message: None,
                 });
             }
         }
@@ -871,142 +692,6 @@ pub(super) fn scan(root: &Path, show_hidden: bool) -> Result<Catalog, String> {
         "Files in this runtime’s working folder; shared across its tasks.".into()
     };
     Ok(Catalog { files, note })
-}
-
-pub(super) fn recorded(source: super::super::helpers::ResultFiles) -> Result<Catalog, String> {
-    use super::super::journal::{decode, digest, require};
-    let directory = Arc::new(
-        tempfile::Builder::new()
-            .prefix("personas-preview-")
-            .tempdir()
-            .map_err(|e| e.to_string())?,
-    );
-    let root = directory.path().join("files");
-    let exported = source.export(&root)?;
-    let note = "Exact delivered and cited files from replies, with source information. A citation is not a formal release or task completion.";
-    if exported["status"] == "no_exportable_files" {
-        return Ok(Catalog {
-            files: vec![],
-            note: note.into(),
-        });
-    }
-    require(
-        exported["status"] == "exported" && exported["inference_performed"] == false,
-        "The runtime did not return a recorded-file export.",
-    )?;
-    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let manifest = exported["files"]
-        .as_array()
-        .ok_or("Exported file metadata is missing.")?;
-    let mut parsed_records: HashMap<PathBuf, serde_json::Value> = HashMap::new();
-    let mut read_record = |path: &Path| -> Result<serde_json::Value, String> {
-        if let Some(cached) = parsed_records.get(path) {
-            return Ok(cached.clone());
-        }
-        let entry = manifest
-            .iter()
-            .find(|entry| entry["path"].as_str().is_some_and(|p| Path::new(p) == path))
-            .ok_or("The preview source record is missing from its export.")?;
-        let bytes = read_file_shared(path)?;
-        require(
-            entry["sha256"] == digest(&bytes)
-                && entry["bytes"].as_u64() == Some(bytes.len() as u64),
-            "The preview source record changed after export.",
-        )?;
-        let value = decode(&bytes)?;
-        parsed_records.insert(path.to_path_buf(), value.clone());
-        Ok(value)
-    };
-    let context = read_record(&root.join("export-context.json"))?;
-    let mut files = Vec::new();
-    for entry in manifest {
-        let path = PathBuf::from(
-            entry["path"]
-                .as_str()
-                .ok_or("Exported file path is missing.")?,
-        );
-        let relative = path
-            .strip_prefix(&root)
-            .map_err(|_| "Exported file is outside the preview folder.")?;
-        require(
-            relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "Exported file path is not relative to its preview folder.",
-        )?;
-        let Some(content) = path
-            .parent()
-            .filter(|p| p.file_name().is_some_and(|n| n == "content"))
-        else {
-            continue;
-        };
-        let group = content
-            .parent()
-            .ok_or("The recorded file has no source group.")?;
-        let is_delivery = relative.components().next().is_some_and(|part| {
-            part.as_os_str().to_string_lossy().starts_with("delivery-")
-        });
-        let source = if is_delivery {
-            let receipt = read_record(
-                &group
-                    .parent()
-                    .ok_or("The delivery has no receipt folder.")?
-                    .join("receipt.json"),
-            )?;
-            serde_json::json!({"delivery_receipt":receipt["receipt"],"actor":receipt["body"]["actor"],"release":receipt["body"]["release"]})
-        } else {
-            read_record(&group.join("source.json"))?
-        };
-        let history = source["kind"] == "requested_cited_history_export";
-        let qualifications = read_record(&if history {
-            path.clone()
-        } else {
-            group.join("qualified-bundle.json")
-        })?;
-        let sha256 = entry["sha256"]
-            .as_str()
-            .ok_or("The recorded file digest is missing.")?
-            .to_owned();
-        let size = entry["bytes"]
-            .as_u64()
-            .ok_or("The recorded file size is missing.")?;
-        let label = if is_delivery {
-            "Delivery"
-        } else {
-            source["citation_message"]["sender_label"]
-                .as_str()
-                .unwrap_or("Reply")
-        }
-        .split('/')
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join(" · ");
-        let name = path
-            .file_name()
-            .ok_or("The recorded filename is missing.")?
-            .to_string_lossy();
-        let display = PathBuf::from(format!("{}. {label} — {name}", files.len() + 1));
-        let details = serde_json::to_string_pretty(&serde_json::json!({
-            "source": source, "qualifications": qualifications, "export_context": context,
-            "content_sha256": sha256, "content_bytes": size,
-        }))
-        .map_err(|e| e.to_string())?;
-        files.push(Entry {
-            path: display,
-            size,
-            source: Source::Snapshot {
-                path,
-                sha256,
-                _directory: directory.clone(),
-            },
-            details: Some(details),
-            citation_message: source["citation_message"]["id"].as_str().map(str::to_owned),
-        });
-    }
-    Ok(Catalog {
-        files,
-        note: note.into(),
-    })
 }
 
 fn build_meta(

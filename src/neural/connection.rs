@@ -15,6 +15,7 @@ pub(super) enum Route {
     Codex(AuthRoute),
     PlatformKeyFile(PathBuf),
     OpenRouterKeyFile(PathBuf),
+    ProviderConfig(crate::provider::DirectSettings),
     LocalLlm {
         config: crate::local_llm::WorkspaceLocalLlmConfig,
         model: Option<String>,
@@ -142,12 +143,7 @@ fn resolve_target_model<'a>(
         }
         return trimmed;
     }
-    if previous_mode == AccessMode::LocalLlm && (trimmed.is_empty() || is_hf_model_slug(trimmed)) {
-        if let Some(default_model) = default_cloud_model(target_mode) {
-            return default_model;
-        }
-    }
-    if previous_mode == AccessMode::ColabCli {
+    if matches!(previous_mode, AccessMode::LocalLlm | AccessMode::ColabCli) {
         if let Some(default_model) = default_cloud_model(target_mode) {
             return default_model;
         }
@@ -248,9 +244,15 @@ fn bind_locked(
     super::runner::recover_orphans(store, lock)?;
     let prior = store::required(&store.db, "config", "runtime")?;
     let mut cfg: Config = serde_json::from_value(prior.body)?;
-    let first = store::list(&store.db, "persona")?.into_iter().next()
-        .ok_or_else(|| failure("This workspace has no personas"))?;
-    let first: Persona = serde_json::from_value(first.body)?;
+    let mut first: Option<Persona> = None;
+    for rec in store::list(&store.db, "persona")? {
+        let p: Persona = serde_json::from_value(rec.body)?;
+        if p.lifecycle != "retired" {
+            first = Some(p);
+            break;
+        }
+    }
+    let first = first.ok_or_else(|| failure("This workspace has no non-retired personas"))?;
     let (first_mode, model, effort) = (
         first.provider.mode,
         &first.provider.model,
@@ -268,6 +270,7 @@ fn bind_locked(
     // Resolve and bind the chosen credential once. The database only receives
     // its route and account-bound settings, never key bytes or an OAuth bearer.
     let mut route_override_model: Option<String> = None;
+    let mut route_override_effort: Option<String> = None;
     let mut live_local_model: Option<String> = None;
     let (name, auth_route, key_file, openrouter_file, local_llm, colab_cli, bound) = match route {
         Route::Codex(route) => {
@@ -332,6 +335,12 @@ fn bind_locked(
                 None,
                 bound,
             )
+        }
+        Route::ProviderConfig(settings) => {
+            settings.validate()?;
+            route_override_model = Some(settings.model.clone());
+            route_override_effort = Some(settings.effort.clone());
+            ("provider_config", None, None, None, None, None, settings)
         }
         Route::LocalLlm { mut config, model: chosen_model } => {
             config.normalize();
@@ -413,7 +422,11 @@ fn bind_locked(
                 ));
             }
             if let Some(repo) = config.hf_repo.as_deref() {
-                if config.engine == crate::colab_cli::accelerators::ColabServingEngine::Ollama {
+                if config.engine == crate::colab_cli::accelerators::ColabServingEngine::Ollama
+                    || (config.engine == crate::colab_cli::accelerators::ColabServingEngine::Auto
+                        && config.hf_file.is_none()
+                        && crate::colab_cli::looks_like_ollama_tag(repo))
+                {
                     validate_ollama_model_tag(repo).map_err(failure)?;
                 } else {
                     crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
@@ -501,10 +514,16 @@ fn bind_locked(
     cfg.colab_cli = colab_cli;
     store.transaction(|db| {
         let personas = store::list(db, "persona")?;
+        let participations = store::list(db, "participation")?;
         if let Some(ov) = overrides {
             for target_id in &ov.personas {
-                if !personas.iter().any(|r| r.reference.id == *target_id) {
+                let Some(found) = personas.iter().find(|r| r.reference.id == *target_id) else {
                     return Err(failure(format!("missing persona:{target_id}")));
+                };
+                if found.body["lifecycle"].as_str() == Some("retired") {
+                    return Err(failure(format!(
+                        "Cannot reconfigure retired persona:{target_id}; historical records stay frozen."
+                    )));
                 }
             }
         }
@@ -512,11 +531,21 @@ fn bind_locked(
             store::write(db, "config", "runtime", prior.reference.revision, &cfg, None)?
         };
         let mut changes = Vec::new();
+        let mut retired_skipped = Vec::new();
         for record in personas {
             let mut p: Persona = serde_json::from_value(record.body)?;
+            if p.lifecycle == "retired" {
+                retired_skipped.push(p.id);
+                continue;
+            }
             let previous_mode = p.provider.mode;
             let previous_model = p.provider.model.clone();
             let previous_effort = p.provider.effort.clone();
+            let previous_transport_profile = p.provider.evidence.transport_profile.clone();
+            let previous_endpoint_url = p.provider.endpoint_url.as_deref().map(|raw| {
+                crate::secret_hygiene::strip_url_userinfo(raw).unwrap_or_else(|| raw.to_owned())
+            });
+            let previous_account_sha256 = p.provider.evidence.account_sha256.clone();
             let (ov_model, ov_effort) = overrides
                 .filter(|ov| override_applies(ov, &p.id))
                 .map(|ov| {
@@ -533,14 +562,22 @@ fn bind_locked(
                 ov_model.or(route_override_model.as_deref()),
                 live_local_model.as_deref(),
             );
-            let target_effort =
-                resolve_target_effort(bound.mode, &p.provider.effort, ov_effort);
+            let target_effort = resolve_target_effort(
+                bound.mode,
+                &p.provider.effort,
+                ov_effort.or(route_override_effort.as_deref()),
+            );
             let next = bound.selection(target_model, target_effort)?;
-            // An OAuth expiry refresh alone is not a new connection. A different
-            // API key in the same file, however, has a different account binding.
+            // An ephemeral OAuth expiry refresh alone is not a new connection.
+            // A different API key or saved OAuth expiry/binding, however, updates
+            // the persona's bound configuration.
             let same_source = match (&p.provider.credentials, &next.credentials) {
                 (CredentialReference::EphemeralAuthOnly { grant: a, .. },
                  CredentialReference::EphemeralAuthOnly { grant: b, .. }) => a == b,
+                (CredentialReference::OAuth { grant: g1, token_env: t1, account_env: a1, expires_at_unix: e1 },
+                 CredentialReference::OAuth { grant: g2, token_env: t2, account_env: a2, expires_at_unix: e2 }) => {
+                    g1 == g2 && t1 == t2 && a1 == a2 && e1 == e2
+                }
                 (CredentialReference::ApiKey { key_env: a, account_env: b },
                  CredentialReference::ApiKey { key_env: c, account_env: d }) => a == c && b == d,
                 _ => false,
@@ -557,59 +594,111 @@ fn bind_locked(
             p.provider = next;
             let source = record.reference;
             let new = store::write(db, "persona", &source.id, source.revision, &p, None)?;
-            if let Some(ov) = overrides {
-                if override_applies(ov, &p.id)
-                    && (previous_model != p.provider.model || previous_effort != p.provider.effort)
-                {
-                    let reason = if ov.reason.trim().is_empty() {
-                        "Workspace connection override"
-                    } else {
-                        ov.reason.trim()
-                    };
-                    let config_record = json!({
-                        "operator": operator,
-                        "reason": reason,
-                        "previous": {"model": previous_model, "effort": previous_effort},
-                        "selected": {"model": p.provider.model, "effort": p.provider.effort},
-                        "prior_configuration": source.handle(),
-                        "configuration": new.handle(),
-                        "character_epoch": p.epoch,
-                        "character_package": p.model,
-                        "inference_started": false,
-                    });
-                    store::write(
-                        db,
-                        "configuration_change",
-                        &super::id("configuration")?,
-                        0,
-                        &config_record,
-                        None,
-                    )?;
-                    for part in store::list(db, "participation")?
-                        .into_iter()
-                        .filter(|part| part.body["persona"] == p.id)
-                    {
-                        store::event(
-                            db,
-                            part.body["work"]
-                                .as_str()
-                                .ok_or_else(|| failure("Missing activity"))?,
-                            operator,
-                            &p.id,
-                            "configuration_changed",
-                            &config_record,
-                            None,
-                        )?;
-                    }
-                }
+            let selected_endpoint_url = p.provider.endpoint_url.as_deref().map(|raw| {
+                crate::secret_hygiene::strip_url_userinfo(raw).unwrap_or_else(|| raw.to_owned())
+            });
+            let reason = overrides
+                .filter(|ov| override_applies(ov, &p.id))
+                .map(|ov| ov.reason.trim())
+                .filter(|r| !r.is_empty())
+                .unwrap_or("Workspace provider/connection change");
+            let config_record = json!({
+                "operator": operator,
+                "persona": p.id,
+                "reason": reason,
+                "workspace_connection": name,
+                "previous": {
+                    "mode": previous_mode,
+                    "transport_profile": previous_transport_profile,
+                    "model": previous_model,
+                    "effort": previous_effort,
+                    "endpoint_url": previous_endpoint_url,
+                    "account_sha256": previous_account_sha256,
+                },
+                "selected": {
+                    "mode": p.provider.mode,
+                    "transport_profile": p.provider.evidence.transport_profile,
+                    "model": p.provider.model,
+                    "effort": p.provider.effort,
+                    "endpoint_url": selected_endpoint_url,
+                    "account_sha256": p.provider.evidence.account_sha256,
+                },
+                "prior_configuration": source.handle(),
+                "configuration": new.handle(),
+                "character_epoch": p.epoch,
+                "character_package": p.model,
+                "inference_started": false,
+                "stopped_participations_resumed": false,
+                "character_weights_unchanged": true,
+                "fresh_live_proof_required": true,
+            });
+            store::write(
+                db,
+                "configuration_change",
+                &super::id("configuration")?,
+                0,
+                &config_record,
+                None,
+            )?;
+            let mut emitted = false;
+            for part in participations
+                .iter()
+                .filter(|part| part.body["persona"] == p.id)
+            {
+                // Append an honest audit event without modifying any participation's
+                // continuation or pending_resume (sleeping Stopped participations stay asleep).
+                store::event(
+                    db,
+                    part.body["work"]
+                        .as_str()
+                        .ok_or_else(|| failure("Missing activity"))?,
+                    operator,
+                    &p.id,
+                    "configuration_changed",
+                    &config_record,
+                    None,
+                )?;
+                emitted = true;
             }
-            changes.push(json!({"persona":p.id,"from":source.handle(),"to":new.handle(),
-                "previous_mode":previous_mode,"model":p.provider.model,"effort":p.provider.effort}));
+            if !emitted {
+                store::event(
+                    db,
+                    "",
+                    operator,
+                    &p.id,
+                    "configuration_changed",
+                    &config_record,
+                    None,
+                )?;
+            }
+            changes.push(json!({
+                "persona": p.id,
+                "from": source.handle(),
+                "to": new.handle(),
+                "previous_mode": previous_mode,
+                "mode": p.provider.mode,
+                "model": p.provider.model,
+                "effort": p.provider.effort,
+                "stopped_participations_resumed": false,
+                "character_weights_unchanged": true,
+                "fresh_live_proof_required": true,
+            }));
         }
-        let mut result = json!({"workspace_connection":name,"mode":bound.mode,
-            "transport_profile":bound.evidence.transport_profile,"prior_config":prior.reference.handle(),
-            "config":config.handle(),"operator":operator,"personas_changed":changes,
-            "changed":!same_config || !changes.is_empty(),"inference_started":false});
+        let mut result = json!({
+            "workspace_connection": name,
+            "mode": bound.mode,
+            "transport_profile": bound.evidence.transport_profile,
+            "prior_config": prior.reference.handle(),
+            "config": config.handle(),
+            "operator": operator,
+            "personas_changed": changes,
+            "retired_personas_skipped": retired_skipped,
+            "changed": !same_config || !changes.is_empty(),
+            "inference_started": false,
+            "stopped_participations_resumed": false,
+            "character_weights_unchanged": true,
+            "fresh_live_proof_required": true,
+        });
         if let Some(ov) = overrides {
             result["models_updated"] = json!({
                 "model": trimmed_nonempty(ov.model.as_deref()),

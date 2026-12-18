@@ -41,15 +41,6 @@ fn resolved<'a>(schema: &'a Value, root: &'a Value, received: &Value) -> Option<
     }
 }
 
-pub(crate) fn object_variant<'a>(
-    schema: &'a Value,
-    root: &'a Value,
-    received: &Value,
-) -> Option<&'a Value> {
-    let current = resolved(schema, root, received)?;
-    current["properties"].as_object().map(|_| current)
-}
-
 /// Describe unknown or missing members and definite type/enum mismatches within
 /// the known section. Internally tagged Serde errors may omit the nested path,
 /// so inspect its known descendants too, without copying arbitrary input text.

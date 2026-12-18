@@ -130,24 +130,6 @@ pub struct TokenCostBreakdown {
     pub cache_write_surcharge_usd: f64,
 }
 
-/// Compute market-equivalent token cost and exact signed prompt-cache economics in USD.
-pub fn compute_token_cost(
-    input_tokens: u64,
-    cached_read_tokens: u64,
-    cache_write_tokens: u64,
-    output_tokens: u64,
-    rate: &RateCard,
-) -> TokenCostBreakdown {
-    compute_token_cost_tiered(
-        input_tokens,
-        cached_read_tokens,
-        cache_write_tokens,
-        0,
-        output_tokens,
-        rate,
-    )
-}
-
 /// Compute market-equivalent token cost supporting both standard (5m) and extended (1h) cache writes.
 pub fn compute_token_cost_tiered(
     input_tokens: u64,

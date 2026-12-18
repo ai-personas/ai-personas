@@ -47,6 +47,16 @@ def coordinates(pack):
     return values
 
 
+def normalize_next_model(value):
+    if not isinstance(value, dict) or value.get("kind") != "activate":
+        return value
+    normalized = dict(value)
+    for key in ("current_development", "follow_up"):
+        if normalized.get(key) is None:
+            normalized.pop(key, None)
+    return normalized
+
+
 def census_source(db, cutoff):
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
@@ -113,7 +123,8 @@ def census_source(db, cutoff):
         choice = ev["choice"]
         require((s["invocation"], s["work"], s["actor"], s["epoch"], s["model"]) ==
                 (call, work, owner, ep - 1, before), f"pre-change input mismatch: {call}")
-        require(y["invocation"] == call and y["next_model"] == choice and
+        require(y["invocation"] == call and
+                normalize_next_model(y["next_model"]) == normalize_next_model(choice) and
                 choice["expected_model"] == before, f"decision and event disagree: {call}")
         a, b = (json.loads(blob(db, h)) for h in (before, after))
         require(a["persona"] == b["persona"] == owner, f"package owner mismatch: {call}")

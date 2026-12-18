@@ -550,7 +550,8 @@ pub(super) fn streaming_inline_think_tail(raw: &str) -> Option<&str> {
 }
 
 /// Throttled, sanitized live activity preview tracker for reasoning traces,
-/// Phase-1 appraisals, pre-reply JSON tokens, and tool-only turns.
+/// Phase-1 appraisals, causal pre-reply JSON tokens (`work`, `operations`,
+/// `maintenance`, `next_model`, `note`), and tool-only turns.
 pub(super) struct LivePreviewTracker {
     last_published_at: Option<Instant>,
     last_source_bytes: usize,
@@ -595,6 +596,7 @@ impl LivePreviewTracker {
             cancellation.record_live_preview(snippet.as_str());
             self.last_snippet = snippet;
         }
+        self.reply_cleared = false;
         self.last_published_at = Some(Instant::now());
         self.last_source_bytes = source_bytes;
         self.last_kind = kind;
@@ -714,16 +716,36 @@ fn format_tail_preview(prefix: &str, raw: &str, max_chars: usize) -> Option<Stri
     Some(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopSection {
+    None,
+    Work,
+    Operations,
+    Maintenance,
+    NextModel,
+    NextContext,
+    Continuation,
+    Note,
+}
+
 #[derive(Clone, Copy)]
 enum WatchedJsonKey {
     Tool,
     Kind,
+    Status,
+    Note,
+    Reply,
     Summary,
     Reason,
     WorkingNote,
     Purpose,
     Interpretation,
     Condition,
+    Plan,
+    Approach,
+    Intent,
+    OpenResult,
+    Basis,
 }
 
 fn skip_json_string(bytes: &[u8], start_quote: usize) -> (usize, bool) {
@@ -853,14 +875,37 @@ fn is_safe_tool_name(s: &str) -> bool {
 fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
     let bytes = json.as_bytes();
     let mut i = 0;
+    let mut depth: usize = 0;
+    let mut top_section = TopSection::None;
     let mut tools: Vec<String> = Vec::new();
-    let mut is_appraisal = false;
+    let mut work_status: Option<String> = None;
+    let mut maintenance_kind: Option<String> = None;
+    let mut next_model_kind: Option<String> = None;
+    let mut note_text: Option<String> = None;
+    let mut reply_text: Option<String> = None;
     let mut latest_text: Option<String> = None;
+    let mut latest_section = TopSection::None;
 
     while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
-            continue;
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth <= 1 {
+                    top_section = TopSection::None;
+                }
+                i += 1;
+                continue;
+            }
+            b'"' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
         }
         let (after_str, closed) = skip_json_string(bytes, i);
         if !closed {
@@ -872,6 +917,18 @@ fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
             j += 1;
         }
         if j < bytes.len() && bytes[j] == b':' {
+            if depth == 1 {
+                top_section = match raw_inner {
+                    b"work" => TopSection::Work,
+                    b"operations" => TopSection::Operations,
+                    b"maintenance" => TopSection::Maintenance,
+                    b"next_model" => TopSection::NextModel,
+                    b"next_context" => TopSection::NextContext,
+                    b"continuation" => TopSection::Continuation,
+                    b"note" => TopSection::Note,
+                    _ => TopSection::None,
+                };
+            }
             let mut v = j + 1;
             while v < bytes.len() && matches!(bytes[v], b' ' | b'\t' | b'\r' | b'\n') {
                 v += 1;
@@ -880,19 +937,29 @@ fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
                 let watched = match raw_inner {
                     b"tool" => Some(WatchedJsonKey::Tool),
                     b"kind" => Some(WatchedJsonKey::Kind),
+                    b"status" => Some(WatchedJsonKey::Status),
+                    b"note" => Some(WatchedJsonKey::Note),
+                    b"reply" => Some(WatchedJsonKey::Reply),
                     b"summary" => Some(WatchedJsonKey::Summary),
                     b"reason" => Some(WatchedJsonKey::Reason),
                     b"working_note" => Some(WatchedJsonKey::WorkingNote),
                     b"purpose" => Some(WatchedJsonKey::Purpose),
                     b"interpretation" => Some(WatchedJsonKey::Interpretation),
                     b"condition" => Some(WatchedJsonKey::Condition),
+                    b"plan" => Some(WatchedJsonKey::Plan),
+                    b"approach" => Some(WatchedJsonKey::Approach),
+                    b"intent" => Some(WatchedJsonKey::Intent),
+                    b"open_result" => Some(WatchedJsonKey::OpenResult),
+                    b"basis" => Some(WatchedJsonKey::Basis),
                     _ => None,
                 };
                 if let Some(key) = watched {
                     let (val_str, val_closed, after_val) = decode_json_string_bounded(json, v, 1024);
                     match key {
                         WatchedJsonKey::Tool => {
-                            if val_closed
+                            if (top_section == TopSection::Operations || depth <= 2)
+                                && depth <= 3
+                                && val_closed
                                 && is_safe_tool_name(&val_str)
                                 && !tools.iter().any(|t| t == &val_str)
                             {
@@ -903,8 +970,54 @@ fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
                             }
                         }
                         WatchedJsonKey::Kind => {
-                            if val_closed && matches!(val_str.as_str(), "appraise" | "baseline") {
-                                is_appraisal = true;
+                            if val_closed {
+                                if depth == 2
+                                    && top_section == TopSection::Maintenance
+                                    && !val_str.is_empty()
+                                    && !matches!(
+                                        val_str.as_str(),
+                                        "no_change" | "none" | "detailed"
+                                    )
+                                {
+                                    maintenance_kind = Some(val_str);
+                                } else if depth == 2
+                                    && top_section == TopSection::NextModel
+                                    && !val_str.is_empty()
+                                    && val_str != "preserve"
+                                {
+                                    next_model_kind = Some(val_str);
+                                }
+                            }
+                        }
+                        WatchedJsonKey::Status => {
+                            if depth == 2
+                                && val_closed
+                                && top_section == TopSection::Work
+                                && !val_str.is_empty()
+                            {
+                                work_status = Some(val_str);
+                            }
+                        }
+                        WatchedJsonKey::Note => {
+                            let cleaned = collapse_sanitized(&val_str);
+                            if !cleaned.is_empty() {
+                                if depth == 1 {
+                                    note_text = Some(cleaned.clone());
+                                }
+                                latest_text = Some(cleaned);
+                                latest_section = if depth == 1 {
+                                    TopSection::Note
+                                } else {
+                                    top_section
+                                };
+                            }
+                        }
+                        WatchedJsonKey::Reply => {
+                            if depth == 1 {
+                                let cleaned = collapse_sanitized(&val_str);
+                                if !cleaned.is_empty() {
+                                    reply_text = Some(cleaned);
+                                }
                             }
                         }
                         WatchedJsonKey::Summary
@@ -912,17 +1025,29 @@ fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
                         | WatchedJsonKey::WorkingNote
                         | WatchedJsonKey::Purpose
                         | WatchedJsonKey::Interpretation
-                        | WatchedJsonKey::Condition => {
+                        | WatchedJsonKey::Condition
+                        | WatchedJsonKey::Plan
+                        | WatchedJsonKey::Approach
+                        | WatchedJsonKey::Intent
+                        | WatchedJsonKey::OpenResult
+                        | WatchedJsonKey::Basis => {
                             let cleaned = collapse_sanitized(&val_str);
                             if !cleaned.is_empty() {
                                 latest_text = Some(cleaned);
+                                latest_section = top_section;
                             }
                         }
+                    }
+                    if depth == 1 {
+                        top_section = TopSection::None;
                     }
                     i = after_val;
                     continue;
                 }
                 let (after_val, _) = skip_json_string(bytes, v);
+                if depth == 1 {
+                    top_section = TopSection::None;
+                }
                 i = after_val;
                 continue;
             }
@@ -932,9 +1057,12 @@ fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
         i = after_str;
     }
 
+    if let Some(text) = reply_text {
+        return format_tail_preview("", &text, max_chars);
+    }
     if !tools.is_empty() {
         let tools_label = tools.join(", ");
-        if let Some(text) = latest_text {
+        if let Some(text) = note_text.or(latest_text) {
             let prefix = format!("Tools: {tools_label} · ");
             if prefix.chars().count() + 24 <= max_chars {
                 return format_tail_preview(&prefix, &text, max_chars);
@@ -942,11 +1070,29 @@ fn extract_json_live_preview(json: &str, max_chars: usize) -> Option<String> {
         }
         return format_tail_preview("Tools: ", &tools_label, max_chars);
     }
-    if is_appraisal {
-        return match latest_text {
-            Some(text) => format_tail_preview("Appraising: ", &text, max_chars),
-            None => Some("Appraising…".to_owned()),
-        };
+    if let Some(text) = note_text {
+        return format_tail_preview("Note: ", &text, max_chars);
     }
-    latest_text.and_then(|text| format_tail_preview("", &text, max_chars))
+    if let Some(text) = latest_text {
+        let prefix = match latest_section {
+            TopSection::Work => "Working: ",
+            TopSection::Maintenance => "Maintenance: ",
+            TopSection::NextModel => "Model: ",
+            TopSection::NextContext => "Context: ",
+            TopSection::Continuation => "Continuation: ",
+            TopSection::Note => "Note: ",
+            _ => "",
+        };
+        return format_tail_preview(prefix, &text, max_chars);
+    }
+    if let Some(kind) = next_model_kind {
+        return format_tail_preview("Model: ", &kind, max_chars);
+    }
+    if let Some(kind) = maintenance_kind {
+        return format_tail_preview("Maintenance: ", &kind, max_chars);
+    }
+    if let Some(status) = work_status {
+        return format_tail_preview("Working: ", &status, max_chars);
+    }
+    None
 }

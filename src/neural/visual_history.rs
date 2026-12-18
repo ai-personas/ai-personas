@@ -1,6 +1,6 @@
 //! Discovery by the pictures in one person's completed inputs, not by the names
 //! of today's files, a command's outputs, or the pictures in someone else's inbox.
-use super::{context::Snapshot, failure, image_inputs::Input, provider_evidence, store, Result};
+use super::{context::Snapshot, failure, image_inputs::Input, provider_evidence, store, tray, Result};
 use regex::{Regex, RegexBuilder};
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
@@ -151,18 +151,14 @@ fn sources(db: &Connection, s: &Snapshot, input: &Input) -> Result<Vec<Source>> 
         });
         Ok(())
     };
-    for e in s.data["new_events"].as_array().into_iter().flatten() {
+    for e in tray::new_events(&s.data) {
         if e["kind"] == "tool_result" && e["target"] == s.actor && e["actor"] == s.actor {
             if let Some(tool) = e["body"]["tool"].as_str() {
                 add(&e["supplied_result"], tool, Some(e))?;
             }
         }
     }
-    for r in s.data["selected_resources"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
+    for r in tray::selected_resources(&s.data) {
         add(
             r,
             if r.get("opened_from").is_some() {
@@ -298,16 +294,16 @@ fn search_in(db: &Connection, owner: &str, q: &Query) -> Result<Page> {
             || usage["package"].as_str() != s.model.as_deref()
             || usage["epoch"] != s.epoch
             || usage["image_inputs"] != serde_json::to_value(&s.image_blobs)?
-            || !s.data["context_recovery"].is_null()
+            || tray::has_context_recovery(&s.data)
         {
             return Err(failure(format!(
                 "Image input does not match this character-use record: {call}"
             )));
         }
-        let accounted = s.data["context_accounting"]["images"]
-            .as_array()
-            .filter(|images| images.len() == s.image_blobs.len())
-            .ok_or_else(|| failure("Missing image positions in the recorded input"))?;
+        let accounted = tray::receipt_images(&s.data);
+        if accounted.len() != s.image_blobs.len() {
+            return Err(failure("Missing image positions in the recorded input"));
+        }
         let mut verified = false;
         for (index, (digest, mime)) in s.image_blobs.iter().enumerate() {
             let reference = format!("object:{digest}");

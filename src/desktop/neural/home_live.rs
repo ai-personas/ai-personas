@@ -22,10 +22,10 @@ impl<'a> Observation<'a> {
 }
 
 fn membership_state(part: &Value, ended: bool) -> &'static str {
-    if ended || part["closed_by_activity"].is_string() {
+    if ended || part["closed_by_activity"].is_string() || part["closed_by_activity"].is_object() {
         return "Activity ended";
     }
-    if part["departure"].is_string() {
+    if part["departure"].is_string() || part["departure"].is_object() {
         return "Left activity";
     }
     if part["declined"] == true {
@@ -43,6 +43,34 @@ fn membership_state(part: &Value, ended: bool) -> &'static str {
         "stop" | "stopped" => "Stopped",
         _ => "Participating",
     }
+}
+
+/// Rank a non-running, non-job scheduling control that affects `(work, persona)`.
+/// Prefers `canceled` over `paused`, and within the same state prefers the most
+/// specific scope (`persona:` > `work:` > `global` > `admission`), matching
+/// `StageModel`, `data/status.rs`, and `home_index.rs`.
+fn control_precedence(control: &Value, work: &str, persona: &str) -> Option<(u8, u8)> {
+    let state = s(control, "state");
+    if !matches!(state, "paused" | "canceled") {
+        return None;
+    }
+    let scope = s(control, "scope");
+    if scope.is_empty() || scope.starts_with("job:") {
+        return None;
+    }
+    let scope_rank = if !persona.is_empty() && scope.strip_prefix("persona:") == Some(persona) {
+        0
+    } else if !work.is_empty() && scope.strip_prefix("work:") == Some(work) {
+        1
+    } else if scope == "global" {
+        2
+    } else if scope == "admission" {
+        3
+    } else {
+        return None;
+    };
+    let severity_rank = if state == "canceled" { 0 } else { 1 };
+    Some((severity_rank, scope_rank))
 }
 
 impl App {
@@ -114,17 +142,25 @@ impl App {
     }
 
 
+    pub(super) fn effective_control_for<'a>(
+        &'a self,
+        work: &str,
+        persona: &str,
+    ) -> Option<&'a Value> {
+        self.records("controls")
+            .iter()
+            .filter_map(|control| {
+                control_precedence(control, work, persona).map(|rank| (rank, control))
+            })
+            .min_by_key(|&(rank, _)| rank)
+            .map(|(_, control)| control)
+    }
+
     pub(super) fn membership_summary(&self, part: &Value) -> String {
         let work = s(part, "work");
         let id = s(part, "persona");
         let state = self.home_membership_state(part);
-        let control = self.records("controls").iter().find(|control| {
-            let scope = s(control, "scope");
-            control["state"] != "running"
-                && (matches!(scope, "admission" | "global")
-                    || scope.strip_prefix("persona:") == Some(id)
-                    || scope.strip_prefix("work:") == Some(work))
-        });
+        let control = self.effective_control_for(work, id);
         let mut text = state.to_owned();
         if matches!(
             state,

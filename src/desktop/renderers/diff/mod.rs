@@ -11,7 +11,8 @@ use super::RendererRegistry;
 use std::sync::Arc;
 
 pub use parse::is_unified_diff;
-pub use view::{DiffRenderer, DiffView};
+pub use view::DiffView;
+use view::DiffRenderer;
 
 const MAX_DISPLAY_LINE_BYTES: usize = 4096;
 

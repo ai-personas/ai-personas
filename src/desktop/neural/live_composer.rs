@@ -1,7 +1,7 @@
 //! Human messages use the same attributed, idempotent write as the operator CLI.
 use super::{
-    design, excerpt, input_files::Picker, operator_call, persona_color, theme, App, Command, Icon,
-    Update,
+    design, excerpt, input_files::Picker, operator_call, persona_color, s, theme, App, Command,
+    Icon, Update,
 };
 use ai_personas::neural::input_files::{CapturedFile, InputFiles};
 use eframe::egui::{self, RichText, Ui};
@@ -409,10 +409,7 @@ impl Draft {
                                 } else if destination.delivery.is_some() {
                                     format!("Write package feedback to {}…", person.name)
                                 } else if room_shared {
-                                    format!(
-                                        "Addressed to {} · visible to peers in this work…",
-                                        person.name
-                                    )
+                                    format!("Addressed to {}…", person.name)
                                 } else {
                                     format!(
                                         "Steer ensemble, answer a question, or write to {}…",
@@ -468,7 +465,7 @@ impl Draft {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let send_tip = if room_shared {
                             format!(
-                                "Send as {operator}, addressed to {} · visible to peers in this work ({})",
+                                "Send as {operator}, addressed to {} ({})",
                                 person.name,
                                 ui.ctx().format_shortcut(&shortcut)
                             )
@@ -658,12 +655,23 @@ impl App {
                 })
             })
             .collect();
-        let can_invite = members.is_empty()
-            && !self.records("personas").is_empty()
-            && self
-                .records("work")
-                .iter()
-                .any(|row| row["body"]["id"] == work && row["body"]["phase"] != "dissolved");
+        let can_invite = open_activity
+            && self.records("personas").iter().any(|row| {
+                let body = &row["body"];
+                let id = s(body, "id");
+                !id.is_empty()
+                    && s(body, "lifecycle") != "retired"
+                    && body["retired"] != true
+                    && !self.records("participation").iter().any(|part| {
+                        let p = &part["body"];
+                        p["work"] == work
+                            && p["persona"] == id
+                            && p["declined"] != true
+                            && !p["departure"].is_string()
+                            && !p["departure"].is_object()
+                            && !p["closed_by_activity"].is_string()
+                    })
+            });
         let sigil_specs: BTreeMap<String, design::PersonaSigilSpec> = members
             .iter()
             .map(|m| (m.id.clone(), self.persona_sigil_spec(&m.id, Some(work))))
@@ -860,13 +868,10 @@ impl App {
                             }
                             let tip = match draft_status {
                                 Some(st) => format!(
-                                    "Addressed to {} ({}) · visible to peers in this work · {st}",
+                                    "Addressed to {} ({}) · {st}",
                                     person.name, person.id
                                 ),
-                                None => format!(
-                                    "Addressed to {} ({}) · visible to peers in this work",
-                                    person.name, person.id
-                                ),
+                                None => format!("Addressed to {} ({})", person.name, person.id),
                             };
                             if cresp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -921,7 +926,7 @@ impl App {
                                                 label.as_deref().unwrap_or(&person.name),
                                             )
                                             .on_hover_text(format!(
-                                                "Addressed to {} ({}) · visible to peers in this work",
+                                                "Addressed to {} ({})",
                                                 person.name, person.id
                                             ))
                                             .clicked()
@@ -945,6 +950,18 @@ impl App {
                     }
                     if !bound {
                         activity.feedback_drafts(ui);
+                        if !members.is_empty() && can_invite {
+                            if ui
+                                .add_enabled(
+                                    !self.busy && self.dialog.is_none(),
+                                    egui::Button::new("Invite a persona…").small(),
+                                )
+                                .on_hover_text("Invite another studio persona into this activity")
+                                .clicked()
+                            {
+                                invite = true;
+                            }
+                        }
                     }
                     if let Some(draft) = activity.drafts.get(&activity.selected) {
                         if draft.pending.is_some() {
@@ -978,9 +995,10 @@ impl App {
                         if can_invite {
                             invite = ui
                                 .add_enabled(
-                                    !self.busy,
+                                    !self.busy && self.dialog.is_none(),
                                     egui::Button::new("Invite a persona…").small(),
                                 )
+                                .on_hover_text("Invite a studio persona into this activity")
                                 .clicked();
                         }
                     });
@@ -1000,12 +1018,9 @@ impl App {
                 if multi_peer && !bound {
                     ui.add_space(2.0_f32);
                     ui.label(
-                        RichText::new(format!(
-                            "Addressed to {} · visible to peers in this work",
-                            person.name
-                        ))
-                        .size(10.5_f32)
-                        .color(p.muted),
+                        RichText::new(format!("Addressed to {}", person.name))
+                            .size(10.5_f32)
+                            .color(p.muted),
                     );
                 }
                 ui.add_space(4.0_f32);

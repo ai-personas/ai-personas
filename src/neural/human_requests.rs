@@ -10,7 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 mod files_at_issue;
 pub use files_at_issue::Materials;
 mod package;
-pub use package::{export_dispatch, export_dispatch_packet, export_handoff, export_package, HandoffFormat};
+pub use package::{
+    export_dispatch, export_dispatch_packet, export_dispatch_packet_with_options,
+    export_dispatch_with_options, export_handoff, export_handoff_with_options, export_package,
+    export_package_with_options, HandoffFormat,
+};
 pub(super) mod packet;
 mod packet_changes;
 pub use packet_changes::PacketChanges;
@@ -31,6 +35,7 @@ pub struct Request {
     /// What you want the human to do.
     pub action: String,
     /// What information, files, or output you would like back, if any.
+    #[serde(default)]
     pub return_requested: Option<String>,
     /// Exact asset revisions the human should take together, retaining their logical file paths.
     #[serde(default)]
@@ -150,9 +155,15 @@ pub(super) fn attachments(
     let mut packages = Vec::new();
     let mut seen = BTreeSet::new();
     for reference in deliveries.iter().filter(|r| seen.insert(r.as_str())) {
-        let record = store::exact(db, reference)?;
+        let record = store::exact(db, reference).map_err(|err| {
+            failure(format!(
+                "human.request.deliveries entry {reference:?} requires an exact issued delivery:<id>@<rev> handle or same-turn '$<result.deliver_op_id>', not raw object:<sha256> or workspace path; to deliver results to the user, use result.deliver ({err})"
+            ))
+        })?;
         if record.reference.kind != "delivery" || record.reference.handle() != *reference {
-            return Err(failure("Attach an exact issued delivery revision"));
+            return Err(failure(format!(
+                "human.request.deliveries entry {reference:?} requires an exact issued delivery:<id>@<rev> handle or same-turn '$<result.deliver_op_id>', not raw object:<sha256> or workspace path; to deliver results to the user, use result.deliver"
+            )));
         }
         let mut delivery: SheetDelivery = serde_json::from_value(record.body)?;
         delivery.reference = reference.clone();
@@ -170,6 +181,7 @@ pub(super) fn create(db: &Connection, snapshot: &Snapshot, request: Request) -> 
             "Give your request a title and describe the action you need",
         ));
     }
+    operations::check_human_request_secrets(db, &request)?;
     let (artifacts, packages) = attachments(db, &request.artifacts, &request.deliveries)?;
     files(db, &artifacts)?;
     let mut body = json!({"work":snapshot.work,"requester":snapshot.actor,"title":request.title,"action":request.action,
@@ -236,7 +248,7 @@ pub(super) fn bind_waits(
     for trigger in triggers {
         if let Some(key) = trigger.strip_prefix('$') {
             *trigger = aliases.get(key).cloned()
-                .ok_or_else(|| failure("Use the id of an earlier human.request in this decision to wait for its return"))?;
+                .ok_or_else(|| failure("Use the id of an earlier human.request or human.issue_packet in this decision to wait for its return"))?;
             if !trigger.starts_with("human_request:") {
                 return Err(failure("A wait alias must name a human request"));
             }
@@ -376,7 +388,7 @@ pub(super) fn respond(
     }
     body["state"] = json!(next);
     body["updated"] = json!(now());
-    body["last_report"] = json!({"human":operator,"text":text,"attachments":attachments});
+    body["last_report"] = json!({"human":operator,"text":text,"attachments":attachments,"consent_authority":"human_verified"});
     if contribution {
         body["last_report"]["action"] = json!("contribute");
     }
@@ -404,7 +416,7 @@ pub(super) fn respond(
         None,
     )?;
     let mut notice = json!({"text":text,"human_request":updated.handle(),"reply_to":format!("experience:event-{source}@1"),
-        "title":body["title"],"state":next,"attachments":attachments});
+        "title":body["title"],"state":next,"attachments":attachments,"consent_authority":"human_verified"});
     if contribution {
         notice["action"] = json!("contribute");
         notice["claimed_by"] = body["claimed_by"].clone();
@@ -429,6 +441,6 @@ pub(super) fn respond(
         None,
     )?;
     Ok(
-        json!({"reference":updated.handle(),"state":next,"event":event,"stopped_participation_resumed":false}),
+        json!({"reference":updated.handle(),"state":next,"event":event,"consent_authority":"human_verified","stopped_participation_resumed":false}),
     )
 }

@@ -95,11 +95,19 @@ impl Members {
             matching += 1;
         }
         let next = self.offset.saturating_add(items.len());
-        Ok(
-            json!({"archive":archive,"query":self.query,"offset":self.offset,"page_size":self.page_size,
+        let warnings = crate::neural::asset_feedback::active_warnings(db, &self.archive)?;
+        let ancestor_warnings =
+            crate::neural::asset_feedback::ancestor_active_warnings(db, &self.archive)?;
+        let mut report = json!({"archive":archive,"query":self.query,"offset":self.offset,"page_size":self.page_size,
             "regular_files":files,"matching":matching,"items":items,"next_offset":(next<matching).then_some(next),
-            "contents_supplied":false,"scope":"Regular file names and declared uncompressed sizes in ZIP directory order. No member payload was read."}),
-        )
+            "contents_supplied":false,"scope":"Regular file names and declared uncompressed sizes in ZIP directory order. No member payload was read."});
+        if !warnings.is_empty() {
+            report["active_warnings"] = json!(warnings);
+        }
+        if !ancestor_warnings.is_empty() {
+            report["ancestor_active_warnings"] = json!(ancestor_warnings);
+        }
+        Ok(report)
     }
 }
 
@@ -170,6 +178,15 @@ impl MemberText {
                 report["text_supplied"] = json!(false);
                 report["note"] = json!("No text supplied: this byte range is not valid UTF-8. Check the member type and UTF-8 boundaries.");
             }
+        }
+        let warnings = crate::neural::asset_feedback::active_warnings(db, &self.archive)?;
+        let ancestor_warnings =
+            crate::neural::asset_feedback::ancestor_active_warnings(db, &self.archive)?;
+        if !warnings.is_empty() {
+            report["active_warnings"] = json!(warnings);
+        }
+        if !ancestor_warnings.is_empty() {
+            report["ancestor_active_warnings"] = json!(ancestor_warnings);
         }
         Ok(report)
     }

@@ -183,11 +183,6 @@ impl LocalModelSpec {
         Ok(url)
     }
 
-    /// Safe Hugging Face resolve URL for `self.hf_file`.
-    pub fn hf_download_url(&self) -> Result<String, String> {
-        self.hf_download_url_for_file(&self.hf_file)
-    }
-
     /// Construct a fallback spec for a user-supplied custom `(hf_repo, hf_file)` pair.
     pub fn custom_hf(
         model_id: Option<&str>,

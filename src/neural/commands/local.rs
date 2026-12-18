@@ -3,10 +3,10 @@
 //! separate from their later registration, qualification and delivery.
 use super::{check_run_paths, Origin};
 use crate::neural::{failure, now, store, workspace, Result};
-#[allow(dead_code)]
-mod receiving;
+pub(in crate::neural) mod receiving;
 mod launch;
 pub use receiving::Receiving;
+pub(in crate::neural) use receiving::latest as latest_receiving_checks;
 pub(in crate::neural) use receiving::publish as publish_receiving_check;
 pub(in crate::neural) use receiving::notice as receiving_notice;
 pub(in crate::neural) use launch::receiving_launcher;
@@ -20,10 +20,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
     time::{Duration, Instant},
 };
 #[cfg(unix)]
@@ -32,7 +31,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
 };
 
-const DEFAULT_EXCERPT_BYTES: usize = 2048;
+const DEFAULT_EXCERPT_BYTES: usize = 8192;
 const MAX_INLINE_STREAM_BYTES: usize = 24_576;
 const MAX_CAPTURED_STREAM_BYTES: u64 = 32 * 1024 * 1024;
 const WORKSPACE_BIN_DIRS: &[&str] = &[
@@ -78,43 +77,6 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Str
         return None;
     }
     String::from_utf8(bytes).ok()
-}
-
-/// A small pointer for rediscovery. Do not replay commands, file lists or
-/// streams into every decision after a package has been checked.
-pub(in crate::neural) fn latest_receiving_checks(
-    db: &Connection,
-    work: &str,
-) -> Result<BTreeMap<String, Value>> {
-    let mut statement = db.prepare_cached(
-        "SELECT seq,actor,digest FROM (
-            SELECT e.seq,e.actor,e.digest,row_number() OVER (
-                PARTITION BY json_extract(CAST(o.bytes AS TEXT),'$.delivery') ORDER BY e.seq DESC
-            ) AS recency FROM events e JOIN objects o ON o.digest=e.digest
-            WHERE e.work=?1 AND e.kind='delivery_check'
-        ) WHERE recency=1",
-    )?;
-    let mut rows = statement.query([work])?;
-    let mut checks = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        let digest = row.get_ref(2)?.as_str()?;
-        let body: Value = store::object(db, digest)?;
-        let edition = body["delivery"]
-            .as_str()
-            .ok_or_else(|| failure("Receiving event has no edition"))?;
-        let sequence: i64 = row.get(0)?;
-        let actor: String = row.get(1)?;
-        let mut view = json!({
-            "event":format!("experience:event-{sequence}@1"), "actor":actor,
-            "receipt":body["receipt"], "dispatch":body["dispatch"],
-            "process_started":body["process_started"], "exit_code":body["exit_code"], "run_succeeded":body["success"]
-        });
-        if let Some(route) = body.get("receiving_environment") {
-            view["receiving_environment"] = route.clone();
-        }
-        checks.insert(edition.to_owned(), view);
-    }
-    Ok(checks)
 }
 
 fn is_executable_path(path: &Path) -> bool {
@@ -945,14 +907,6 @@ fn decimal_len_usize(n: usize) -> usize {
     }
 }
 
-fn decimal_len_u64(n: u64) -> usize {
-    if n == 0 {
-        1
-    } else {
-        (n.ilog10() as usize) + 1
-    }
-}
-
 fn utf8_floor_boundary(text: &str, max_index: usize) -> usize {
     let mut end = max_index.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
@@ -974,6 +928,7 @@ struct TruncatedText {
     head_end: usize,
     tail_start: usize,
     omitted_bytes: usize,
+    cr_collapsed: bool,
 }
 
 fn collapse_cr_overwrites(text: &str) -> Cow<'_, str> {
@@ -1029,8 +984,11 @@ fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<TruncatedText> {
         .iter()
         .filter(|&&b| b == b'\n')
         .count();
-    let head_display = collapse_cr_overwrites(&text[..head_end]);
-    let tail_display = collapse_cr_overwrites(&text[tail_start..]);
+    let head_raw = &text[..head_end];
+    let tail_raw = &text[tail_start..];
+    let head_display = collapse_cr_overwrites(head_raw);
+    let tail_display = collapse_cr_overwrites(tail_raw);
+    let cr_collapsed = head_display.as_ref() != head_raw || tail_display.as_ref() != tail_raw;
     let mut out =
         String::with_capacity(head_display.len() + max_marker_len + tail_display.len());
     out.push_str(&head_display);
@@ -1044,21 +1002,26 @@ fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<TruncatedText> {
         head_end,
         tail_start,
         omitted_bytes,
+        cr_collapsed,
     })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
-    /// Single executable name on PATH (e.g. "bash", "python3", "ffmpeg") or executable file path — NEVER a full command line with spaces/flags/pipes. Put flags/paths in `arguments` (or use program:"bash", arguments:["-c", "..."]).
+    /// Single executable name on PATH (e.g. "bash", "python3", "ffmpeg") or executable file path — mutually exclusive with `command`. Put flags/paths in `arguments` (or use `command` for a shell command line).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub program: String,
-    /// IMPORTANT: defaults to "scratch" (isolated temp dir WITHOUT shared workspace files, .venv, or .local packages). Pass "workspace" for shared project work, file access, and installing/using workspace tools or Python packages.
-    #[serde(default, skip_serializing_if = "Directory::is_scratch")]
-    pub directory: Directory,
+    /// Optional shell command line sugar (mutually exclusive with `program` and `arguments`), desugared cleanly to `program = "bash", arguments = ["-c", command]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Execution directory: defaults to "workspace" when `receiving` is omitted, and "scratch" when `receiving` is set. Pass "scratch" for an isolated temp dir without shared workspace files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<Directory>,
     /// Receiving check in fresh scratch with exact issued files only; do not combine with files, stdin, stdin_text, or directory:workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiving: Option<Receiving>,
-    /// Literal CLI arguments (flags, subcommands, file paths, or ["-c", "..."] for bash/sh). Do NOT put CLI args/paths in `program` or `stdin_text`.
+    /// Literal CLI arguments (flags, subcommands, file paths, or ["-c", "..."] for bash/sh). Do NOT combine with `command` or put CLI args/paths in `stdin_text`.
     #[serde(default)]
     pub arguments: Vec<String>,
     /// Relative paths mapped to exact asset revisions or byte objects (workspace mode never overwrites differing files).
@@ -1144,8 +1107,14 @@ fn program_looks_like_command_line(program: &str, cwd: Option<&Path>) -> bool {
 fn shell_command_program_error(program: &str, arguments: &[String]) -> String {
     const MAX_ECHO: usize = 160;
     const MAX_EXAMPLE: usize = 4096;
+    let live = crate::secret_hygiene::collect_live_secrets(&[]);
+    let safe_program = crate::secret_hygiene::redact_text(program, &live).text;
+    let safe_args: Vec<String> = arguments
+        .iter()
+        .map(|arg| crate::secret_hygiene::redact_text(arg, &live).text)
+        .collect();
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| format!("{text:?}"));
-    let trimmed = program.trim();
+    let trimmed = safe_program.trim();
     let got = if trimmed.len() > MAX_ECHO {
         let end = utf8_floor_boundary(trimmed, MAX_ECHO);
         quoted(&format!("{}...", &trimmed[..end]))
@@ -1162,7 +1131,7 @@ fn shell_command_program_error(program: &str, arguments: &[String]) -> String {
     .then(|| {
         let mut words = trimmed.split_whitespace();
         let exe = words.next()?;
-        let args: Vec<&str> = words.chain(arguments.iter().map(String::as_str)).collect();
+        let args: Vec<&str> = words.chain(safe_args.iter().map(String::as_str)).collect();
         if args.is_empty() || trimmed.len() > MAX_EXAMPLE {
             return None;
         }
@@ -1174,19 +1143,20 @@ fn shell_command_program_error(program: &str, arguments: &[String]) -> String {
     })
     .flatten();
     let shell_example = format!(r#"{{"program": "bash", "arguments": ["-c", {script}]}}"#);
-    let fold_note = if arguments.is_empty() || split_example.is_some() {
+    let fold_note = if safe_args.is_empty() || split_example.is_some() {
         ""
     } else {
         " (fold your existing arguments into that command string)"
     };
-    match split_example {
+    let message = match split_example {
         Some(example) => format!(
             r#"program must be a single executable name (like "bash" or "python3") or an executable file path, not a full command line (got {got}). Put flags/paths in "arguments", e.g. {example}, or run it as a shell command with {shell_example}."#
         ),
         None => format!(
             r#"program must be a single executable name (like "bash" or "python3") or an executable file path, not a full command line (got {got}). Run it as a shell command with {shell_example}{fold_note}, or put the executable in "program" and each flag/path in "arguments"."#
         ),
-    }
+    };
+    crate::secret_hygiene::redact_text(&message, &live).text
 }
 
 fn push_diagnostic_sample(out: &mut String, bytes: &[u8]) {
@@ -1209,10 +1179,13 @@ fn build_failure_hint(
     error: Option<&str>,
     stdout: &[u8],
     stderr: &[u8],
+    live_secrets: &crate::secret_hygiene::LiveSecretSet,
 ) -> Option<String> {
     let failed_exit = process_started && exit.is_some_and(|code| code != 0);
-    let is_plain_scratch = input.directory == Directory::Scratch && input.receiving.is_none();
-    let check_stdin_args = failed_exit && input.arguments.is_empty() && input.stdin_text.is_some();
+    let is_plain_scratch =
+        input.effective_directory() == Directory::Scratch && input.receiving.is_none();
+    let (_, resolved_args) = input.resolved_command();
+    let check_stdin_args = failed_exit && resolved_args.is_empty() && input.stdin_text.is_some();
     if !failed_exit {
         if is_plain_scratch
             && !process_started
@@ -1249,14 +1222,14 @@ fn build_failure_hint(
         }
     }
 
-    if failed_exit && input.arguments.is_empty() {
+    if failed_exit && resolved_args.is_empty() {
         if let Some(raw_stdin) = input.stdin_text.as_deref() {
-            let trimmed = raw_stdin.trim();
-            if !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r') {
-                let matches_file = !trimmed.contains('\0')
-                    && (project.join(trimmed).is_file()
-                        || shared_directory.join(trimmed).is_file());
-                let is_short_line = trimmed.len() <= 200;
+            let trimmed_raw = raw_stdin.trim();
+            if !trimmed_raw.is_empty() && !trimmed_raw.contains('\n') && !trimmed_raw.contains('\r') {
+                let matches_file = !trimmed_raw.contains('\0')
+                    && (project.join(trimmed_raw).is_file()
+                        || shared_directory.join(trimmed_raw).is_file());
+                let is_short_line = trimmed_raw.len() <= 200;
                 if is_short_line || matches_file {
                     let has_usage_error = combined_lower.contains("usage:")
                         || combined_lower.contains("required:")
@@ -1264,8 +1237,11 @@ fn build_failure_hint(
                         || combined_lower.contains("missing operand")
                         || combined_lower.contains("missing file operand");
                     let has_name_error = combined.contains("NameError")
-                        && (matches_file || !trimmed.contains(['(', ')', '=', ';', '{', '}']));
+                        && (matches_file || !trimmed_raw.contains(['(', ')', '=', ';', '{', '}']));
                     if has_usage_error || has_name_error {
+                        let safe_stdin =
+                            crate::secret_hygiene::redact_text(trimmed_raw, live_secrets).text;
+                        let trimmed = safe_stdin.trim();
                         let snippet = if trimmed.len() > 80 {
                             let end = utf8_floor_boundary(trimmed, 80);
                             format!("{}...", &trimmed[..end])
@@ -1297,13 +1273,54 @@ fn build_failure_hint(
         }
     }
 
-    (!hints.is_empty()).then(|| hints.join(" "))
+    (!hints.is_empty()).then(|| crate::secret_hygiene::redact_text(&hints.join(" "), live_secrets).text)
 }
 
 impl Run {
+    /// Effective execution directory: `Workspace` by default for normal runs,
+    /// `Scratch` by default for `receiving` checks unless explicitly overridden.
+    pub fn effective_directory(&self) -> Directory {
+        self.directory.unwrap_or_else(|| {
+            if self.receiving.is_some() {
+                Directory::Scratch
+            } else {
+                Directory::Workspace
+            }
+        })
+    }
+
+    /// Desugar optional `command` sugar cleanly to `("bash", ["-c", cmd])`, or
+    /// return `(self.program, self.arguments)` directly.
+    pub fn resolved_command(&self) -> (&str, Vec<String>) {
+        if let Some(cmd) = &self.command {
+            ("bash", vec!["-c".to_owned(), cmd.clone()])
+        } else {
+            (self.program.as_str(), self.arguments.clone())
+        }
+    }
+
     pub(in crate::neural) fn validate_program(&self) -> Result<()> {
-        if self.program.trim().is_empty() || self.program.contains('\0') {
-            return Err(failure("Name the local executable to run"));
+        let has_program = !self.program.trim().is_empty();
+        if let Some(cmd) = &self.command {
+            if has_program {
+                return Err(failure(
+                    "Specify either `program` or `command`, not both",
+                ));
+            }
+            if !self.arguments.is_empty() {
+                return Err(failure(
+                    "Do not combine `command` with `arguments`; include arguments directly in the shell `command` string or use `program` + `arguments`",
+                ));
+            }
+            if cmd.trim().is_empty() || cmd.contains('\0') {
+                return Err(failure("Provide a non-empty shell command without NUL bytes"));
+            }
+            return Ok(());
+        }
+        if !has_program || self.program.contains('\0') {
+            return Err(failure(
+                "Name the local executable (`program`) or provide a shell `command` to run",
+            ));
         }
         // Workspace-relative paths cannot be resolved before launch; `launch::executable`
         // repeats this check against the actual working directory once the program is not found.
@@ -1325,13 +1342,14 @@ impl Run {
 
     pub(in crate::neural) fn project_inputs(&self, db: &Connection) -> Result<BTreeMap<String, String>> {
         if let Some(subject) = &self.receiving {
-            if self.directory != Directory::Scratch
+            let effective_dir = self.effective_directory();
+            if effective_dir != Directory::Scratch
                 || !self.files.is_empty()
                 || self.stdin.is_some()
                 || self.stdin_text.is_some()
             {
                 let mut conflicts = Vec::new();
-                if self.directory != Directory::Scratch { conflicts.push("directory:workspace"); }
+                if effective_dir != Directory::Scratch { conflicts.push("directory:workspace"); }
                 if !self.files.is_empty() { conflicts.push("files"); }
                 if self.stdin.is_some() { conflicts.push("stdin"); }
                 if self.stdin_text.is_some() { conflicts.push("stdin_text"); }
@@ -1346,6 +1364,7 @@ impl Run {
     fn validated_inputs_with_digests(
         &self,
         db: &Connection,
+        actor: Option<&str>,
     ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
         self.validate_program()?;
         if self.timeout_seconds == Some(0) {
@@ -1361,19 +1380,28 @@ impl Run {
             Vec::with_capacity(self.outputs.len() + self.outputs_optional.len());
         all_outputs.extend_from_slice(&self.outputs);
         all_outputs.extend_from_slice(&self.outputs_optional);
-        check_run_paths(&self.arguments, &files, &all_outputs)?;
+        let (_, resolved_args) = self.resolved_command();
+        check_run_paths(&resolved_args, &files, &all_outputs)?;
         let mut digests = BTreeMap::new();
         for reference in files.values().chain(&self.stdin) {
             if !digests.contains_key(reference.as_str()) {
-                let digest = resolve_byte_digest(db, reference)?;
+                let digest = if actor.is_some() {
+                    crate::neural::context::byte_resource_for(db, actor, reference)?.digest
+                } else {
+                    resolve_byte_digest(db, reference)?
+                };
                 digests.insert(reference.clone(), digest);
             }
         }
         Ok((files, digests))
     }
 
-    pub(crate) fn validated_inputs(&self, db: &Connection) -> Result<BTreeMap<String, String>> {
-        Ok(self.validated_inputs_with_digests(db)?.0)
+    pub fn validated_inputs_for(
+        &self,
+        db: &Connection,
+        actor: Option<&str>,
+    ) -> Result<BTreeMap<String, String>> {
+        Ok(self.validated_inputs_with_digests(db, actor)?.0)
     }
 }
 
@@ -1395,17 +1423,27 @@ fn resolve_byte_digest(db: &Connection, reference: &str) -> Result<String> {
         .ok_or_else(|| failure("Asset has no content"))
 }
 
-fn load_verified_resource_bytes(db: &Connection, digest: &str) -> Result<Arc<[u8]>> {
-    let bytes = store::bytes_arc(db, digest)?;
-    if crate::neural::provider_evidence::historical_view(db, digest, &bytes)?.is_some() {
-        return Err(failure(
-            "Use asset.read to inspect the public metadata of this historical provider receipt",
-        ));
+fn load_verified_resource_bytes(
+    db: &Connection,
+    actor: Option<&str>,
+    reference: &str,
+    digest: &str,
+) -> Result<Vec<u8>> {
+    let resource = crate::neural::context::byte_resource_for(db, actor, reference)?;
+    if resource.digest != digest {
+        return Err(failure("Resolved resource digest differs from validated digest"));
     }
-    Ok(bytes)
+    Ok(resource.bytes)
 }
 
-fn read_stream(mut file: File) -> Result<Vec<u8>> {
+struct CapturedStream {
+    bytes: Vec<u8>,
+    observed_bytes: u64,
+    capture_complete: bool,
+    redacted_secret_count: usize,
+}
+
+fn read_stream(mut file: File) -> Result<CapturedStream> {
     let end = file.metadata()?.len();
     file.rewind()?;
     if end <= MAX_CAPTURED_STREAM_BYTES {
@@ -1416,71 +1454,44 @@ fn read_stream(mut file: File) -> Result<Vec<u8>> {
         if bytes.len() as u64 != end {
             return Err(failure("Output changed while capturing the observed range"));
         }
-        return Ok(bytes);
+        return Ok(CapturedStream {
+            bytes,
+            observed_bytes: end,
+            capture_complete: true,
+            redacted_secret_count: 0,
+        });
     }
-    // Bound captured output to prevent OOM on runaway stdout/stderr while
-    // retaining both head and tail slices and an explicit omission marker
-    // inside a single pre-allocated buffer (avoiding separate multi-MB head/tail buffers).
-    let max = MAX_CAPTURED_STREAM_BYTES as usize;
-    let head_len = max / 4;
-    let mut bytes = Vec::with_capacity(max + 64);
-    std::io::Read::by_ref(&mut file)
-        .take(head_len as u64)
-        .read_to_end(&mut bytes)?;
-    // Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence.
-    let mut trim = 0usize;
-    while trim < 3 && !bytes.is_empty() {
-        let check_start = bytes.len().saturating_sub(4);
-        if std::str::from_utf8(&bytes[check_start..]).is_ok() {
-            break;
-        }
-        bytes.pop();
-        trim += 1;
-    }
-    let head_actual_len = bytes.len();
-    const STREAM_MARKER_FIXED_LEN: usize =
-        "\n... [stream output exceeded  MiB capture limit; omitted  of  total bytes] ...\n".len();
-    let max_marker_len = STREAM_MARKER_FIXED_LEN
-        + decimal_len_u64(MAX_CAPTURED_STREAM_BYTES / (1024 * 1024))
-        + 2 * decimal_len_u64(end);
-    let tail_budget = max
-        .saturating_sub(head_actual_len)
-        .saturating_sub(max_marker_len);
-    let tail_start = end.saturating_sub(tail_budget as u64);
-    file.seek(SeekFrom::Start(tail_start))?;
-    // Probe up to 3 leading bytes of tail to skip UTF-8 continuation bytes
-    // before streaming the marker and remaining tail directly into `bytes`.
-    let probe_limit = tail_budget.min(3);
-    let mut prefix = [0u8; 3];
-    let mut probe_n = 0usize;
-    while probe_n < probe_limit {
-        match file.read(&mut prefix[probe_n..probe_limit]) {
-            Ok(0) => break,
-            Ok(n) => probe_n += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+    // Bound captured output to prevent OOM on runaway stdout/stderr without ever
+    // splicing synthetic marker strings into the stored object bytes.
+    let cap = MAX_CAPTURED_STREAM_BYTES as usize;
+    let mut bytes = Vec::with_capacity(cap.saturating_add(64));
+    file.take(MAX_CAPTURED_STREAM_BYTES).read_to_end(&mut bytes)?;
+    // If the prefix is pure UTF-8 cut mid-codepoint at the cap boundary, trim only
+    // the 1..=3 trailing incomplete codepoint bytes; never alter binary streams.
+    if let Err(err) = std::str::from_utf8(&bytes) {
+        if err.error_len().is_none() {
+            bytes.truncate(err.valid_up_to());
         }
     }
-    let mut skip = 0usize;
-    while skip < probe_n && (prefix[skip] & 0xC0) == 0x80 {
-        skip += 1;
-    }
-    let actual_omitted = tail_start
-        .saturating_add(skip as u64)
-        .saturating_sub(head_actual_len as u64);
-    write!(
+    Ok(CapturedStream {
         bytes,
-        "\n... [stream output exceeded {} MiB capture limit; omitted {} of {} total bytes] ...\n",
-        MAX_CAPTURED_STREAM_BYTES / (1024 * 1024),
-        actual_omitted,
-        end
-    )?;
-    bytes.extend_from_slice(&prefix[skip..probe_n]);
-    let remaining_tail = (tail_budget - probe_n) as u64;
-    if remaining_tail > 0 {
-        file.take(remaining_tail).read_to_end(&mut bytes)?;
+        observed_bytes: end,
+        capture_complete: false,
+        redacted_secret_count: 0,
+    })
+}
+
+fn redact_captured_stream(
+    stream: &mut CapturedStream,
+    live_secrets: &crate::secret_hygiene::LiveSecretSet,
+) {
+    if let Ok(text) = std::str::from_utf8(&stream.bytes) {
+        let redacted = crate::secret_hygiene::redact_text(text, live_secrets);
+        if redacted.redacted_count > 0 {
+            stream.bytes = redacted.text.into_bytes();
+            stream.redacted_secret_count = redacted.redacted_count;
+        }
     }
-    Ok(bytes)
 }
 
 const INLINE_CACHE_BLOB_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -1531,37 +1542,122 @@ impl<'a> PreparedBlob<'a> {
     }
 }
 
+struct PreparedExcerpt {
+    text: String,
+    complete: bool,
+    cr_collapsed: bool,
+    head_end: usize,
+    tail_start: Option<usize>,
+    omitted_bytes: usize,
+}
+
 struct PreparedStream<'a> {
     blob: PreparedBlob<'a>,
-    excerpt: Option<(String, bool)>,
+    excerpt: Option<PreparedExcerpt>,
+    observed_bytes: u64,
+    capture_complete: bool,
+    redacted_secret_count: usize,
 }
 
 impl<'a> PreparedStream<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    fn new(stream: &'a CapturedStream) -> Self {
+        let bytes = stream.bytes.as_slice();
         match std::str::from_utf8(bytes) {
             Ok(text) => {
-                let display = collapse_cr_overwrites(text);
-                let excerpt = match truncate_head_tail(&display, DEFAULT_EXCERPT_BYTES) {
-                    Some(truncated) => (truncated.text, false),
-                    None => (display.into_owned(), true),
+                // Compute head_range / tail_range directly on the raw uncollapsed bytes so
+                // asset.read {start, end} always addresses exact byte offsets in `object:<digest>`.
+                let excerpt = match truncate_head_tail(text, DEFAULT_EXCERPT_BYTES) {
+                    Some(truncated) => PreparedExcerpt {
+                        text: truncated.text,
+                        complete: false,
+                        cr_collapsed: truncated.cr_collapsed,
+                        head_end: truncated.head_end,
+                        tail_start: Some(truncated.tail_start),
+                        omitted_bytes: truncated.omitted_bytes,
+                    },
+                    None => {
+                        let collapsed = collapse_cr_overwrites(text);
+                        let cr_collapsed = collapsed.as_ref() != text;
+                        PreparedExcerpt {
+                            text: collapsed.into_owned(),
+                            complete: stream.capture_complete && !cr_collapsed,
+                            cr_collapsed,
+                            head_end: bytes.len(),
+                            tail_start: None,
+                            omitted_bytes: 0,
+                        }
+                    }
                 };
                 Self {
                     blob: PreparedBlob::with_utf8(bytes, true),
                     excerpt: Some(excerpt),
+                    observed_bytes: stream.observed_bytes,
+                    capture_complete: stream.capture_complete,
+                    redacted_secret_count: stream.redacted_secret_count,
                 }
             }
             Err(_) => Self {
                 blob: PreparedBlob::with_utf8(bytes, false),
                 excerpt: None,
+                observed_bytes: stream.observed_bytes,
+                capture_complete: stream.capture_complete,
+                redacted_secret_count: stream.redacted_secret_count,
             },
         }
     }
 
     fn store_value(self, db: &Connection) -> Result<Value> {
         let mut v = self.blob.store_value(db)?;
-        if let Some((excerpt, complete)) = self.excerpt {
-            v["excerpt"] = Value::String(excerpt);
-            v["excerpt_complete"] = Value::Bool(complete);
+        let total = self.blob.bytes.len();
+        v["reference"] = v["object"].clone();
+        v["total_bytes"] = json!(total);
+        v["observed_bytes"] = json!(self.observed_bytes);
+        v["capture_complete"] = json!(self.capture_complete);
+        if !self.capture_complete {
+            v["capture_omitted_bytes"] = json!(self.observed_bytes.saturating_sub(total as u64));
+        }
+        let redacted = self.redacted_secret_count > 0;
+        if redacted {
+            v["secrets_redacted"] = json!(true);
+            v["redacted"] = json!(true);
+            v["redacted_secret_count"] = json!(self.redacted_secret_count);
+        }
+        match self.excerpt {
+            Some(ex) if ex.complete && self.capture_complete && !ex.cr_collapsed => {
+                v["range"] = json!([0, total]);
+                v["body_complete"] = json!(!redacted);
+                v["lead_only_not_full_read"] = json!(redacted);
+                v["excerpt"] = Value::String(ex.text);
+                v["excerpt_complete"] = Value::Bool(!redacted);
+            }
+            Some(ex) => {
+                if ex.cr_collapsed {
+                    v["cr_collapsed"] = json!(true);
+                }
+                v["range"] = json!([0, ex.head_end]);
+                if let Some(ts) = ex.tail_start {
+                    v["head_range"] = json!([0, ex.head_end]);
+                    v["tail_range"] = json!([ts, total]);
+                    v["truncated"] = json!(true);
+                    v["omitted_bytes"] = json!(ex.omitted_bytes);
+                } else if !self.capture_complete {
+                    v["head_range"] = json!([0, ex.head_end]);
+                    v["truncated"] = json!(true);
+                    v["omitted_bytes"] = json!(ex.omitted_bytes);
+                }
+                v["body_complete"] = json!(false);
+                v["lead_only_not_full_read"] = json!(true);
+                v["excerpt"] = Value::String(ex.text);
+                v["excerpt_complete"] = Value::Bool(false);
+            }
+            None => {
+                v["range"] = json!([0, 0]);
+                v["body_complete"] = json!(false);
+                v["lead_only_not_full_read"] = json!(true);
+                if !self.capture_complete {
+                    v["truncated"] = json!(true);
+                }
+            }
         }
         Ok(v)
     }
@@ -1575,21 +1671,80 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
     if run["format"] != "local-project-run-v1" {
         return Ok(());
     }
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    if let Some(hint) = run.get("hint").and_then(Value::as_str).map(str::to_owned) {
+        let redacted = crate::secret_hygiene::redact_text(&hint, &live_secrets);
+        if redacted.redacted_count > 0 {
+            run["hint"] = Value::String(redacted.text);
+        }
+    }
+    if let Some(err) = run.get("error").and_then(Value::as_str).map(str::to_owned) {
+        let redacted = crate::secret_hygiene::redact_text(&err, &live_secrets);
+        if redacted.redacted_count > 0 {
+            run["error"] = Value::String(redacted.text);
+        }
+    }
     let selected: BTreeSet<Stream> = run["intent"]
         .get("return_text")
         .map(BTreeSet::<Stream>::deserialize)
         .transpose()?
         .unwrap_or_default();
-    for mode in selected {
+    for mode in [Stream::Stdout, Stream::Stderr] {
         let name = match mode {
             Stream::Stdout => "stdout",
             Stream::Stderr => "stderr",
         };
         let observed = &mut run[name];
-        let object_ref = observed["object"]
-            .as_str()
-            .ok_or_else(|| failure("Missing local stream reference"))?
-            .to_owned();
+        let Some(object_ref) = observed["object"].as_str().map(str::to_owned) else {
+            if selected.contains(&mode) {
+                return Err(failure("Missing local stream reference"));
+            }
+            continue;
+        };
+        if !selected.contains(&mode) {
+            // Redact any secrets from legacy inline excerpts before projecting to the model.
+            if let Some(excerpt_str) = observed
+                .get("excerpt")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let redacted = crate::secret_hygiene::redact_text(&excerpt_str, &live_secrets);
+                if redacted.redacted_count > 0 {
+                    observed["excerpt"] = Value::String(redacted.text);
+                    observed["secrets_redacted"] = json!(true);
+                    observed["redacted"] = json!(true);
+                    observed["body_complete"] = json!(false);
+                    observed["lead_only_not_full_read"] = json!(true);
+                }
+            }
+            // Backfill consistent stream metadata fields on legacy receipts as well.
+            if let Some(total) = observed["bytes"].as_u64() {
+                if observed.get("reference").is_none() {
+                    observed["reference"] = json!(object_ref);
+                }
+                if observed.get("total_bytes").is_none() {
+                    observed["total_bytes"] = json!(total);
+                }
+                let capture_complete = observed["capture_complete"].as_bool().unwrap_or(true);
+                let complete =
+                    capture_complete && observed["excerpt_complete"].as_bool().unwrap_or(false);
+                if observed.get("body_complete").is_none() {
+                    observed["body_complete"] = json!(complete);
+                }
+                if observed.get("lead_only_not_full_read").is_none() {
+                    observed["lead_only_not_full_read"] = json!(!complete);
+                }
+                if observed.get("range").is_none() {
+                    let end = if complete {
+                        total
+                    } else {
+                        observed["excerpt"].as_str().map_or(0, |s| s.len() as u64).min(total)
+                    };
+                    observed["range"] = json!([0, end]);
+                }
+            }
+            continue;
+        }
         let reference = object_ref
             .strip_prefix("object:")
             .ok_or_else(|| failure("Missing local stream reference"))?;
@@ -1600,32 +1755,87 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
                 "Local stream length differs from the execution receipt",
             ));
         }
+        let capture_complete = observed["capture_complete"].as_bool().unwrap_or(true);
+        let observed_bytes = observed["observed_bytes"]
+            .as_u64()
+            .unwrap_or(length as u64);
+        let prior_secrets_redacted = observed["secrets_redacted"].as_bool().unwrap_or(false);
         match std::str::from_utf8(&bytes) {
             Ok(text) => match truncate_head_tail(text, MAX_INLINE_STREAM_BYTES) {
                 Some(truncated) => {
-                    *observed = json!({
-                        "object": object_ref,
-                        "bytes": length,
-                        "head_range": [0, truncated.head_end],
-                        "tail_range": [truncated.tail_start, length],
-                        "text": truncated.text,
-                        "truncated": true,
-                        "omitted_bytes": truncated.omitted_bytes,
-                        "note": format!("Complete stream retained at {object_ref}; use asset.read with {{start, end}} for omitted ranges."),
-                    });
-                }
-                None => {
-                    *observed = json!({
+                    let redacted =
+                        crate::secret_hygiene::redact_text(&truncated.text, &live_secrets);
+                    let mut projected = json!({
                         "object": object_ref,
                         "reference": object_ref,
                         "bytes": length,
-                        "range": [0, length],
-                        "text": text,
+                        "total_bytes": length,
+                        "observed_bytes": observed_bytes,
+                        "capture_complete": capture_complete,
+                        "range": [0, truncated.head_end],
+                        "head_range": [0, truncated.head_end],
+                        "tail_range": [truncated.tail_start, length],
+                        "body_complete": false,
+                        "lead_only_not_full_read": true,
+                        "text": redacted.text,
+                        "truncated": true,
+                        "omitted_bytes": truncated.omitted_bytes,
+                        "note": format!("Retained stream object at {object_ref}; use asset.read with {{start, end}} for omitted ranges."),
                     });
+                    if truncated.cr_collapsed {
+                        projected["cr_collapsed"] = json!(true);
+                    }
+                    if !capture_complete {
+                        projected["capture_omitted_bytes"] =
+                            json!(observed_bytes.saturating_sub(length as u64));
+                    }
+                    if prior_secrets_redacted || redacted.redacted_count > 0 {
+                        projected["secrets_redacted"] = json!(true);
+                        projected["redacted"] = json!(true);
+                    }
+                    *observed = projected;
+                }
+                None => {
+                    let redacted = crate::secret_hygiene::redact_text(text, &live_secrets);
+                    let was_redacted = prior_secrets_redacted || redacted.redacted_count > 0;
+                    let mut projected = json!({
+                        "object": object_ref,
+                        "reference": object_ref,
+                        "bytes": length,
+                        "total_bytes": length,
+                        "observed_bytes": observed_bytes,
+                        "capture_complete": capture_complete,
+                        "range": [0, length],
+                        "body_complete": capture_complete && !was_redacted,
+                        "lead_only_not_full_read": !capture_complete || was_redacted,
+                        "text": redacted.text,
+                    });
+                    if !capture_complete {
+                        projected["truncated"] = json!(true);
+                        projected["capture_omitted_bytes"] =
+                            json!(observed_bytes.saturating_sub(length as u64));
+                    }
+                    if was_redacted {
+                        projected["secrets_redacted"] = json!(true);
+                        projected["redacted"] = json!(true);
+                    }
+                    *observed = projected;
                 }
             },
             Err(_) => {
-                observed["text_unavailable"] = json!("Stream is not UTF-8; exact bytes retained")
+                observed["reference"] = json!(object_ref);
+                observed["total_bytes"] = json!(length);
+                observed["observed_bytes"] = json!(observed_bytes);
+                observed["capture_complete"] = json!(capture_complete);
+                observed["range"] = json!([0, 0]);
+                observed["body_complete"] = json!(false);
+                observed["lead_only_not_full_read"] = json!(true);
+                if !capture_complete {
+                    observed["truncated"] = json!(true);
+                    observed["capture_omitted_bytes"] =
+                        json!(observed_bytes.saturating_sub(length as u64));
+                }
+                observed["text_unavailable"] = json!("Stream is not UTF-8; exact bytes retained");
             }
         }
     }
@@ -1653,6 +1863,22 @@ fn shebang_interpreter(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+#[derive(Deserialize)]
+struct LocalProxyRuntimeConfig {
+    #[serde(default)]
+    allow_local_proxy_env: bool,
+    #[serde(default)]
+    auth_route: Option<Value>,
+    #[serde(default)]
+    platform_key_file: Option<Value>,
+    #[serde(default)]
+    openrouter_key_file: Option<Value>,
+    #[serde(default)]
+    local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
+    #[serde(default)]
+    colab_cli: Option<crate::colab_cli::WorkspaceColabConfig>,
+}
+
 /// Only called by the runner after pending → dispatched. In particular there
 /// is no command retry on an error, cancellation or interrupted process.
 pub(crate) fn run(
@@ -1662,14 +1888,40 @@ pub(crate) fn run(
     input: Run,
     mut stop: impl FnMut() -> bool,
 ) -> Result<Value> {
+    let wall_started = Instant::now();
+    let effective_directory = input.effective_directory();
+    let (resolved_program, resolved_arguments) = input.resolved_command();
+    let resolved_program = resolved_program.to_owned();
     let mut workspace = store::Store::open(root)?;
     // At dispatch even a same-decision issue is committed. Resolve names and
     // verify the issuing decision, writing decisions and bytes in one snapshot.
     let db = store::open_inspection(root)?;
-    let (inputs, input_digests) = input.validated_inputs_with_digests(&db)?;
+    let actor_scope = Some(origin.actor);
+    let (inputs, input_digests) = input.validated_inputs_with_digests(&db, actor_scope)?;
+    let id = {
+        let mut hasher = Sha256::new();
+        serde_json::to_writer(&mut hasher, &origin)?;
+        format!("local-{}", hex::encode(hasher.finalize()))
+    };
+    let intent = serde_json::to_value(&input)?;
+    let existing = |c: &Connection| -> Result<Option<Value>> {
+        let Some(r) = store::head(c, "command_run", &id)? else {
+            return Ok(None);
+        };
+        if r.body["intent"] != intent {
+            return Err(failure(
+                "This command request ID already names a different invocation",
+            ));
+        }
+        Ok(Some(
+            json!({"receipt":r.reference.handle(),"result":r.body}),
+        ))
+    };
+    if let Some(previous) = existing(&db)? {
+        return Ok(previous);
+    }
     let edition = input.receiving.as_ref().map(|s| crate::neural::issued_files::Edition::open(&db, &s.delivery)).transpose()?;
-    let scratch = input
-        .directory
+    let scratch = effective_directory
         .is_scratch()
         .then(|| {
             tempfile::Builder::new()
@@ -1688,7 +1940,7 @@ pub(crate) fn run(
             Some(d) => d.as_str(),
             None => return Err(failure("Missing validated stdin digest")),
         };
-        let bytes = load_verified_resource_bytes(&db, digest)?;
+        let bytes = load_verified_resource_bytes(&db, actor_scope, reference, digest)?;
         stdin.write_all(&bytes)?;
         stdin.rewind()?;
         json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len()})
@@ -1703,6 +1955,7 @@ pub(crate) fn run(
     let stderr = tempfile::tempfile()?;
     let started = now();
     let mut environment = crate::host_command::command_environment();
+    let mut injected_proxy_secrets: Vec<String> = Vec::new();
     let receiver = input.receiving.as_ref().and_then(|_| receiving_launcher());
     if input.receiving.is_none() {
         set_env_var_default(
@@ -1714,14 +1967,14 @@ pub(crate) fn run(
     // Wire workspace-local tool paths, libraries, and writable install prefixes only for
     // non-receiving `directory: "workspace"` runs. Both `receiving` checks and ordinary
     // `directory: "scratch"` runs stay isolated from mutable shared-workspace tool state.
-    if input.receiving.is_none() && input.directory == Directory::Workspace {
-        // Expose local loopback LLM / Colab proxy API environment variables when the workspace
-        // uses Local LLM or Google Colab CLI and the loopback endpoint and proxy key resolve
-        // cleanly. Only local loopback proxy tokens are ever injected — never Google OAuth/ADC.
+    if input.receiving.is_none() && effective_directory == Directory::Workspace {
+        // Only expose loopback Local LLM / Colab proxy bearer tokens when explicitly enabled
+        // by operator runtime config (`allow_local_proxy_env == true`, default `false`).
+        // Never inject OPENAI_API_KEY or proxy bearer tokens by default, and never Google OAuth/ADC.
         let runtime_cfg = store::required(&db, "config", "runtime")
             .ok()
-            .and_then(|rec| serde_json::from_value::<crate::neural::runner::Config>(rec.body).ok());
-        if let Some(cfg) = runtime_cfg.as_ref() {
+            .and_then(|rec| serde_json::from_value::<LocalProxyRuntimeConfig>(rec.body).ok());
+        if let Some(cfg) = runtime_cfg.as_ref().filter(|c| c.allow_local_proxy_env) {
             let has_other_route = cfg.auth_route.is_some()
                 || cfg.platform_key_file.is_some()
                 || cfg.openrouter_key_file.is_some();
@@ -1743,6 +1996,7 @@ pub(crate) fn run(
                         | crate::local_llm::ResolvedLocalApiKey::InvalidEnvKey => None,
                     };
                     if let Some(key) = resolved_key {
+                        injected_proxy_secrets.push(key.clone());
                         set_env_var(
                             &mut environment,
                             "AI_PERSONAS_LOCAL_LLM_URL",
@@ -1809,6 +2063,7 @@ pub(crate) fn run(
                             | crate::colab_cli::runtime::ResolvedColabApiKey::InvalidEnvKey => None,
                         };
                     if let Some(key) = resolved_key {
+                        injected_proxy_secrets.push(key.clone());
                         set_env_var(
                             &mut environment,
                             "AI_PERSONAS_COLAB_URL",
@@ -2009,12 +2264,12 @@ pub(crate) fn run(
                     }
                 }
                 #[cfg(target_os = "linux")]
-                maybe_wire_workspace_apt_config(&workspace_root, &input.program, &mut environment);
+                maybe_wire_workspace_apt_config(&workspace_root, &resolved_program, &mut environment);
             }
         }
     }
     let mut host = json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "effective_uid":crate::platform::effective_uid(),"working_directory":project,"directory_mode":input.directory,
+        "effective_uid":crate::platform::effective_uid(),"working_directory":project,"directory_mode":effective_directory,
         "inherited_environment_sha256":crate::host_command::environment_sha256(&environment)});
     let launcher = std::env::var_os("AI_PERSONAS_LOCAL_LAUNCHER").map(PathBuf::from);
     if let Some(path) = &launcher {
@@ -2049,7 +2304,7 @@ pub(crate) fn run(
                         Some(d) => d.as_str(),
                         None => return Err(failure("Missing validated input digest")),
                     };
-                    let bytes = load_verified_resource_bytes(&db, digest)?;
+                    let bytes = load_verified_resource_bytes(&db, actor_scope, reference, digest)?;
                     let state = workspace::stage::input(&project_root, path, digest, &bytes)
                         .map_err(|e| failure(format!("Cannot stage {path:?}: {e}")))?;
                     files.insert(path, json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len(),"staging":state}));
@@ -2058,6 +2313,8 @@ pub(crate) fn run(
         }
         Ok(())
     })();
+    let extra_secret_refs: Vec<&str> = injected_proxy_secrets.iter().map(String::as_str).collect();
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(&db, &extra_secret_refs);
     drop(edition);
     drop(db);
     let mut process_started = false;
@@ -2065,8 +2322,8 @@ pub(crate) fn run(
     let terminal = (|| -> Result<_> {
         staged?;
         let mut command = launch::prepare(
-            &input.program,
-            &input.arguments,
+            &resolved_program,
+            &resolved_arguments,
             project,
             &environment,
             launcher.as_deref(),
@@ -2081,7 +2338,7 @@ pub(crate) fn run(
         command
             .env_clear()
             .envs(environment)
-            .args(&input.arguments)
+            .args(&resolved_arguments)
             .current_dir(&command_cwd)
             .stdin(stdin)
             .stdout(stdout.try_clone()?)
@@ -2097,7 +2354,7 @@ pub(crate) fn run(
                     {
                         return failure(format!(
                             "Failed to execute {:?}: shebang interpreter {:?} was not found (or ELF dynamic loader is missing): {err}",
-                            input.program, interp
+                            resolved_program, interp
                         ));
                     }
                 }
@@ -2151,10 +2408,16 @@ pub(crate) fn run(
                 cancelled.then(|| "Stopped by workspace control".to_owned())
             },
         ),
-        Err(error) => (None, None, Some(error.to_string())),
+        Err(error) => (
+            None,
+            None,
+            Some(crate::secret_hygiene::redact_text(&error.to_string(), &live_secrets).text),
+        ),
     };
-    let stdout = read_stream(stdout)?;
-    let stderr = read_stream(stderr)?;
+    let mut stdout = read_stream(stdout)?;
+    let mut stderr = read_stream(stderr)?;
+    redact_captured_stream(&mut stdout, &live_secrets);
+    redact_captured_stream(&mut stderr, &live_secrets);
     let mut outputs = BTreeMap::new();
     let mut file_errors = BTreeMap::new();
     if process_started {
@@ -2164,7 +2427,10 @@ pub(crate) fn run(
                     outputs.insert(name, data);
                 }
                 Err(e) => {
-                    file_errors.insert(name, e.to_string());
+                    file_errors.insert(
+                        name,
+                        crate::secret_hygiene::redact_text(&e.to_string(), &live_secrets).text,
+                    );
                 }
             }
         }
@@ -2180,7 +2446,10 @@ pub(crate) fn run(
                     if e.downcast_ref::<std::io::Error>()
                         .is_none_or(|io| io.kind() != ErrorKind::NotFound)
                     {
-                        file_errors.insert(name, e.to_string());
+                        file_errors.insert(
+                            name,
+                            crate::secret_hygiene::redact_text(&e.to_string(), &live_secrets).text,
+                        );
                     }
                 }
             }
@@ -2198,10 +2467,11 @@ pub(crate) fn run(
         process_started,
         exit,
         error.as_deref(),
-        &stdout,
-        &stderr,
+        &stdout.bytes,
+        &stderr.bytes,
+        &live_secrets,
     );
-    // Perform UTF-8 validation, CR-collapsed excerpt building, and multi-MB SHA-256
+    // Perform UTF-8 validation, excerpt building on exact raw offsets, and multi-MB SHA-256
     // hashing outside the SQLite IMMEDIATE write transaction to minimize lock hold time.
     let prepared_stdout = PreparedStream::new(&stdout);
     let prepared_stderr = PreparedStream::new(&stderr);
@@ -2217,12 +2487,10 @@ pub(crate) fn run(
     } else {
         None
     };
-    let id = {
-        let mut hasher = Sha256::new();
-        serde_json::to_writer(&mut hasher, &origin)?;
-        format!("local-{}", hex::encode(hasher.finalize()))
-    };
     workspace.transaction(|db| {
+        if let Some(previous) = existing(db)? {
+            return Ok(previous);
+        }
         let mut stored_outputs = BTreeMap::new();
         for (name, blob) in &prepared_outputs {
             stored_outputs.insert(*name, blob.store_value(db)?);
@@ -2230,12 +2498,13 @@ pub(crate) fn run(
         let stdout_val = prepared_stdout.store_value(db)?;
         let stderr_val = prepared_stderr.store_value(db)?;
         let ok = process_started && exit == Some(0) && error.is_none() && !cancelled;
+        let elapsed_ms = u64::try_from(wall_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut body = json!({"format":"local-project-run-v1","engine":"local","origin":"persona","actor":origin.actor,
-            "work":origin.work,"invocation":origin.invocation,"operation":origin.operation,"intent":input,
-            "argv0":input.program,"arguments":input.arguments,"files_supplied":files,"stdin":stdin_source,"host":host,
+            "work":origin.work,"invocation":origin.invocation,"operation":origin.operation,"intent":&intent,
+            "argv0":resolved_program,"arguments":resolved_arguments,"files_supplied":files,"stdin":stdin_source,"host":host,
             "process_started":process_started,"process_succeeded":ok,"exit_code":exit,"signal":signal,"cancelled":cancelled,"timed_out":timed_out,
             "error":error,"outputs":stored_outputs,"missing_outputs":missing,"file_errors":file_errors,
-            "stdout":stdout_val,"stderr":stderr_val,"started":started,"finished":now(),
+            "stdout":stdout_val,"stderr":stderr_val,"started":started,"finished":now(),"elapsed_ms":elapsed_ms,
             "outputs_complete":missing.is_empty(),"success":ok && missing.is_empty()});
         if let Some(hint) = &hint {
             body["hint"] = json!(hint);

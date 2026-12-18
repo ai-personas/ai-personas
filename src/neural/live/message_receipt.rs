@@ -1,6 +1,6 @@
 //! A file's name and content address arrive with the human's message or report.
 //! Subsequent frozen inputs can separately establish receipt of its exact bytes.
-use crate::neural::{context, failure, provider_evidence, store, Result};
+use crate::neural::{context, failure, provider_evidence, store, tray, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,15 +96,23 @@ impl Event {
         let Some(obj) = record.as_object() else {
             return false;
         };
-        let allowed_extra = obj
-            .get("already_replied_by_you")
-            .is_none_or(Value::is_boolean);
-        let expected_len = if obj.contains_key("already_replied_by_you") {
-            10
-        } else {
-            9
-        };
-        if !allowed_extra || obj.len() != expected_len {
+        const CANONICAL_KEYS: [&str; 9] = [
+            "reference",
+            "work",
+            "actor",
+            "target",
+            "kind",
+            "invocation",
+            "time",
+            "source",
+            "body",
+        ];
+        let allowed_keys = obj.iter().all(|(k, v)| {
+            CANONICAL_KEYS.contains(&k.as_str())
+                || (k == "already_replied_by_you" && v.is_boolean())
+                || (matches!(k.as_str(), "epistemic_source" | "testimony_origin") && v.is_string())
+        });
+        if !allowed_keys || !CANONICAL_KEYS.iter().all(|k| obj.contains_key(*k)) {
             return false;
         }
         let reference = self.reference();
@@ -238,13 +246,11 @@ fn supplied<'a>(
     s: &'a context::Snapshot,
     wanted: &BTreeSet<&str>,
 ) -> Result<Vec<context::SuppliedResource<'a>>> {
-    let mut slots: BTreeSet<_> = s.data["selected_resources"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut slots: BTreeSet<_> = tray::selected_resources(&s.data)
+        .iter()
         .map(std::ptr::from_ref)
         .collect();
-    for event in s.data["new_events"].as_array().into_iter().flatten() {
+    for event in tray::new_events(&s.data) {
         let result = &event["supplied_result"];
         let Some(reference) = result["reference"].as_str().filter(|r| wanted.contains(r)) else {
             continue;
@@ -302,16 +308,19 @@ fn supplied<'a>(
 fn read_elsewhere(db: &Connection, update: &Event) -> Result<(Option<Value>, usize)> {
     let handle = update.reference();
     let wanted = BTreeSet::from([handle.as_str()]);
-    let mut q = db.prepare_cached(
+    let sql = format!(
         "SELECT i.id,i.updated FROM invocations i JOIN objects s ON s.digest=i.snapshot
          WHERE i.actor=?1 AND i.work<>?2 AND i.state='accepted' AND i.created>=?3
          AND instr(s.bytes,CAST(?4 AS BLOB))>0 AND (
-           EXISTS(SELECT 1 FROM json_each(CAST(s.bytes AS TEXT),'$.data.selected_resources') r
+           EXISTS(SELECT 1 FROM json_each({}) r
                   WHERE json_extract(r.value,'$.record.reference')=?4)
-           OR EXISTS(SELECT 1 FROM json_each(CAST(s.bytes AS TEXT),'$.data.new_events') e
+           OR EXISTS(SELECT 1 FROM json_each({}) e
                   WHERE json_extract(e.value,'$.supplied_result.record.reference')=?4))
-         ORDER BY i.created,i.rowid"
-    )?;
+         ORDER BY i.created,i.rowid",
+        tray::SQL_SNAP_SELECTED_RESOURCES_JSON,
+        tray::SQL_SNAP_NEW_EVENTS_JSON,
+    );
+    let mut q = db.prepare_cached(&sql)?;
     let mut rows = q.query(params![update.target, update.work, update.created, handle])?;
     let mut unverified = 0;
     while let Some(row) = rows.next()? {
@@ -321,7 +330,8 @@ fn read_elsewhere(db: &Connection, update: &Event) -> Result<(Option<Value>, usi
             continue;
         };
         let s = &accepted.snapshot;
-        if s.model.is_none() || !s.data["context_recovery"].is_null()
+        if s.model.is_none()
+            || tray::has_context_recovery(&s.data)
             || s.observation_through.is_some_and(|n| n < update.seq)
         {
             continue;
@@ -387,11 +397,6 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
     if update.kind == "explicit_resume" {
         return resume::report(db, &update);
     }
-    if update.kind == "message" && update.target == "*" {
-        return Err(failure(
-            "Room broadcast messages (to=\"*\") are delivered to all invited participants rather than a single peer; inspect the sending decision or an individual peer's direct reply receipt instead",
-        ));
-    }
     if update.kind == "message" && update.invocation.is_some() && update.actor != update.target
         && update.target != "user" && store::head(db, "persona", &update.target)?.is_some()
     {
@@ -420,13 +425,17 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
     let mut needles = addresses.clone();
     let image_references = pages.image_references();
     needles.extend(image_references.iter().map(String::as_str));
-    let mut calls=db.prepare("SELECT i.id,i.updated,i.rowid FROM invocations i JOIN objects s ON s.digest=i.snapshot
+    let calls_sql = format!(
+        "SELECT i.id,i.updated,i.rowid FROM invocations i JOIN objects s ON s.digest=i.snapshot
         WHERE i.work=?1 AND i.actor=?2 AND i.state='accepted' AND i.created>=?3
         AND json_type(CAST(s.bytes AS TEXT),'$.model')='text' AND (
-            instr(s.bytes,CAST(?4 AS BLOB))>0 OR EXISTS(SELECT 1 FROM json_each(CAST(s.bytes AS TEXT),'$.data.new_events') e
+            instr(s.bytes,CAST(?4 AS BLOB))>0 OR EXISTS(SELECT 1 FROM json_each({}) e
                 WHERE json_extract(e.value,'$.event')=?5 AND json_extract(e.value,'$.kind')=?6)
             OR EXISTS(SELECT 1 FROM json_each(?7) f WHERE instr(s.bytes,CAST(f.value AS BLOB))>0))
-        ORDER BY i.created,i.rowid")?;
+        ORDER BY i.created,i.rowid",
+        tray::SQL_SNAP_NEW_EVENTS_JSON,
+    );
+    let mut calls = db.prepare(&calls_sql)?;
     let mut rows = calls.query(params![
         update.work,
         update.target,
@@ -450,7 +459,7 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
         };
         let s = &accepted.snapshot;
         if s.model.is_none()
-            || !s.data["context_recovery"].is_null()
+            || tray::has_context_recovery(&s.data)
             || s.observation_through.is_some_and(|n| n < event)
         {
             continue;
@@ -459,10 +468,8 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
         let proof = json!({"decision":format!("experience:{call}@1"),"accepted_at":row.get::<_,i64>(1)?,"binding":accepted.binding});
         let order: i64 = row.get(2)?;
         if received.is_null() {
-            let via = if s.data["new_events"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let via = if tray::new_events(&s.data)
+                .iter()
                 .any(|e| update.incoming_matches(e))
             {
                 Some("incoming_event")

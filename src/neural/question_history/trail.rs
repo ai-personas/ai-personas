@@ -32,7 +32,6 @@ impl Trail {
                     "The application belongs to a different question or person",
                 ));
             }
-            development::practice::verify_application(db, &record)?;
             let mut returns = Vec::new();
             // Without a named action, later correspondence is not necessarily
             // about this particular practice.

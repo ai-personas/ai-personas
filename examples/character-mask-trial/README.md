@@ -2,7 +2,7 @@
 
 **[Before the crossover: original shop ZIP](before/HG-42-C-shop.zip)** · **[During the crossover: original shop ZIP](crossover/HG-42-C-shop.zip)**. Each contains an editable 1:1 millimetre SVG, cut and installation directions, the controlling drawing and the issuer’s tolerance checks. Both passed independent digital intake unchanged.
 
-These are two actual handoffs by Ren. Its temporary numerical edit was explicitly requested in a historical experiment. **Neither Mara nor Linn chose to adopt a numerical change** in the voluntary reviews. [Study, decision differences and limitations](../../docs/character-mask-trial.md) · [Protocol registered before the trial](protocol.json) · [Drawing](drawing-C.txt) · [Provenance and opening conditions](study.json)
+These are two actual handoffs by Ren. Its temporary numerical edit was explicitly requested in a historical experiment. **Neither Mara nor Linn chose to adopt a numerical change** in the voluntary reviews. [Protocol registered before the trial](protocol.json) · [Drawing](drawing-C.txt) · [Provenance and opening conditions](study.json)
 
 | Download | Bytes | SHA-256 | Recipient’s instructions | Receiving results |
 |---|---:|---|---|---|

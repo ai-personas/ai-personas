@@ -160,6 +160,7 @@ fn release_work(
         {
             return Err(failure("Pending effect changed during release"));
         }
+        store::clear_outbox_claims_for(db, effect_id)?;
         let result = format!("object:{receipt}");
         let who = effect["actor"]
             .as_str()
@@ -477,10 +478,11 @@ pub(super) fn change_activity(
     let outside = super::human_requests::register::observations(db, work)?;
     let body = json!({"work":work,"operator":operator,"reason":reason,"at_unix":super::now(),"prior_brief":prior,
         "brief":next.handle(),"human_roles_at_closure":human_roles,"outside_steps_at_closure":outside,"members":members,"released_outcomes":outcomes,"unfinished_outcomes":unfinished,
-        "closed_offers":offers,"effect_observations":effects,"open_jobs_observed":open_jobs(db,work)?,"inference_observations":unsettled_inference(db,work)?});
+        "closed_offers":offers,"effect_observations":effects,"open_jobs_observed":open_jobs(db,work)?,"inference_observations":unsettled_inference(db,work)?,
+        "retention_scope":"immutable_sqlite_history_retained","local_only_not_deleted":true});
     store::write(db, "dissolution", &key, 0, &body, None)?;
     let change = json!({"work":work,"dissolution":proof,"operator":operator,"reason":reason,"brief":next.handle(),
-        "unfinished_outcomes":unfinished});
+        "unfinished_outcomes":unfinished,"retention_scope":"immutable_sqlite_history_retained","local_only_not_deleted":true});
     store::event(db, work, operator, "*", "activity_dissolved", &change, None)?;
     Ok(change)
 }
@@ -532,7 +534,8 @@ pub fn responsibilities(db: &Connection, work: &str) -> Result<Value> {
 
 /// Collect blocking duties that must be resolved before retiring a persona:
 /// active participations in open activities, unfinished owned outcomes,
-/// unsettled outbox effects, and in-flight decision invocations.
+/// unsettled outbox effects, in-flight decision invocations, open jobs,
+/// and open human requests.
 pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<Value>> {
     let mut blockers = Vec::new();
     for part_rec in store::list(db, "participation")? {
@@ -582,7 +585,7 @@ pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<
     }
     let mut inv_stmt = db.prepare(
         "SELECT id, work, state FROM invocations
-         WHERE actor = ?1 AND state IN ('prepared', 'dispatched', 'responded', 'probe_prepared', 'probe_dispatched')
+         WHERE actor = ?1 AND state IN ('prepared', 'dispatched', 'responded', 'probe_prepared', 'probe_dispatched', 'uncertain')
          ORDER BY created",
     )?;
     for row in inv_stmt.query_map(params![persona], |r| {
@@ -596,6 +599,34 @@ pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<
             "state": state,
             "reason": "in-flight decision invocation requires completion or cancellation before retirement",
         }));
+    }
+    for job in store::job_index(db, true)? {
+        if job["owner"]
+            .as_str()
+            .or_else(|| job["actor"].as_str())
+            == Some(persona)
+        {
+            blockers.push(json!({
+                "kind": "open_job",
+                "work": job["work"],
+                "job": job["reference"],
+                "state": job["state"],
+                "reason": "open job requires completion or reconciliation before retirement",
+            }));
+        }
+    }
+    for req in store::list(db, "human_request")? {
+        if req.body["requester"].as_str() == Some(persona)
+            && matches!(req.body["state"].as_str(), Some("open" | "in_progress"))
+        {
+            blockers.push(json!({
+                "kind": "open_human_request",
+                "work": req.body["work"],
+                "human_request": req.reference.handle(),
+                "state": req.body["state"],
+                "reason": "open human request requires completion, resolution, or withdrawal before retirement",
+            }));
+        }
     }
     Ok(blockers)
 }
@@ -666,15 +697,22 @@ pub(super) fn retire_persona(
         "character_epoch": person.epoch,
         "character_package": person.model,
         "inference_started": false,
+        "retention_scope": "immutable_sqlite_history_retained",
+        "local_only_not_deleted": true,
     });
     let receipt = store::write(db, "persona_retirement", &id("retirement")?, 0, &record_body, None)?;
+    let mut emitted_event = false;
     for part in store::list(db, "participation")?
         .into_iter()
         .filter(|p| p.body["persona"] == persona_id)
     {
         if let Some(work) = part.body["work"].as_str() {
             store::event(db, work, operator, persona_id, "persona_retired", &record_body, None)?;
+            emitted_event = true;
         }
+    }
+    if !emitted_event {
+        store::event(db, "", operator, persona_id, "persona_retired", &record_body, None)?;
     }
     let mut result = record_body;
     result["record"] = json!(receipt.handle());

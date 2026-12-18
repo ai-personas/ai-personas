@@ -524,6 +524,8 @@ fn is_problem_verdict(verdict: &str) -> bool {
             | "contradicted"
             | "declined"
             | "withdrawn"
+            | "concern"
+            | "concerning"
     ) || lower.contains("fail")
         || lower.contains("reject")
         || lower.contains("defect")
@@ -800,15 +802,121 @@ impl DecisionContinuationLite {
 }
 
 #[derive(Deserialize)]
-struct DecisionStanceLite {
+struct DecisionMaintenanceSubLite {
     #[serde(default)]
-    discretionary_effect: Option<String>,
+    kind: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    question: Option<String>,
+}
+
+impl DecisionMaintenanceSubLite {
+    fn summary(&self) -> Option<String> {
+        let kind = non_empty_trimmed(self.kind.as_deref())?;
+        let detail = non_empty_trimmed(self.reason.as_deref())
+            .or_else(|| non_empty_trimmed(self.question.as_deref()));
+        match detail {
+            Some(d) => Some(format!("{kind}: {}", collapse_single_line(&d, 140))),
+            None => Some(kind),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DecisionMaintenanceLite {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    character: Option<DecisionMaintenanceSubLite>,
+    #[serde(default)]
+    archive: Option<DecisionMaintenanceSubLite>,
+}
+
+impl DecisionMaintenanceLite {
+    fn summary(&self) -> Option<String> {
+        let kind = non_empty_trimmed(self.kind.as_deref());
+        let char_s = self
+            .character
+            .as_ref()
+            .and_then(DecisionMaintenanceSubLite::summary);
+        let arch_s = self
+            .archive
+            .as_ref()
+            .and_then(DecisionMaintenanceSubLite::summary);
+        let mut parts = Vec::new();
+        if let Some(c) = char_s {
+            parts.push(format!("character={c}"));
+        }
+        if let Some(a) = arch_s {
+            parts.push(format!("archive={a}"));
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("; "));
+        }
+        let reason = non_empty_trimmed(self.reason.as_deref());
+        match (kind, reason) {
+            (Some(k), Some(r)) => Some(format!("{k}: {}", collapse_single_line(&r, 160))),
+            (Some(k), None) => Some(k),
+            (None, Some(r)) => Some(collapse_single_line(&r, 160)),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DecisionNextModelLite {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    candidate: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl DecisionNextModelLite {
+    fn summary(&self) -> Option<String> {
+        let kind = non_empty_trimmed(self.kind.as_deref())?;
+        let target = non_empty_trimmed(self.candidate.as_deref())
+            .or_else(|| non_empty_trimmed(self.model.as_deref()));
+        let reason = non_empty_trimmed(self.reason.as_deref());
+        match (target, reason) {
+            (Some(t), Some(r)) => Some(format!("{kind} {t} ({})", collapse_single_line(&r, 140))),
+            (Some(t), None) => Some(format!("{kind} {t}")),
+            (None, Some(r)) => Some(format!("{kind}: {}", collapse_single_line(&r, 140))),
+            (None, None) => Some(kind),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DecisionAppraisalLite {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl DecisionAppraisalLite {
+    fn summary(&self) -> Option<String> {
+        let kind = non_empty_trimmed(self.kind.as_deref())?;
+        match non_empty_trimmed(self.reason.as_deref()) {
+            Some(r) => Some(format!("{kind}: {}", collapse_single_line(&r, 140))),
+            None => Some(kind),
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct DecisionNextContextLite {
     #[serde(default)]
     working_note: Option<String>,
+    #[serde(default)]
+    appraisal: Option<DecisionAppraisalLite>,
 }
 
 /// Summary-mode operation parser: extracts `tool` while skipping giant
@@ -846,11 +954,15 @@ struct DecisionSummaryLite {
     #[serde(default)]
     reply: Option<String>,
     #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
     work: Option<DecisionWorkLite>,
     #[serde(default)]
     continuation: Option<DecisionContinuationLite>,
     #[serde(default)]
-    character_stance: Option<DecisionStanceLite>,
+    maintenance: Option<DecisionMaintenanceLite>,
+    #[serde(default)]
+    next_model: Option<DecisionNextModelLite>,
     #[serde(default)]
     next_context: Option<DecisionNextContextLite>,
     #[serde(default)]
@@ -1094,11 +1206,15 @@ struct DecisionDetailLite {
     #[serde(default)]
     reply: Option<String>,
     #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
     work: Option<DecisionWorkLite>,
     #[serde(default)]
     continuation: Option<DecisionContinuationLite>,
     #[serde(default)]
-    character_stance: Option<DecisionStanceLite>,
+    maintenance: Option<DecisionMaintenanceLite>,
+    #[serde(default)]
+    next_model: Option<DecisionNextModelLite>,
     #[serde(default)]
     next_context: Option<DecisionNextContextLite>,
     #[serde(default)]
@@ -1356,11 +1472,19 @@ struct DeliveryBodyLite {
 }
 
 #[derive(Deserialize)]
+struct PackageMemberLite {
+    #[serde(default)]
+    reference: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct PackageSubjectLite {
     #[serde(default)]
     delivery: Option<String>,
     #[serde(default)]
     artifacts: Vec<String>,
+    #[serde(default)]
+    members: BTreeMap<String, PackageMemberLite>,
 }
 
 #[derive(Deserialize)]
@@ -1381,6 +1505,14 @@ struct PackageReviewBodyLite {
     verdict: FlexText,
     #[serde(default)]
     subject: Option<PackageSubjectLite>,
+}
+
+#[derive(Deserialize)]
+struct RequesterReviewLite {
+    #[serde(default)]
+    delivery: Option<String>,
+    #[serde(default)]
+    accepted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1556,6 +1688,8 @@ struct EventBodyLite {
     #[serde(default)]
     decision: Option<AcceptanceDecisionLite>,
     #[serde(default)]
+    review: Option<RequesterReviewLite>,
+    #[serde(default)]
     tool: Option<String>,
     #[serde(default)]
     operation: Option<String>,
@@ -1607,6 +1741,11 @@ impl EventBodyLite {
                 push_ref(d);
             }
         }
+        if let Some(rev) = &self.review {
+            if let Some(d) = &rev.delivery {
+                push_ref(d);
+            }
+        }
         for r in &self.artifacts {
             push_ref(r);
         }
@@ -1630,7 +1769,20 @@ impl EventBodyLite {
             self.finding.as_deref(),
             self.action.as_deref(),
             self.purpose.as_deref(),
-            self.commitment.as_deref(),
+        ] {
+            if let Some(text) = non_empty_trimmed(candidate) {
+                return text;
+            }
+        }
+        if let Some(commitment) = non_empty_trimmed(self.commitment.as_deref()) {
+            if let Some(reason) = non_empty_trimmed(self.reason.as_deref()) {
+                if reason != commitment {
+                    return format!("{commitment}\n\nReason: {reason}");
+                }
+            }
+            return commitment;
+        }
+        for candidate in [
             self.contribution.as_deref(),
             self.reason.as_deref(),
             self.terms.as_deref(),
@@ -1775,6 +1927,7 @@ struct RawEvent {
     // Extracted lightweight fields (no giant JSON retained)
     primary_text: String,
     title: Option<String>,
+    commitment: Option<String>,
     reason: Option<String>,
     criterion: Option<String>,
     finding: Option<String>,
@@ -1805,6 +1958,8 @@ struct RawEvent {
     delivery_artifacts: Vec<String>,
     acceptance_delivery: Option<String>,
     acceptance_rejected: Option<bool>,
+    review_delivery: Option<String>,
+    review_accepted: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2411,10 +2566,17 @@ impl FlowEngine {
         let from_is_operator =
             invocation_id.is_none() || body.author_kind.as_deref() == Some("operator");
         let (subject_delivery, subject_artifacts) = match body.subject {
-            Some(subj) => (
-                non_empty_trimmed(subj.delivery.as_deref()),
-                subj.artifacts,
-            ),
+            Some(subj) => {
+                let mut arts = subj.artifacts;
+                for member in subj.members.into_values() {
+                    if let Some(r) = non_empty_trimmed(member.reference.as_deref()) {
+                        if !arts.contains(&r) {
+                            arts.push(r);
+                        }
+                    }
+                }
+                (non_empty_trimmed(subj.delivery.as_deref()), arts)
+            }
             None => (None, Vec::new()),
         };
         if let Some(del_ref) = &subject_delivery {
@@ -2606,7 +2768,8 @@ impl FlowEngine {
     fn load_turns_initial(&mut self, conn: &Connection, limit: usize) -> rusqlite::Result<()> {
         let mut stmt = conn.prepare_cached(
             "SELECT i.id, i.actor, i.created, i.updated, i.response,
-                    CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END
+                    CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END,
+                    COALESCE(i.work, '')
              FROM invocations i
              JOIN objects o ON o.digest = i.response
              WHERE i.state = 'accepted' AND i.id LIKE 'call-%' AND i.response IS NOT NULL
@@ -2637,7 +2800,8 @@ impl FlowEngine {
     fn load_head_persona_turns(&mut self, conn: &Connection) -> rusqlite::Result<()> {
         let mut stmt = conn.prepare_cached(
             "SELECT i.id, i.actor, i.created, i.updated, i.response,
-                    CASE WHEN length(o.bytes) <= ?1 THEN o.bytes ELSE NULL END
+                    CASE WHEN length(o.bytes) <= ?1 THEN o.bytes ELSE NULL END,
+                    COALESCE(i.work, '')
              FROM heads h
              CROSS JOIN versions v ON v.kind = h.kind AND v.id = h.id AND v.revision = h.revision
              CROSS JOIN invocations i ON i.id = v.invocation
@@ -2665,7 +2829,8 @@ impl FlowEngine {
     ) -> rusqlite::Result<bool> {
         let mut stmt = conn.prepare_cached(
             "SELECT i.id, i.actor, i.created, i.updated, i.response,
-                    CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END
+                    CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END,
+                    COALESCE(i.work, '')
              FROM invocations i
              JOIN objects o ON o.digest = i.response
              WHERE i.state = 'accepted' AND i.id LIKE 'call-%'
@@ -2694,7 +2859,8 @@ impl FlowEngine {
     ) -> rusqlite::Result<bool> {
         let mut stmt = conn.prepare_cached(
             "SELECT i.id, i.actor, i.created, i.updated, i.response,
-                    CASE WHEN length(o.bytes) <= ?3 THEN o.bytes ELSE NULL END
+                    CASE WHEN length(o.bytes) <= ?3 THEN o.bytes ELSE NULL END,
+                    COALESCE(i.work, '')
              FROM invocations i
              JOIN objects o ON o.digest = i.response
              WHERE i.state = 'accepted' AND i.id LIKE 'call-%'
@@ -2737,11 +2903,13 @@ impl FlowEngine {
         let response_digest_raw: String = row.get(4)?;
         let response_digest = strip_object_prefix(&response_digest_raw).to_owned();
         let bytes: Option<Vec<u8>> = row.get(5)?;
+        let work_id: String = row.get(6)?;
 
         let summary = if let Some(raw) = bytes {
             if let Ok(parsed) = serde_json::from_slice::<DecisionSummaryLite>(&raw) {
                 let reply = non_empty_trimmed(parsed.reply.as_deref())
                     .map(|r| truncate_chars(&r, WORKING_NOTE_PREVIEW_MAX_CHARS));
+                let reply_to = non_empty_trimmed(parsed.reply_to.as_deref());
                 let (work_status, work_reason) = match parsed.work {
                     Some(w) => (
                         non_empty_trimmed(w.status.as_deref()).unwrap_or_default(),
@@ -2756,9 +2924,19 @@ impl FlowEngine {
                     ),
                     None => (String::new(), String::new()),
                 };
-                let stance_effect = parsed
-                    .character_stance
-                    .and_then(|s| non_empty_trimmed(s.discretionary_effect.as_deref()));
+                let maintenance_summary = parsed
+                    .maintenance
+                    .as_ref()
+                    .and_then(DecisionMaintenanceLite::summary);
+                let next_model_summary = parsed
+                    .next_model
+                    .as_ref()
+                    .and_then(DecisionNextModelLite::summary);
+                let appraisal_choice = parsed
+                    .next_context
+                    .as_ref()
+                    .and_then(|nc| nc.appraisal.as_ref())
+                    .and_then(DecisionAppraisalLite::summary);
                 let working_note = parsed
                     .next_context
                     .and_then(|nc| non_empty_trimmed(nc.working_note.as_deref()))
@@ -2773,11 +2951,12 @@ impl FlowEngine {
                     reply.as_deref(),
                     &work_reason,
                     &continuation_detail,
-                    stance_effect.as_deref(),
+                    maintenance_summary.as_deref(),
                     &work_status,
                 );
                 TurnResponseSummary {
                     invocation_id: invocation_id.clone(),
+                    work_id,
                     actor,
                     created,
                     updated,
@@ -2788,13 +2967,18 @@ impl FlowEngine {
                     work_reason,
                     continuation_kind,
                     continuation_detail,
-                    stance_effect,
+                    stance_effect: None,
+                    reply_to,
+                    maintenance_summary,
+                    next_model_summary,
+                    appraisal_choice,
                     working_note,
                     op_tools,
                 }
             } else {
                 self.fallback_turn_summary(
                     invocation_id.clone(),
+                    work_id,
                     actor,
                     created,
                     updated,
@@ -2804,6 +2988,7 @@ impl FlowEngine {
         } else {
             self.fallback_turn_summary(
                 invocation_id.clone(),
+                work_id,
                 actor,
                 created,
                 updated,
@@ -2818,6 +3003,7 @@ impl FlowEngine {
     fn fallback_turn_summary(
         &self,
         invocation_id: String,
+        work_id: String,
         actor: String,
         created: i64,
         updated: i64,
@@ -2828,6 +3014,11 @@ impl FlowEngine {
             .parts_by_rowid
             .values()
             .find(|p| p.invocation_id == invocation_id);
+        let work_id = if work_id.is_empty() {
+            part.map(|p| p.work_id.clone()).unwrap_or_default()
+        } else {
+            work_id
+        };
         let (work_status, work_reason, continuation_kind, continuation_detail) = match part {
             Some(p) => (
                 p.work_status.clone(),
@@ -2846,6 +3037,7 @@ impl FlowEngine {
         );
         TurnResponseSummary {
             invocation_id,
+            work_id,
             actor,
             created,
             updated,
@@ -2857,6 +3049,10 @@ impl FlowEngine {
             continuation_kind,
             continuation_detail,
             stance_effect: None,
+            reply_to: None,
+            maintenance_summary: None,
+            next_model_summary: None,
+            appraisal_choice: None,
             working_note: None,
             op_tools: Vec::new(),
         }
@@ -3567,6 +3763,15 @@ impl FlowEngine {
             }
             None => (None, None),
         };
+        let (review_delivery, review_accepted) = match &body.review {
+            Some(rev) => {
+                if let Some(d) = rev.delivery.as_deref() {
+                    let _ = self.lookup_delivery_meta(conn, d);
+                }
+                (non_empty_trimmed(rev.delivery.as_deref()), rev.accepted)
+            }
+            None => (None, None),
+        };
 
         let primary_text = truncate_chars(&body.primary_text(), WORKING_NOTE_PREVIEW_MAX_CHARS);
         let verdict = body.verdict.0.or(body.position.0);
@@ -3582,6 +3787,7 @@ impl FlowEngine {
             created,
             primary_text,
             title: non_empty_trimmed(body.title.as_deref()),
+            commitment: non_empty_trimmed(body.commitment.as_deref()),
             reason: non_empty_trimmed(body.reason.as_deref()),
             criterion: non_empty_trimmed(body.criterion.as_deref()),
             finding: non_empty_trimmed(body.finding.as_deref()),
@@ -3612,6 +3818,8 @@ impl FlowEngine {
             delivery_artifacts,
             acceptance_delivery,
             acceptance_rejected,
+            review_delivery,
+            review_accepted,
         };
         self.events_by_seq.insert(seq, raw_ev);
         true
@@ -4286,10 +4494,22 @@ impl FlowEngine {
                         collapse_single_line(&rev.criterion, 140)
                     ),
                     body_preview: collapse_single_line(&rev.finding, BODY_PREVIEW_MAX_CHARS),
-                    full_body: if rev.finding.chars().count() > BODY_PREVIEW_MAX_CHARS {
-                        Some(rev.finding.clone())
-                    } else {
-                        None
+                    full_body: {
+                        let finding_trim = rev.finding.trim();
+                        let criterion_trim = rev.criterion.trim();
+                        if !finding_trim.is_empty() {
+                            Some(
+                                if !criterion_trim.is_empty() && criterion_trim != finding_trim {
+                                    format!("{criterion_trim}\n\n{finding_trim}")
+                                } else {
+                                    finding_trim.to_owned()
+                                },
+                            )
+                        } else if !criterion_trim.is_empty() {
+                            Some(criterion_trim.to_owned())
+                        } else {
+                            None
+                        }
                     },
                     event_digest: None,
                     reply_to: None,
@@ -4331,8 +4551,11 @@ impl FlowEngine {
         let mut relay_indices_by_persona: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut relay_indices_by_work: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut by_persona: BTreeMap<String, PersonaFlowSummary> = BTreeMap::new();
+        let mut by_persona_work: HashMap<(String, String), PersonaFlowSummary> = HashMap::new();
         let mut pair_edges: BTreeMap<(String, String), PairFlowEdge> = BTreeMap::new();
         let mut streak_by_persona: HashMap<String, SelfLoopStreakState> = HashMap::new();
+        let mut streak_by_persona_work: HashMap<(String, String), SelfLoopStreakState> =
+            HashMap::new();
 
         let mut total_commands = 0usize;
         let mut total_passing = 0usize;
@@ -4345,6 +4568,23 @@ impl FlowEngine {
             if from_is_persona {
                 update_self_loop_streak(&mut streak_by_persona, &mut item.relay);
             }
+            let work_streak = if from_is_persona && !item.relay.work_id.is_empty() {
+                let key = (item.relay.from_actor.clone(), item.relay.work_id.clone());
+                if item.relay.is_self_loop {
+                    let turn_key = self_loop_turn_key(&item.relay);
+                    Some(
+                        streak_by_persona_work
+                            .entry(key)
+                            .or_default()
+                            .record_turn(turn_key),
+                    )
+                } else {
+                    streak_by_persona_work.entry(key).or_default().reset();
+                    Some(0)
+                }
+            } else {
+                None
+            };
 
             if item.relay.kind == FlowRelayKind::Command {
                 total_commands += 1;
@@ -4367,14 +4607,7 @@ impl FlowEngine {
                     .or_default()
                     .push(idx);
 
-                let summary = by_persona
-                    .entry(item.relay.from_actor.clone())
-                    .or_default();
-                summary.last_passed_to = Some(item.relay.to.clone());
-                summary.last_passed_relay_id = Some(item.relay.id);
-                summary.last_passed_seq = item.relay.seq;
-                summary.last_passed_created = Some(item.relay.created);
-                summary.last_passed_snippet = if item.relay.kind == FlowRelayKind::Command {
+                let last_passed_snippet = if item.relay.kind == FlowRelayKind::Command {
                     let head = collapse_single_line(&item.relay.headline, 72);
                     let out = meaningful_output_line(&item.relay.body_preview, 100);
                     match (head.is_empty(), out.is_empty()) {
@@ -4393,6 +4626,35 @@ impl FlowEngine {
                     };
                     non_empty_trimmed(Some(snippet_src)).map(|s| collapse_single_line(&s, 180))
                 };
+
+                let summary = by_persona
+                    .entry(item.relay.from_actor.clone())
+                    .or_default();
+                summary.last_passed_to = Some(item.relay.to.clone());
+                summary.last_passed_relay_id = Some(item.relay.id);
+                summary.last_passed_seq = item.relay.seq;
+                summary.last_passed_created = Some(item.relay.created);
+                summary.last_passed_snippet = last_passed_snippet.clone();
+
+                if !item.relay.work_id.is_empty() {
+                    let work_to = match (&item.relay.to, work_streak) {
+                        (RelayTarget::SelfLoop { turn, .. }, Some(streak)) => {
+                            RelayTarget::SelfLoop {
+                                turn: *turn,
+                                streak,
+                            }
+                        }
+                        _ => item.relay.to.clone(),
+                    };
+                    let work_summary = by_persona_work
+                        .entry((item.relay.from_actor.clone(), item.relay.work_id.clone()))
+                        .or_default();
+                    work_summary.last_passed_to = Some(work_to);
+                    work_summary.last_passed_relay_id = Some(item.relay.id);
+                    work_summary.last_passed_seq = item.relay.seq;
+                    work_summary.last_passed_created = Some(item.relay.created);
+                    work_summary.last_passed_snippet = last_passed_snippet;
+                }
             }
 
             if let Some(peer) = item.relay.to.peer_id() {
@@ -4404,6 +4666,11 @@ impl FlowEngine {
                             .push(idx);
                     }
                     by_persona.entry(peer.to_owned()).or_default();
+                    if !item.relay.work_id.is_empty() {
+                        by_persona_work
+                            .entry((peer.to_owned(), item.relay.work_id.clone()))
+                            .or_default();
+                    }
                     if from_is_persona && !item.relay.is_self_loop && peer != item.relay.from_actor
                     {
                         if let Some(sender_sum) = by_persona.get_mut(&item.relay.from_actor) {
@@ -4417,6 +4684,25 @@ impl FlowEngine {
                                 .recv_by_peer
                                 .entry(item.relay.from_actor.clone())
                                 .or_insert(0) += 1;
+                        }
+                        if !item.relay.work_id.is_empty() {
+                            if let Some(sender_sum) = by_persona_work.get_mut(&(
+                                item.relay.from_actor.clone(),
+                                item.relay.work_id.clone(),
+                            )) {
+                                *sender_sum
+                                    .sent_by_peer
+                                    .entry(peer.to_owned())
+                                    .or_insert(0) += 1;
+                            }
+                            if let Some(recv_sum) = by_persona_work
+                                .get_mut(&(peer.to_owned(), item.relay.work_id.clone()))
+                            {
+                                *recv_sum
+                                    .recv_by_peer
+                                    .entry(item.relay.from_actor.clone())
+                                    .or_insert(0) += 1;
+                            }
                         }
                         let pair_key = (item.relay.from_actor.clone(), peer.to_owned());
                         let edge = pair_edges.entry(pair_key).or_insert_with(|| PairFlowEdge {
@@ -4476,21 +4762,34 @@ impl FlowEngine {
             relays.push(item.relay);
         }
 
-        // Apply final self_iteration_streak to each persona summary.
+        // Apply final self_iteration_streak to each persona summary (global and per-work).
         for (actor, state) in streak_by_persona {
             if let Some(summary) = by_persona.get_mut(&actor) {
                 summary.self_iteration_streak = state.streak();
             }
         }
+        for (key, state) in streak_by_persona_work {
+            if let Some(summary) = by_persona_work.get_mut(&key) {
+                summary.self_iteration_streak = state.streak();
+            }
+        }
 
-        // Populate per-persona recent_responses & last_response (newest-first).
+        // Populate per-persona recent_responses & last_response (newest-first, global & per-work).
         let mut resp_by_persona: HashMap<&str, Vec<Arc<TurnResponseSummary>>> = HashMap::new();
+        let mut resp_by_persona_work: HashMap<(&str, &str), Vec<Arc<TurnResponseSummary>>> =
+            HashMap::new();
         for resp in self.turns_by_inv.values() {
             if is_persona_actor(&resp.actor, false) {
                 resp_by_persona
                     .entry(resp.actor.as_str())
                     .or_default()
                     .push(Arc::clone(resp));
+                if !resp.work_id.is_empty() {
+                    resp_by_persona_work
+                        .entry((resp.actor.as_str(), resp.work_id.as_str()))
+                        .or_default()
+                        .push(Arc::clone(resp));
+                }
             }
         }
         for (actor, mut list) in resp_by_persona {
@@ -4505,15 +4804,37 @@ impl FlowEngine {
             summary.last_response = list.first().cloned();
             summary.recent_responses = list;
         }
+        for ((actor, work_id), mut list) in resp_by_persona_work {
+            list.sort_by(|a, b| {
+                b.updated
+                    .cmp(&a.updated)
+                    .then_with(|| b.created.cmp(&a.created))
+                    .then_with(|| b.invocation_id.cmp(&a.invocation_id))
+            });
+            list.truncate(RECENT_PER_PERSONA_CAP);
+            let summary = by_persona_work
+                .entry((actor.to_owned(), work_id.to_owned()))
+                .or_default();
+            summary.last_response = list.first().cloned();
+            summary.recent_responses = list;
+        }
 
         // Populate per-persona recent_commands & last_command (newest-first, completed only).
         let mut cmds_by_persona: HashMap<&str, Vec<(i64, Arc<CommandRunSummary>)>> = HashMap::new();
+        let mut cmds_by_persona_work: HashMap<(&str, &str), Vec<(i64, Arc<CommandRunSummary>)>> =
+            HashMap::new();
         for (&rowid, cmd) in &cmd_arcs_by_rowid {
             if is_persona_actor(&cmd.actor, false) {
                 cmds_by_persona
                     .entry(cmd.actor.as_str())
                     .or_default()
                     .push((rowid, Arc::clone(cmd)));
+                if !cmd.work_id.is_empty() {
+                    cmds_by_persona_work
+                        .entry((cmd.actor.as_str(), cmd.work_id.as_str()))
+                        .or_default()
+                        .push((rowid, Arc::clone(cmd)));
+                }
             }
         }
         for (actor, mut list) in cmds_by_persona {
@@ -4532,8 +4853,26 @@ impl FlowEngine {
             summary.last_command = recent.first().cloned();
             summary.recent_commands = recent;
         }
+        for ((actor, work_id), mut list) in cmds_by_persona_work {
+            list.sort_by(|(ra, a), (rb, b)| {
+                b.created
+                    .cmp(&a.created)
+                    .then_with(|| b.seq.cmp(&a.seq))
+                    .then_with(|| rb.cmp(ra))
+            });
+            let recent: Vec<Arc<CommandRunSummary>> = list
+                .into_iter()
+                .take(RECENT_PER_PERSONA_CAP)
+                .map(|(_, c)| c)
+                .collect();
+            let summary = by_persona_work
+                .entry((actor.to_owned(), work_id.to_owned()))
+                .or_default();
+            summary.last_command = recent.first().cloned();
+            summary.recent_commands = recent;
+        }
 
-        // Populate per-persona live_command.
+        // Populate per-persona live_command (global and per-work).
         for (op_id, cmd_arc) in &self.live_commands {
             if let (Some(inv), Some(op)) = (&cmd_arc.invocation_id, op_id) {
                 if completed_inv_ops.contains(&(inv.clone(), op.clone())) {
@@ -4543,6 +4882,12 @@ impl FlowEngine {
             if is_persona_actor(&cmd_arc.actor, false) {
                 let summary = by_persona.entry(cmd_arc.actor.clone()).or_default();
                 summary.live_command = Some(Arc::clone(cmd_arc));
+                if !cmd_arc.work_id.is_empty() {
+                    let work_summary = by_persona_work
+                        .entry((cmd_arc.actor.clone(), cmd_arc.work_id.clone()))
+                        .or_default();
+                    work_summary.live_command = Some(Arc::clone(cmd_arc));
+                }
             }
         }
 
@@ -4610,6 +4955,7 @@ impl FlowEngine {
             has_older: self.has_older_cmds || self.has_older_events || self.has_older_turns,
             relays: Arc::new(relays),
             by_persona,
+            by_persona_work,
             pair_edges,
             relay_indices_by_persona,
             relay_indices_by_work,
@@ -4873,8 +5219,31 @@ impl FlowEngine {
                     _ => "Handoff",
                 }
                 .to_owned();
-                headline = collapse_single_line(&ev.primary_text, HEADLINE_MAX_CHARS);
-                body_preview = collapse_single_line(&ev.primary_text, BODY_PREVIEW_MAX_CHARS);
+                if ev.kind == "invitation_response" {
+                    match (ev.commitment.as_deref(), ev.reason.as_deref()) {
+                        (Some(c), Some(r)) if c != r => {
+                            let combined_line = format!("{c} \u{2014} Reason: {r}");
+                            headline = collapse_single_line(&combined_line, HEADLINE_MAX_CHARS);
+                            body_preview =
+                                collapse_single_line(&combined_line, BODY_PREVIEW_MAX_CHARS);
+                            full_body = Some(format!("{c}\n\nReason: {r}"));
+                        }
+                        _ => {
+                            headline = collapse_single_line(&ev.primary_text, HEADLINE_MAX_CHARS);
+                            body_preview =
+                                collapse_single_line(&ev.primary_text, BODY_PREVIEW_MAX_CHARS);
+                            if ev.primary_text.chars().count() > BODY_PREVIEW_MAX_CHARS {
+                                full_body = Some(ev.primary_text.clone());
+                            }
+                        }
+                    }
+                } else {
+                    headline = collapse_single_line(&ev.primary_text, HEADLINE_MAX_CHARS);
+                    body_preview = collapse_single_line(&ev.primary_text, BODY_PREVIEW_MAX_CHARS);
+                    if ev.primary_text.chars().count() > BODY_PREVIEW_MAX_CHARS {
+                        full_body = Some(ev.primary_text.clone());
+                    }
+                }
                 if verdict.is_none() && ev.kind == "invitation_response" {
                     verdict = ev
                         .accepted
@@ -5159,15 +5528,33 @@ impl FlowEngine {
                     .unwrap_or(&ev.primary_text);
 
                 problem = eff_verdict.as_deref().is_some_and(is_problem_verdict);
-                kind_badge = match eff_verdict.as_deref() {
+                let verdict_lower = eff_verdict
+                    .as_deref()
+                    .map(|v| v.trim().to_ascii_lowercase());
+                kind_badge = match verdict_lower.as_deref() {
+                    Some("concern" | "concerning") => "Concern !".to_owned(),
+                    Some("inconclusive") => "Inconclusive".to_owned(),
                     Some(_) if problem => "Review \u{2717}".to_owned(),
                     Some(v) if !v.is_empty() => "Review \u{2713}".to_owned(),
                     _ => "Review".to_owned(),
                 };
                 headline = collapse_single_line(eff_criterion, HEADLINE_MAX_CHARS);
                 body_preview = collapse_single_line(eff_finding, BODY_PREVIEW_MAX_CHARS);
-                if eff_finding.chars().count() > BODY_PREVIEW_MAX_CHARS {
-                    full_body = Some(eff_finding.to_owned());
+                let finding_trim = eff_finding.trim();
+                let criterion_trim = eff_criterion.trim();
+                if !finding_trim.is_empty() {
+                    full_body = Some(
+                        if !criterion_trim.is_empty()
+                            && criterion_trim != "Package review"
+                            && criterion_trim != finding_trim
+                        {
+                            format!("{criterion_trim}\n\n{finding_trim}")
+                        } else {
+                            finding_trim.to_owned()
+                        },
+                    );
+                } else if !criterion_trim.is_empty() {
+                    full_body = Some(criterion_trim.to_owned());
                 }
                 verdict = eff_verdict;
             }
@@ -5211,12 +5598,26 @@ impl FlowEngine {
             }
             "requester_review" => {
                 kind = FlowRelayKind::Review;
-                problem = verdict.as_deref().is_some_and(is_problem_verdict);
+                if let Some(acc) = ev.review_accepted {
+                    problem = !acc;
+                    verdict = Some(if acc { "accepted" } else { "rejected" }.to_owned());
+                } else {
+                    problem = verdict.as_deref().is_some_and(is_problem_verdict);
+                }
                 kind_badge = if problem {
                     "Req Review \u{2717}".to_owned()
+                } else if ev.review_accepted == Some(true) {
+                    "Req Review \u{2713}".to_owned()
                 } else {
                     "Req Review".to_owned()
                 };
+                if let Some(del_ref) = ev.review_delivery.as_deref() {
+                    if let Some(dm) = self.deliveries_by_handle.get(del_ref) {
+                        if file_paths.is_empty() {
+                            file_paths = self.resolve_reference_paths(&dm.artifacts, &[]);
+                        }
+                    }
+                }
                 headline = ev
                     .criterion
                     .as_deref()
@@ -5373,6 +5774,10 @@ fn empty_detail(key: &FlowDetailKey, notice: &str) -> FlowDetail {
             work_reason: String::new(),
             continuation_detail: String::new(),
             stance_effect: None,
+            reply_to: None,
+            maintenance_summary: None,
+            next_model_summary: None,
+            appraisal_choice: None,
             working_note: None,
             operations: Vec::new(),
             heap_bytes: notice.len() + 64,
@@ -5510,6 +5915,10 @@ fn fetch_turn_response_detail(
             work_reason: String::new(),
             continuation_detail: String::new(),
             stance_effect: None,
+            reply_to: None,
+            maintenance_summary: None,
+            next_model_summary: None,
+            appraisal_choice: None,
             working_note: None,
             operations: Vec::new(),
             heap_bytes,
@@ -5526,6 +5935,7 @@ fn fetch_turn_response_detail(
     };
 
     let reply = non_empty_trimmed(parsed.reply.as_deref());
+    let reply_to = non_empty_trimmed(parsed.reply_to.as_deref());
     let (work_status, work_reason) = match parsed.work {
         Some(w) => (
             non_empty_trimmed(w.status.as_deref()).unwrap_or_default(),
@@ -5538,9 +5948,19 @@ fn fetch_turn_response_detail(
         .as_ref()
         .map(DecisionContinuationLite::detail)
         .unwrap_or_default();
-    let stance_effect = parsed
-        .character_stance
-        .and_then(|s| non_empty_trimmed(s.discretionary_effect.as_deref()));
+    let maintenance_summary = parsed
+        .maintenance
+        .as_ref()
+        .and_then(DecisionMaintenanceLite::summary);
+    let next_model_summary = parsed
+        .next_model
+        .as_ref()
+        .and_then(DecisionNextModelLite::summary);
+    let appraisal_choice = parsed
+        .next_context
+        .as_ref()
+        .and_then(|nc| nc.appraisal.as_ref())
+        .and_then(DecisionAppraisalLite::summary);
     let working_note = parsed
         .next_context
         .and_then(|nc| non_empty_trimmed(nc.working_note.as_deref()));
@@ -5548,7 +5968,7 @@ fn fetch_turn_response_detail(
         reply.as_deref(),
         &work_reason,
         &continuation_detail,
-        stance_effect.as_deref(),
+        maintenance_summary.as_deref(),
         &work_status,
     );
 
@@ -5565,7 +5985,10 @@ fn fetch_turn_response_detail(
     let heap_bytes = headline.len()
         + work_reason.len()
         + continuation_detail.len()
-        + stance_effect.as_ref().map_or(0, String::len)
+        + reply_to.as_ref().map_or(0, String::len)
+        + maintenance_summary.as_ref().map_or(0, String::len)
+        + next_model_summary.as_ref().map_or(0, String::len)
+        + appraisal_choice.as_ref().map_or(0, String::len)
         + working_note.as_ref().map_or(0, String::len)
         + ops_bytes
         + 128;
@@ -5574,7 +5997,11 @@ fn fetch_turn_response_detail(
         headline,
         work_reason,
         continuation_detail,
-        stance_effect,
+        stance_effect: None,
+        reply_to,
+        maintenance_summary,
+        next_model_summary,
+        appraisal_choice,
         working_note,
         operations,
         heap_bytes,

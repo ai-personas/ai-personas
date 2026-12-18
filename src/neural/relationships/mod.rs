@@ -3,7 +3,7 @@ mod encounters;
 mod trace;
 pub use trace::trace;
 
-use super::{context::Snapshot, development, failure, store, Result};
+use super::{context::Snapshot, development, failure, store, tray, Result};
 use clap::{Args, ValueEnum};
 use encounters::Direction;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -236,7 +236,7 @@ fn observed_base(db: &Connection, snapshot: &Snapshot, base: &str) -> Result<sto
 }
 
 fn observed(snapshot: &Snapshot, reference: &str) -> bool {
-    if !snapshot.data["context_recovery"].is_null() {
+    if tray::has_context_recovery(&snapshot.data) {
         return false;
     }
     development::observed(snapshot, reference)
@@ -341,8 +341,9 @@ pub(super) fn cues(
     }
     let mut applicable = BTreeSet::new();
     if entering {
-        for p in data["participants"].as_array().into_iter().flatten() {
-            if p["declined"] != true
+        for p in tray::peers_or_participants(data) {
+            if p["participating"] != false
+                && p["declined"] != true
                 && p["departure"].is_null()
                 && p["closed_by_activity"].is_null()
             {
@@ -352,7 +353,7 @@ pub(super) fn cues(
             }
         }
     }
-    for e in data["new_events"].as_array().into_iter().flatten() {
+    for e in tray::new_events(data) {
         if let Some(seq) = e["event"].as_i64() {
             if let Some(encounter) = encounters::at(db, owner, seq)? {
                 applicable.insert(encounter.counterpart);
@@ -381,15 +382,39 @@ struct ContactHistory {
 }
 
 pub fn contacts(db: &Connection, owner: &str, page: &Page) -> Result<Value> {
+    contacts_in_work(db, owner, None, page)
+}
+
+pub fn contacts_in_work(
+    db: &Connection,
+    owner: &str,
+    work: Option<&str>,
+    page: &Page,
+) -> Result<Value> {
     page.validate()?;
     store::required(db, "persona", owner)?;
     let mut people = BTreeMap::<Contact, ContactHistory>::new();
+    let mut note_map = BTreeMap::<Contact, Value>::new();
     for item in notes(db, owner)? {
-        let counterpart = serde_json::from_value(item.body["counterpart"].clone())?;
-        people.entry(counterpart).or_default().note = Some(summary(&item));
+        let counterpart: Contact = serde_json::from_value(item.body["counterpart"].clone())?;
+        let note_summary = summary(&item);
+        if work.is_none() || item.body["work"].as_str() == work {
+            people.entry(counterpart.clone()).or_default().note = Some(note_summary.clone());
+        }
+        note_map.insert(counterpart, note_summary);
     }
     encounters::history(db, owner, |e| {
-        let group = people.entry(e.counterpart).or_default();
+        if let Some(wid) = work {
+            if e.work != wid {
+                return Ok(());
+            }
+        }
+        let group = people.entry(e.counterpart.clone()).or_default();
+        if group.note.is_none() {
+            if let Some(note) = note_map.get(&e.counterpart) {
+                group.note = Some(note.clone());
+            }
+        }
         match e.direction {
             Direction::Received => group.received += 1,
             Direction::Sent => group.sent += 1,
@@ -407,6 +432,15 @@ pub fn contacts(db: &Connection, owner: &str, page: &Page) -> Result<Value> {
 }
 
 pub fn history(db: &Connection, owner: &str, query: &History) -> Result<Value> {
+    history_in_work(db, owner, None, query)
+}
+
+pub fn history_in_work(
+    db: &Connection,
+    owner: &str,
+    work: Option<&str>,
+    query: &History,
+) -> Result<Value> {
     query.page.validate()?;
     store::required(db, "persona", owner)?;
     encounters::validate_contact(db, owner, &query.counterpart)?;
@@ -423,6 +457,11 @@ pub fn history(db: &Connection, owner: &str, query: &History) -> Result<Value> {
     let mut total = 0;
     let mut items = Vec::new();
     encounters::history(db, owner, |e| {
+        if let Some(wid) = work {
+            if e.work != wid {
+                return Ok(());
+            }
+        }
         if e.counterpart == query.counterpart {
             if query.page.contains(total) {
                 items.push(serde_json::to_value(e)?);

@@ -1,6 +1,8 @@
 //! Read-only operator view of a question in actual accepted calls.
 mod trail;
-use super::{character, context::Snapshot, development, failure, provider_evidence, revision_uses, store, Result};
+use super::{
+    character, context::Snapshot, failure, provider_evidence, revision_uses, store, tray, Result,
+};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +20,7 @@ fn supplies(
             seen.insert((reference.to_owned(), source));
         }
     };
-    let agenda = &data["development"];
+    let agenda = tray::development_view(data);
     add(&agenda["recent_personal_reminder"]["reference"], "reminder");
     for item in agenda["personal_reminders"]
         .as_array()
@@ -42,19 +44,17 @@ fn supplies(
     // Only these envelopes can supply a question body. A search hit, forecast
     // or later-feedback pointer may quote its text without supplying the edition.
     let mut records = Vec::new();
-    for item in data["selected_resources"].as_array().into_iter().flatten() {
-        records.push((item, "selected_record", None));
+    for item in tray::selected_resources(data) {
+        records.push((item, "selected_record"));
     }
-    for event in data["new_events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    for event in tray::new_events(data)
+        .iter()
         .filter(|e| e["kind"] == "tool_result")
     {
         let result = &event["supplied_result"];
         match event["body"]["tool"].as_str() {
             Some("asset.read" | "persona.read" | "development.update" | "development.close") => {
-                records.push((result, "tool_record", None));
+                records.push((result, "tool_record"));
             }
             Some("development.search") => {
                 for item in result["items"].as_array().into_iter().flatten() {
@@ -64,53 +64,9 @@ fn supplies(
             _ => {}
         }
     }
-    // A personal_practice or personal_trial_proposed receipt can carry the full
-    // question independently of a revisit cue in the same input. Do not report just the cue.
-    for event in data["new_events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| e["kind"] == "personal_practice")
-    {
-        let handle = &event["body"]["development"];
-        let Some(r) = handle.as_str().filter(|r| r.starts_with(prefix)) else {
-            continue;
-        };
-        if let Some(receipt) = development::practice::receipt(snapshot, r) {
-            if event["actor"] == snapshot.actor && event["target"] == snapshot.actor
-                && receipt == &event["supplied_result"]["question"]
-            {
-                records.push((receipt, "practice_receipt", Some(event["invocation"].as_str().unwrap_or(""))));
-            }
-        }
-    }
-    for event in data["new_events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| e["kind"] == "personal_trial_proposed")
-    {
-        let handle = &event["body"]["development"];
-        let Some(r) = handle.as_str().filter(|r| r.starts_with(prefix)) else {
-            continue;
-        };
-        let receipt = &event["supplied_result"]["development_record"];
-        if event["actor"] == snapshot.actor
-            && event["target"] == snapshot.actor
-            && event["supplied_result"]["development"] == r
-            && receipt["reference"] == r
-            && receipt["record"].is_object()
-        {
-            records.push((
-                receipt,
-                "trial_receipt",
-                Some(event["invocation"].as_str().unwrap_or("")),
-            ));
-        }
-    }
     let mut full = false;
-    if data["context_recovery"].is_null() {
-        for (item, source, writer) in records {
+    if !tray::has_context_recovery(data) {
+        for (item, source) in records {
             let Some(r) = item["reference"].as_str().filter(|r| r.starts_with(prefix)) else {
                 continue;
             };
@@ -118,13 +74,13 @@ fn supplies(
                 continue;
             }
             let actual = store::exact(db, r)?;
-            if !versions.contains(r) || item["record"] != actual.body || actual.body["owner"] != snapshot.actor {
-                return Err(failure(format!("The supplied question record does not match {r}")));
-            }
-            if let Some(call) = writer {
-                if !store::written_by(db, &actual, call)? {
-                    return Err(failure("Supplied question receipt differs from its issued question"));
-                }
+            if !versions.contains(r)
+                || item["record"] != actual.body
+                || actual.body["owner"] != snapshot.actor
+            {
+                return Err(failure(format!(
+                    "The supplied question record does not match {r}"
+                )));
             }
             add(&item["reference"], source);
             full = true;
@@ -191,13 +147,7 @@ pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
         if supplied.is_empty() && revised.is_empty() && application.is_none() && reads.is_empty() {
             continue;
         }
-        let mut findings = Vec::new();
-        for r in &revised {
-            if let Some(finding) = development::tested::verified(db, owner, &store::exact(db, r)?)?
-            {
-                findings.push(finding);
-            }
-        }
+        let findings: Vec<Value> = Vec::new();
         let s = &accepted.snapshot;
         let identity = &s.data["identity"];
         if identity["id"] != owner || identity["epoch"] != s.epoch || identity["active_model"] != json!(s.model) {
@@ -212,8 +162,10 @@ pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
         };
         let usage = if s.model.is_some() {
             let attempt = store::object(db, &receipt)?;
-            character::original_use(db, &call, &character::supply_body(s, &input, &receipt, &response, &attempt))
+            character::original_use(db, &call, &character::supply_body_with_db(db, s, &input, &receipt, &response, &attempt)?)
         } else { Ok(None) };
+        let char_maint = tray::decision_character_maintenance(&decision);
+        let considered = tray::decision_considered_experience(&decision);
         decisions.push(json!({"decision":format!("experience:{call}@1"),"work":work,"accepted_at":time,"accepted_utc":utc,
             "input":format!("object:{input}"),"response":format!("object:{response}"),"provider_receipt":format!("object:{receipt}"),
             "supplied":supplied,"full_question_supplied":full_question,"revisions_written":revised,"application":application.map(|u|&u.reference),
@@ -224,8 +176,8 @@ pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
             "next_model_choice":next,"next_model_reason":decision["next_model"]["reason"],
             "model_transition":transition.as_ref().and_then(|r|r.as_ref().ok()),
             "model_transition_error":transition.as_ref().and_then(|r|r.as_ref().err()).map(ToString::to_string),
-            "maintenance":decision["persona_maintenance"]["kind"],"reason":decision["persona_maintenance"]["reason"],
-            "considered_experience":decision["considered_experience"]}));
+            "maintenance":char_maint["kind"],"reason":char_maint["reason"],
+            "considered_experience":considered}));
     }
     let supplied = decisions
         .iter()

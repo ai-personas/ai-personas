@@ -51,7 +51,15 @@ pub(in crate::desktop::neural) fn wake_labels<'a>(
 
 pub(super) fn current_wait(b: &Value) -> bool {
     b["continuation"]["kind"] == "wait"
-        && b["declined"] == false
+        && b["declined"] != true
+        && b["departure"].is_null()
+        && b["closed_by_activity"].is_null()
+        && b["pending_resume"].is_null()
+}
+
+pub(super) fn current_stop(b: &Value) -> bool {
+    b["continuation"]["kind"] == "stop"
+        && b["declined"] != true
         && b["departure"].is_null()
         && b["closed_by_activity"].is_null()
         && b["pending_resume"].is_null()
@@ -85,6 +93,7 @@ struct WorkStatusCache {
     open: bool,
     part_indices: Vec<usize>,
     waits_count: usize,
+    stopped_count: usize,
     matched: usize,
     checked: usize,
     deciding: usize,
@@ -93,7 +102,7 @@ struct WorkStatusCache {
     unfinished_indices: Vec<usize>,
     qualified_indices: Vec<usize>,
     open_request_indices: Vec<usize>,
-    paused_controls: Vec<(String, String, String)>,
+    paused_controls: Vec<(String, String, String, bool)>,
     complete_unreviewed_deliveries: usize,
     turn_shares: Vec<TurnShare>,
     total_turns: usize,
@@ -174,6 +183,7 @@ impl App {
                 open: false,
                 part_indices: Vec::new(),
                 waits_count: 0,
+                stopped_count: 0,
                 matched: 0,
                 checked: 0,
                 deciding: 0,
@@ -194,6 +204,7 @@ impl App {
         let participation = self.records("participation");
         let mut part_indices = Vec::new();
         let mut waits_count = 0usize;
+        let mut stopped_count = 0usize;
         let mut matched = 0usize;
         let mut checked = 0usize;
         let mut deciding = 0usize;
@@ -223,6 +234,8 @@ impl App {
                 }) {
                     deciding += 1;
                 }
+            } else if open && current_stop(body) {
+                stopped_count += 1;
             }
         }
         let deciding_all = self
@@ -277,7 +290,7 @@ impl App {
             }
         }
         let work_scope = format!("work:{}", self.work);
-        let paused_controls: Vec<(String, String, String)> = self
+        let paused_controls: Vec<(String, String, String, bool)> = self
             .records("controls")
             .iter()
             .filter(|c| {
@@ -295,14 +308,20 @@ impl App {
             })
             .map(|c| {
                 let scope = s(c, "scope");
+                let is_canceled = s(c, "state") == "canceled";
+                let state_word = if is_canceled { "canceled" } else { "paused" };
                 let label = if scope == "global" {
-                    "All scheduling paused".to_owned()
+                    format!("All scheduling {state_word}")
                 } else if scope == "admission" {
-                    "New calls paused".to_owned()
+                    if is_canceled {
+                        "New calls canceled".to_owned()
+                    } else {
+                        "Draining (new calls paused)".to_owned()
+                    }
                 } else if let Some(pid) = scope.strip_prefix("persona:") {
-                    format!("{} paused", self.label(pid))
+                    format!("{} {state_word}", self.label(pid))
                 } else if scope == work_scope {
-                    "Activity scheduling paused".to_owned()
+                    format!("Activity scheduling {state_word}")
                 } else {
                     format!("{} {}", scope.replace(':', " "), s(c, "state"))
                 };
@@ -311,7 +330,7 @@ impl App {
                     .unwrap_or(s(c, "reason"))
                     .trim()
                     .to_owned();
-                (scope.to_owned(), label, reason)
+                (scope.to_owned(), label, reason, is_canceled)
             })
             .collect();
         let reviews = &self.snapshot.status["delivery_reviews"];
@@ -359,6 +378,7 @@ impl App {
             open,
             part_indices,
             waits_count,
+            stopped_count,
             matched,
             checked,
             deciding,
@@ -385,6 +405,7 @@ impl App {
         let open = cache.open;
         let parts_len = cache.part_indices.len();
         let waits_len = cache.waits_count;
+        let stopped_len = cache.stopped_count;
         let matched = cache.matched;
         let checked = cache.checked;
         let deciding = cache.deciding;
@@ -432,16 +453,35 @@ impl App {
             ui.set_width(content_inner_w);
             ui.set_max_width(content_inner_w);
             let p = theme::palette(ui);
+            let has_canceled = cache.paused_controls.iter().any(|(_, _, _, c)| *c);
             let headline: String = if !open {
                 "Activity ended".into()
             } else if paused_len > 0 && waits_len == 0 {
-                counted(paused_len as u64, "scheduling hold paused", "scheduling holds paused")
+                if has_canceled {
+                    counted(
+                        paused_len as u64,
+                        "scheduling hold canceled",
+                        "scheduling holds active",
+                    )
+                } else {
+                    counted(
+                        paused_len as u64,
+                        "scheduling hold paused",
+                        "scheduling holds paused",
+                    )
+                }
+            } else if waits_len > 0 && stopped_len > 0 {
+                format!("{waits_len} waiting · {stopped_len} stopped")
             } else if waits_len == 1 {
                 "One persona chose to wait".into()
             } else if waits_len > 0 {
                 format!("{waits_len} personas chose to wait")
+            } else if stopped_len == 1 {
+                "One persona stopped on this activity".into()
+            } else if stopped_len > 0 {
+                format!("{stopped_len} personas stopped on this activity")
             } else {
-                "No current waits".into()
+                "No current waits or stops".into()
             };
             ui.label(design::semibold(headline, 22.0_f32).color(p.text));
             ui.small(format!(
@@ -1099,14 +1139,19 @@ impl App {
                         let w = ui.available_width();
                         ui.set_width(w);
                         ui.set_max_width(w);
-                        egui::CollapsingHeader::new(format!("Paused scheduling · {paused_len}"))
+                        let hold_heading = if has_canceled {
+                            format!("Held scheduling (paused / canceled) · {paused_len}")
+                        } else {
+                            format!("Paused scheduling · {paused_len}")
+                        };
+                        egui::CollapsingHeader::new(hold_heading)
                             .id_salt(("work-status-paused", &self.work))
                             .default_open(true)
                             .show(ui, |ui| {
                                 ui.small(
-                                    "Paused holds prevent new turns until you resume scheduling.",
+                                    "Held scopes (paused or canceled) prevent new turns until you resume scheduling.",
                                 );
-                                for (idx, (scope, label, reason)) in
+                                for (idx, (scope, label, reason, _is_canceled)) in
                                     cache.paused_controls.iter().enumerate()
                                 {
                                     if idx > 0 {

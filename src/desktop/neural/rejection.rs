@@ -113,7 +113,7 @@ impl LoadedReport {
                         "incoming_event" => "Incoming event",
                         "recalled_pair" => "Recalled pair",
                         "action_with_return" => "Action with its return",
-                        "before_action" => "Carried with appraisal",
+                        "weather_refresh" | "refresh" => "Carried with weather refresh",
                         _ if row["in_previous_judgment"] == true => {
                             "Earlier citation · no observation here"
                         }
@@ -428,7 +428,33 @@ impl Reader {
                     ui.add_space(8.0_f32);
                     panel_card(ui, None, |ui| {
                         eyebrow(ui, "Proposed · not applied");
-                        ui.add_space(2.0_f32);
+                        ui.add_space(3.0_f32);
+                        egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.85_f32, p.border_for(theme::CORAL)))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    design::semibold(
+                                        "All-or-Nothing Stage-Crew Gate · effects_adopted = false",
+                                        12.0_f32,
+                                    )
+                                    .color(p.ink(theme::CORAL)),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Zero state mutations, zero outbox dispatches, and zero synthetic \"no-change\" fallback were applied.",
+                                        )
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        ui.add_space(4.0_f32);
                         if let Some(header) = &loaded.proposed_header {
                             choices(ui, &r["proposed"], header, true, s(r, "invocation"));
                             if r["proposed"]["named_invocation"] != r["invocation"] {

@@ -84,10 +84,6 @@ pub(super) fn observe(
         .flatten()
         .enumerate()
     {
-        if let Some((write_id, reference)) = operations::same_turn_write_alias(catalog.db, raw)? {
-            aliases.insert(write_id, reference);
-            continue;
-        }
         let Some(id) = raw["id"].as_str() else {
             continue;
         };
@@ -526,7 +522,7 @@ fn command(
     let local = op.tool == "command.local";
     let (files, stdin, expected_outputs, optional_outputs) = if local {
         let input: commands::local::Run = serde_json::from_value(op.input.clone())?;
-        if input.directory == commands::local::Directory::Workspace
+        if input.effective_directory() == commands::local::Directory::Workspace
             && (r["host"]["directory_mode"] != "workspace" || !r["host"]["working_directory"].is_string()
                 || r["host"]["working_directory"] != snapshot.data["host_working_directory"]) {
             return Err(failure("Shared command directory differs from the admitted decision"));
@@ -535,13 +531,14 @@ fn command(
             || r["cancelled"] != false || r["success"] != false || !r["error"].is_string()) {
             return Err(failure("Local timeout differs from the selected deadline or process outcome"));
         }
+        let (resolved_program, resolved_arguments) = input.resolved_command();
         if r["format"] != "local-project-run-v1"
             || r["engine"] != "local"
             || r["intent"] != json!(input)
             || r.get("receiving") != r["intent"].get("receiving")
             || (input.receiving.is_some() && r["host"]["directory_mode"] != "scratch")
-            || r["argv0"] != input.program
-            || r["arguments"] != json!(input.arguments)
+            || r["argv0"] != resolved_program
+            || r["arguments"] != json!(resolved_arguments)
             || !r["process_started"].is_boolean()
             || !r["cancelled"].is_boolean()
             || (r["process_started"] == true && !r["host"]["executable"].is_string())

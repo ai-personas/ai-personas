@@ -1,7 +1,7 @@
 //! A colleague's outgoing note can be supplied in full on the shared work
 //! roster without its event becoming part of the reader's private inbox.
 use super::Snapshot;
-use crate::neural::{character, provider_evidence, store, Result};
+use crate::neural::{character, provider_evidence, store, tray, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
@@ -14,29 +14,81 @@ pub(in crate::neural) fn shown<'a>(
     input: &'a Snapshot,
     reference: &str,
 ) -> Option<(Value, &'a Value)> {
-    if !reference.starts_with("object:") || input.model.is_none() {
+    let digest = reference.strip_prefix("object:")?;
+    if input.model.is_none() {
         return None;
     }
-    for person in input.data["participants"].as_array().into_iter().flatten() {
+    for person in tray::peers_or_participants(&input.data) {
         let note = &person["latest_user_communication"];
         let (Some(author), Some(seq)) = (person["persona"].as_str(), note["event"].as_i64()) else {
             continue;
         };
+        let note_author = note["peer_author"]
+            .as_str()
+            .or_else(|| note["author"].as_str());
         if author == input.actor
+            || note_author != Some(author)
             || note["reference"] != reference
-            || !note["record"]["text"].is_string()
-            || note["body_not_supplied"] == true
             || seq <= 0
             || seq > input.observation_through.unwrap_or(input.cursor)
         {
             continue;
         }
-        if crate::neural::live::roster_publication(db, seq, &input.work, author, note)
-            .unwrap_or(false)
+        let has_record = note["record"]["text"].is_string() && note["body_not_supplied"] != true;
+        let has_preview = note["preview"].is_string();
+        if !has_record && !has_preview {
+            continue;
+        }
+        // Fast path for legacy full-record snapshots whose `note["record"]` matches `e.body` verbatim.
+        if has_record
+            && crate::neural::live::roster_publication(db, seq, &input.work, author, note)
+                .unwrap_or(false)
         {
             let basis = json!({"event":seq,"author":author,"target":"user","kind":note["kind"],"work":input.work,
                 "shown_to":input.actor,"input_call":input.invocation});
             return Some((basis, &note["record"]));
+        }
+        // Sanitized records (with `"operational_persona"` stripped) and bounded `<= 240 B`
+        // previews still name the exact outgoing publication `object:<digest>`; verify the
+        // roster card against the stored publication and authenticate via `live::roster_publication`.
+        let Ok(raw_record) = store::object::<Value>(db, digest) else {
+            continue;
+        };
+        let Some(raw_text) = raw_record["text"].as_str() else {
+            continue;
+        };
+        let card_matches_body = if has_record {
+            let mut stripped = raw_record.clone();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("operational_persona");
+            }
+            note["record"] == stripped
+        } else if let Some(preview) = note["preview"].as_str() {
+            let (expected_bytes_preview, _) = super::single_line_preview_bytes(raw_text, 240);
+            let (expected_char_preview, _) = super::single_line_preview(raw_text, 160);
+            preview == expected_bytes_preview
+                || preview == expected_char_preview
+                || raw_text.starts_with(preview.trim_end_matches("..."))
+        } else {
+            false
+        };
+        if !card_matches_body {
+            continue;
+        }
+        let canonical_card = json!({
+            "author": author,
+            "kind": note["kind"],
+            "created": note["created"],
+            "reference": note["reference"],
+            "record": raw_record,
+        });
+        if crate::neural::live::roster_publication(db, seq, &input.work, author, &canonical_card)
+            .unwrap_or(false)
+        {
+            let basis = json!({"event":seq,"author":author,"target":"user","kind":note["kind"],"work":input.work,
+                "shown_to":input.actor,"input_call":input.invocation});
+            let shown_body = if has_record { &note["record"] } else { note };
+            return Some((basis, shown_body));
         }
     }
     None

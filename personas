@@ -102,31 +102,110 @@ build_runtime() {
     (cd "$src_dir" && "$cargo_bin" build --locked --release --bin ai-personas)
 }
 
+usage() {
+    cat <<'USAGE'
+Usage: personas [OPTION] [ARGS...]
+
+Unified launcher for Persona Studio and the `ai-personas neural` CLI.
+
+Options:
+  (no option)       Launch Persona Studio in a graphical session, or fall back
+                    to the terminal UI (or headless --neural hint) without a display
+  --build           Rebuild release binaries and launch Persona Studio
+  --gui [DIR|FILE]  Force launch of Persona Studio (optionally opening a workspace or file)
+  --terminal [...]  Launch the interactive terminal UI (scripts/personas_studio.py)
+  --neural [...]    Run `ai-personas neural` CLI subcommands directly
+  -h, --help        Show this help message
+USAGE
+}
+
+has_graphical_display() {
+    case "$(uname -s)" in
+        Darwin)
+            [ -z "${SSH_TTY-}${SSH_CONNECTION-}" ]
+            ;;
+        *)
+            [ -n "${DISPLAY-}${WAYLAND_DISPLAY-}" ]
+            ;;
+    esac
+}
+
+launch_terminal() {
+    src_dir=$1
+    shift
+    studio_py="$src_dir/scripts/personas_studio.py"
+    if [ -f "$studio_py" ] && command -v python3 >/dev/null 2>&1; then
+        exec python3 -I -B "$studio_py" "$@"
+    fi
+    return 1
+}
+
 script_dir=$(resolve_script_dir "$0") || { printf '%s\n' 'Cannot locate this launcher.' >&2; exit 1; }
 
-if [ "${1-}" = "--neural" ]; then
-    shift
-    if [ "${PERSONAS_BIN+x}" = x ]; then
-        [ -n "$PERSONAS_BIN" ] && [ -f "$PERSONAS_BIN" ] && [ -x "$PERSONAS_BIN" ] || { printf '%s\n' 'PERSONAS_BIN must name an executable.' >&2; exit 126; }
-        cli_bin=$PERSONAS_BIN
-    elif [ -f "$script_dir/ai-personas" ] && [ -x "$script_dir/ai-personas" ]; then
-        cli_bin=$script_dir/ai-personas
-    elif [ -f "$script_dir/target/release/ai-personas" ] && [ -x "$script_dir/target/release/ai-personas" ]; then
-        cli_bin=$script_dir/target/release/ai-personas
-    elif [ -f "$script_dir/target/debug/ai-personas" ] && [ -x "$script_dir/target/debug/ai-personas" ]; then
-        cli_bin=$script_dir/target/debug/ai-personas
-    elif cli_bin=$(command -v ai-personas 2>/dev/null); then
-        :
-    elif build_runtime "$script_dir" && [ -x "$script_dir/target/release/ai-personas" ]; then
-        cli_bin=$script_dir/target/release/ai-personas
-    else
-        printf '%s\n' 'ai-personas binary not found. Run: cargo build --release --bin ai-personas' >&2
-        exit 127
-    fi
-    exec "$cli_bin" neural "$@"
+mode=auto
+case "${1-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --neural)
+        shift
+        if [ "${PERSONAS_BIN+x}" = x ]; then
+            [ -n "$PERSONAS_BIN" ] && [ -f "$PERSONAS_BIN" ] && [ -x "$PERSONAS_BIN" ] || { printf '%s\n' 'PERSONAS_BIN must name an executable.' >&2; exit 126; }
+            cli_bin=$PERSONAS_BIN
+        elif [ -f "$script_dir/ai-personas" ] && [ -x "$script_dir/ai-personas" ]; then
+            cli_bin=$script_dir/ai-personas
+        elif [ -f "$script_dir/target/release/ai-personas" ] && [ -x "$script_dir/target/release/ai-personas" ]; then
+            cli_bin=$script_dir/target/release/ai-personas
+        elif [ -f "$script_dir/target/debug/ai-personas" ] && [ -x "$script_dir/target/debug/ai-personas" ]; then
+            cli_bin=$script_dir/target/debug/ai-personas
+        elif cli_bin=$(command -v ai-personas 2>/dev/null); then
+            :
+        elif [ -f "$script_dir/Cargo.toml" ]; then
+            build_runtime "$script_dir"
+            cli_bin=$script_dir/target/release/ai-personas
+        else
+            printf '%s\n' 'ai-personas binary not found. Run: cargo build --locked --release --bin ai-personas' >&2
+            exit 127
+        fi
+        exec "$cli_bin" neural "$@"
+        ;;
+    --terminal)
+        shift
+        launch_terminal "$script_dir" "$@" || {
+            printf '%s\n' 'Terminal UI requires python3 and scripts/personas_studio.py. For headless CLI use, run: ./personas --neural --help' >&2
+            exit 127
+        }
+        ;;
+    --build)
+        mode=build
+        shift
+        ;;
+    --gui)
+        mode=gui
+        shift
+        ;;
+esac
+
+if [ "$mode" = auto ] && ! has_graphical_display; then
+    launch_terminal "$script_dir" "$@" || {
+        printf '%s\n' 'No graphical display detected and terminal UI is unavailable. Run headless commands with: ./personas --neural --help' >&2
+        exit 1
+    }
 fi
 
-if [ "${PERSONAS_DESKTOP_BIN+x}" = x ]; then
+if [ "$mode" = build ]; then
+    if [ ! -f "$script_dir/Cargo.toml" ]; then
+        printf '%s\n' '--build requires a source checkout with Cargo.toml.' >&2
+        exit 2
+    fi
+    build_studio "$script_dir"
+    studio_bin=$script_dir/target/release/personas-desktop
+    if [ ! -f "$studio_bin" ] || [ ! -x "$studio_bin" ]; then
+        printf '%s\n' 'personas-desktop binary not found. Run: cargo build --locked --release --features desktop --bins' >&2
+        exit 127
+    fi
+elif [ "${PERSONAS_DESKTOP_BIN+x}" = x ]; then
     [ -n "$PERSONAS_DESKTOP_BIN" ] && [ -f "$PERSONAS_DESKTOP_BIN" ] && [ -x "$PERSONAS_DESKTOP_BIN" ] || { printf '%s\n' 'PERSONAS_DESKTOP_BIN must name an executable.' >&2; exit 126; }
     studio_bin=$PERSONAS_DESKTOP_BIN
 elif [ -f "$script_dir/personas-desktop" ] && [ -x "$script_dir/personas-desktop" ]; then
@@ -137,10 +216,11 @@ elif [ -f "$script_dir/target/debug/personas-desktop" ] && [ -x "$script_dir/tar
     studio_bin=$script_dir/target/debug/personas-desktop
 elif studio_bin=$(command -v personas-desktop 2>/dev/null); then
     :
-elif build_studio "$script_dir" && [ -x "$script_dir/target/release/personas-desktop" ]; then
+elif [ -f "$script_dir/Cargo.toml" ]; then
+    build_studio "$script_dir"
     studio_bin=$script_dir/target/release/personas-desktop
 else
-    printf '%s\n' 'personas-desktop binary not found. Run: cargo build --release --features desktop --bins' >&2
+    printf '%s\n' 'personas-desktop binary not found. Run: cargo build --locked --release --features desktop --bins' >&2
     exit 127
 fi
 exec "$studio_bin" "$@"

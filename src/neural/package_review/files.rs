@@ -50,6 +50,15 @@ pub struct EvidenceFile {
 
 impl EvidenceFile {
     pub fn save(&self, db: &Connection, destination: &Path) -> Result<Value> {
+        self.save_with_options(db, destination, false)
+    }
+
+    pub fn save_with_options(
+        &self,
+        db: &Connection,
+        destination: &Path,
+        allow_secrets: bool,
+    ) -> Result<Value> {
         let record = typed(db, &self.finding, "package_review")?;
         let proof = publication::checked(db, &record, None)?;
         let file = proof
@@ -63,6 +72,37 @@ impl EvidenceFile {
                 "Reviewer’s file length differs from the publication",
             ));
         }
+        let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+        let scan = crate::secret_hygiene::scan_bytes(&file.name, &bytes, &live_secrets);
+        let included = vec![format!(
+            "reviewer attachment {} ({})",
+            file.name, file.reference
+        )];
+        let excluded_local_only = vec![
+            "workspace database (neural.sqlite)".to_owned(),
+            "provider credentials, key files, and host environment".to_owned(),
+            "host working directory".to_owned(),
+            "other review attachments and delivery artifacts".to_owned(),
+        ];
+        let export_border = if scan.is_clean() {
+            crate::secret_hygiene::ExportBorderReport::clean(
+                "package_review_attachment",
+                included,
+                excluded_local_only,
+            )
+        } else if allow_secrets {
+            crate::secret_hygiene::ExportBorderReport::overridden(
+                "package_review_attachment",
+                included,
+                excluded_local_only,
+                scan.findings.len(),
+            )
+        } else {
+            return Err(failure(scan.format_block_error(
+                "reviewer attachment export",
+                "Inspect the attachment or pass allow_secrets=true to override this export border block.",
+            )));
+        };
         let parent = archive::parent(destination);
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         pending.write_all(&bytes)?;
@@ -76,8 +116,12 @@ impl EvidenceFile {
         })?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
-        Ok(
-            json!({"finding":self.finding,"reviewer":record.body["author"],"attachment":file,"destination":destination}),
-        )
+        Ok(json!({
+            "finding": self.finding,
+            "reviewer": record.body["author"],
+            "attachment": file,
+            "destination": destination,
+            "export_border": export_border,
+        }))
     }
 }

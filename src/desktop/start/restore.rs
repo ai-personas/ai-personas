@@ -64,7 +64,7 @@ impl Form {
                 self.verify.archive_found = false;
                 self.verify.archive_bytes = None;
             } else {
-                let expanded = journal::expand(&PathBuf::from(archive_trimmed));
+                let expanded = helpers::expand(&PathBuf::from(archive_trimmed));
                 match std::fs::metadata(&expanded) {
                     Ok(meta) if meta.is_file() => {
                         self.verify.archive_found = true;
@@ -86,7 +86,7 @@ impl Form {
             self.verify.dest_key = dest_str;
             self.verify.dest_exists = dest_path
                 .as_ref()
-                .is_some_and(|p| journal::expand(p).exists());
+                .is_some_and(|p| helpers::expand(p).exists());
         }
     }
 }
@@ -477,10 +477,10 @@ impl App {
             open = false;
         }
         if submit {
-            let archive = journal::expand(&PathBuf::from(form.archive.trim()));
+            let archive = helpers::expand(&PathBuf::from(form.archive.trim()));
             let Some(destination) = form.destination() else { return };
-            let root = journal::expand(&destination);
-            let project = form.select_project.then(|| journal::expand(&PathBuf::from(form.project.trim())));
+            let root = helpers::expand(&destination);
+            let project = form.select_project.then(|| helpers::expand(&PathBuf::from(form.project.trim())));
             self.restore_desk = Some(form);
             self.restore(ctx, archive, root, project);
         } else if open {

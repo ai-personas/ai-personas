@@ -1,6 +1,6 @@
 //! Workspace-scoped provider configuration. Secrets are never projected into View.
-use super::journal::{self, Journal, Result};
-use ai_personas::provider::{AccessMode, DirectSettings};
+use super::helpers::{self, Result};
+use ai_personas::provider::AccessMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,7 +40,7 @@ fn provider_http_runtime() -> Result<&'static tokio::runtime::Runtime> {
         .thread_name("desktop-provider-http")
         .enable_all()
         .build()
-        .map_err(journal::io)?;
+        .map_err(helpers::io)?;
     let _ = PROVIDER_HTTP_RUNTIME.set(runtime);
     PROVIDER_HTTP_RUNTIME
         .get()
@@ -74,13 +74,8 @@ pub(super) fn transport_label(profile: &str) -> Option<&'static str> {
 #[serde(rename_all = "snake_case")]
 pub enum ApiProvider { OpenAi, OpenRouter, Anthropic, OpenCode }
 impl ApiProvider {
-    pub const ALL: [Self; 4] = [Self::OpenAi, Self::OpenRouter, Self::Anthropic, Self::OpenCode];
     pub fn label(self) -> &'static str { match self {
         Self::OpenAi => "OpenAI", Self::OpenRouter => "OpenRouter", Self::Anthropic => "Anthropic", Self::OpenCode => "OpenCode",
-    }}
-    pub fn mode(self) -> AccessMode { match self {
-        Self::OpenAi => AccessMode::PlatformApiKey, Self::OpenRouter => AccessMode::OpenRouterApiKey,
-        Self::Anthropic => AccessMode::AnthropicApiKey, Self::OpenCode => AccessMode::OpenCodeApiKey,
     }}
     fn models_url(self) -> &'static str { match self {
         Self::OpenAi => "https://api.openai.com/v1/models",
@@ -88,98 +83,10 @@ impl ApiProvider {
         Self::Anthropic => "https://api.anthropic.com/v1/models",
         Self::OpenCode => "https://opencode.ai/inference/v1/models",
     }}
-    fn prefix(self) -> String { format!("PERSONAS_{}", self.mode().destination().to_ascii_uppercase()) }
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Selection {
-    pub model: String,
-    pub effort: String,
-    pub max_output_tokens: Option<u64>,
-}
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Configuration {
-    pub selected: Option<ApiProvider>,
-    pub defaults: BTreeMap<ApiProvider, Selection>,
-}
-// Intentionally no Debug implementation and no place in the public UI state.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Credentials { keys: BTreeMap<ApiProvider, String> }
-impl Credentials {
-    pub fn load(j: &Journal) -> Result<Self> {
-        j.read("provider-credentials.json")?.map(|raw| serde_json::from_slice(&raw)
-            .map_err(|_| "The private provider credential file is invalid.".into())).unwrap_or_else(|| Ok(Self::default()))
-    }
-    pub fn configured(&self) -> BTreeSet<ApiProvider> { self.keys.keys().copied().collect() }
-    pub fn key(&self, provider: ApiProvider) -> Result<String> {
-        self.keys.get(&provider).cloned().ok_or_else(|| format!("Add the {} API key in Workspace settings.", provider.label()))
-    }
-    pub fn save_key(&mut self, j: &Journal, provider: ApiProvider, key: String) -> Result<()> {
-        journal::require(!key.is_empty() && key.bytes().all(|c| c.is_ascii_graphic()), "Enter a nonempty API key without spaces.")?;
-        let mut next = self.keys.clone(); next.insert(provider, key);
-        j.write("provider-credentials.json", &Self { keys:next.clone() })?;
-        self.keys = next;
-        Ok(())
-    }
-    pub fn remove(&mut self, j: &Journal, provider: ApiProvider) -> Result<()> {
-        let mut next = self.keys.clone(); next.remove(&provider);
-        j.write("provider-credentials.json", &Self { keys:next.clone() })?;
-        self.keys = next;
-        Ok(())
-    }
-    fn binding(provider: ApiProvider, key: &str) -> String {
-        // This is a local credential fingerprint, never a claimed provider account ID.
-        format!("desktop-key:{}:{}", provider.mode().destination(), hex::encode(Sha256::digest(key.as_bytes())))
-    }
-    pub fn settings(&self, provider: ApiProvider, selection: &Selection) -> Result<DirectSettings> {
-        let binding = Self::binding(provider, &self.key(provider)?);
-        let prefix = provider.prefix();
-        let settings: DirectSettings = serde_json::from_value(json!({
-            "mode":provider.mode(), "model":selection.model, "effort":selection.effort,
-            "max_output_tokens":selection.max_output_tokens,
-            "credentials":{"kind":"api_key","key_env":{"env":format!("{prefix}_API_KEY")},"account_env":{"env":format!("{prefix}_BINDING")}},
-            "evidence":{"mode":provider.mode(),"model":selection.model,"efforts":[],
-                "account_env":{"env":format!("{prefix}_BINDING")},"account_sha256":hex::encode(Sha256::digest(binding.as_bytes())),
-                "transport_profile":provider.mode().profile()}
-        })).map_err(|_| "Provider settings could not be constructed.".to_owned())?;
-        settings.validate().map_err(|e| e.to_string())?;
-        Ok(settings)
-    }
-    pub fn environment(&self, required: &[DirectSettings]) -> Result<BTreeMap<String, String>> {
-        let mut env = BTreeMap::new();
-        for settings in required {
-            if matches!(settings.mode, AccessMode::LocalLlm | AccessMode::ColabCli) {
-                if let Some(url) = settings.endpoint_url.as_deref() {
-                    ai_personas::local_llm::normalize_loopback_endpoint_base(url)?;
-                }
-                continue;
-            }
-            let provider = ApiProvider::ALL.into_iter().find(|p| p.mode() == settings.mode).ok_or("The workspace uses an unsupported credential route.")?;
-            let key = self.key(provider)?;
-            let binding = Self::binding(provider, &key);
-            journal::require(settings.evidence.account_sha256 == hex::encode(Sha256::digest(binding.as_bytes())),
-                "The saved API key differs from this workspace's current binding. Apply the provider connection in Settings, or restore the bound key.")?;
-            let expected = self.settings(provider, &Selection { model:settings.model.clone(), effort:settings.effort.clone(), max_output_tokens:settings.max_output_tokens })?;
-            journal::require(serde_json::to_value(&expected.credentials).ok() == serde_json::to_value(&settings.credentials).ok(), "The workspace uses different credential references.")?;
-            env.insert(format!("{}_API_KEY", provider.prefix()), key);
-            env.insert(format!("{}_BINDING", provider.prefix()), binding);
-        }
-        Ok(env)
-    }
-}
-impl Configuration {
-    pub fn load(j: &Journal) -> Result<Self> {
-        j.read("provider-settings.json")?.map(|raw| serde_json::from_slice(&raw)
-            .map_err(|_| "The provider settings file is invalid.".into())).unwrap_or_else(|| Ok(Self::default()))
-    }
-    pub fn save(&self, j: &Journal) -> Result<()> { j.write("provider-settings.json", self) }
 }
 
 /// Metadata only; does not generate tokens or treat model listing as inference verification.
-pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Cancel) -> Result<Value> {
+pub fn catalogue(provider: ApiProvider, key: String, cancel: helpers::Cancel) -> Result<Value> {
     let client = provider_http_client()?;
     let runtime = provider_http_runtime()?;
     runtime.block_on(async move {
@@ -192,7 +99,7 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
             // The model catalogue is public; verify this key separately.
             let response = client.get("https://openrouter.ai/api/v1/key").bearer_auth(&key)
                 .send().await.map_err(|_| "Could not check the OpenRouter key.")?;
-            journal::require(response.status().is_success(), &format!("OpenRouter key verification returned HTTP {}.", response.status().as_u16()))?;
+            helpers::require(response.status().is_success(), &format!("OpenRouter key verification returned HTTP {}.", response.status().as_u16()))?;
         }
         let mut after = None;
         let mut seen = BTreeSet::new();
@@ -203,7 +110,7 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
                 if let Some(cursor) = &after { request = request.query(&[("after_id", cursor)]); }
             } else { request = request.bearer_auth(&key); }
             let response = request.send().await.map_err(|_| format!("Could not reach {}. Check your connection or use manual model entry.", provider.label()))?;
-            journal::require(response.status().is_success(), &format!("{} model discovery returned HTTP {}. Check the API key and account access.", provider.label(), response.status().as_u16()))?;
+            helpers::require(response.status().is_success(), &format!("{} model discovery returned HTTP {}. Check the API key and account access.", provider.label(), response.status().as_u16()))?;
             let bytes = response.bytes().await.map_err(|_| "Could not read the model catalogue.")?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| "The provider returned an invalid model catalogue.")?;
             let data = value["data"].as_array().ok_or("The provider catalogue is missing its model list.")?;
@@ -238,7 +145,7 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
             }
             if provider != ApiProvider::Anthropic || value["has_more"] != true { break; }
             let cursor = value["last_id"].as_str().ok_or("The provider catalogue omitted its next page cursor.")?.to_owned();
-            journal::require(seen.insert(cursor.clone()), "The provider catalogue repeated a page.")?;
+            helpers::require(seen.insert(cursor.clone()), "The provider catalogue repeated a page.")?;
             after = Some(cursor);
         }
         models.sort_by(|a,b| a["slug"].as_str().cmp(&b["slug"].as_str()));
@@ -305,7 +212,7 @@ pub fn fetch_openrouter_market_pricing() -> Result<BTreeMap<String, CatalogModel
             .send()
             .await
             .map_err(|_| "Could not reach OpenRouter pricing catalogue.")?;
-        journal::require(
+        helpers::require(
             response.status().is_success(),
             &format!(
                 "OpenRouter pricing catalogue returned HTTP {}.",
@@ -411,7 +318,7 @@ pub fn fetch_openrouter_key_quota(key: &str) -> Result<OpenRouterKeyQuota> {
             .send()
             .await
             .map_err(|_| "Could not reach OpenRouter key endpoint.")?;
-        journal::require(
+        helpers::require(
             response.status().is_success(),
             &format!(
                 "OpenRouter key check returned HTTP {}.",

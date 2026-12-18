@@ -45,29 +45,6 @@ pub(super) fn origin(db: &Connection, child: &str) -> Result<Option<Origin>> {
     Ok(Some(founding_request(db, child, &choice)?))
 }
 
-pub(super) fn has_open_child_activity(db: &Connection, work: &str) -> Result<bool> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM invocations i
-            JOIN versions v ON v.invocation = i.id AND v.kind = 'work' AND v.revision = 1
-            JOIN heads h ON h.kind = 'work' AND h.id = v.id
-            JOIN objects o ON o.digest = h.digest
-            WHERE i.work = ?1 AND i.state = 'accepted' AND v.id != ?1
-              AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'open'
-        )",
-        [work],
-        |r| r.get(0),
-    )?;
-    Ok(exists)
-}
-
-pub(super) fn has_open_parent_activity(db: &Connection, work: &str) -> Result<bool> {
-    let Some(origin) = origin(db, work)? else {
-        return Ok(false);
-    };
-    Ok(store::head(db, "work", &origin.parent)?.is_some_and(|w| w.body["phase"] == "open"))
-}
-
 pub(super) fn founding_request(db: &Connection, child: &str, choice: &super::accepted_choice::Choice) -> Result<Origin> {
     let snapshot = &choice.accepted.snapshot;
     let call = &snapshot.invocation;

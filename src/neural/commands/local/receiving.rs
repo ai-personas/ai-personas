@@ -65,7 +65,13 @@ pub(in crate::neural) fn publish(
         .as_str()
         .ok_or_else(|| failure("Missing issuing persona"))?;
     let notice = notice(&subject, effect, result, digest);
-    store::event(db, work, actor, owner, "delivery_check", &notice, Some(call))?;
+    let checking_work = run["work"].as_str().unwrap_or("");
+    let target = if checking_work == work || run["success"] == false {
+        "*"
+    } else {
+        owner
+    };
+    store::event(db, work, actor, target, "delivery_check", &notice, Some(call))?;
     Ok(())
 }
 
@@ -89,7 +95,7 @@ pub(in crate::neural) fn notice(subject: &Receiving, effect: &str, result: &Valu
 /// A small pointer for rediscovery. Do not replay commands, file lists or
 /// streams into every decision after a package has been checked.
 pub(in crate::neural) fn latest(db: &Connection, work: &str) -> Result<BTreeMap<String, Value>> {
-    let mut statement = db.prepare(
+    let mut statement = db.prepare_cached(
         "SELECT seq,actor,digest FROM (
             SELECT e.seq,e.actor,e.digest,row_number() OVER (
                 PARTITION BY json_extract(CAST(o.bytes AS TEXT),'$.delivery') ORDER BY e.seq DESC
@@ -100,7 +106,8 @@ pub(in crate::neural) fn latest(db: &Connection, work: &str) -> Result<BTreeMap<
     let mut rows = statement.query([work])?;
     let mut checks = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let body: Value = store::object(db, &row.get::<_, String>(2)?)?;
+        let digest = row.get_ref(2)?.as_str()?;
+        let body: Value = store::object(db, digest)?;
         let edition = body["delivery"]
             .as_str()
             .ok_or_else(|| failure("Receiving event has no edition"))?;

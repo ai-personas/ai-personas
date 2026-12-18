@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, OnceLock,
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
@@ -125,6 +125,27 @@ const FIND_OVERLAY_HEIGHT_PX: f32 = 34.0;
 const FIND_OVERLAY_RIGHT_INSET_PX: f32 = 24.0;
 const INFO_PILL_HEIGHT_PX: f32 = 22.0;
 const MAX_EXTERNAL_TEMP_DIRS: usize = 16;
+const MAX_TEXT_FIND_HITS: usize = 5000;
+const SHELL_TRUNCATION_BANNER_KEY: &str = "personas-viewer-shell-truncation-banner";
+
+fn set_shell_truncation_banner_active(ctx: &egui::Context, active: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHELL_TRUNCATION_BANNER_KEY), active));
+}
+
+fn render_registry_view(
+    view: &mut dyn RenderedView,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<ShellAction>,
+) {
+    let notice = view.truncation_notice();
+    if let Some(ref msg) = notice {
+        renderers::chrome_kit::amber_notice_banner(ui, msg);
+    }
+    let prev = renderers::shell::shell_truncation_banner_active(ui.ctx());
+    set_shell_truncation_banner_active(ui.ctx(), notice.is_some());
+    view.ui(ui, actions);
+    set_shell_truncation_banner_active(ui.ctx(), prev);
+}
 
 #[derive(Clone)]
 enum Source {
@@ -146,7 +167,6 @@ struct Entry {
     size: u64,
     source: Source,
     details: Option<String>,
-    citation_message: Option<String>,
 }
 struct Catalog {
     files: Vec<Entry>,
@@ -279,26 +299,6 @@ impl WasmListCache {
         }
     }
 }
-struct SupportRoute {
-    label: &'static str,
-    extensions: String,
-    availability: Result<(), String>,
-}
-
-fn support_routes() -> &'static [SupportRoute] {
-    static ROUTES: OnceLock<Vec<SupportRoute>> = OnceLock::new();
-    ROUTES.get_or_init(|| {
-        native_preview::ROUTES
-            .iter()
-            .map(|route| SupportRoute {
-                label: route.label,
-                extensions: route.extensions.join(", "),
-                availability: route.availability(),
-            })
-            .collect()
-    })
-}
-
 enum Body {
     Image(egui::ColorImage, String),
     UploadedImage(String),
@@ -333,7 +333,6 @@ enum BytePageTarget {
 }
 enum Request {
     Scan(u64, PathBuf, bool),
-    Recorded(u64, super::helpers::ResultFiles),
     Load(u64, Source, Arc<native_preview::Cancellation>),
     AltRegistry(u64, Source, String, Arc<native_preview::Cancellation>),
     AltSource(u64, Source, Arc<native_preview::Cancellation>),
@@ -381,8 +380,6 @@ pub struct Viewer {
     native_info: String,
     drawing_layers: drawing_layers::View,
     context: String,
-    recorded: bool,
-    recorded_revision: String,
     initialized: bool,
     loading: bool,
     load_started: Option<Instant>,
@@ -431,8 +428,6 @@ pub struct Viewer {
     dataset: usize,
     office: office::View,
     logic: logic_trace::View,
-    citation_filter: Option<String>,
-    citation_request: Option<String>,
     archive_filter: String,
     archive_folders: super::folder_nav::Folders,
     archive_sort: ArchiveSort,
@@ -485,9 +480,6 @@ impl Viewer {
                         };
                         Response::Catalog(id, cat, dirs)
                     }
-                    Request::Recorded(id, source) => {
-                        Response::Catalog(id, loader::recorded(source), Vec::new())
-                    }
                     Request::Load(id, source, cancel) => {
                         Response::Preview(id, loader::decode(&source, &cancel))
                     }
@@ -537,8 +529,6 @@ impl Viewer {
             native_info: String::new(),
             drawing_layers: Default::default(),
             context: String::new(),
-            recorded: true,
-            recorded_revision: String::new(),
             initialized: false,
             loading: false,
             load_started: None,
@@ -594,8 +584,6 @@ impl Viewer {
                 view
             },
             logic: Default::default(),
-            citation_filter: None,
-            citation_request: None,
             archive_filter: String::new(),
             archive_folders: Default::default(),
             archive_sort: ArchiveSort::NameAsc,
@@ -760,26 +748,18 @@ impl Viewer {
         context: &str,
     ) {
         self.poll(ctx);
-        if self.recorded {
-            self.recorded = false;
-            self.initialized = false;
-            self.catalog_version = self.catalog_version.wrapping_add(1);
-            self.sidebar_cache.rows.clear();
-            self.sidebar_cache.catalog_version = u64::MAX;
-        }
         if self.context != context {
             self.context = context.into();
             self.initialized = false;
             self.filter.clear();
             self.kind = 0;
-            self.citation_filter = None;
             self.catalog_version = self.catalog_version.wrapping_add(1);
             self.sidebar_cache.rows.clear();
             self.sidebar_cache.catalog_version = u64::MAX;
         }
         if !self.initialized && !root.as_os_str().is_empty() {
             document::forget_local_images(ctx);
-            self.scan(root, None);
+            self.scan(root);
         }
     }
     /// Render the workspace filesystem catalog inside an existing sidebar drawer
@@ -812,7 +792,7 @@ impl Viewer {
                     self.sidebar_cache.catalog_version = u64::MAX;
                     if !root.as_os_str().is_empty() {
                         document::forget_local_images(ui.ctx());
-                        self.scan(root, None);
+                        self.scan(root);
                     }
                 }
                 let search_w = ui.available_width().max(60.0_f32);
@@ -871,7 +851,7 @@ impl Viewer {
                     self.sidebar_cache.catalog_version = u64::MAX;
                     if !root.as_os_str().is_empty() {
                         document::forget_local_images(ui.ctx());
-                        self.scan(root, None);
+                        self.scan(root);
                     }
                 }
                 let left_w = ui.available_width().max(60.0_f32);
@@ -1371,43 +1351,7 @@ impl Viewer {
         self.archive_folders = folders;
         self.archive_filter = filter;
     }
-    pub fn workspace_mode(&mut self) {
-        if self.recorded {
-            self.recorded = false;
-            self.initialized = false;
-        }
-    }
-    pub fn focus_citation(&mut self, message: String) {
-        self.recorded = true;
-        self.initialized = false;
-        self.filter.clear();
-        self.kind = 0;
-        self.citation_request = Some(message);
-    }
-    pub fn deactivate(&mut self, ctx: &egui::Context) {
-        if self.initialized {
-            self.serial += 1;
-            self.initialized = false;
-            self.loading = false;
-            self.load_started = None;
-            self.loading_converter = None;
-            self.catalog.files.clear();
-            self.catalog.note.clear();
-            self.catalog_dirs.clear();
-            self.catalog_version = self.catalog_version.wrapping_add(1);
-            self.sidebar_cache.rows.clear();
-            self.sidebar_cache.catalog_version = u64::MAX;
-            self.selected = None;
-            self.source = None;
-            self.trail.clear();
-            self.details = None;
-            self.citation_filter = None;
-            self.reset_preview();
-        }
-        // Drop late snapshots from a closed view; they must not retain exports
-        // or replace a newer selection when the file panel is opened again.
-        self.poll(ctx);
-    }
+    pub fn workspace_mode(&mut self) {}
     fn reset_preview(&mut self) {
         self.cancel.cancel();
         self.cancel = Arc::new(native_preview::Cancellation::default());
@@ -1663,7 +1607,7 @@ impl Viewer {
                 Some("The preview worker is unavailable. Reopen the desktop to retry.".into());
         }
     }
-    fn scan(&mut self, root: &Path, recorded: Option<&super::helpers::ResultFiles>) {
+    fn scan(&mut self, root: &Path) {
         self.serial += 1;
         self.loading = true;
         self.load_started = Some(Instant::now());
@@ -1681,19 +1625,7 @@ impl Viewer {
         self.trail.clear();
         self.details = None;
         self.reset_preview();
-        let request = if self.recorded {
-            let Some(source) = recorded else {
-                self.loading = false;
-                self.load_started = None;
-                self.error =
-                    Some("Recorded files are unavailable until the task records load.".into());
-                return;
-            };
-            self.recorded_revision = source.revision.clone();
-            Request::Recorded(self.serial, source.clone())
-        } else {
-            Request::Scan(self.serial, root.into(), self.show_hidden)
-        };
+        let request = Request::Scan(self.serial, root.into(), self.show_hidden);
         if self.tx.send(request).is_err() {
             self.loading = false;
             self.load_started = None;
@@ -2029,197 +1961,6 @@ impl Viewer {
             }
         }
     }
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        root: &Path,
-        context: &str,
-        recorded: Option<&super::helpers::ResultFiles>,
-    ) {
-        self.poll(ui.ctx());
-        if self.context != context {
-            self.context = context.into();
-            self.initialized = false;
-            self.filter.clear();
-            self.kind = 0;
-            self.citation_filter = None;
-        }
-        if let Some(message) = self.citation_request.take() {
-            self.citation_filter = Some(message);
-        }
-        if self.recorded && !self.cancelled && recorded.is_some_and(|source| source.revision != self.recorded_revision) {
-            self.initialized = false;
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Open local file…").clicked() { super::file_desk::request(ui.ctx(), true); }
-            ui.menu_button("Viewer support", |ui| {
-                ui.label("Built-in views include images and animation, documents and code, notebooks, diffs, diagrams, structured YAML/TOML/XML, workbook sheets, JSON, CSV, SQLite tables, 3D geometry (STL/OBJ/GLB/3MF), WAV, MIDI, ZIP, and native Zstandard.");
-                ui.label("Any readable file can switch non-destructively between rendered, structured, source, and paged hexadecimal views.");
-                ui.label("TAR packages use Python 3. Additional archive formats use the system libarchive library.");
-                ui.separator();
-                let text_col = theme::palette(ui).text;
-                for route in support_routes() {
-                    ui.label(design::semibold(route.label, theme::BODY_TEXT).color(text_col));
-                    ui.weak(route.extensions.as_str());
-                    match &route.availability {
-                        Ok(()) => { ui.label("Executable found; rendering is checked when the file opens."); }
-                        Err(reason) => { ui.label(reason.as_str()); }
-                    }
-                }
-                ui.weak("Every regular file can be inspected as paged bytes. Use Actions to open the original in another application.");
-            });
-            let changed = ui
-                .selectable_value(&mut self.recorded, false, "Workspace files")
-                .changed()
-                | ui.selectable_value(&mut self.recorded, true, "Recorded files")
-                    .changed();
-            if changed {
-                self.filter.clear();
-                self.kind = 0;
-                self.citation_filter = None;
-            }
-            if changed
-                || theme::icon_button(ui, theme::Icon::Refresh, "Refresh file list").clicked()
-            {
-                self.initialized = false;
-            }
-            if self.loading && self.source.is_none() {
-                ui.weak("Preparing file list…");
-            } else if self.error.is_none() && !self.cancelled {
-                let n = self.catalog.files.len();
-                ui.weak(format!("{n} {}", if n == 1 { "file" } else { "files" }));
-            }
-            if !self.recorded
-                && ui
-                    .checkbox(&mut self.show_hidden, "Include hidden & cache files")
-                    .changed()
-            {
-                self.initialized = false;
-                self.catalog_version = self.catalog_version.wrapping_add(1);
-                self.sidebar_cache.rows.clear();
-                self.sidebar_cache.catalog_version = u64::MAX;
-            }
-        });
-        if let Some(message) = self.citation_filter.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Exported citations from message {message}"));
-                if ui.small_button("Show all recorded files").clicked() {
-                    self.citation_filter = None;
-                }
-            });
-        }
-        if !self.initialized {
-            document::forget_local_images(ui.ctx());
-            self.scan(root, recorded);
-        }
-        ui.add(egui::Label::new(egui::RichText::new(&self.catalog.note).small().weak()).truncate())
-            .on_hover_text(if self.recorded {
-                self.catalog.note.clone()
-            } else {
-                format!("{}\n{}", root.display(), self.catalog.note)
-            });
-        ui.separator();
-        let mut open = None;
-        egui::SidePanel::left("produced-file-browser").default_width(205.0_f32).width_range(155.0_f32..=350.0_f32).frame(egui::Frame::new().inner_margin(6).fill(theme::palette(ui).panel)).show_inside(ui,|ui|{
-            let panel_rect = ui.max_rect();
-            ui.advance_cursor_after_rect(panel_rect);
-            let mut browser_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("produced-file-browser-body")
-                    .max_rect(panel_rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            browser_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
-            let ui = &mut browser_ui;
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Find files…").desired_width(f32::INFINITY));
-            let kinds=["All formats","Images & drawings","3D geometry","Documents & code","Data & parameters","Packages","Other formats","Electronics","Audio & video"];
-            egui::ComboBox::from_id_salt("artifact-kind").selected_text(kinds.get(self.kind).copied().unwrap_or(kinds[0])).width(ui.available_width()).show_ui(ui,|ui|{for (i,name) in kinds.iter().enumerate(){ui.selectable_value(&mut self.kind,i,*name);}});
-            ui.horizontal(|ui|{
-                if ui.add_enabled(!self.folder.as_os_str().is_empty(),egui::Button::new("Up")).clicked(){self.folder.pop();}
-                if ui.button("Root").clicked(){self.folder.clear();self.filter.clear();self.kind=0;}
-                ui.add(egui::Label::new(self.folder.file_name().map(|n|n.to_string_lossy()).unwrap_or("Files".into())).truncate()).on_hover_text(self.folder.display().to_string());
-            });
-            ui.separator();
-            let filtered=!self.filter.trim().is_empty() || self.kind!=0;
-            let query=self.filter.to_lowercase();
-            let mut folders=BTreeSet::new();
-            let mut non_empty_folders: HashSet<PathBuf> = HashSet::new();
-            let mut entries=Vec::new();
-            for (i,entry) in self.catalog.files.iter().enumerate() {
-                if self.citation_filter.as_ref().is_some_and(|id| entry.citation_message.as_ref() != Some(id)) { continue; }
-                if filtered {
-                    if entry.path.to_string_lossy().to_lowercase().contains(&query) && (self.kind==0 || category(&entry.path)==self.kind) {entries.push(i);}
-                } else if let Ok(relative)=entry.path.strip_prefix(&self.folder) {
-                    let mut parts=relative.components();let first=parts.next();
-                    if parts.next().is_some(){if let Some(c)=first{let child=self.folder.join(c);folders.insert(child.clone());non_empty_folders.insert(child);}}
-                    else {entries.push(i);}
-                }
-            }
-            if !filtered && !self.recorded {
-                for dir in &self.catalog_dirs {
-                    if let Ok(relative) = dir.strip_prefix(&self.folder) {
-                        let mut parts = relative.components();
-                        if let Some(first) = parts.next() {
-                            let child = self.folder.join(first);
-                            folders.insert(child.clone());
-                            if parts.next().is_some() {
-                                non_empty_folders.insert(child);
-                            }
-                        }
-                    }
-                }
-            }
-            egui::ScrollArea::vertical().id_salt("artifact-list").show(ui,|ui|{
-                if folders.is_empty() && entries.is_empty() {
-                    if filtered || self.citation_filter.is_some() {
-                        ui.weak("No files match the current search, format, and citation filters.");
-                    } else if !self.folder.as_os_str().is_empty() {
-                        ui.weak("This folder is empty.");
-                    }
-                }
-                let folder_ink = theme::palette(ui).ink(theme::ACCENT);
-                for folder in folders {
-                    let empty = !non_empty_folders.contains(&folder);
-                    ui.horizontal(|ui|{
-                        theme::glyph(ui,theme::Icon::Folder,if empty { theme::palette(ui).muted } else { folder_ink });
-                        let name=folder.file_name().unwrap_or_default().to_string_lossy();
-                        let right = if empty { "· empty" } else { "" };
-                        if ui.add_sized([ui.available_width(), 22.0_f32], egui::Button::new(name).right_text(egui::RichText::new(right).small().weak()).frame(false).truncate()).clicked(){self.folder=folder;}
-                    });
-                }
-                for index in entries {
-                    let Some(e) = self.catalog.files.get(index) else { continue; };
-                    let label = e.path.file_name().unwrap_or_default().to_string_lossy();
-                    let selected = self.selected.as_ref() == Some(&e.path);
-                    let row_w = ui.available_width().max(40.0_f32);
-                    let size_text = size_label(e.size);
-                    let name_cap = (row_w - 64.0_f32).max(24.0_f32);
-                    let shown = theme::elide_filename_to_width(ui, label.as_ref(), name_cap, |s| {
-                        egui::RichText::new(s)
-                    });
-                    let response = ui.add_sized([row_w, 23.0_f32], egui::Button::new(shown.as_ref()).right_text(egui::RichText::new(&size_text).small().weak()).selected(selected).frame(selected).truncate());
-                    if response.on_hover_text(format!("{}\n{size_text}", e.path.display())).clicked() { open = Some(index); }
-                }
-                if self.catalog.files.is_empty() && self.catalog_dirs.is_empty() && !self.loading && self.error.is_none() && !self.cancelled {ui.weak(if self.recorded{"No delivered or cited files yet. Check Workspace files for other produced work."}else{"No visible files in the working folder."});}
-            });
-        });
-        if let Some(index) = open {
-            if let Some(entry) = self.catalog.files.get(index) {
-                self.selected = Some(entry.path.clone());
-                self.details = entry.details.clone();
-                let source = entry.source.clone();
-                self.trail.clear();
-                self.load(source);
-            }
-        }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .inner_margin(8)
-                    .fill(theme::palette(ui).canvas),
-            )
-            .show_inside(ui, |ui| self.preview(ui, true));
-    }
     fn preview_kind(&self) -> &str {
         match &self.active_slot {
             ViewSlot::Hex => return "Byte inspector",
@@ -2553,6 +2294,20 @@ impl Viewer {
             },
             ViewSlot::Registry(id) => self.alt_views.get(id).and_then(|v| v.find_status()),
             _ => None,
+        }
+    }
+
+    fn active_registry_find_capped(&self) -> bool {
+        match &self.active_slot {
+            ViewSlot::Primary => match self.decoded.as_ref().map(|d| &d.body) {
+                Some(Body::Registry(v)) => v.find_matches_capped(),
+                _ => false,
+            },
+            ViewSlot::Registry(id) => self
+                .alt_views
+                .get(id)
+                .is_some_and(|v| v.find_matches_capped()),
+            _ => false,
         }
     }
 
@@ -3277,21 +3032,26 @@ impl Viewer {
         let mut step: i32 = 0;
         let mut query_changed = false;
 
-        let text_match_info: Option<(usize, usize, usize)> =
+        let text_match_info: Option<(usize, usize, usize, bool)> =
             self.active_searchable_text().and_then(|text| {
                 let q = self.find_query.trim();
                 if q.is_empty() {
                     return None;
                 }
-                let hits = find_matching_lines(text, q, 5000);
+                let mut hits = find_matching_lines(text, q, MAX_TEXT_FIND_HITS + 1);
+                let capped = hits.len() > MAX_TEXT_FIND_HITS;
+                if capped {
+                    hits.truncate(MAX_TEXT_FIND_HITS);
+                }
                 if hits.is_empty() {
-                    return Some((0, 0, 0));
+                    return Some((0, 0, 0, false));
                 }
                 let idx = self.find_match_idx % hits.len();
                 let (line_no, byte_off, _) = hits[idx];
-                Some((hits.len(), line_no, byte_off))
+                Some((hits.len(), line_no, byte_off, capped))
             });
         let reg_status = self.active_registry_find_status();
+        let reg_capped = self.active_registry_find_capped();
         let is_reg = self.is_active_registry_view();
         let table_status = (self.active_slot == ViewSlot::Primary)
             .then(|| match self.decoded.as_ref().map(|d| &d.body) {
@@ -3306,30 +3066,38 @@ impl Viewer {
             })
             .flatten();
 
-        let status_label: Option<(String, bool)> = if let Some((total, line_no, _)) = text_match_info
-        {
-            if total == 0 {
-                Some(("0/0".into(), true))
+        let status_label: Option<(String, bool)> =
+            if let Some((total, line_no, _, capped)) = text_match_info {
+                if total == 0 {
+                    Some(("0/0".into(), true))
+                } else {
+                    let cur = (self.find_match_idx % total) + 1;
+                    let suffix = if capped { "+" } else { "" };
+                    Some((format!("{cur}/{total}{suffix} · L{line_no}"), false))
+                }
+            } else if let Some((cur, total)) = reg_status {
+                if total == 0 {
+                    Some(("0/0".into(), true))
+                } else {
+                    let suffix = if reg_capped { "+" } else { "" };
+                    Some((format!("{cur}/{total}{suffix}"), false))
+                }
+            } else if let Some((cur, total)) = table_status {
+                if total == 0 {
+                    Some(("0/0".into(), true))
+                } else {
+                    Some((format!("{cur}/{total}"), false))
+                }
+            } else if let Some(total) = book_matches {
+                if total == 0 {
+                    Some(("0/0".into(), true))
+                } else {
+                    Some((format!("{total}"), false))
+                }
             } else {
-                let cur = (self.find_match_idx % total) + 1;
-                Some((format!("{cur}/{total} · L{line_no}"), false))
-            }
-        } else if let Some((cur, total)) = reg_status.or(table_status) {
-            if total == 0 {
-                Some(("0/0".into(), true))
-            } else {
-                Some((format!("{cur}/{total}"), false))
-            }
-        } else if let Some(total) = book_matches {
-            if total == 0 {
-                Some(("0/0".into(), true))
-            } else {
-                Some((format!("{total}"), false))
-            }
-        } else {
-            None
-        };
-        let has_nav = text_match_info.is_some_and(|(tot, _, _)| tot > 0)
+                None
+            };
+        let has_nav = text_match_info.is_some_and(|(tot, _, _, _)| tot > 0)
             || reg_status.is_some_and(|(_, tot)| tot > 0);
 
         // Offset left by 14pt beyond the normal 10pt margin (24pt total) so the `×`
@@ -3475,7 +3243,7 @@ impl Viewer {
         if step != 0 {
             if is_reg {
                 self.dispatch_registry_find_step(step);
-            } else if let Some((total, _, _)) = text_match_info {
+            } else if let Some((total, _, _, _)) = text_match_info {
                 if total > 0 {
                     self.find_match_idx = if step > 0 {
                         (self.find_match_idx + 1) % total
@@ -3484,7 +3252,7 @@ impl Viewer {
                     };
                     self.find_scroll_pending = true;
                     if let Some(text) = self.active_searchable_text() {
-                        let hits = find_matching_lines(text, &self.find_query, 5000);
+                        let hits = find_matching_lines(text, &self.find_query, MAX_TEXT_FIND_HITS);
                         if let Some(&(_, offset, _)) = hits.get(self.find_match_idx) {
                             if text.len() > 64 * 1024 {
                                 self.text_page = offset / (12 * 1024);
@@ -3495,7 +3263,7 @@ impl Viewer {
             }
         } else if query_changed {
             self.find_scroll_pending = !self.find_query.trim().is_empty();
-            if let Some((total, _, offset)) = text_match_info {
+            if let Some((total, _, offset, _)) = text_match_info {
                 if total > 0 {
                     if let Some(text) = self.active_searchable_text() {
                         if text.len() > 64 * 1024 {
@@ -4381,7 +4149,7 @@ impl Viewer {
                                 view.on_command(ViewCommand::Find(desired.to_owned()), ui.ctx());
                                 self.last_dispatched_find = desired.to_owned();
                             }
-                            view.ui(ui, &mut deferred_actions);
+                            render_registry_view(view.as_mut(), ui, &mut deferred_actions);
                         }
                     }
                     ViewSlot::Primary => {}
@@ -4440,8 +4208,6 @@ impl Viewer {
         if self.loading {
             let label = if self.source.is_some() {
                 "Preparing preview…"
-            } else if self.recorded {
-                "Preparing recorded file list…"
             } else {
                 "Reading workspace file list…"
             };
@@ -4593,7 +4359,7 @@ impl Viewer {
                         view.on_command(ViewCommand::Find(desired.to_owned()), ui.ctx());
                         self.last_dispatched_find = desired.to_owned();
                     }
-                    view.ui(ui, &mut shell_actions);
+                    render_registry_view(view.as_mut(), ui, &mut shell_actions);
                 }
                 Body::Animation(sequence) => {
                     let default_white = !ui.visuals().dark_mode;
@@ -5136,6 +4902,9 @@ impl Viewer {
                         if let Some(dataset) = datasets.get(self.dataset) {
                             if before != self.dataset {
                                 self.table = data_view::TableView::with_header(dataset.header);
+                            }
+                            if let Some(trunc) = dataset.truncation.as_ref() {
+                                renderers::chrome_kit::amber_notice_banner(ui, &trunc.summary());
                             }
                             self.table.ui(ui, &dataset.rows);
                         }

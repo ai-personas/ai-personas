@@ -94,10 +94,32 @@ impl Filter<'_> {
     }
 }
 
+fn run_visible_to_actor(
+    db: &Connection,
+    actor: &str,
+    body: &Value,
+    work_cache: &mut std::collections::HashMap<String, bool>,
+) -> Result<bool> {
+    if let Some(work) = body["work"].as_str().filter(|w| !w.is_empty()) {
+        if let Some(&allowed) = work_cache.get(work) {
+            return Ok(allowed);
+        }
+        let allowed = store::is_accepted_participant(db, work, actor)?;
+        work_cache.insert(work.to_owned(), allowed);
+        return Ok(allowed);
+    }
+    Ok(body["actor"].as_str() == Some(actor))
+}
+
 pub fn history(db: &Connection, query: &History) -> Result<Value> {
+    history_for(db, None, query)
+}
+
+pub fn history_for(db: &Connection, actor: Option<&str>, query: &History) -> Result<Value> {
     if query.page_size == 0 {
         return Err(failure("Choose a positive page size"));
     }
+    let mut work_cache = std::collections::HashMap::<String, bool>::new();
     let mut selected = None;
     let filter = query
         .reference
@@ -105,7 +127,12 @@ pub fn history(db: &Connection, query: &History) -> Result<Value> {
         .map(|reference| -> Result<Filter<'_>> {
             let object = match reference.split_once(':').map(|(kind, _)| kind) {
                 Some("asset" | "object") => {
-                    Some(format!("object:{}", workspace::byte_digest(db, reference)?))
+                    let digest = if actor.is_some() {
+                        crate::neural::context::byte_resource_for(db, actor, reference)?.digest
+                    } else {
+                        workspace::byte_digest(db, reference)?
+                    };
+                    Some(format!("object:{digest}"))
                 }
                 Some("installation" | "delivery" | "command_run") => {
                     let record = store::exact(db, reference)?;
@@ -113,6 +140,13 @@ pub fn history(db: &Connection, query: &History) -> Result<Value> {
                         return Err(failure("Choose a canonical exact reference"));
                     }
                     if record.reference.kind == "command_run" {
+                        if let Some(actor_name) = actor {
+                            if !run_visible_to_actor(db, actor_name, &record.body, &mut work_cache)? {
+                                return Err(failure(format!(
+                                    "Reference {reference} is unavailable in this persona's read scope."
+                                )));
+                            }
+                        }
                         selected = Some(record.body);
                     }
                     None
@@ -161,13 +195,18 @@ pub fn history(db: &Connection, query: &History) -> Result<Value> {
         while let Some(row) = rows.next()? {
             // Counting version rows in an unfiltered list doesn't need the
             // full command (possibly an inline program) outside the page.
-            if filter.is_none() && !on_page(total) {
+            if actor.is_none() && filter.is_none() && !on_page(total) {
                 total += 1;
                 continue;
             }
             let (id, rev): (String, i64) = (row.get(0)?, row.get(1)?);
             let handle = format!("command_run:{id}@{rev}");
             let body = store::object(db, &row.get::<_, String>(2)?)?;
+            if let Some(actor_name) = actor {
+                if !run_visible_to_actor(db, actor_name, &body, &mut work_cache)? {
+                    continue;
+                }
+            }
             let matches = filter.as_ref().map(|q| q.run_matches(&handle, &body));
             if matches.as_ref().is_some_and(Vec::is_empty) {
                 continue;

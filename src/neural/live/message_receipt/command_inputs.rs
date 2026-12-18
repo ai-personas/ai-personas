@@ -2,7 +2,7 @@
 //! A matching filename, quoted hash, or intent to run something is insufficient.
 use super::{byte_observation, context::Snapshot, Event, Result};
 use crate::neural::{
-    accepted_choice::Choice, activity_sources, failure, protocol::Operation, store,
+    accepted_choice::Choice, activity_sources, failure, protocol::Operation, store, tray,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -43,7 +43,7 @@ impl Mounts {
         if self.complete() {
             return Ok(());
         }
-        for incoming in s.data["new_events"].as_array().into_iter().flatten() {
+        for incoming in tray::new_events(&s.data) {
             let Some(seq) = incoming["event"].as_i64() else {
                 continue;
             };

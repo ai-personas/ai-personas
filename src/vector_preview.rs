@@ -25,6 +25,10 @@ pub fn shared_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
 pub struct Preview {
     pub pixels: resvg::tiny_skia::Pixmap,
     pub omitted_external_images: usize,
+    pub source_width: f32,
+    pub source_height: f32,
+    pub scale: f32,
+    pub downscaled: bool,
 }
 
 pub fn render(bytes: &[u8], maximum_upscale: f32, resources: Option<&Path>) -> Result<Preview, String> {
@@ -50,7 +54,12 @@ pub fn render_with_tree(bytes: &[u8], maximum_upscale: f32, resources: Option<&P
     }
     let tree = resvg::usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
     let size = tree.size();
-    let scale = (2400.0 / size.width().max(size.height())).min(maximum_upscale);
+    let max_dim = size.width().max(size.height());
+    if !max_dim.is_finite() || max_dim <= 0.0 {
+        return Err("SVG preview size is invalid".into());
+    }
+    let scale = (2400.0 / max_dim).min(maximum_upscale);
+    let downscaled = scale < 1.0;
     let width = (size.width() * scale).ceil().max(1.0) as u32;
     let height = (size.height() * scale).ceil().max(1.0) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("SVG preview size is invalid")?;
@@ -58,5 +67,9 @@ pub fn render_with_tree(bytes: &[u8], maximum_upscale: f32, resources: Option<&P
     Ok((Preview {
         pixels: pixmap,
         omitted_external_images: omitted.load(std::sync::atomic::Ordering::Relaxed),
+        source_width: size.width(),
+        source_height: size.height(),
+        scale,
+        downscaled,
     }, tree))
 }

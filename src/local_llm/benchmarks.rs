@@ -1785,11 +1785,6 @@ impl<'a> BorrowedStr<'a> {
     fn len(&self) -> usize {
         self.0.len()
     }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for BorrowedStr<'a> {
@@ -1851,8 +1846,6 @@ struct BorrowedChoice<'a> {
     delta: Option<BorrowedDelta<'a>>,
     #[serde(borrow, default)]
     text: Option<BorrowedStr<'a>>,
-    #[serde(borrow, default)]
-    finish_reason: Option<BorrowedStr<'a>>,
 }
 
 /// Deserializes element 0 of `choices` inline on the stack without allocating a `Vec`.
@@ -2025,7 +2018,6 @@ pub struct SseTpsAccumulator {
     server_prefill_tok_s: Option<f64>,
     server_decode_tok_s: Option<f64>,
     saw_done: bool,
-    finish_reason_seen: bool,
 }
 
 impl SseTpsAccumulator {
@@ -2051,7 +2043,6 @@ impl SseTpsAccumulator {
             server_prefill_tok_s: None,
             server_decode_tok_s: None,
             saw_done: false,
-            finish_reason_seen: false,
         }
     }
 
@@ -2070,27 +2061,6 @@ impl SseTpsAccumulator {
         self.server_prefill_tok_s = None;
         self.server_decode_tok_s = None;
         self.saw_done = false;
-        self.finish_reason_seen = false;
-    }
-
-    #[inline]
-    pub fn line_buffer_capacity(&self) -> usize {
-        self.line_buf.capacity()
-    }
-
-    #[inline]
-    pub fn event_buffer_capacity(&self) -> usize {
-        self.event_data_buf.capacity()
-    }
-
-    #[inline]
-    pub fn saw_done(&self) -> bool {
-        self.saw_done
-    }
-
-    #[inline]
-    pub fn saw_finish_reason(&self) -> bool {
-        self.finish_reason_seen
     }
 
     /// Feeds a raw TCP byte chunk into the SSE parser.
@@ -2247,13 +2217,6 @@ impl SseTpsAccumulator {
                 self.last_token_at = Some(now);
                 self.delta_events = self.delta_events.saturating_add(1);
                 self.output_bytes = self.output_bytes.saturating_add(delta_bytes);
-            }
-            if choice
-                .finish_reason
-                .as_ref()
-                .is_some_and(|r| !r.is_empty())
-            {
-                self.finish_reason_seen = true;
             }
         }
 

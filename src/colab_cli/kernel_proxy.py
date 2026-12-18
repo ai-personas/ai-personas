@@ -31,6 +31,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -60,6 +61,7 @@ MUX_MAX_SHARD_KERNELS = 3
 MUX_SHARD_STREAM_THRESHOLD = 4
 RECENT_HEALTH_FASTPATH_SECS = 10.0
 RECENT_MODELS_FASTPATH_SECS = 30.0
+ACTIVE_MODELS_CACHE_MAX_AGE_SECS = 300.0
 
 DEFAULT_REMOTE_KEY_FILE = "/tmp/ai-personas-colab/server.key"
 DEFAULT_IDLE_TIMEOUT_SECS = 900.0
@@ -68,6 +70,8 @@ MAX_IDLE_TIMEOUT_SECS = 3600.0
 DEFAULT_EXEC_TIMEOUT_SECS = 1860.0
 MIN_EXEC_TIMEOUT_SECS = 30.0
 MAX_EXEC_TIMEOUT_SECS = 7200.0
+DEFAULT_VM_IDLE_STOP_SECS = 1800
+SECONDARY_IDLE_CLOSE_SECS = 600.0
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
 MAX_STREAM_LINE_BYTES = 4 * 1024 * 1024  # 4 MiB defensive stdout line buffer cap
 MAX_CACHED_MODELS_BYTES = 512 * 1024  # 512 KiB cap for cached /v1/models JSON
@@ -125,29 +129,46 @@ except Exception:
 
 
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    # Query parameters: ?token=..., &token=..., ?colab-runtime-proxy-token=..., etc.
+    # PEM private key blocks (must run early so partial tokens inside PEM bodies are never left half-redacted).
+    (
+        re.compile(
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+            r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)"
+        ),
+        "[REDACTED]",
+    ),
+    # URL embedded userinfo credentials: scheme://user:pass@host -> scheme://[REDACTED]@host
+    (
+        re.compile(
+            r"([A-Za-z][A-Za-z0-9+.-]{1,15}://)(?!\[REDACTED\]@)"
+            r"([^\s\"'<>()\[\]{}`|/@]+@)"
+        ),
+        r"\1[REDACTED]@",
+    ),
+    # Query parameters: ?token=..., &api_key=..., ?colab-runtime-proxy-token=..., etc.
     (
         re.compile(
             r"([?&](?:access_token|refresh_token|id_token|proxy_token|hf_token|"
-            r"(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|token)=)"
+            r"api_key|client_secret|oauth_token|xsrf_token|runtime_proxy_token|"
+            r"(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|x-api-key|token)=)"
             r"(?!\[REDACTED\])([^&\s\"'\\<>)\]]+)",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
     ),
-    # Colab runtime proxy / auth token headers (quoted JSON, dict, or tuple/list repr).
+    # Colab runtime proxy / auth / API key headers (quoted JSON, dict, or tuple/list repr).
     (
         re.compile(
-            r"((?:\\?[\"'])?(?:(?:X-)?Colab-Runtime-Proxy-Token|X-Goog-Colab-Token)"
+            r"((?:\\?[\"'])?(?:(?:X-)?Colab-Runtime-Proxy-Token|X-Goog-Colab-Token|X-Api-Key)"
             r"(?:\\?[\"'])?\s*[:=,]\s*)(\\?[\"'])(?!\[REDACTED\])([^\"'\r\n]+?)(\2)",
             re.IGNORECASE,
         ),
         r"\1\2[REDACTED]\4",
     ),
-    # Colab runtime proxy / auth token headers (unquoted or truncated-quote values).
+    # Colab runtime proxy / auth / API key headers (unquoted or truncated-quote values).
     (
         re.compile(
-            r"((?:\\?[\"'])?(?:(?:X-)?Colab-Runtime-Proxy-Token|X-Goog-Colab-Token)"
+            r"((?:\\?[\"'])?(?:(?:X-)?Colab-Runtime-Proxy-Token|X-Goog-Colab-Token|X-Api-Key)"
             r"(?:\\?[\"'])?\s*[:=,]\s*(?:\\?[\"'])?)"
             r"(?!\[REDACTED\])(?!(?:None|null|true|false)(?![^\"'\\\s,;}\])>&]))"
             r"([^\"'\\\s,;}\])>&]+)",
@@ -176,19 +197,22 @@ _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    # Quoted values for JSON / dict / kwarg token fields: "token": "...", 'token': '...', etc.
+    # Quoted values for JSON / dict / kwarg / Python assignment token fields:
+    # "token": "...", "api_key": "...", _tok = '...', etc.
     (
         re.compile(
-            r"((?:(?:\\?[\"'])?(?:access_token|refresh_token|id_token|proxy_token|hf_token|token)"
+            r"((?:(?:\\?[\"'])?(?:access_token|refresh_token|id_token|proxy_token|hf_token|"
+            r"api_key|client_secret|oauth_token|xsrf_token|runtime_proxy_token|_tok|token)"
             r"(?:\\?[\"'])?)\s*[:=]\s*)(\\?[\"'])(?!\[REDACTED\])([^\"'\r\n]+?)(\2)",
             re.IGNORECASE,
         ),
         r"\1\2[REDACTED]\4",
     ),
-    # Quoted keys with unquoted values: "token": <val>, 'token': <val>.
+    # Quoted keys with unquoted values: "token": <val>, "api_key": <val>.
     (
         re.compile(
-            r"(\\?[\"'](?:access_token|refresh_token|id_token|proxy_token|hf_token|token)"
+            r"(\\?[\"'](?:access_token|refresh_token|id_token|proxy_token|hf_token|"
+            r"api_key|client_secret|oauth_token|xsrf_token|runtime_proxy_token|_tok|token)"
             r"\\?[\"']\s*[:=]\s*)(?!\[REDACTED\])"
             r"(?!(?:None|null|true|false)(?![^\"'\\\s,;}\])>&]))"
             r"([^\"'\\\s,;}\])>&]+)",
@@ -196,10 +220,11 @@ _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    # Unquoted named token fields with ':' or '='.
+    # Unquoted named token/key fields with ':' or '='.
     (
         re.compile(
-            r"(\b(?:access_token|refresh_token|id_token|proxy_token|hf_token)\s*[:=]\s*)"
+            r"(\b(?:access_token|refresh_token|id_token|proxy_token|hf_token|"
+            r"api_key|client_secret|oauth_token|xsrf_token|runtime_proxy_token|_tok)\s*[:=]\s*)"
             r"(?!\[REDACTED\])(?!(?:None|null|true|false)(?![^\"'\\\s,;}\])>&]))"
             r"([^\"'\\\s,;}\])>&]+)",
             re.IGNORECASE,
@@ -216,13 +241,80 @@ _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    # Raw Google OAuth access tokens and Hugging Face tokens without key labels.
+    # Raw Colab managed server keys (`colab-<hex>` / long `colab-<secret>`),
+    # excluding non-secret identifiers like `colab-cli`, `colab-runtime`, `colab-sessions`.
+    (
+        re.compile(r"\bcolab-[0-9a-fA-F]{16,}\b"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\bcolab-(?!runtime\b|sessions\b|pending-cleanup\b|race-)"
+            r"[A-Za-z0-9._~+/=-]{20,}\b"
+        ),
+        "[REDACTED]",
+    ),
+    # Raw vendor API keys, OAuth tokens, and JWTs without key labels.
     (
         re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}"),
         "[REDACTED]",
     ),
     (
         re.compile(r"\bhf_[A-Za-z0-9]{10,}\b"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\bsk-ant-(?:(?:api|admin|sid|oat)\d{2}-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{32,})"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\bsk-or-(?:v1-[0-9a-fA-F]{32,}|[A-Za-z0-9_-]{32,})"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|"
+            r"(?:None-)?[A-Za-z0-9]{16,}T3BlbkFJ[A-Za-z0-9]{16,}|[A-Za-z0-9]{32,})"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\b(?:xox[baprs]-[0-9A-Za-z-]{18,}|xapp-\d-[A-Za-z0-9-]{20,})"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\b(?:glpat|gldt|gloas|glrt|glcbt)-[A-Za-z0-9_-]{20,}"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\b(?:npm_[A-Za-z0-9]{30,}|pypi-AgEI[A-Za-z0-9_-]{30,}|"
+            r"pypi-[A-Za-z0-9_-]{40,}|dckr_pat_[A-Za-z0-9_-]{20,}|rubygems_[0-9a-f]{48})"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"),
         "[REDACTED]",
     ),
 )
@@ -307,16 +399,81 @@ def _is_pid_alive(ppid: int, initial_ppid: Optional[int] = None) -> bool:
         return False
 
 
+def _session_json_path(local_key_file: str) -> str:
+    state_dir = os.path.dirname(os.path.abspath(local_key_file))
+    return os.path.join(state_dir, "session.json")
+
+
+def _read_session_json(local_key_file: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(_session_json_path(local_key_file), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def _session_auto_stop_enabled(local_key_file: str) -> bool:
     """Return True only if sibling session.json still records auto_stop_on_exit: true."""
+    data = _read_session_json(local_key_file)
+    return isinstance(data, dict) and data.get("auto_stop_on_exit") is True
+
+
+def _session_owner_and_auto_stop(local_key_file: str) -> Tuple[Optional[int], bool]:
+    """Return (owner_pid, auto_stop_on_exit) from sibling session.json if readable."""
+    data = _read_session_json(local_key_file)
+    if not isinstance(data, dict):
+        return None, False
+    raw_owner = data.get("owner_pid")
+    owner_pid: Optional[int] = None
+    if isinstance(raw_owner, int) and not isinstance(raw_owner, bool) and raw_owner > 1:
+        owner_pid = raw_owner
+    return owner_pid, data.get("auto_stop_on_exit") is True
+
+
+def _update_or_remove_session_json(
+    local_key_file: str,
+    session_name: str,
+    status: str,
+    *,
+    remove: bool = False,
+) -> None:
+    """Best-effort remove or mark sibling session.json stopped/terminated when it
+    still belongs to this proxy process (or this session)."""
     try:
-        state_dir = os.path.dirname(os.path.abspath(local_key_file))
-        session_path = os.path.join(state_dir, "session.json")
-        with open(session_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return isinstance(data, dict) and data.get("auto_stop_on_exit") is True
+        session_path = _session_json_path(local_key_file)
+        data = _read_session_json(local_key_file)
+        if not isinstance(data, dict):
+            return
+        recorded_pid = data.get("bridge_pid")
+        recorded_sess = data.get("colab_session_name")
+        my_pid = os.getpid()
+        if recorded_pid != my_pid and recorded_sess != session_name:
+            return
+        if remove:
+            try:
+                os.unlink(session_path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                pass
+        data["status"] = status
+        data["bridge_pid"] = 0
+        tmp_path = f"{session_path}.{my_pid}.{secrets.token_hex(4)}.tmp"
+        payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, session_path)
     except Exception:
-        return False
+        pass
 
 
 def _is_benign_teardown_attr_error(exc: Optional[BaseException]) -> bool:
@@ -592,6 +749,30 @@ class _ClientDisconnected(Exception):
     """Raised when writing to the local HTTP client socket fails mid-stream."""
 
 
+class _RemoteSessionTerminated(RuntimeError):
+    """Raised when the remote Colab VM/session has been terminated on Google's backend."""
+
+
+def _is_session_terminated_error(
+    err: Optional[str], exc: Optional[BaseException] = None
+) -> bool:
+    cur: Optional[BaseException] = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _RemoteSessionTerminated):
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    low = (err or "").lower()
+    if not low:
+        return False
+    return (
+        "terminated remotely" in low
+        or "not found or terminated" in low
+        or "colab_session_terminated" in low
+    )
+
+
 _HTTP_403_RE = re.compile(
     r"\bhttp\s*403\b|\bstatus(?:\s+code)?\s*[:=]?\s*403\b|\b403\s+forbidden\b"
 )
@@ -648,6 +829,8 @@ def _classify_colab_error(
     err: Optional[str], exc: Optional[BaseException] = None
 ) -> Tuple[int, str]:
     """Classify Colab CLI / SDK errors into HTTP status and OpenAI error type."""
+    if _is_session_terminated_error(err, exc):
+        return 503, "colab_session_terminated"
     cur: Optional[BaseException] = exc
     seen: set[int] = set()
     while cur is not None and id(cur) not in seen:
@@ -678,6 +861,8 @@ def _classify_colab_error(
             return 403, "permission_error"
         if _HTTP_401_RE.search(low) or any(m in low for m in _UNAUTHORIZED_MARKERS):
             return 401, "authentication_error"
+        if "busy/unverified" in low:
+            return 503, "service_unavailable_error"
     return 502, "proxy_error"
 
 
@@ -1092,10 +1277,16 @@ def _chunk_string_exact(s: str) -> List[str]:
 
 
 _REMOTE_MUX_DAEMON_BOOT_SRC = r"""
-def _ap_boot_mux():
+def _ap_boot_mux(driver_gen=None):
     import base64, builtins, collections, http.client, json, os, socket, struct, sys, threading, time, uuid, zlib
     existing = getattr(builtins, '_AP_MUX', None)
-    if existing is not None and getattr(existing, 'VERSION', 0) == 4 and not getattr(existing, '_closed', True):
+    if (
+        existing is not None
+        and getattr(existing, 'VERSION', 0) == 5
+        and not getattr(existing, '_closed', True)
+        and driver_gen is not None
+        and getattr(existing, 'driver_gen', None) == driver_gen
+    ):
         existing.emit_boot()
         return
     if existing is not None and not getattr(existing, '_closed', True):
@@ -1121,13 +1312,16 @@ def _ap_boot_mux():
             pass
 
     class _ApRemoteMuxV2:
-        VERSION = 4
+        VERSION = 5
         MAX_CACHE_BYTES = 32 * 1024 * 1024
         URGENT_BATCH_BYTES = 16384
+        MAX_FRAME_RAW_BYTES = 2 * 1024 * 1024
+        MAX_CHUNK_SLICE_BYTES = 1024 * 1024
         _HDR_PACK = struct.Struct('!BHI').pack
 
-        def __init__(self):
+        def __init__(self, driver_gen=None):
             self.boot_id = uuid.uuid4().hex[:12]
+            self.driver_gen = driver_gen
             self._closed = False
             self._out_lock = threading.Lock()
             self._q_lock = threading.Lock()
@@ -1180,7 +1374,9 @@ def _ap_boot_mux():
             if not batch:
                 return
             pack = self._HDR_PACK
-            parts = [b'\x01']
+            max_frame = self.MAX_FRAME_RAW_BYTES
+            max_slice = self.MAX_CHUNK_SLICE_BYTES
+            records = []
             d_buf = {}
 
             def _flush_rid(rid):
@@ -1188,9 +1384,12 @@ def _ap_boot_mux():
                 if chunks:
                     data = chunks[0] if len(chunks) == 1 else b''.join(chunks)
                     rid_b = rid.encode('ascii')
-                    parts.append(pack(100, len(rid_b), len(data)))
-                    parts.append(rid_b)
-                    parts.append(data)
+                    if len(data) <= max_slice:
+                        records.append((pack(100, len(rid_b), len(data)), rid_b, data))
+                    else:
+                        for off in range(0, len(data), max_slice):
+                            piece = data[off : off + max_slice]
+                            records.append((pack(100, len(rid_b), len(piece)), rid_b, piece))
 
             for kind, rid, val in batch:
                 if kind == 'd':
@@ -1206,44 +1405,59 @@ def _ap_boot_mux():
                 if kind == 'm':
                     rid_b = rid.encode('ascii')
                     pb = json.dumps(val, separators=(',', ':')).encode('utf-8')
-                    parts.append(pack(109, len(rid_b), len(pb)))
-                    parts.append(rid_b)
-                    parts.append(pb)
+                    records.append((pack(109, len(rid_b), len(pb)), rid_b, pb))
                 elif kind == 'e':
                     rid_b = rid.encode('ascii')
-                    parts.append(pack(101, len(rid_b), 0))
-                    parts.append(rid_b)
+                    records.append((pack(101, len(rid_b), 0), rid_b, b''))
                 elif kind == 'x':
                     rid_b = rid.encode('ascii')
                     pb = str(val or '').encode('utf-8', errors='replace')
-                    parts.append(pack(120, len(rid_b), len(pb)))
-                    parts.append(rid_b)
-                    parts.append(pb)
+                    records.append((pack(120, len(rid_b), len(pb)), rid_b, pb))
                 elif kind == 'M':
                     rid_b = rid.encode('ascii')
                     pb = json.dumps(val, separators=(',', ':')).encode('utf-8')
-                    parts.append(pack(77, len(rid_b), len(pb)))
-                    parts.append(rid_b)
-                    parts.append(pb)
+                    records.append((pack(77, len(rid_b), len(pb)), rid_b, pb))
                 elif kind == 'p':
-                    parts.append(pack(112, 0, 0))
+                    records.append((pack(112, 0, 0), b'', b''))
                 elif kind == 'B':
                     rid_b = str(rid).encode('utf-8')
-                    parts.append(pack(66, len(rid_b), 0))
-                    parts.append(rid_b)
+                    records.append((pack(66, len(rid_b), 0), rid_b, b''))
+                elif kind == 'F':
+                    pb = str(val or '').encode('utf-8', errors='replace')
+                    records.append((pack(70, 0, len(pb)), b'', pb))
 
             for rid in list(d_buf.keys()):
                 _flush_rid(rid)
 
-            if len(parts) <= 1:
+            if not records:
                 return
-            raw = b''.join(parts)
-            comp = zlib.compress(raw, 1)
-            b85 = base64.b85encode(comp).decode('ascii')
-            line = '\n__AP_MUX2__:' + b85 + '\n'
-            with self._out_lock:
-                sys.stdout.write(line)
-                sys.stdout.flush()
+
+            def _write_frame(frame_parts):
+                if len(frame_parts) <= 1:
+                    return
+                raw = b''.join(frame_parts)
+                comp = zlib.compress(raw, 1)
+                b85 = base64.b85encode(comp).decode('ascii')
+                line = '\n__AP_MUX2__:' + b85 + '\n'
+                with self._out_lock:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+
+            parts = [b'\x01']
+            frame_bytes = 1
+            for hdr, rid_b, pay_b in records:
+                rec_len = len(hdr) + len(rid_b) + len(pay_b)
+                if len(parts) > 1 and (frame_bytes + rec_len) > max_frame:
+                    _write_frame(parts)
+                    parts = [b'\x01']
+                    frame_bytes = 1
+                parts.append(hdr)
+                if rid_b:
+                    parts.append(rid_b)
+                if pay_b:
+                    parts.append(pay_b)
+                frame_bytes += rec_len
+            _write_frame(parts)
 
         def emit_boot(self):
             self._encode_and_write([('B', self.boot_id, None)])
@@ -1268,8 +1482,13 @@ def _ap_boot_mux():
                 if batch:
                     try:
                         self._encode_and_write(batch)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        try:
+                            self._encode_and_write([('F', '', f'Remote mux flusher error: {exc}')])
+                        except Exception:
+                            pass
+                        self.shutdown()
+                        break
 
         def _hb_loop(self):
             while not self._stop_evt.wait(15.0):
@@ -1284,17 +1503,17 @@ def _ap_boot_mux():
             with self._cache_lock:
                 for k, v in blobs.items():
                     if k.startswith('rf:'):
-                        if k in self._rf_cache:
-                            self._rf_cache.move_to_end(k)
-                            continue
+                        old_rf = self._rf_cache.pop(k, None)
+                        if old_rf is not None:
+                            self._cache_bytes = max(0, self._cache_bytes - old_rf[1])
                         parsed = json.loads(v) if isinstance(v, str) else v
                         sz = len(v) if isinstance(v, str) else 4096
                         self._rf_cache[k] = (parsed, sz)
                         self._cache_bytes += sz
                     else:
-                        if k in self._seg_cache:
-                            self._seg_cache.move_to_end(k)
-                            continue
+                        old_seg = self._seg_cache.pop(k, None)
+                        if old_seg is not None:
+                            self._cache_bytes = max(0, self._cache_bytes - len(old_seg))
                         s = str(v)
                         sz = len(s)
                         self._seg_cache[k] = s
@@ -1494,7 +1713,7 @@ def _ap_boot_mux():
                         uniq = [x for x in missing if not (x in seen or seen.add(x))]
                         self._enqueue(('M', rid, uniq), urgent=True)
                         return
-                    body = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+                    body = json.dumps(doc, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
                 elif req.get('body_b85'):
                     body = base64.b85decode(req['body_b85'])
                 else:
@@ -1701,12 +1920,9 @@ def _ap_boot_mux():
             except Exception:
                 pass
 
-    mux = _ApRemoteMuxV2()
+    mux = _ApRemoteMuxV2(driver_gen=driver_gen)
     builtins._AP_MUX = mux
     mux.emit_boot()
-
-_ap_boot_mux()
-del _ap_boot_mux
 """
 
 
@@ -1755,6 +1971,8 @@ class _SlotMuxDriver:
     zlib(1)+Base85 batch framing."""
 
     MAX_KNOWN_KEYS = 8192
+    MAX_BG_MSG_IDS = 256
+    MAX_BG_RECENT_ERRORS = 64
     _BIN_HDR_UNPACK = struct.Struct("!BHI").unpack_from
 
     def __init__(
@@ -1770,12 +1988,13 @@ class _SlotMuxDriver:
         self._ws_send_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._cache_lock = threading.Lock()
+        self._driver_gen: str = secrets.token_hex(4)
         self._known_remote_keys: collections.OrderedDict[str, None] = collections.OrderedDict()
-        self._digest_to_cid: Dict[bytes, str] = {}
-        self._next_cid = 0
         self._tx_zcomp = zlib.compressobj(6)
         self._tx_seq = 0
         self._streams: Dict[str, _MuxStreamHandle] = {}
+        self._bg_msg_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._bg_recent_errors: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._reserved = 0
         self._unreserved_streams = 0
         self._next_id = 0
@@ -1823,30 +2042,40 @@ class _SlotMuxDriver:
             except Exception:
                 pass
 
-    def _ws_execute_silent(self, code: str) -> str:
+    def _ws_execute_silent(self, code: str, *, background: bool = False) -> str:
         with self._ws_send_lock:
             if self._closed:
                 raise RuntimeError("Mux driver is closed")
             try:
-                return str(
-                    self.ws.execute(
-                        code,
-                        silent=True,
-                        store_history=False,
-                        allow_stdin=False,
-                        stop_on_error=False,
-                    )
+                raw_id = self.ws.execute(
+                    code,
+                    silent=True,
+                    store_history=False,
+                    allow_stdin=False,
+                    stop_on_error=False,
                 )
             except TypeError:
                 try:
-                    return str(self.ws.execute(code, silent=True, store_history=False))
+                    raw_id = self.ws.execute(code, silent=True, store_history=False)
                 except TypeError:
-                    return str(self.ws.execute(code))
+                    raw_id = self.ws.execute(code)
+            msg_id = str(raw_id) if raw_id is not None else ""
+            if background and msg_id:
+                with self._state_lock:
+                    self._bg_msg_ids[msg_id] = None
+                    self._bg_msg_ids.move_to_end(msg_id)
+                    while len(self._bg_msg_ids) > self.MAX_BG_MSG_IDS:
+                        self._bg_msg_ids.popitem(last=False)
+            return msg_id
 
     def ensure_bootstrapped(self, timeout: float = 15.0) -> None:
         if self._boot_evt.is_set() and self.is_healthy:
             return
-        self._ws_execute_silent(_REMOTE_MUX_DAEMON_BOOT_SRC)
+        boot_code = (
+            _REMOTE_MUX_DAEMON_BOOT_SRC
+            + f"\n_ap_boot_mux({self._driver_gen!r})\ndel _ap_boot_mux\n"
+        )
+        self._ws_execute_silent(boot_code)
         if not self._boot_evt.wait(timeout=max(2.0, timeout)):
             self._fail_all("Timed out bootstrapping remote Colab multiplexer daemon")
             raise TimeoutError("Timed out bootstrapping remote Colab multiplexer daemon")
@@ -1896,11 +2125,35 @@ class _SlotMuxDriver:
                     smsg = self.ws.get_shell_msg(timeout=0.0)
                     got_any = True
                     content = smsg.get("content") if isinstance(smsg, dict) else None
+                    parent_header = smsg.get("parent_header") if isinstance(smsg, dict) else None
+                    parent_msg_id = (
+                        str(parent_header.get("msg_id") or "")
+                        if isinstance(parent_header, dict)
+                        else ""
+                    )
                     if isinstance(content, dict) and content.get("status") == "error":
                         ename = content.get("ename", "Error")
                         evalue = content.get("evalue", "")
+                        is_bg = False
+                        if parent_msg_id:
+                            with self._state_lock:
+                                if self._bg_msg_ids.pop(parent_msg_id, None) is not None:
+                                    is_bg = True
+                                    self._bg_recent_errors[parent_msg_id] = None
+                                    self._bg_recent_errors.move_to_end(parent_msg_id)
+                                    while len(self._bg_recent_errors) > self.MAX_BG_RECENT_ERRORS:
+                                        self._bg_recent_errors.popitem(last=False)
+                        if is_bg:
+                            _log(
+                                f"Warning: ignoring isolated background mux shell error "
+                                f"(msg_id={parent_msg_id}): {ename}: {evalue}"
+                            )
+                            continue
                         self._fail_all(f"Mux shell error: {ename}: {evalue}")
                         return
+                    elif parent_msg_id:
+                        with self._state_lock:
+                            self._bg_msg_ids.pop(parent_msg_id, None)
             except queue.Empty:
                 pass
             except Exception:
@@ -1916,6 +2169,14 @@ class _SlotMuxDriver:
                 conn_ready = getattr(self.ws, "connection_ready", None)
                 if isinstance(conn_ready, threading.Event) and not conn_ready.is_set():
                     self._fail_all("Colab kernel WebSocket closed remotely")
+                    return
+                conn_thread = getattr(self.ws, "connection_thread", None)
+                if (
+                    conn_thread is not None
+                    and callable(getattr(conn_thread, "is_alive", None))
+                    and not conn_thread.is_alive()
+                ):
+                    self._fail_all("Colab kernel WebSocket reader thread exited")
                     return
             else:
                 idle_polls = 0
@@ -1936,13 +2197,32 @@ class _SlotMuxDriver:
         elif mtype == "error":
             ename = content.get("ename", "Error")
             evalue = content.get("evalue", "")
+            parent_header = msg.get("parent_header")
+            parent_msg_id = (
+                str(parent_header.get("msg_id") or "")
+                if isinstance(parent_header, dict)
+                else ""
+            )
+            is_bg = False
+            if parent_msg_id:
+                with self._state_lock:
+                    if parent_msg_id in self._bg_msg_ids:
+                        is_bg = True
+                    elif self._bg_recent_errors.pop(parent_msg_id, None) is not None:
+                        is_bg = True
+            if is_bg:
+                _log(
+                    f"Warning: ignoring isolated background mux IOPub error "
+                    f"(msg_id={parent_msg_id}): {ename}: {evalue}"
+                )
+                return
             self._fail_all(f"Remote kernel mux error: {ename}: {evalue}")
 
     def _handle_boot_id(self, new_boot: str) -> None:
         if self._boot_id is not None and self._boot_id != new_boot:
-            with self._cache_lock:
-                self._known_remote_keys.clear()
             with self._ws_send_lock:
+                with self._cache_lock:
+                    self._known_remote_keys.clear()
                 self._tx_seq = 0
         self._boot_id = new_boot
         self._boot_evt.set()
@@ -1959,7 +2239,8 @@ class _SlotMuxDriver:
                 pos += 7
                 end = pos + rid_len + pay_len
                 if end > n:
-                    break
+                    self._fail_all("Truncated binary mux frame")
+                    return
                 rid_bytes = raw[pos : pos + rid_len]
                 pay_bytes = raw[pos + rid_len : end]
                 pos = end
@@ -1977,8 +2258,9 @@ class _SlotMuxDriver:
                     try:
                         meta = json.loads(pay_bytes.decode("utf-8"))
                     except Exception as exc:
-                        _log(f"Malformed mux meta payload ignored: {exc}")
-                        continue
+                        _log(f"Malformed mux meta payload: {exc}")
+                        self._fail_all(f"Malformed mux meta payload: {exc}")
+                        return
                     with self._state_lock:
                         handle = self._streams.get(rid)
                     if handle is not None:
@@ -2013,13 +2295,21 @@ class _SlotMuxDriver:
                         h.events.put(("p", None))
                 elif kind_code == 66:  # 'B' boot
                     self._handle_boot_id(rid_bytes.decode("utf-8", errors="replace"))
+                elif kind_code == 70:  # 'F' fatal remote mux flusher error
+                    err_msg = (
+                        pay_bytes.decode("utf-8", errors="replace")
+                        or "Remote mux flusher failed"
+                    )
+                    self._fail_all(err_msg)
+                    return
             return
 
         # Legacy v3 JSON frame compatibility
         try:
             events = json.loads(raw.decode("utf-8"))
         except Exception as exc:
-            _log(f"Malformed mux frame ignored: {exc}")
+            _log(f"Malformed mux frame: {exc}")
+            self._fail_all(f"Malformed mux frame: {exc}")
             return
         if not isinstance(events, list):
             return
@@ -2044,13 +2334,22 @@ class _SlotMuxDriver:
 
     def _feed_stdout(self, text: str) -> None:
         if "\n" not in text:
-            if len(self._line_buf) + len(text) <= MAX_STREAM_LINE_BYTES * 2:
-                self._line_buf += text
+            if len(self._line_buf) + len(text) > MAX_STREAM_LINE_BYTES * 2:
+                self._line_buf = ""
+                self._fail_all("Mux stdout frame exceeded buffer limit")
+                return
+            self._line_buf += text
             return
         self._line_buf += text
         lines = self._line_buf.split("\n")
         self._line_buf = lines.pop()
+        if len(self._line_buf) > MAX_STREAM_LINE_BYTES * 2:
+            self._line_buf = ""
+            self._fail_all("Mux stdout frame exceeded buffer limit")
+            return
         for raw_line in lines:
+            if self._closed:
+                return
             line = raw_line.rstrip("\r")
             if not line.startswith(MUX_FRAME_PREFIX):
                 continue
@@ -2058,8 +2357,9 @@ class _SlotMuxDriver:
             try:
                 raw_bytes = zlib.decompress(base64.b85decode(b85_payload))
             except Exception as exc:
-                _log(f"Malformed mux frame ignored: {exc}")
-                continue
+                _log(f"Mux frame decode failed: {exc}")
+                self._fail_all(f"Mux frame decode error: {exc}")
+                return
             self._process_mux_frame(raw_bytes)
 
     def _remember_keys_locked(self, keys: List[str]) -> None:
@@ -2091,14 +2391,13 @@ class _SlotMuxDriver:
             "send_auth": bool(send_auth),
             "timeout": conn_timeout,
         }
-        new_blobs: Dict[str, Any] = {}
+        candidate_blobs: Dict[str, Any] = {}
         if body and body[:1] == b"{":
             try:
                 doc = json.loads(body.decode("utf-8"))
             except Exception:
                 doc = None
             if isinstance(doc, dict):
-                added_keys: List[str] = []
                 with self._cache_lock:
                     rf = doc.get("response_format")
                     if isinstance(rf, dict):
@@ -2119,20 +2418,14 @@ class _SlotMuxDriver:
                                         rf_inv = cand["const"]
                                         inv_dict = cand
                                         inv_dict["const"] = "__AP_INV__"
-                        rf_canon = json.dumps(rf, separators=(",", ":"))
+                        rf_canon = json.dumps(rf, separators=(",", ":"), ensure_ascii=False)
                         if inv_dict is not None and rf_inv is not None:
                             inv_dict["const"] = rf_inv
-                        rf_digest = b"R" + hashlib.blake2b(
+                        rf_digest_hex = hashlib.blake2b(
                             rf_canon.encode("utf-8"), digest_size=12
-                        ).digest()
-                        rf_key = self._digest_to_cid.get(rf_digest)
-                        if rf_key is None:
-                            self._next_cid += 1
-                            rf_key = f"rf:{self._next_cid:x}"
-                            self._digest_to_cid[rf_digest] = rf_key
-                        if rf_key not in self._known_remote_keys:
-                            new_blobs[rf_key] = rf_canon
-                        added_keys.append(rf_key)
+                        ).hexdigest()
+                        rf_key = f"rf:{rf_digest_hex[:16]}"
+                        candidate_blobs[rf_key] = rf_canon
                         if rf_inv is not None:
                             doc["response_format"] = {"$ap_rf": rf_key, "inv": rf_inv}
                         else:
@@ -2147,19 +2440,12 @@ class _SlotMuxDriver:
                                 return val
                             seg_keys: List[str] = []
                             for seg in segs:
-                                s_digest = hashlib.blake2b(
+                                s_digest_hex = hashlib.blake2b(
                                     seg.encode("utf-8"), digest_size=12
-                                ).digest()
-                                sk = self._digest_to_cid.get(s_digest)
-                                if sk is None:
-                                    self._next_cid += 1
-                                    sk = f"{self._next_cid:x}"
-                                    if len(self._digest_to_cid) > 32768:
-                                        self._digest_to_cid.clear()
-                                    self._digest_to_cid[s_digest] = sk
-                                if sk not in self._known_remote_keys and sk not in new_blobs:
-                                    new_blobs[sk] = seg
-                                added_keys.append(sk)
+                                ).hexdigest()
+                                sk = f"s:{s_digest_hex[:16]}"
+                                if sk not in candidate_blobs:
+                                    candidate_blobs[sk] = seg
                                 seg_keys.append(sk)
                             return {"$ap_s": seg_keys}
                         if isinstance(val, list):
@@ -2172,13 +2458,12 @@ class _SlotMuxDriver:
                         if field in doc:
                             doc[field] = _dedup_val(doc[field])
 
-                    self._remember_keys_locked(added_keys)
                 req_obj["doc"] = doc
-                return req_obj, new_blobs
+                return req_obj, candidate_blobs
 
         if body:
             req_obj["body_b85"] = base64.b85encode(body).decode("ascii")
-        return req_obj, new_blobs
+        return req_obj, candidate_blobs
 
     def _submit_batched(self, req_obj: Dict[str, Any], new_blobs: Dict[str, Any]) -> None:
         """Coalesce concurrent persona submissions arriving within the same ~1ms burst
@@ -2195,6 +2480,21 @@ class _SlotMuxDriver:
 
         if not is_leader:
             if not done.wait(timeout=30.0):
+                removed_from_queue = False
+                with self._batch_lock:
+                    for idx, item in enumerate(self._batch_queue):
+                        if item[2] is done:
+                            self._batch_queue.pop(idx)
+                            removed_from_queue = True
+                            break
+                rid = str(req_obj.get("id") or "")
+                if not removed_from_queue and rid and not self._closed:
+                    threading.Thread(
+                        target=self._cancel_remote,
+                        args=(rid,),
+                        name="colab-mux-cancel-timeout",
+                        daemon=True,
+                    ).start()
                 raise TimeoutError("Timed out waiting for mux batch submission")
             if err_box[0] is not None:
                 raise err_box[0]
@@ -2227,43 +2527,60 @@ class _SlotMuxDriver:
                 send_exc: Optional[BaseException] = None
                 ws_desynced = False
                 try:
-                    merged_blobs: Dict[str, Any] = {}
-                    reqs_list: List[Dict[str, Any]] = []
-                    for r_obj, r_blobs, _, _ in batch:
-                        if r_blobs:
-                            merged_blobs.update(r_blobs)
-                        reqs_list.append(r_obj)
-
-                    env: Dict[str, Any] = {"reqs": reqs_list}
-                    if merged_blobs:
-                        env["blobs"] = merged_blobs
-                    raw_env = json.dumps(env, separators=(",", ":")).encode("utf-8")
+                    reqs_list: List[Dict[str, Any]] = [r_obj for r_obj, _, _, _ in batch]
                     with self._ws_send_lock:
                         if self._closed:
                             raise RuntimeError("Mux driver is closed")
-                        self._tx_seq += 1
-                        if self._tx_seq == 1:
-                            self._tx_zcomp = zlib.compressobj(6)
-                        zbytes = self._tx_zcomp.compress(raw_env) + self._tx_zcomp.flush(
-                            zlib.Z_SYNC_FLUSH
-                        )
-                        ws_desynced = True
-                        packed = base64.b85encode(zbytes).decode("ascii")
-                        code = f"__import__('builtins')._AP_MUX.sz({self._tx_seq},{packed!r})"
+                        merged_blobs: Dict[str, Any] = {}
+                        touched_keys: List[str] = []
+                        newly_remembered: List[str] = []
+                        with self._cache_lock:
+                            for _, r_blobs, _, _ in batch:
+                                if not r_blobs:
+                                    continue
+                                for k, v in r_blobs.items():
+                                    touched_keys.append(k)
+                                    if k not in self._known_remote_keys and k not in merged_blobs:
+                                        merged_blobs[k] = v
+                            if touched_keys:
+                                newly_remembered = list(merged_blobs.keys())
+                                self._remember_keys_locked(touched_keys)
                         try:
-                            self.ws.execute(
-                                code,
-                                silent=True,
-                                store_history=False,
-                                allow_stdin=False,
-                                stop_on_error=False,
+                            env: Dict[str, Any] = {"reqs": reqs_list}
+                            if merged_blobs:
+                                env["blobs"] = merged_blobs
+                            raw_env = json.dumps(
+                                env, separators=(",", ":"), ensure_ascii=False
+                            ).encode("utf-8")
+                            self._tx_seq += 1
+                            if self._tx_seq == 1:
+                                self._tx_zcomp = zlib.compressobj(6)
+                            zbytes = self._tx_zcomp.compress(raw_env) + self._tx_zcomp.flush(
+                                zlib.Z_SYNC_FLUSH
                             )
-                        except TypeError:
+                            ws_desynced = True
+                            packed = base64.b85encode(zbytes).decode("ascii")
+                            code = f"__import__('builtins')._AP_MUX.sz({self._tx_seq},{packed!r})"
                             try:
-                                self.ws.execute(code, silent=True, store_history=False)
+                                self.ws.execute(
+                                    code,
+                                    silent=True,
+                                    store_history=False,
+                                    allow_stdin=False,
+                                    stop_on_error=False,
+                                )
                             except TypeError:
-                                self.ws.execute(code)
-                        ws_desynced = False
+                                try:
+                                    self.ws.execute(code, silent=True, store_history=False)
+                                except TypeError:
+                                    self.ws.execute(code)
+                            ws_desynced = False
+                        except BaseException:
+                            if newly_remembered:
+                                with self._cache_lock:
+                                    for k in newly_remembered:
+                                        self._known_remote_keys.pop(k, None)
+                            raise
                 except BaseException as exc:
                     send_exc = exc
                     if ws_desynced:
@@ -2294,7 +2611,12 @@ class _SlotMuxDriver:
     def _cancel_remote(self, req_id: str) -> None:
         try:
             self._ws_execute_silent(
-                f"(_m:=getattr(__import__('builtins'),'_AP_MUX',None)) and _m.c({req_id!r})"
+                "try:\n"
+                "    _m = getattr(__import__('builtins'), '_AP_MUX', None)\n"
+                f"    if _m is not None: _m.c({req_id!r})\n"
+                "except Exception:\n"
+                "    pass",
+                background=True,
             )
         except Exception:
             pass
@@ -2336,7 +2658,7 @@ class _SlotMuxDriver:
                 if self._closed or self._broken_reason is not None:
                     return False, self._broken_reason or "Mux driver closed"
                 self._next_id += 1
-                req_id = f"{self._next_id:x}"
+                req_id = f"{self._driver_gen}:{self._next_id:x}"
                 handle = _MuxStreamHandle(req_id)
                 self._streams[req_id] = handle
                 if not _pre_reserved:
@@ -2446,7 +2768,12 @@ class _SlotMuxDriver:
             return
         try:
             self._ws_execute_silent(
-                "getattr(__import__('builtins'), '_AP_MUX', None) and __import__('builtins')._AP_MUX.shutdown()"
+                "try:\n"
+                "    _m = getattr(__import__('builtins'), '_AP_MUX', None)\n"
+                f"    if _m is not None and getattr(_m, 'driver_gen', None) == {self._driver_gen!r}: _m.shutdown()\n"
+                "except Exception:\n"
+                "    pass",
+                background=True,
             )
         except Exception:
             pass
@@ -2589,6 +2916,13 @@ class _KernelSlot:
             return False
         conn_ready = getattr(ws, "connection_ready", None)
         if isinstance(conn_ready, threading.Event) and not conn_ready.is_set():
+            return False
+        conn_thread = getattr(ws, "connection_thread", None)
+        if (
+            conn_thread is not None
+            and callable(getattr(conn_thread, "is_alive", None))
+            and not conn_thread.is_alive()
+        ):
             return False
         ks = getattr(ws, "kernel_socket", None)
         if ks is not None and getattr(ks, "sock", None) is None and getattr(ks, "connected", None) is False:
@@ -2776,6 +3110,7 @@ class _ColabKernelPool:
         fresh_kernel: bool = False,
         exec_timeout: float = DEFAULT_EXEC_TIMEOUT_SECS,
         max_streams_per_kernel: int = DEFAULT_MAX_STREAMS_PER_KERNEL,
+        on_session_terminated: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.session_name = session_name
         self.config_path = config_path
@@ -2786,6 +3121,7 @@ class _ColabKernelPool:
         self.exec_timeout = _sanitize_exec_timeout(exec_timeout)
         self.colab_bin = self._resolve_colab_bin(colab_bin)
         self.fresh_kernel = bool(fresh_kernel)
+        self._on_session_terminated = on_session_terminated
 
         self._lock = threading.Lock()
         self._state: Any = None
@@ -2798,11 +3134,14 @@ class _ColabKernelPool:
         self._subprocess_lock = threading.Lock()
         self._active_subproc: Optional[subprocess.Popen[bytes]] = None
         self._closed = False
+        self._session_terminated = False
+        self._terminated_reason: Optional[str] = None
         self._active_streams_lock = threading.Lock()
         self._active_healthy_streams = 0
         self._active_in_flight_streams = 0
         self._has_ever_succeeded = False
         self._last_healthy_monotonic = 0.0
+        self._last_inference_activity_monotonic = time.monotonic()
         self._mux_init_lock = threading.Lock()
         self._mux_cap_cond = threading.Condition()
         self._mux_shard_lock = threading.Lock()
@@ -2811,14 +3150,53 @@ class _ColabKernelPool:
         self._prewarm_stop = threading.Event()
 
         if not self._use_subprocess_fallback:
-            try:
-                self._init_sdk_state()
-                self._init_primary_slot()
-            except (Exception, SystemExit) as exc:
+            sdk_init_backoffs = (0.5, 1.5)
+            max_sdk_init_attempts = len(sdk_init_backoffs) + 1
+            last_exc: Optional[BaseException] = None
+            attempts_made = 0
+            for attempt in range(1, max_sdk_init_attempts + 1):
+                attempts_made = attempt
+                try:
+                    self._state = None
+                    self._session = None
+                    self._all_slots.clear()
+                    while not self._available.empty():
+                        try:
+                            self._available.get_nowait()
+                        except queue.Empty:
+                            break
+                    self._init_sdk_state()
+                    self._init_primary_slot()
+                    last_exc = None
+                    break
+                except (Exception, SystemExit) as exc:
+                    last_exc = exc
+                    msg = str(exc)
+                    is_incompatible = (
+                        "Colab SDK classes unavailable" in msg
+                        or "Incompatible colab_cli" in msg
+                    )
+                    if is_incompatible or attempt >= max_sdk_init_attempts:
+                        break
+                    delay = sdk_init_backoffs[attempt - 1]
+                    _log(
+                        f"Colab SDK initialization attempt {attempt}/{max_sdk_init_attempts} "
+                        f"failed transiently ({exc}); retrying in {delay:.1f}s..."
+                    )
+                    time.sleep(delay)
+            if last_exc is not None:
                 _log(
-                    f"Colab SDK initialization unavailable ({exc}); "
-                    "falling back to 'colab exec' subprocess mode."
+                    f"Colab SDK initialization failed after {attempts_made}/{max_sdk_init_attempts} "
+                    f"attempt(s) ({last_exc}); falling back to 1-by-1 'colab exec' subprocess mode."
                 )
+                self._state = None
+                self._session = None
+                self._all_slots.clear()
+                while not self._available.empty():
+                    try:
+                        self._available.get_nowait()
+                    except queue.Empty:
+                        break
                 self._use_subprocess_fallback = True
 
     @staticmethod
@@ -2895,6 +3273,11 @@ class _ColabKernelPool:
             return True
 
     def _refresh_session_locked(self, force: bool = False) -> Any:
+        if self._session_terminated:
+            raise _RemoteSessionTerminated(
+                self._terminated_reason
+                or f"Colab session {self.session_name!r} terminated remotely"
+            )
         if self._state is None:
             raise RuntimeError("Colab SDK state is not initialized")
 
@@ -2933,7 +3316,7 @@ class _ColabKernelPool:
                             prune_fn(self.session_name)
                         except Exception:
                             pass
-                    raise RuntimeError(
+                    raise _RemoteSessionTerminated(
                         f"Colab session {self.session_name!r} terminated remotely"
                     )
 
@@ -2950,16 +3333,20 @@ class _ColabKernelPool:
                     f"Colab authentication (ADC/CLI) failed during session {self.session_name!r} lookup (exit {exc.code})"
                 ) from exc
             if sess is None:
-                raise RuntimeError(
+                raise _RemoteSessionTerminated(
                     f"Colab session {self.session_name!r} not found or terminated"
                 )
             self._session = sess
         return self._session
 
     def _get_fresh_credentials(self, force: bool = False) -> Tuple[str, str]:
-        with self._lock:
-            sess = self._refresh_session_locked(force=force)
-            return str(sess.url), str(sess.token)
+        try:
+            with self._lock:
+                sess = self._refresh_session_locked(force=force)
+                return str(sess.url), str(sess.token)
+        except _RemoteSessionTerminated as exc:
+            self.mark_session_terminated(str(exc))
+            raise
 
     def _init_primary_slot(self) -> None:
         with self._lock:
@@ -3232,6 +3619,89 @@ class _ColabKernelPool:
                     daemon=True,
                 ).start()
 
+    def is_session_terminated(self) -> bool:
+        return self._session_terminated
+
+    def terminated_reason(self) -> Optional[str]:
+        return self._terminated_reason
+
+    def mark_session_terminated(self, reason: str) -> None:
+        clean_reason = reason or f"Colab session {self.session_name!r} terminated remotely"
+        self._prewarm_stop.set()
+        with self._lock:
+            already = self._session_terminated
+            self._session_terminated = True
+            if self._terminated_reason is None:
+                self._terminated_reason = clean_reason
+            self._session = None
+            slots = list(self._all_slots)
+        for sl in slots:
+            with sl._lock:
+                sl.is_mux_slot = False
+                drv = sl.mux_driver
+                sl.mux_driver = None
+            if drv is not None:
+                try:
+                    drv._fail_all(clean_reason)
+                except Exception:
+                    pass
+        self._notify_mux_capacity()
+        if not already:
+            _log(
+                f"Terminal remote session termination detected ({clean_reason}); "
+                "clearing mux slots, fast-failing requests with HTTP 503, and initiating proxy shutdown."
+            )
+            cb = self._on_session_terminated
+            if cb is not None:
+                threading.Thread(
+                    target=cb,
+                    args=(clean_reason,),
+                    name="colab-term-shutdown",
+                    daemon=True,
+                ).start()
+
+    def record_inference_activity(self) -> None:
+        with self._active_streams_lock:
+            self._last_inference_activity_monotonic = time.monotonic()
+
+    @property
+    def last_inference_activity_monotonic(self) -> float:
+        with self._active_streams_lock:
+            return self._last_inference_activity_monotonic
+
+    def has_active_inference_streams(self) -> bool:
+        with self._active_streams_lock:
+            if self._active_in_flight_streams > 0 or self._active_healthy_streams > 0:
+                return True
+        with self._lock:
+            slots = list(self._all_slots)
+        return any(
+            s.mux_driver is not None and s.mux_driver.active_count() > 0
+            for s in slots
+        )
+
+    def close_secondary_idle_slots(self) -> int:
+        """Close secondary pre-warmed kernel WebSockets (slot #1..) when idle
+        so they stop sending keepalive pings."""
+        with self._lock:
+            secondary_slots = [s for s in self._all_slots if s.slot_index > 0]
+        closed_count = 0
+        for sl in secondary_slots:
+            with sl._lock:
+                if sl._legacy_busy:
+                    continue
+                drv = sl.mux_driver
+                if drv is not None and drv.active_count() > 0:
+                    continue
+                has_live = sl.runtime is not None or drv is not None
+            if has_live:
+                try:
+                    sl.close_connection(permanent=False)
+                    closed_count += 1
+                except Exception:
+                    pass
+        return closed_count
+
     def has_active_healthy_stream(self) -> bool:
         with self._active_streams_lock:
             return self._active_healthy_streams > 0
@@ -3242,6 +3712,8 @@ class _ColabKernelPool:
         prefill/inference requests or spawning secondary kernel slots (prevents
         /health & /v1/models 502s during long 30K-token prompt evaluations and
         multi-persona batch bursts)."""
+        if self._session_terminated:
+            return False
         with self._active_streams_lock:
             return self._active_healthy_streams > 0 or (
                 self._has_ever_succeeded
@@ -3249,6 +3721,8 @@ class _ColabKernelPool:
             )
 
     def is_recently_healthy(self, max_age_secs: float = RECENT_HEALTH_FASTPATH_SECS) -> bool:
+        if self._session_terminated:
+            return False
         with self._active_streams_lock:
             if self._active_healthy_streams > 0:
                 return True
@@ -3302,6 +3776,14 @@ class _ColabKernelPool:
         with self._lock:
             slots = list(self._all_slots)
         return any(self._is_mux_slot(sl) for sl in slots)
+
+    def _has_any_healthy_mux_driver(self) -> bool:
+        with self._lock:
+            slots = list(self._all_slots)
+        return any(
+            s.mux_driver is not None and s.mux_driver.is_healthy
+            for s in slots
+        )
 
     def _bootstrap_mux_on_slot(
         self, slot: _KernelSlot, force_refresh: bool = False
@@ -3537,12 +4019,10 @@ class _ColabKernelPool:
             return None
         is_lightweight_probe = is_health_probe or is_models_probe
         if (
-            is_lightweight_probe
+            is_health_probe
             and not is_background_task
             and not force_live_probe
-            and self.is_recently_healthy(
-                RECENT_HEALTH_FASTPATH_SECS if is_health_probe else RECENT_MODELS_FASTPATH_SECS
-            )
+            and self.is_recently_healthy(RECENT_HEALTH_FASTPATH_SECS)
         ):
             return None
         while True:
@@ -3720,7 +4200,12 @@ class _ColabKernelPool:
         """Atomically reserve and return a (_KernelSlot, _SlotMuxDriver) with free
         concurrent stream capacity, sharding across up to `min(max_kernels, 3)`
         active mux kernels by least-loaded routing."""
-        if self._closed or self._use_subprocess_fallback or self.max_streams_per_kernel <= 1:
+        if (
+            self._closed
+            or self._session_terminated
+            or self._use_subprocess_fallback
+            or self.max_streams_per_kernel <= 1
+        ):
             return None
 
         # Fast path: atomically reserve on least-loaded healthy mux kernel.
@@ -3730,7 +4215,7 @@ class _ColabKernelPool:
 
         # Slow path: bootstrap primary slot (or revive dead mux slot / spawn overflow shard).
         with self._mux_init_lock:
-            if self._closed:
+            if self._closed or self._session_terminated:
                 return None
             picked = self._try_pick_least_loaded_mux()
             if picked is not None:
@@ -3768,32 +4253,45 @@ class _ColabKernelPool:
                     _log(
                         f"Mux initialization note on slot #{target_slot.slot_index}: {exc}"
                     )
+                    if _is_session_terminated_error(str(exc), exc):
+                        with target_slot._lock:
+                            target_slot.is_mux_slot = False
+                        self.mark_session_terminated(str(exc))
+                        return None
                     if target_slot.slot_index == 0 and not target_slot.is_mux_slot:
                         return None
 
             # All existing mux slots are at max_streams capacity; lazily spawn a secondary mux kernel.
-            if self._has_any_mux_slot():
+            if not self._session_terminated and self._has_any_healthy_mux_driver():
                 spawned = self._try_spawn_secondary_slot(is_mux_slot=True)
                 if spawned is not None:
                     try:
                         drv = self._bootstrap_mux_on_slot(spawned, force_refresh=False)
                         if drv is not None and drv.try_reserve_capacity():
                             return spawned, drv
-                    except Exception:
+                    except Exception as exc:
+                        if _is_session_terminated_error(str(exc), exc):
+                            with spawned._lock:
+                                spawned.is_mux_slot = False
+                            self.mark_session_terminated(str(exc))
+                            return None
                         spawned.close_connection(permanent=False)
 
-        # If mux mode is active and all mux kernels are at full capacity, wait cleanly
+        # If mux mode is active and all healthy mux kernels are at full capacity, wait cleanly
         # for capacity release instead of falling through to non-mux fallback.
-        if not self._has_any_mux_slot():
+        # NEVER wait 15s-900s on _mux_cap_cond when 0 healthy mux drivers exist or session is terminated!
+        if self._session_terminated or not self._has_any_healthy_mux_driver():
             return None
         budget = self.idle_timeout if wait_timeout is None else max(0.5, float(wait_timeout))
         deadline = time.monotonic() + budget
-        while not self._closed:
+        while not self._closed and not self._session_terminated:
             if is_disconnected is not None and is_disconnected():
                 return None
             picked = self._try_pick_least_loaded_mux()
             if picked is not None:
                 return picked
+            if not self._has_any_healthy_mux_driver():
+                return None
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return None
@@ -3821,6 +4319,11 @@ class _ColabKernelPool:
         force_live_probe: bool = False,
         is_disconnected: Optional[Callable[[], bool]] = None,
     ) -> Tuple[bool, Optional[str]]:
+        if self._session_terminated:
+            return False, (
+                self._terminated_reason
+                or f"Colab session {self.session_name!r} terminated remotely"
+            )
         if self._closed:
             return False, "Colab kernel proxy is shutting down"
         if is_disconnected is not None and is_disconnected():
@@ -3903,6 +4406,13 @@ class _ColabKernelPool:
                                     slot, force_refresh=True
                                 )
                             except Exception as exc:
+                                if _is_session_terminated_error(str(exc), exc):
+                                    with slot._lock:
+                                        slot.is_mux_slot = False
+                                    self.mark_session_terminated(str(exc))
+                                    return meta_sent_flag[0], (
+                                        self._terminated_reason or str(exc)
+                                    )
                                 return meta_sent_flag[0], f"Colab mux reconnect failed: {exc}"
                             if new_drv is None:
                                 return (
@@ -3964,12 +4474,19 @@ class _ColabKernelPool:
                 if marked_in_flight[0]:
                     self._mark_stream_in_flight(slot, False, multiplexed=True)
 
+        if self._session_terminated:
+            return False, (
+                self._terminated_reason
+                or f"Colab session {self.session_name!r} terminated remotely"
+            )
         # Never fall back to non-mux single-slot execution when mux kernels are active.
         if self._has_any_mux_slot():
             if self._closed:
                 return False, "Colab kernel proxy is shutting down"
             if is_disconnected is not None and is_disconnected():
                 return False, "Client disconnected"
+            if not self._has_any_healthy_mux_driver():
+                return False, "No healthy Colab mux kernel driver available"
             return False, "Timed out waiting for an available Colab mux stream slot"
 
         # Fallback path: legacy single-request code forwarder (subprocess or custom SDK mock)
@@ -4013,6 +4530,11 @@ class _ColabKernelPool:
     ) -> Tuple[bool, Optional[str]]:
         """Execute forwarder snippet in a pooled Colab kernel (or `colab exec`
         fallback). Returns (meta_was_sent, error_message_if_any)."""
+        if self._session_terminated:
+            return False, (
+                self._terminated_reason
+                or f"Colab session {self.session_name!r} terminated remotely"
+            )
         if self._closed:
             return False, "Colab kernel proxy is shutting down"
         if is_disconnected is not None and is_disconnected():
@@ -4036,11 +4558,17 @@ class _ColabKernelPool:
         if is_background_task and not self._use_subprocess_fallback:
             with self._lock:
                 mux_slots = list(self._all_slots)
+            safe_bg_code = (
+                "try:\n"
+                f"    exec({code!r}, {{}})\n"
+                "except Exception:\n"
+                "    pass"
+            )
             for mslot in mux_slots:
                 mdrv = mslot.mux_driver
                 if mdrv is not None and mdrv.is_healthy:
                     try:
-                        mdrv._ws_execute_silent(code)
+                        mdrv._ws_execute_silent(safe_bg_code, background=True)
                         return True, None
                     except Exception as exc:
                         return False, f"Background mux dispatch failed: {exc}"
@@ -4074,6 +4602,7 @@ class _ColabKernelPool:
                         on_chunk,
                         extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
                     )
+                return False, "remote /v1/models busy/unverified"
             return False, "Timed out waiting for an available Colab kernel slot"
 
         meta_sent_flag = [False]
@@ -4309,6 +4838,12 @@ class _ColabKernelPool:
                     if rt is not None:
                         self._best_effort_interrupt(slot)
                     formatted = _format_exc_with_status(exc)
+                    if _is_session_terminated_error(formatted, exc):
+                        self.mark_session_terminated(formatted)
+                        slot.close_connection()
+                        return meta_sent_flag[0], (
+                            self._terminated_reason or formatted
+                        )
                     err_low = formatted.lower()
                     err_status, _ = _classify_colab_error(formatted, exc)
                     will_retry = (
@@ -4460,6 +4995,7 @@ class _ColabKernelPool:
                                 on_chunk,
                                 extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
                             )
+                        return False, "remote /v1/models busy/unverified"
                     return False, "Timed out waiting for Colab subprocess slot"
             else:
                 acquired = self._subprocess_lock.acquire(timeout=self.idle_timeout)
@@ -4822,6 +5358,7 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         self._models_cache_lock = threading.Lock()
         self.cached_models_body: Optional[bytes] = None
         self.cached_models_content_type: str = "application/json"
+        self.cached_models_monotonic: float = 0.0
         self._prefetch_lock = threading.Lock()
         self._prefetch_active: Dict[Tuple[str, str], float] = {}
         self.default_model: Optional[str] = (
@@ -4873,28 +5410,22 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         with self._models_cache_lock:
             self.cached_models_body = body
             self.cached_models_content_type = ctype
+            self.cached_models_monotonic = time.monotonic()
 
-    def get_cached_models(self) -> Optional[Tuple[bytes, str]]:
+    def get_cached_models(
+        self, max_age_secs: Optional[float] = RECENT_MODELS_FASTPATH_SECS
+    ) -> Optional[Tuple[bytes, str]]:
+        # Never fabricate a `/v1/models` list from `self.default_model`; only serve
+        # a real cached response previously observed from the remote server while fresh.
         with self._models_cache_lock:
-            if self.cached_models_body is not None:
-                return self.cached_models_body, self.cached_models_content_type
-            model_id = self.default_model
-        if not model_id:
-            return None
-        payload = json.dumps(
-            {
-                "object": "list",
-                "data": [
-                    {
-                        "id": model_id,
-                        "object": "model",
-                        "owned_by": "colab",
-                    }
-                ],
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return payload, "application/json"
+            if self.cached_models_body is None:
+                return None
+            if (
+                max_age_secs is not None
+                and (time.monotonic() - self.cached_models_monotonic) > max_age_secs
+            ):
+                return None
+            return self.cached_models_body, self.cached_models_content_type
 
 
 class _ProxyRequestHandler(BaseHTTPRequestHandler):
@@ -4941,6 +5472,19 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
     def _is_models_path(self) -> bool:
         path_only = self.path.split("?", 1)[0].rstrip("/")
         return path_only in ("/v1/models", "/models")
+
+    def _is_inference_path(self) -> bool:
+        path_only = self.path.split("?", 1)[0].rstrip("/")
+        return path_only in (
+            "/v1/chat/completions",
+            "/chat/completions",
+            "/v1/completions",
+            "/completions",
+            "/v1/responses",
+            "/responses",
+            "/v1/messages",
+            "/messages",
+        )
 
     def _is_force_live_probe(self) -> bool:
         hdr = (self.headers.get("X-Colab-Force-Live-Probe") or "").strip().lower()
@@ -5135,6 +5679,19 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self.server.pool.is_session_terminated():
+            self._send_json_error(
+                503,
+                self.server.pool.terminated_reason()
+                or f"Colab session {self.server.pool.session_name!r} terminated remotely",
+                "colab_session_terminated",
+            )
+            return
+
+        is_inference_path = self._is_inference_path()
+        if is_inference_path:
+            self.server.pool.record_inference_activity()
+
         conn_hdr = (self.headers.get("Connection") or "").lower()
         want_close = "close" in conn_hdr or (
             self.request_version < "HTTP/1.1" and "keep-alive" not in conn_hdr
@@ -5155,17 +5712,23 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
             return
 
-        if is_models_get and not force_live_probe and (
-            self.server.pool.is_actively_serving()
-            or (
-                self.server.cached_models_body is not None
-                and self.server.pool.is_recently_healthy(RECENT_MODELS_FASTPATH_SECS)
+        if is_models_get and not force_live_probe:
+            actively_serving = self.server.pool.is_actively_serving()
+            cached = self.server.get_cached_models(
+                ACTIVE_MODELS_CACHE_MAX_AGE_SECS
+                if actively_serving
+                else RECENT_MODELS_FASTPATH_SECS
             )
-        ):
-            cached = self.server.get_cached_models()
-            if cached is not None:
+            if cached is not None and (
+                actively_serving
+                or self.server.pool.is_recently_healthy(RECENT_MODELS_FASTPATH_SECS)
+            ):
                 self._send_cached_models(cached[0], cached[1], keep_alive=not want_close)
                 return
+            # When the cache is absent or older than the active-serving window, fall
+            # through to forward `GET /v1/models` over the multiplexed kernel channel
+            # so a real remote response can refresh the cache rather than locking out
+            # health probes with 503 for the rest of a streaming burst.
 
         if is_unauth_health or is_models_get:
             body: Optional[bytes] = b""
@@ -5205,6 +5768,8 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         is_sse = [False]
         client_broken = [False]
         fin_probe_sent = [False]
+        bytes_written = [0]
+        last_tail_bytes = [b""]
         last_write_monotonic = [time.monotonic()]
         keepalive_stop = threading.Event()
         keepalive_thread: List[Optional[threading.Thread]] = [None]
@@ -5214,6 +5779,13 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         models_capture_chunks: List[bytes] = []
         models_capture_bytes = [0]
         models_capture_overflow = [False]
+
+        def _is_sse_boundary_locked() -> bool:
+            return (
+                bytes_written[0] == 0
+                or last_tail_bytes[0].endswith(b"\n\n")
+                or last_tail_bytes[0].endswith(b"\r\n\r\n")
+            )
 
         def _write_chunk_locked(data: bytes) -> None:
             self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
@@ -5235,6 +5807,8 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                     or not is_sse[0]
                     or keepalive_stop.is_set()
                 ):
+                    return
+                if not _is_sse_boundary_locked():
                     return
                 if (time.monotonic() - last_write_monotonic[0]) < min_idle_secs:
                     return
@@ -5289,10 +5863,11 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                             return True
                         return False
                     # Once SSE headers are sent, probe once with an SSE keep-alive
-                    # comment: a closed peer triggers an immediate RST/EPIPE, while
-                    # a half-closed reader accepts the comment cleanly.
+                    # comment (ONLY on a clean SSE event boundary): a closed peer
+                    # triggers an immediate RST/EPIPE, while a half-closed reader
+                    # accepts the comment cleanly.
                     if is_sse[0] and not fin_probe_sent[0]:
-                        fin_probe_sent[0] = True
+                        probed_now = False
                         try:
                             with write_lock:
                                 if (
@@ -5300,21 +5875,25 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                                     and use_chunked[0]
                                     and is_sse[0]
                                     and not client_broken[0]
+                                    and _is_sse_boundary_locked()
                                 ):
+                                    fin_probe_sent[0] = True
+                                    probed_now = True
                                     _write_chunk_locked(SSE_KEEPALIVE_BYTES)
                         except Exception:
                             with write_lock:
                                 client_broken[0] = True
                             return True
-                        try:
-                            if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                        if probed_now:
+                            try:
+                                if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                                    with write_lock:
+                                        client_broken[0] = True
+                                    return True
+                            except OSError:
                                 with write_lock:
                                     client_broken[0] = True
                                 return True
-                        except OSError:
-                            with write_lock:
-                                client_broken[0] = True
-                            return True
                 return False
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 with write_lock:
@@ -5426,6 +6005,8 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                         models_capture_overflow[0] = True
                 try:
                     _write_chunk_locked(data)
+                    bytes_written[0] += len(data)
+                    last_tail_bytes[0] = (last_tail_bytes[0] + data)[-4:]
                 except Exception as exc:
                     client_broken[0] = True
                     raise _ClientDisconnected(
@@ -5464,6 +6045,8 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 is_disconnected=_is_client_disconnected,
             )
         finally:
+            if is_inference_path:
+                self.server.pool.record_inference_activity()
             keepalive_stop.set()
             kt = keepalive_thread[0]
             if kt is not None and kt.is_alive():
@@ -5512,6 +6095,12 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             else:
                 self.close_connection = True
 
+        if not self.close_connection:
+            try:
+                self.connection.settimeout(self.timeout)
+            except Exception:
+                self.close_connection = True
+
     def do_GET(self) -> None:
         self._handle_proxy_request()
 
@@ -5556,15 +6145,9 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         raw_repo = payload.get("hf_repo")
         raw_file = payload.get("hf_file")
         raw_model = payload.get("model_id")
-        raw_token = payload.get("hf_token")
         hf_repo = raw_repo.strip() if isinstance(raw_repo, str) else ""
         hf_file = raw_file.strip() if isinstance(raw_file, str) and raw_file.strip() else None
         model_id = raw_model.strip() if isinstance(raw_model, str) else ""
-        hf_token = (
-            raw_token.strip()
-            if isinstance(raw_token, str) and raw_token.strip()
-            else None
-        )
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", hf_repo) or len(hf_repo) > 256:
             self._send_prefetch_json(200, {"queued": False, "reason": "no_hf_repo"})
             return
@@ -5580,7 +6163,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             self._send_json_error(400, "Invalid hf_file path", "invalid_request_error")
             return
 
-        if getattr(self.server.pool, "_closed", False):
+        if getattr(self.server.pool, "_closed", False) or self.server.pool.is_session_terminated():
             self._send_prefetch_json(200, {"queued": False, "reason": "shutting_down"})
             return
 
@@ -5624,6 +6207,17 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             "try:\n"
             "    os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')\n"
             "    tok = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN') or None\n"
+            "    if not tok:\n"
+            "        for _cand in (os.path.join(BASE_DIR, 'hf.token'), os.path.expanduser('~/.cache/huggingface/token')):\n"
+            "            try:\n"
+            "                if os.path.isfile(_cand) and not os.path.islink(_cand):\n"
+            "                    with open(_cand, 'r', encoding='utf-8') as _tf:\n"
+            "                        _v = _tf.read(4096).strip()\n"
+            "                        if _v:\n"
+            "                            tok = _v\n"
+            "                            break\n"
+            "            except Exception:\n"
+            "                pass\n"
             "    if fname and fname.lower().endswith('.gguf'):\n"
             "        safe_repo = re.sub(r'[^A-Za-z0-9._-]+', '_', repo)\n"
             "        repo_dir = os.path.join(MODELS_DIR, safe_repo)\n"
@@ -5688,14 +6282,13 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             "    except Exception:\n"
             "        pass\n"
         )
+        # Never interpolate raw hf_token into IPython cell source / kernel history.
+        # Remote background prefetch uses only credentials already present in the VM environment.
         remote_code = (
             "def _ap_run_prefetch():\n"
             "    import json, os, subprocess, sys\n"
             "    try:\n"
             "        _env = os.environ.copy()\n"
-            f"        _tok = {hf_token!r}\n"
-            "        if _tok:\n"
-            "            _env['HF_TOKEN'] = _tok\n"
             f"        subprocess.Popen([sys.executable, '-c', {child_code!r}, {hf_repo!r}, {hf_file or ''!r}], env=_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
             "    except Exception:\n"
             "        pass\n"
@@ -5703,6 +6296,8 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             f"    print('\\n' + {END_MARKER!r}, flush=True)\n"
             "try:\n"
             "    _ap_run_prefetch()\n"
+            "except Exception:\n"
+            "    pass\n"
             "finally:\n"
             "    try:\n"
             "        del _ap_run_prefetch\n"
@@ -5796,6 +6391,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=False,
         help="Stop the remote Colab session if --parent-pid exits while session.json has auto_stop_on_exit: true.",
     )
+    parser.add_argument(
+        "--vm-idle-stop-secs",
+        type=int,
+        default=DEFAULT_VM_IDLE_STOP_SECS,
+        help="Stop the remote Colab VM and exit cleanly after N seconds without inference activity (0 disables).",
+    )
     return parser.parse_args(argv)
 
 
@@ -5828,6 +6429,41 @@ def main(argv: Optional[List[str]] = None) -> int:
         _log(f"Failed loading local API key file: {exc}")
         return 1
 
+    shutdown_once = threading.Event()
+    watchdog_stop = threading.Event()
+    watchdog_triggered = threading.Event()
+    idle_watchdog_triggered = threading.Event()
+    watchdog_thread: Optional[threading.Thread] = None
+    idle_watchdog_thread: Optional[threading.Thread] = None
+    httpd_holder: List[Optional[_ProxyHTTPServer]] = [None]
+    pool_holder: List[Optional[_ColabKernelPool]] = [None]
+
+    def _on_remote_session_terminated(_reason: str) -> None:
+        # Allow any in-flight HTTP 503 colab_session_terminated response a brief
+        # window to flush cleanly to local callers before shutting down.
+        time.sleep(0.25)
+        if shutdown_once.is_set():
+            return
+        shutdown_once.set()
+        _update_or_remove_session_json(
+            args.local_key_file,
+            args.session,
+            "terminated",
+            remove=True,
+        )
+        srv = httpd_holder[0]
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+        p = pool_holder[0]
+        if p is not None:
+            try:
+                p.close()
+            except Exception:
+                pass
+
     pool = _ColabKernelPool(
         session_name=args.session,
         config_path=args.config,
@@ -5838,7 +6474,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         fresh_kernel=args.fresh_kernel,
         exec_timeout=args.exec_timeout,
         max_streams_per_kernel=args.max_streams_per_kernel,
+        on_session_terminated=_on_remote_session_terminated,
     )
+    pool_holder[0] = pool
 
     try:
         httpd = _ProxyHTTPServer(
@@ -5851,15 +6489,48 @@ def main(argv: Optional[List[str]] = None) -> int:
             default_model=args.default_model,
             local_key_file=args.local_key_file,
         )
+        httpd_holder[0] = httpd
     except (OSError, ValueError) as exc:
         _log(f"Failed binding http://{listen_host}:{args.listen_port}: {exc}")
         pool.close()
         return 1
 
-    shutdown_once = threading.Event()
-    watchdog_stop = threading.Event()
-    watchdog_triggered = threading.Event()
-    watchdog_thread: Optional[threading.Thread] = None
+    def _stop_remote_colab_session(trigger_label: str) -> bool:
+        colab_bin = pool.colab_bin or _ColabKernelPool._resolve_colab_bin(args.colab_bin)
+        if not colab_bin:
+            _log(f"{trigger_label} colab stop skipped: 'colab' binary unavailable.")
+            return False
+        stop_cmd: List[str] = [colab_bin]
+        if args.config:
+            stop_cmd.extend(["--config", args.config])
+        stop_cmd.extend(["--auth", args.auth, "stop", "-s", args.session])
+        try:
+            res = subprocess.run(
+                stop_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+            out_blob = (
+                (res.stderr or b"").decode("utf-8", errors="replace")
+                + "\n"
+                + (res.stdout or b"").decode("utf-8", errors="replace")
+            ).lower()
+            if (
+                "not found" in out_blob
+                or "already stopped" in out_blob
+                or "already terminated" in out_blob
+                or "no active session" in out_blob
+            ):
+                return True
+            _log(f"{trigger_label} colab stop exited with code {res.returncode}: {out_blob.strip()[:240]}")
+            return False
+        except Exception as exc:
+            _log(f"{trigger_label} colab stop failed: {exc}")
+            return False
 
     def _request_shutdown(signum: int, _frame: Any) -> None:
         if shutdown_once.is_set():
@@ -5876,14 +6547,101 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         def _parent_watchdog() -> None:
             while not watchdog_stop.wait(2.0):
-                if _is_pid_alive(watched_ppid, initial_ppid=initial_ppid):
-                    continue
                 if shutdown_once.is_set():
                     return
+                if args.stop_session_on_parent_exit:
+                    owner_pid, auto_stop = _session_owner_and_auto_stop(args.local_key_file)
+                    effective_pid = owner_pid if (owner_pid is not None and owner_pid > 1) else watched_ppid
+                    eff_initial = initial_ppid if effective_pid == watched_ppid else None
+                    if _is_pid_alive(effective_pid, initial_ppid=eff_initial):
+                        continue
+                    if not auto_stop:
+                        # Detached CLI or keep-alive session (auto_stop_on_exit: false):
+                        # keep serving until idle-stop watchdog triggers or a new live owner
+                        # adopts the session and enables auto_stop_on_exit.
+                        continue
+                    if shutdown_once.is_set():
+                        return
+                    shutdown_once.set()
+                    watchdog_triggered.set()
+                    _log(
+                        f"Owner PID {effective_pid} exited with auto_stop_on_exit=true; "
+                        f"shutting down proxy and stopping remote Colab session {args.session!r}."
+                    )
+                    try:
+                        httpd.shutdown()
+                    except Exception:
+                        pass
+                    try:
+                        pool.close()
+                    except Exception:
+                        pass
+                    stopped_ok = _stop_remote_colab_session("Parent-exit")
+                    _update_or_remove_session_json(
+                        args.local_key_file,
+                        args.session,
+                        "stopped" if stopped_ok else "stop_failed",
+                        remove=stopped_ok,
+                    )
+                    return
+                else:
+                    if _is_pid_alive(watched_ppid, initial_ppid=initial_ppid):
+                        continue
+                    if shutdown_once.is_set():
+                        return
+                    shutdown_once.set()
+                    watchdog_triggered.set()
+                    _log(
+                        f"Parent PID {watched_ppid} exited; shutting down kernel proxy."
+                    )
+                    try:
+                        httpd.shutdown()
+                    except Exception:
+                        pass
+                    try:
+                        pool.close()
+                    except Exception:
+                        pass
+                    return
+
+        watchdog_thread = threading.Thread(
+            target=_parent_watchdog,
+            name="colab-parent-watchdog",
+            daemon=True,
+        )
+        watchdog_thread.start()
+
+    vm_idle_stop_secs = max(0, int(args.vm_idle_stop_secs))
+
+    def _idle_watchdog() -> None:
+        secondary_closed_for_act = 0.0
+        while not watchdog_stop.wait(5.0):
+            if shutdown_once.is_set():
+                return
+            if pool.has_active_inference_streams():
+                continue
+            last_act = pool.last_inference_activity_monotonic
+            idle_secs = max(0.0, time.monotonic() - last_act)
+            if (
+                idle_secs >= SECONDARY_IDLE_CLOSE_SECS
+                and secondary_closed_for_act < last_act
+            ):
+                closed_n = pool.close_secondary_idle_slots()
+                secondary_closed_for_act = last_act
+                if closed_n > 0:
+                    _log(
+                        f"Idle for {int(idle_secs)}s with 0 active streams; "
+                        f"closed {closed_n} secondary pre-warmed kernel WebSocket(s)."
+                    )
+            if vm_idle_stop_secs > 0 and idle_secs >= float(vm_idle_stop_secs):
+                if pool.has_active_inference_streams() or shutdown_once.is_set():
+                    continue
                 shutdown_once.set()
-                watchdog_triggered.set()
+                idle_watchdog_triggered.set()
                 _log(
-                    f"Parent PID {watched_ppid} exited; shutting down kernel proxy."
+                    f"No inference activity for {int(idle_secs)}s "
+                    f"(vm-idle-stop-secs={vm_idle_stop_secs}); closing WebSockets, "
+                    f"stopping remote Colab session {args.session!r}, and exiting cleanly."
                 )
                 try:
                     httpd.shutdown()
@@ -5893,47 +6651,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                     pool.close()
                 except Exception:
                     pass
-                if args.stop_session_on_parent_exit and _session_auto_stop_enabled(
-                    args.local_key_file
-                ):
-                    colab_bin = pool.colab_bin or _ColabKernelPool._resolve_colab_bin(
-                        args.colab_bin
-                    )
-                    if colab_bin:
-                        stop_cmd: List[str] = [colab_bin]
-                        if args.config:
-                            stop_cmd.extend(["--config", args.config])
-                        stop_cmd.extend(
-                            ["--auth", args.auth, "stop", "-s", args.session]
-                        )
-                        try:
-                            subprocess.run(
-                                stop_cmd,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=20,
-                                check=False,
-                            )
-                        except Exception as exc:
-                            _log(f"Parent-exit colab stop failed: {exc}")
-                    else:
-                        _log(
-                            "Parent-exit colab stop skipped: 'colab' binary unavailable."
-                        )
+                stopped_ok = _stop_remote_colab_session("Idle-timeout")
+                _update_or_remove_session_json(
+                    args.local_key_file,
+                    args.session,
+                    "idle_stopped" if stopped_ok else "stop_failed",
+                    remove=stopped_ok,
+                )
                 return
 
-        watchdog_thread = threading.Thread(
-            target=_parent_watchdog,
-            name="colab-parent-watchdog",
-            daemon=True,
-        )
-        watchdog_thread.start()
+    idle_watchdog_thread = threading.Thread(
+        target=_idle_watchdog,
+        name="colab-idle-watchdog",
+        daemon=True,
+    )
+    idle_watchdog_thread.start()
 
     _log(
         f"Listening on http://{listen_host}:{args.listen_port} -> "
         f"session {args.session!r} remote 127.0.0.1:{args.remote_port} "
         f"(max_kernels={pool.max_kernels}, mode={'sdk' if not pool._use_subprocess_fallback else 'subprocess'}"
-        f"{', fresh_kernel=true' if pool.fresh_kernel else ''})"
+        f"{', fresh_kernel=true' if pool.fresh_kernel else ''}"
+        f", vm_idle_stop_secs={vm_idle_stop_secs})"
     )
 
     try:
@@ -5952,7 +6691,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             and watchdog_triggered.is_set()
             and watchdog_thread.is_alive()
         ):
-            watchdog_thread.join(timeout=25.0)
+            watchdog_thread.join(timeout=35.0)
+        if (
+            idle_watchdog_thread is not None
+            and idle_watchdog_triggered.is_set()
+            and idle_watchdog_thread.is_alive()
+        ):
+            idle_watchdog_thread.join(timeout=35.0)
         _log("Shutdown complete.")
     return 0
 

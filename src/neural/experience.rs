@@ -14,10 +14,23 @@ const EVENTS: &str = "SELECT 'event-' || e.seq AS id, e.work,e.actor,e.target,e.
                       e.invocation,e.created FROM events e";
 pub(super) const VISIBLE: &str = "((e.actor=?1 AND e.invocation IS NOT NULL) OR e.target=?1 OR (e.target='*' AND EXISTS
     (SELECT 1 FROM events invitation WHERE invitation.work=e.work AND invitation.target=?1
-     AND invitation.kind='invitation' AND invitation.seq<=e.seq)) OR (e.target='*' AND e.kind IN ('invitation_response','participation_left') AND EXISTS
+     AND invitation.kind='invitation' AND invitation.seq<=e.seq)
+    AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
+     OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
+      WHERE accepted.work=e.work AND accepted.actor=?1 AND accepted.kind='invitation_response'
+      AND accepted.seq<=e.seq
+      AND json_valid(CAST(accept_body.bytes AS TEXT))
+      AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
+      AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
+       AND ended.seq>accepted.seq AND ended.seq<=e.seq
+       AND ((ended.actor=?1 AND ended.kind IN ('participation_left','invitation_response'))
+        OR (ended.target=?1 AND ended.kind IN ('invitation','persona_retired'))
+        OR ended.kind='activity_dissolved')))))
+  OR (e.target='*' AND e.kind IN ('invitation_response','participation_left') AND EXISTS
     (SELECT 1 FROM events notice JOIN objects body ON body.digest=notice.digest
      WHERE notice.target=?1 AND notice.actor=e.actor AND notice.invocation=e.invocation
      AND notice.kind IN ('request_joined','request_declined','request_left')
+     AND json_valid(CAST(body.bytes AS TEXT))
      AND json_extract(CAST(body.bytes AS TEXT),'$.source')='experience:event-'||e.seq||'@1')))";
 const DECISIONS: &str =
     "SELECT i.id,i.work,i.actor,i.actor,'accepted_decision',i.response,i.id,i.created
@@ -46,10 +59,137 @@ impl Experience {
             created: row.get(7)?,
         })
     }
-    fn metadata(&self) -> Value {
+    fn classify(&self, viewer: Option<&str>, body: Option<&Value>) -> (&'static str, &'static str) {
+        let is_own = match viewer {
+            Some(v) => self.actor == v && self.invocation.is_some(),
+            None => self.invocation.is_some() && self.actor == self.target,
+        };
+        let is_runtime = self.actor == "runtime";
+        let default_origin = if is_own {
+            "firsthand"
+        } else if is_runtime {
+            "system_receipt"
+        } else {
+            "received_testimony"
+        };
+        if body.is_some_and(|b| {
+            b["imported"] == true || b["origin"].as_str() == Some("import")
+        }) {
+            return ("import", default_origin);
+        }
+        match self.kind.as_str() {
+            "tool_result" => {
+                let origin = if is_own { "firsthand" } else { "system_receipt" };
+                let source = match body.and_then(|b| b["tool"].as_str()) {
+                    Some("asset.import") => "import",
+                    Some("persona.assess" | "asset.compare_zips") => "comparison",
+                    Some(
+                        "development.update"
+                        | "development.close"
+                        | "relationship.record"
+                        | "relationship.retire",
+                    ) => "interpretation",
+                    _ => "observed_outcome",
+                };
+                (source, origin)
+            }
+            "delivery_check" => (
+                "observed_outcome",
+                if is_own {
+                    "firsthand"
+                } else {
+                    "received_testimony"
+                },
+            ),
+            "operator_render" => ("observed_outcome", "system_receipt"),
+            "accepted_decision" => ("interpretation", "firsthand"),
+            "development"
+            | "development_updated"
+            | "development_closed"
+            | "relationship"
+            | "relationship_recorded"
+            | "relationship_retired"
+            | "appraisal_selected"
+            | "character_initialized"
+            | "character_updated" => ("interpretation", default_origin),
+            "assessment"
+            | "character_assessment"
+            | "isolated_character_assessment"
+            | "comparison" => ("comparison", default_origin),
+            "import" | "imported" | "asset_imported" | "file_imported" => {
+                ("import", default_origin)
+            }
+            "decision_rejected"
+            | "provider_failure"
+            | "inference_recovery_scheduled"
+            | "context_recovery_scheduled"
+            | "output_recovery_scheduled"
+            | "character_input_unverified"
+            | "recovered_invocation"
+            | "runner_failure"
+            | "control_changed"
+            | "activity_dissolved"
+            | "activity_reopened"
+            | "activity_execution_ended"
+            | "uncertain_effect"
+            | "uncertain_reconciled"
+            | "persona_retired"
+            | "configuration_changed"
+            | "workspace_connection_changed" => ("observed_outcome", "system_receipt"),
+            "message"
+            | "reply"
+            | "user_message"
+            | "package_review"
+            | "asset_feedback"
+            | "contribution_proposal"
+            | "request_reply"
+            | "requester_message"
+            | "requester_review"
+            | "agreement_proposed"
+            | "agreement_response"
+            | "commitment_changed"
+            | "outcome_changed"
+            | "delivery"
+            | "request_delivery"
+            | "handoff_offered"
+            | "handoff_resolved"
+            | "user_acceptance"
+            | "requirements_amended"
+            | "human_request"
+            | "human_request_progress"
+            | "responsibility_accepted"
+            | "invitation"
+            | "invitation_response"
+            | "participation_left"
+            | "request_joined"
+            | "request_declined"
+            | "request_left"
+            | "explicit_resume" => ("claim", default_origin),
+            "model_changed" => ("interpretation", default_origin),
+            other => {
+                if other.contains("import") {
+                    ("import", default_origin)
+                } else if other.contains("assessment") || other.contains("comparison") {
+                    ("comparison", default_origin)
+                } else if other.contains("development") || other.contains("relationship") {
+                    ("interpretation", default_origin)
+                } else if is_runtime {
+                    ("observed_outcome", "system_receipt")
+                } else {
+                    ("claim", default_origin)
+                }
+            }
+        }
+    }
+    fn metadata_for(&self, viewer: Option<&str>, body: Option<&Value>) -> Value {
+        let (epistemic_source, testimony_origin) = self.classify(viewer, body);
         json!({"reference":format!("experience:{}@1",self.id),"work":self.work,"actor":self.actor,
                "target":self.target,"kind":self.kind,"invocation":self.invocation,"time":self.created,
-               "source":format!("object:{}",self.digest)})
+               "source":format!("object:{}",self.digest),
+               "epistemic_source":epistemic_source,"testimony_origin":testimony_origin})
+    }
+    fn metadata(&self) -> Value {
+        self.metadata_for(None, None)
     }
 }
 
@@ -62,12 +202,14 @@ pub(super) fn search(db: &Connection, actor: &str, query: &ExperienceQuery) -> R
     let literal = query.query.to_lowercase();
     let mut statement = db.prepare(&sql)?;
     let mut count = 0;
+    let mut scanned_bytes: u64 = 0;
     let mut items = Vec::new();
     for row in statement.query_map(params![actor, query.work, query.author, query.kind], Experience::row)? {
         let experience = row?;
-        let metadata = experience.metadata();
         let body: Value = store::object(db, &experience.digest)?;
+        let metadata = experience.metadata_for(Some(actor), Some(&body));
         let searchable = format!("{metadata} {body}");
+        scanned_bytes = scanned_bytes.saturating_add(searchable.len() as u64);
         let matched = match &regex {
             Some(expression) => expression.is_match(&searchable),
             None => searchable.to_lowercase().contains(&literal),
@@ -80,7 +222,7 @@ pub(super) fn search(db: &Connection, actor: &str, query: &ExperienceQuery) -> R
         }
     }
     Ok(
-        json!({"items":items,"total":count,"offset":query.offset,"body_supplied":false,
+        json!({"items":items,"total":count,"offset":query.offset,"body_supplied":false,"scanned_bytes":scanned_bytes,
         "scope":"Your accepted decisions and authored or received events across your participations"}),
     )
 }
@@ -151,7 +293,11 @@ pub(super) fn incoming_links(db: &Connection, reader: &str, event: &Value) -> Re
 }
 
 pub(super) fn metadata(db: &Connection, actor: Option<&str>, reference: &str) -> Result<Value> {
-    Ok(locate(db, actor, reference)?.metadata())
+    let item = locate(db, actor, reference)?;
+    let body = (item.kind == "tool_result")
+        .then(|| store::object::<Value>(db, &item.digest))
+        .transpose()?;
+    Ok(item.metadata_for(actor, body.as_ref()))
 }
 
 fn reply_recipient<'a>(exchange: &'a Experience, actor: &str) -> Option<&'a str> {
@@ -214,68 +360,6 @@ pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, afte
         }
     }
     Ok(targets)
-}
-
-/// Incoming human words for an unfinished choice, not a change to the reply
-/// index. Two unthreaded notes can form one operator turn (a request followed
-/// by a clarification). Never infer that the newer note replaces the earlier.
-/// Stop at a conversational or mandate boundary. Threaded/issued/returned
-/// material keeps its single exact envelope; no attachment bodies are read.
-pub(super) fn operator_turn(db: &Connection, reader: &str, work: &str, latest: &str) -> Result<Vec<Value>> {
-    let last = locate(db, Some(reader), latest)?;
-    if last.work != work
-        || !matches!(last.kind.as_str(), "user_message" | "explicit_resume")
-        || last.invocation.is_some()
-        || !(last.target == reader || last.target == "*")
-    {
-        return Ok(vec![]);
-    }
-    let envelope = |e: &Experience| -> Result<Value> {
-        let mut record = e.metadata();
-        record["body"] = store::object(db, &e.digest)?;
-        Ok(record)
-    };
-    let plain = |v: &Value| {
-        if v["kind"] == "explicit_resume" {
-            v["body"]["reason"].is_string()
-        } else {
-            v["body"]["text"].is_string()
-                && v["body"]
-                    .as_object()
-                    .is_some_and(|b| b.keys().all(|k| matches!(k.as_str(), "text" | "attachments")))
-        }
-    };
-    let mut turn = vec![envelope(&last)?];
-    if last.target != reader || !plain(&turn[0]) {
-        return Ok(turn);
-    }
-    let seq = last
-        .id
-        .strip_prefix("event-")
-        .ok_or_else(|| failure("Missing operator message event"))?
-        .parse::<i64>()?;
-    let sql = format!("{EVENTS} WHERE e.work=?1 AND e.seq<?2 AND (
-        (e.target IN (?3,'*') AND e.kind IN ('user_message','explicit_resume','user_acceptance','requirements_amended','activity_dissolved','invitation'))
-        OR (e.actor=?3 AND e.target='user' AND e.kind IN ('message','reply') AND e.invocation IS NOT NULL)) ORDER BY e.seq DESC");
-    let mut q = db.prepare_cached(&sql)?;
-    let mut prior = q.query(params![work, seq, reader])?;
-    while let Some(row) = prior.next()? {
-        let e = Experience::row(row)?;
-        if e.target != reader
-            || e.actor != last.actor
-            || !matches!(e.kind.as_str(), "user_message" | "explicit_resume")
-            || e.invocation.is_some()
-        {
-            break;
-        }
-        let record = envelope(&e)?;
-        if !plain(&record) {
-            break;
-        }
-        turn.push(record);
-    }
-    turn.reverse();
-    Ok(turn)
 }
 
 /// A reply names an exchange the sender received and addresses its original
@@ -368,14 +452,14 @@ pub(super) fn responses_to_call(
     }
     // Unlike a reply, the checker can also be the issuer exercising their own edition.
     let sql = format!("{EVENTS} JOIN objects b ON e.digest=b.digest WHERE e.kind='delivery_check'
-        AND e.work=?1 AND e.target=?2 AND EXISTS (SELECT 1 FROM versions v WHERE v.kind='delivery'
+        AND e.work=?1 AND e.target IN ('*', ?2) AND EXISTS (SELECT 1 FROM versions v WHERE v.kind='delivery'
         AND v.invocation=?3 AND 'delivery:'||v.id||'@'||v.revision=json_extract(CAST(b.bytes AS TEXT),'$.delivery'))");
     let mut checks = db.prepare_cached(&sql)?;
     for row in checks.query_map(params![work,actor,call], Experience::row)? {
         let event = row?;
         let body: Value = store::object(db, &event.digest)?;
         let Ok(linked) = receiving::link(db, &event, &body) else { continue };
-        if linked.call == call {
+        if linked.call == call && linked.issuer == actor {
             replies.push(json!({"experience":event.metadata()["reference"],"sequence":event_sequence(&event.id)?,
                 "author":event.actor,"kind":"delivery_check","relation":"receiving_check","target":linked.edition,
                 "checking_work":body["checking_work"],"receipt":body["receipt"]}));
@@ -441,56 +525,90 @@ fn finding_on_issue(
     }))
 }
 
-/// A compact invitation to deliberate retrieval. Other activities contribute
-/// counts and an exact feedback pointer, never a carried-over brief or duty.
-pub(super) fn availability(db: &Connection, actor: &str, work: &str) -> Result<Value> {
-    let (tasks,conversations):(i64,i64)=db.query_row("SELECT COALESCE(SUM(CASE WHEN COALESCE(json_extract(CAST(wo.bytes AS TEXT),'$.kind'),'task')='task' THEN 1 ELSE 0 END),0),
-        COALESCE(SUM(CASE WHEN json_extract(CAST(wo.bytes AS TEXT),'$.kind')='social' THEN 1 ELSE 0 END),0)
-        FROM heads w JOIN objects wo ON w.digest=wo.digest JOIN heads m ON m.kind='participation' AND m.id=w.id||'/'||?1
-        WHERE w.kind='work' AND w.id<>?2",[actor,work],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let sql=format!("{EVENTS} WHERE {VISIBLE} AND e.work<>?2 AND e.kind IN ('user_message','user_acceptance','requirements_amended') ORDER BY e.seq DESC LIMIT 1");
-    let feedback = db
-        .query_row(&sql, [actor, work], Experience::row)
-        .optional()?;
-    let mut available = json!({"other_invited_tasks":tasks,"other_social_invitations":conversations,
-        "latest_feedback_elsewhere":feedback.map(|r|r.metadata()),
-        "discovery":"experience.search finds your earlier choices and exchanges; work.briefs searches the wording of requests and amendments you received. Select exact records to read them. Other briefs are not current instructions."});
-    if let Some(report) = super::asset_feedback::latest_received(db, actor, work)? {
-        available["latest_resource_feedback_elsewhere"] = report;
-    }
-    if let Some(feedback) = super::delivery_feedback::latest_elsewhere(db, actor, work)? {
-        available["latest_delivery_feedback_elsewhere"] = feedback;
-    }
-    if let Some(pointer) = receiving::elsewhere(db, actor, work)? {
-        available["latest_peer_receiving_check_elsewhere"] = pointer;
-    }
-    // A new activity isn't a continuation of the old review. Offer only a
-    // discovery address, never the report, old instructions or another duty.
-    let sql = format!("{EVENTS} WHERE e.kind='package_review' AND e.target=?1 AND e.work<>?2 AND e.invocation IS NOT NULL ORDER BY e.seq DESC LIMIT 1");
-    if let Some(e) = db.query_row(&sql, [actor,work], Experience::row).optional()? {
-        if let Ok(Some(link)) = finding_on_issue(db, actor, &e) {
-            available["latest_returned_peer_review_elsewhere"] = json!({"experience":e.metadata()["reference"],
-                "work":e.work,"reviewed_by":e.actor,"review":link.review,"delivery":link.edition.issue.record.reference.handle(),
-                "issuing_decision":format!("experience:{}@1",link.edition.issue.invocation),"bodies_supplied":false});
-        }
-    }
-    Ok(available)
-}
-
 pub(super) fn read(db: &Connection, actor: Option<&str>, reference: &str) -> Result<Value> {
     let item = locate(db, actor, reference)?;
-    let mut event = item.metadata();
-    event["body"] = store::object(db, &item.digest)?;
-    let mut result = json!({"reference":reference});
+    let body: Value = store::object(db, &item.digest)?;
+    let mut event = item.metadata_for(actor, Some(&body));
+    let epistemic_source = event["epistemic_source"].clone();
+    let testimony_origin = event["testimony_origin"].clone();
+    event["body"] = body;
+    let mut result = json!({
+        "reference": reference,
+        "epistemic_source": epistemic_source,
+        "testimony_origin": testimony_origin,
+    });
     if let Some(reader) = actor {
         if let Some(links) = incoming_links(db, reader, &event)? {
             result["linked_experience_scope"] = links;
         }
     }
+    if item.kind == "tool_result" {
+        if let Some(digest) = event["body"]["result"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("object:"))
+        {
+            if let Ok(receipt) = store::object::<Value>(db, digest) {
+                let mut retained_refs = serde_json::Map::new();
+                let mut add_ref = |key: String, val: Option<&str>| {
+                    if let Some(r) = val.filter(|s| s.starts_with("object:")) {
+                        retained_refs.entry(key).or_insert_with(|| json!(r));
+                    }
+                };
+                for scope in [Some(&receipt), receipt.get("result")].into_iter().flatten() {
+                    add_ref("reference".to_owned(), scope["reference"].as_str());
+                    add_ref("object".to_owned(), scope["object"].as_str());
+                    add_ref("stdout".to_owned(), scope["stdout"]["object"].as_str());
+                    add_ref("stderr".to_owned(), scope["stderr"]["object"].as_str());
+                    add_ref(
+                        "links_reference".to_owned(),
+                        scope["links_reference"].as_str(),
+                    );
+                    add_ref(
+                        "screenshot_reference".to_owned(),
+                        scope["screenshot_reference"].as_str(),
+                    );
+                    if let Some(outputs) = scope["outputs"].as_object() {
+                        for (name, out_val) in outputs {
+                            add_ref(format!("outputs.{name}"), out_val["object"].as_str());
+                        }
+                    }
+                }
+                if !retained_refs.is_empty() {
+                    let primary = [
+                        "reference",
+                        "object",
+                        "stdout",
+                        "stderr",
+                        "screenshot_reference",
+                        "links_reference",
+                    ]
+                    .iter()
+                    .find_map(|k| retained_refs.get(*k).and_then(Value::as_str))
+                    .or_else(|| retained_refs.values().next().and_then(Value::as_str))
+                    .map(str::to_owned);
+                    result["envelope_only"] = json!(true);
+                    if let Some(body_ref) = primary {
+                        result["retained_body_reference"] = json!(body_ref);
+                    }
+                    if let Some(links_ref) = retained_refs
+                        .get("links_reference")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    {
+                        result["links_reference"] = json!(links_ref);
+                    }
+                    result["retained_body_references"] = Value::Object(retained_refs);
+                    result["read_full_content_via"] = json!(
+                        "Call asset.read on retained_body_reference or any entry in retained_body_references (not this experience:event-* envelope) to read the full content bytes."
+                    );
+                }
+            }
+        }
+    }
     if item.kind == "delivery_check" {
         match receiving::link(db, &item, &event["body"]) {
             Ok(linked) => result["issuance_checked"] = json!({"decision":format!("experience:{}@1",linked.call),
-                "issuer":item.target,"operation":linked.operation,"delivery":linked.edition,"checking_call":item.invocation}),
+                "issuer":linked.issuer,"operation":linked.operation,"delivery":linked.edition,"checking_call":item.invocation}),
             Err(_) => result["issuance_link_status"] = json!("unavailable"),
         }
     }

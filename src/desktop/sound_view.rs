@@ -118,6 +118,7 @@ pub(super) struct Wave {
     is_float: bool,
     peak_abs: f32,
     rms: f32,
+    decoded_truncated: bool,
     source_meta: Option<crate::desktop::renderers::plugins::AudioSourceMeta>,
     mesh_cache: Mutex<Option<CachedWaveMeshes>>,
 }
@@ -292,6 +293,7 @@ impl Wave {
             is_float,
             peak_abs: global_peak,
             rms,
+            decoded_truncated: false,
             source_meta: None,
             mesh_cache: Mutex::new(None),
         })
@@ -300,6 +302,7 @@ impl Wave {
     /// Stream interleaved signed 16-bit little-endian (`s16le`) PCM frames from an
     /// external decoder (such as `ffmpeg`) into a bounded-memory multi-channel waveform
     /// and 64-bin FFT spectrum analyzer.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_pcm_reader(
         reader: &mut dyn Read,
         decode_rate: u32,
@@ -307,6 +310,7 @@ impl Wave {
         estimated_frames: u64,
         source_meta: Option<crate::desktop::renderers::plugins::AudioSourceMeta>,
         is_cancelled: &dyn Fn() -> bool,
+        was_capped: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         const PYRAMID_CAP: usize = WAVE_BUCKETS * 2;
 
@@ -561,6 +565,7 @@ impl Wave {
             0.0_f32
         };
 
+        let decoded_truncated = was_capped();
         let (spectrum, spec_f_min, spec_f_max, spec_peak) =
             compute_log_spectrum(&spec_windows, &spec_win_lens, decode_rate, is_cancelled)?;
 
@@ -581,6 +586,7 @@ impl Wave {
             is_float: false,
             peak_abs: global_peak,
             rms,
+            decoded_truncated,
             source_meta,
             mesh_cache: Mutex::new(None),
         })
@@ -644,8 +650,24 @@ impl Wave {
             ));
             lines.push(format!("Format: {}-bit {fmt}", self.bits_per_sample));
         }
-        lines.push(format!("Channels: {ch_desc}"));
+        if self
+            .source_meta
+            .as_ref()
+            .and_then(|m| m.source_channels)
+            .is_some_and(|orig| orig != self.channels)
+        {
+            lines.push(format!(
+                "Channels: {ch_desc} (analyzed as {} ch @ {} Hz)",
+                self.channels,
+                format_u64(u64::from(self.rate)),
+            ));
+        } else {
+            lines.push(format!("Channels: {ch_desc}"));
+        }
         lines.push(format!("Frames: {}", format_u64(self.total_frames)));
+        if self.decoded_truncated {
+            lines.push("Truncation: Decoded audio truncated at 64M frames".to_owned());
+        }
         lines.push(format!("Peak: {}", format_dbfs(self.peak_abs)));
         lines.push(format!("RMS: {}", format_dbfs(self.rms)));
         lines.push(format!(
@@ -1192,6 +1214,14 @@ impl Wave {
         };
 
         // Studio Audio Toolbar (recessed header strip)
+        if self.decoded_truncated
+            && !super::renderers::shell::shell_truncation_banner_active(ui.ctx())
+        {
+            super::renderers::chrome_kit::amber_notice_banner(
+                ui,
+                "Decoded audio truncated at 64M frames — waveform, duration, and FFT spectrum reflect only the decoded prefix.",
+            );
+        }
         let sel_ink = p.ink_on(p.accent, p.selection);
         egui::Frame::new()
             .fill(p.header)
@@ -1229,15 +1259,32 @@ impl Wave {
                             sound_pill(ui, &format_bitrate_bps(bps), p.muted, p);
                         }
                         let rate_text = format!("{} Hz", format_u64(u64::from(display_rate)));
-                        if meta.source_sample_rate.is_some_and(|orig| orig != self.rate) {
-                            let tip = format!(
-                                "Source sample rate: {} Hz (analyzed at {} Hz)",
-                                format_u64(u64::from(display_rate)),
-                                format_u64(u64::from(self.rate)),
-                            );
-                            sound_pill_tip(ui, &rate_text, p.muted, p, &tip);
-                        } else {
-                            sound_pill(ui, &rate_text, p.muted, p);
+                        let rate_resampled = meta
+                            .source_sample_rate
+                            .is_some_and(|orig| orig != self.rate);
+                        let channels_downmixed = meta
+                            .source_channels
+                            .is_some_and(|orig| orig != self.channels);
+                        sound_pill(ui, &rate_text, p.muted, p);
+                        if rate_resampled || channels_downmixed {
+                            let analyzed_label =
+                                format!("Analyzed @ {} Hz", format_u64(u64::from(self.rate)));
+                            let tip = if channels_downmixed {
+                                format!(
+                                    "Decoded & analyzed at {} Hz ({} ch; source {} ch @ {} Hz)",
+                                    format_u64(u64::from(self.rate)),
+                                    self.channels,
+                                    display_channels,
+                                    format_u64(u64::from(display_rate)),
+                                )
+                            } else {
+                                format!(
+                                    "Source sample rate {} Hz was resampled to {} Hz for waveform and FFT analysis",
+                                    format_u64(u64::from(display_rate)),
+                                    format_u64(u64::from(self.rate)),
+                                )
+                            };
+                            sound_pill_tip(ui, &analyzed_label, p.amber, p, &tip);
                         }
                     } else {
                         let fmt_pill = format!(
@@ -1254,6 +1301,9 @@ impl Wave {
                         sound_pill(ui, &fmt_pill, p.muted, p);
                     }
                     sound_pill(ui, &ch_pill, p.muted, p);
+                    if self.decoded_truncated {
+                        sound_pill(ui, "Decoded audio truncated at 64M frames", p.amber, p);
+                    }
                     sound_pill(ui, &format_duration_long(self.duration), p.text, p);
                     sound_pill(
                         ui,
@@ -2865,6 +2915,7 @@ mod renderer_adapter {
     const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_MIDI_BYTES: u64 = 16 * 1024 * 1024;
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_pcm_wave_view(
         reader: &mut dyn Read,
         decode_rate: u32,
@@ -2874,6 +2925,7 @@ mod renderer_adapter {
         renderer_id: &'static str,
         renderer_label: &'static str,
         is_cancelled: &dyn Fn() -> bool,
+        was_capped: &dyn Fn() -> bool,
     ) -> Result<Box<dyn RenderedView>, String> {
         let wave = Wave::from_pcm_reader(
             reader,
@@ -2882,6 +2934,7 @@ mod renderer_adapter {
             estimated_frames,
             Some(meta),
             is_cancelled,
+            was_capped,
         )?;
         Ok(Box::new(WaveRenderedView {
             wave,
@@ -3041,11 +3094,31 @@ mod renderer_adapter {
                 }
                 let display_rate = meta.source_sample_rate.unwrap_or(self.wave.rate);
                 let display_channels = meta.source_channels.unwrap_or(self.wave.channels);
+                let rate_resampled = meta
+                    .source_sample_rate
+                    .is_some_and(|orig| orig != self.wave.rate);
+                let channels_downmixed = meta
+                    .source_channels
+                    .is_some_and(|orig| orig != self.wave.channels);
                 chips.push(MetadataChip::plain(format!(
                     "{} Hz",
                     format_u64(u64::from(display_rate))
                 )));
-                chips.push(MetadataChip::plain(channel_layout_short(display_channels)));
+                if rate_resampled || channels_downmixed {
+                    chips.push(MetadataChip::tinted(
+                        format!("Analyzed @ {} Hz", format_u64(u64::from(self.wave.rate))),
+                        crate::desktop::renderers::chrome_kit::AMBER_TONE,
+                    ));
+                }
+                if channels_downmixed {
+                    chips.push(MetadataChip::plain(format!(
+                        "{} ({} ch analyzed)",
+                        channel_layout_short(display_channels),
+                        self.wave.channels
+                    )));
+                } else {
+                    chips.push(MetadataChip::plain(channel_layout_short(display_channels)));
+                }
             } else {
                 let fmt = format!(
                     "{}-bit {}",
@@ -3075,7 +3148,24 @@ mod renderer_adapter {
                 "Crest {}",
                 format_crest_db(self.wave.peak_abs, self.wave.rms)
             )));
+            if self.wave.decoded_truncated {
+                chips.push(MetadataChip::tinted(
+                    "Decoded audio truncated at 64M frames",
+                    crate::desktop::renderers::chrome_kit::AMBER_TONE,
+                ));
+            }
             chips
+        }
+
+        fn truncation_notice(&self) -> Option<String> {
+            if self.wave.decoded_truncated {
+                Some(
+                    "Decoded audio truncated at 64M frames — waveform, duration, and FFT spectrum reflect only the decoded prefix."
+                        .to_owned(),
+                )
+            } else {
+                None
+            }
         }
 
         fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {

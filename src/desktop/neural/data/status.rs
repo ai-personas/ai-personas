@@ -33,7 +33,7 @@ pub(super) fn enrich_status(db: &Connection, status: &mut Value) -> neural::Resu
         if r["body"]["continuation"]["kind"] == "wait"
             && r["body"]["departure"].is_null()
             && r["body"]["closed_by_activity"].is_null()
-            && r["body"]["declined"] == false
+            && r["body"]["declined"] != true
         {
             r["wake_check"] = wake_check(db, &r["body"])
                 .unwrap_or_else(|error| json!({"error":error.to_string()}));
@@ -62,7 +62,365 @@ pub(super) fn enrich_status(db: &Connection, status: &mut Value) -> neural::Resu
             }
         }
     }
+    let pause_summary = compute_pause_summary(status);
+    status["pause_summary"] = pause_summary;
     Ok(())
+}
+
+/// Compute consistent per-persona and workspace-level pause/cancel counts from
+/// `status["personas"]`, `status["work"]`, `status["participation"]`, and
+/// `status["controls"]`. Matches Stage/Ensemble Pulse semantics:
+/// - Excludes `job:*` controls and retired personas.
+/// - Expands `global`, `admission`, and `work:<id>` holds to the affected
+///   non-retired personas instead of counting raw control rows.
+/// - Deduplicates overlapping controls (e.g. `global` + `persona:<id>`).
+/// - Prefers `canceled` over `paused`, and more specific scopes
+///   (`persona:` > `work:` > `global` > `admission`) within the same state.
+fn compute_pause_summary(status: &Value) -> Value {
+    let rows = |key: &str| status[key].as_array().map(Vec::as_slice).unwrap_or(&[]);
+
+    let mut paused_controls = 0usize;
+    let mut canceled_controls = 0usize;
+    let mut global_control: Option<(&str, &str)> = None;
+    let mut admission_control: Option<(&str, &str)> = None;
+    let mut work_controls: HashMap<&str, (&str, &str)> = HashMap::new();
+    let mut persona_controls: HashMap<&str, (&str, &str)> = HashMap::new();
+
+    for ctrl in rows("controls") {
+        let state = ctrl["state"].as_str().unwrap_or("");
+        if !matches!(state, "paused" | "canceled") {
+            continue;
+        }
+        let scope = ctrl["scope"].as_str().unwrap_or("");
+        if scope.is_empty() || scope.starts_with("job:") {
+            continue;
+        }
+        if state == "canceled" {
+            canceled_controls += 1;
+        } else {
+            paused_controls += 1;
+        }
+        let reason = ctrl["last_failed_call"]["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                ctrl["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+            })
+            .unwrap_or("");
+        if scope == "global" {
+            global_control = Some((state, reason));
+        } else if scope == "admission" {
+            admission_control = Some((state, reason));
+        } else if let Some(wid) = scope.strip_prefix("work:") {
+            if !wid.is_empty() {
+                work_controls.insert(wid, (state, reason));
+            }
+        } else if let Some(pid) = scope.strip_prefix("persona:") {
+            if !pid.is_empty() {
+                persona_controls.insert(pid, (state, reason));
+            }
+        }
+    }
+
+    let mut open_works: HashSet<&str> = HashSet::new();
+    for w in rows("work") {
+        let body = &w["body"];
+        let id = body["id"].as_str().unwrap_or("");
+        if !id.is_empty() && body["phase"].as_str() != Some("dissolved") {
+            open_works.insert(id);
+        }
+    }
+
+    let mut has_open_part: HashSet<&str> = HashSet::new();
+    let mut persona_active_works: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut work_active_members: HashMap<&str, Vec<&str>> = HashMap::new();
+
+    for part in rows("participation") {
+        let body = &part["body"];
+        let pid = body["persona"].as_str().unwrap_or("");
+        let wid = body["work"].as_str().unwrap_or("");
+        if pid.is_empty() || wid.is_empty() || !open_works.contains(wid) {
+            continue;
+        }
+        has_open_part.insert(pid);
+        let closed = body["closed_by_activity"].is_string() || body["closed_by_activity"].is_object();
+        let departed = body["departure"].is_string() || body["departure"].is_object();
+        let declined = body["declined"] == true;
+        if closed || departed || declined {
+            continue;
+        }
+        let stopped = matches!(
+            body["continuation"]["kind"].as_str(),
+            Some("stop" | "stopped")
+        ) && body["pending_resume"].is_null();
+        if stopped {
+            continue;
+        }
+        let p_works = persona_active_works.entry(pid).or_default();
+        if !p_works.contains(&wid) {
+            p_works.push(wid);
+        }
+        let w_members = work_active_members.entry(wid).or_default();
+        if !w_members.contains(&pid) {
+            w_members.push(pid);
+        }
+    }
+
+    fn pick_better_hold<'a>(
+        current: Option<(u8, u8, &'a str, String, &'a str)>,
+        scope_rank: u8,
+        state: &'a str,
+        scope: String,
+        reason: &'a str,
+    ) -> Option<(u8, u8, &'a str, String, &'a str)> {
+        let severity_rank = if state == "canceled" { 0 } else { 1 };
+        let candidate = (severity_rank, scope_rank, state, scope, reason);
+        match current {
+            None => Some(candidate),
+            Some(prev) if (candidate.0, candidate.1) < (prev.0, prev.1) => Some(candidate),
+            Some(prev) => Some(prev),
+        }
+    }
+
+    let mut seen_personas: HashSet<&str> = HashSet::new();
+    let mut active_personas = 0usize;
+    let mut paused_personas = 0usize;
+    let mut canceled_personas = 0usize;
+    let mut by_persona: BTreeMap<String, Value> = BTreeMap::new();
+    let mut persona_state: HashMap<&str, &str> = HashMap::new();
+
+    for p in rows("personas") {
+        let body = &p["body"];
+        let pid = body["id"].as_str().unwrap_or("");
+        if pid.is_empty() || !seen_personas.insert(pid) {
+            continue;
+        }
+        let retired = body["lifecycle"].as_str() == Some("retired") || body["retired"] == true;
+        if retired {
+            continue;
+        }
+        active_personas += 1;
+
+        let active_works = persona_active_works
+            .get(pid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if has_open_part.contains(pid) && active_works.is_empty() {
+            continue;
+        }
+
+        let mut best: Option<(u8, u8, &str, String, &str)> = None;
+        if let Some(&(state, reason)) = persona_controls.get(pid) {
+            best = pick_better_hold(best, 0, state, format!("persona:{pid}"), reason);
+        }
+        for &wid in active_works {
+            if let Some(&(state, reason)) = work_controls.get(wid) {
+                best = pick_better_hold(best, 1, state, format!("work:{wid}"), reason);
+            }
+        }
+        if let Some((state, reason)) = global_control {
+            best = pick_better_hold(best, 2, state, "global".to_owned(), reason);
+        }
+        if let Some((state, reason)) = admission_control {
+            best = pick_better_hold(best, 3, state, "admission".to_owned(), reason);
+        }
+
+        if let Some((_, _, state, scope, reason)) = best {
+            if state == "canceled" {
+                canceled_personas += 1;
+            } else {
+                paused_personas += 1;
+            }
+            persona_state.insert(pid, state);
+            by_persona.insert(
+                pid.to_owned(),
+                json!({
+                    "state": state,
+                    "scope": scope,
+                    "reason": reason,
+                }),
+            );
+        }
+    }
+
+    let mut paused_works = 0usize;
+    let mut canceled_works = 0usize;
+    let mut by_work: BTreeMap<String, Value> = BTreeMap::new();
+    for &wid in &open_works {
+        let mut best: Option<(u8, u8, &str, String, &str)> = None;
+        if let Some(&(state, reason)) = work_controls.get(wid) {
+            best = pick_better_hold(best, 1, state, format!("work:{wid}"), reason);
+        }
+        if let Some((state, reason)) = global_control {
+            best = pick_better_hold(best, 2, state, "global".to_owned(), reason);
+        }
+        if let Some((state, reason)) = admission_control {
+            best = pick_better_hold(best, 3, state, "admission".to_owned(), reason);
+        }
+        let work_hold_state = if let Some((_, _, state, _, _)) = best {
+            Some(state)
+        } else if let Some(members) = work_active_members.get(wid).filter(|m| !m.is_empty()) {
+            let mut all_held = true;
+            let mut any_paused = false;
+            let mut any_canceled = false;
+            for &member in members {
+                match persona_state.get(member).copied() {
+                    Some("paused") => any_paused = true,
+                    Some("canceled") => any_canceled = true,
+                    _ => {
+                        all_held = false;
+                        break;
+                    }
+                }
+            }
+            if all_held && any_paused {
+                Some("paused")
+            } else if all_held && any_canceled {
+                Some("canceled")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(state) = work_hold_state {
+            if state == "canceled" {
+                canceled_works += 1;
+            } else {
+                paused_works += 1;
+            }
+            by_work.insert(wid.to_owned(), json!(state));
+        }
+    }
+
+    let global_state = global_control.map(|(state, _)| state);
+    let admission_state = admission_control.map(|(state, _)| state);
+    let workspace_canceled = global_state == Some("canceled")
+        || admission_state == Some("canceled")
+        || (active_personas > 0 && canceled_personas == active_personas);
+    let workspace_paused = !workspace_canceled
+        && (global_state == Some("paused")
+            || admission_state == Some("paused")
+            || (active_personas > 0
+                && paused_personas + canceled_personas == active_personas
+                && paused_personas > 0));
+
+    json!({
+        "active_personas": active_personas,
+        "paused_personas": paused_personas,
+        "canceled_personas": canceled_personas,
+        "held_personas": paused_personas + canceled_personas,
+        "open_works": open_works.len(),
+        "paused_works": paused_works,
+        "canceled_works": canceled_works,
+        "paused_controls": paused_controls,
+        "canceled_controls": canceled_controls,
+        "global_state": global_state,
+        "admission_state": admission_state,
+        "workspace_paused": workspace_paused,
+        "workspace_canceled": workspace_canceled,
+        "by_persona": by_persona,
+        "by_work": by_work,
+    })
+}
+
+fn ensure_persona_origin(body: &mut Value) {
+    if body.get("origin").is_none_or(Value::is_null) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("origin".into(), json!({"kind": "fresh_seed"}));
+        }
+    }
+}
+
+fn outcome_is_unfinished(body: &Value) -> bool {
+    body["state"] != "withdrawn"
+        && (body["state"] != "claimed_complete"
+            || body["remaining"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty()))
+}
+
+fn compute_outcome_ownership(
+    outcomes: &[store::Record],
+    participation: &[store::Record],
+) -> neural::Result<BTreeMap<String, Value>> {
+    let parts_by_id: HashMap<&str, &store::Record> = participation
+        .iter()
+        .map(|r| (r.reference.id.as_str(), r))
+        .collect();
+    let mut outcome_ownership = BTreeMap::new();
+    for o in outcomes {
+        let b = &o.body;
+        let unfinished = outcome_is_unfinished(b);
+        if b["owner"].is_null()
+            && (b["released_by_departure"].is_string()
+                || b["released_by_dissolution"].is_string())
+        {
+            outcome_ownership.insert(
+                o.reference.handle(),
+                json!({
+                    "state": "unowned",
+                    "follow_through_gap": unfinished,
+                    "responsible": null,
+                    "original_author": b["original_author"],
+                    "departure": b["released_by_departure"],
+                    "dissolution": b["released_by_dissolution"],
+                    "accepted_handoff": null,
+                    "accepted_responsibility": null,
+                }),
+            );
+            continue;
+        }
+        let (Some(w), Some(owner)) = (b["work"].as_str(), b["owner"].as_str()) else {
+            return Err(neural::failure("Incomplete outcome ownership"));
+        };
+        let part_key = format!("{w}/{owner}");
+        let member = parts_by_id.get(part_key.as_str()).copied();
+        let continuation = member.and_then(|r| r.body["continuation"]["kind"].as_str());
+        let pending_resume = member.is_some_and(|r| !r.body["pending_resume"].is_null());
+        let state = if b["state"] == "withdrawn" {
+            "withdrawn"
+        } else if !unfinished {
+            "claimed_complete"
+        } else if member.is_none_or(|r| {
+            r.body["accepted"] != true
+                || r.body["declined"] == true
+                || r.body["departure"].is_string()
+                || r.body["departure"].is_object()
+                || r.body["closed_by_activity"].is_string()
+                || r.body["closed_by_activity"].is_object()
+        }) || (continuation == Some("stop") && !pending_resume)
+        {
+            "follow_through_gap"
+        } else if continuation == Some("ready")
+            || (pending_resume && matches!(continuation, Some("wait" | "stop")))
+        {
+            "ready_owner"
+        } else if continuation == Some("wait") {
+            "waiting_owner"
+        } else {
+            "follow_through_gap"
+        };
+        outcome_ownership.insert(
+            o.reference.handle(),
+            json!({
+                "state": state,
+                "follow_through_gap": state == "follow_through_gap",
+                "responsible": owner,
+                "continuation": continuation,
+                "original_author": b.get("original_author").unwrap_or(&b["owner"]),
+                "accepted_handoff": b["accepted_handoff"],
+                "accepted_responsibility": b["accepted_responsibility"],
+                "departure": b["released_by_departure"],
+                "dissolution": b["released_by_dissolution"],
+            }),
+        );
+    }
+    Ok(outcome_ownership)
 }
 
 /// Phase 0 fast status projection: one bulk `heads JOIN objects` read for core
@@ -84,6 +442,8 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
     let mut acceptances: Vec<store::Record> = Vec::new();
     let mut agreements: Vec<store::Record> = Vec::new();
     let mut agreement_positions: Vec<store::Record> = Vec::new();
+    let mut adoptions: Vec<store::Record> = Vec::new();
+    let mut package_reviews: Vec<store::Record> = Vec::new();
     let mut directory = PathBuf::new();
 
     {
@@ -93,7 +453,7 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
              WHERE h.kind IN (
                  'persona','work','participation','outcome','delivery',
                  'handoff','control','human_request','human_task_role',
-                 'acceptance','agreement','agreement_position','config'
+                 'acceptance','agreement','agreement_position','adoption','package_review','config'
              )
              ORDER BY h.kind,h.id",
         )?;
@@ -104,7 +464,7 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
             let revision: i64 = r.get(2)?;
             let digest: String = r.get(3)?;
             let bytes: Option<Vec<u8>> = r.get(4)?;
-            let body = decode_verified_json(&digest, bytes)?;
+            let mut body = decode_verified_json(&digest, bytes)?;
             if kind == "config" {
                 if id == "runtime" {
                     if let Some(dir) = body["working_directory"].as_str() {
@@ -112,6 +472,9 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
                     }
                 }
                 continue;
+            }
+            if kind == "persona" {
+                ensure_persona_origin(&mut body);
             }
             let record = store::Record {
                 reference: store::Reference {
@@ -137,6 +500,8 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
                 "acceptance" => acceptances.push(record),
                 "agreement" => agreements.push(record),
                 "agreement_position" => agreement_positions.push(record),
+                "adoption" => adoptions.push(record),
+                "package_review" => package_reviews.push(record),
                 _ => {}
             }
         }
@@ -214,85 +579,7 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
         }
     }
 
-    let parts_by_id: HashMap<&str, &store::Record> = participation
-        .iter()
-        .map(|r| (r.reference.id.as_str(), r))
-        .collect();
-    let mut outcome_ownership = BTreeMap::new();
-    for o in &outcomes {
-        let b = &o.body;
-        if b["owner"].is_null()
-            && (b["released_by_departure"].is_string()
-                || b["released_by_dissolution"].is_string())
-        {
-            outcome_ownership.insert(
-                o.reference.handle(),
-                json!({
-                    "state": "unowned",
-                    "follow_through_gap": false,
-                    "responsible": null,
-                    "original_author": b["original_author"],
-                    "departure": b["released_by_departure"],
-                    "dissolution": b["released_by_dissolution"],
-                    "accepted_handoff": null,
-                    "accepted_responsibility": null,
-                }),
-            );
-            continue;
-        }
-        let (Some(w), Some(owner)) = (b["work"].as_str(), b["owner"].as_str()) else {
-            return Err(neural::failure("Incomplete outcome ownership"));
-        };
-        if b["state"].as_str() == Some("withdrawn") {
-            outcome_ownership.insert(
-                o.reference.handle(),
-                json!({
-                    "state": "withdrawn",
-                    "owner": owner,
-                    "follow_through_gap": false,
-                }),
-            );
-            continue;
-        }
-        let part_key = format!("{w}/{owner}");
-        let member = parts_by_id.get(part_key.as_str()).copied();
-        let continuation = member.and_then(|r| r.body["continuation"]["kind"].as_str());
-        let unfinished = b["state"] != "claimed_complete"
-            || b["remaining"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty());
-        let state = if !unfinished {
-            "claimed_complete"
-        } else if member.is_none_or(|r| {
-            r.body["accepted"] != true
-                || r.body["declined"] == true
-                || r.body["departure"].is_string()
-                || r.body["closed_by_activity"].is_string()
-        }) || continuation == Some("stop")
-        {
-            "follow_through_gap"
-        } else if continuation == Some("wait") {
-            "waiting_owner"
-        } else if continuation == Some("ready") {
-            "ready_owner"
-        } else {
-            "follow_through_gap"
-        };
-        outcome_ownership.insert(
-            o.reference.handle(),
-            json!({
-                "state": state,
-                "follow_through_gap": state == "follow_through_gap",
-                "responsible": owner,
-                "continuation": continuation,
-                "original_author": b.get("original_author").unwrap_or(&b["owner"]),
-                "accepted_handoff": b["accepted_handoff"],
-                "accepted_responsibility": b["accepted_responsibility"],
-                "departure": b["released_by_departure"],
-                "dissolution": b["released_by_dissolution"],
-            }),
-        );
-    }
+    let outcome_ownership = compute_outcome_ownership(&outcomes, &participation)?;
 
     let outcomes_by_id: HashMap<&str, &store::Record> = outcomes
         .iter()
@@ -378,9 +665,11 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
         "acceptances": acceptances,
         "delivery_reviews": delivery_reviews,
         "delivery_package_reviews": delivery_package_reviews,
+        "package_reviews": package_reviews,
         "delivery_mandates": {},
         "agreements": agreements,
         "agreement_positions": agreement_positions,
+        "adoptions": adoptions,
         "outcomes": outcomes,
         "outcome_ownership": outcome_ownership,
         "handoffs": handoffs,
@@ -410,6 +699,7 @@ fn harvest_status_records(
         "acceptances",
         "agreements",
         "agreement_positions",
+        "adoptions",
         "outcomes",
         "deliveries",
     ] {
@@ -445,7 +735,7 @@ pub(super) fn load_status_cached(
             "SELECT kind,id,revision,digest FROM heads
              WHERE kind IN (
                  'persona','work','participation','human_task_role','installation',
-                 'development','acceptance','agreement','agreement_position',
+                 'development','acceptance','agreement','agreement_position','adoption',
                  'outcome','delivery','handoff','job','control','human_request',
                  'package_review','config'
              )
@@ -508,7 +798,33 @@ pub(super) fn load_status_cached(
     let qa_hit = qu_max_rowid == 0 || cache.status_parts.question_apps_key.as_ref() == Some(&qa_key);
 
     if !hr_hit || !qa_hit {
-        let status = store::status(db)?;
+        let mut status = store::status(db)?;
+        if !status["adoptions"].is_array() {
+            status["adoptions"] = json!(store::list(db, "adoption")?);
+        }
+        for p in status["personas"].as_array_mut().into_iter().flatten() {
+            if let Some(body) = p.get_mut("body") {
+                ensure_persona_origin(body);
+            }
+        }
+        let outcome_unfinished: HashMap<String, bool> = status["outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| {
+                let id = o["reference"]["id"].as_str()?;
+                let rev = o["reference"]["revision"].as_i64()?;
+                Some((format!("outcome:{id}@{rev}"), outcome_is_unfinished(&o["body"])))
+            })
+            .collect();
+        if let Some(ownership) = status["outcome_ownership"].as_object_mut() {
+            for (handle, entry) in ownership.iter_mut() {
+                if entry["state"] == "unowned" {
+                    let unfinished = outcome_unfinished.get(handle).copied().unwrap_or(false);
+                    entry["follow_through_gap"] = json!(unfinished);
+                }
+            }
+        }
         let sp = &mut cache.status_parts;
         sp.human_requests = status["human_requests"].clone();
         sp.unavailable_human_requests = status.get("unavailable_human_requests").cloned();
@@ -550,6 +866,8 @@ pub(super) fn load_status_cached(
     let mut acceptances: Vec<store::Record> = Vec::new();
     let mut agreements: Vec<store::Record> = Vec::new();
     let mut agreement_positions: Vec<store::Record> = Vec::new();
+    let mut adoptions: Vec<store::Record> = Vec::new();
+    let mut package_reviews: Vec<store::Record> = Vec::new();
     let mut outcomes: Vec<store::Record> = Vec::new();
     let mut deliveries: Vec<store::Record> = Vec::new();
     let mut handoffs_raw: Vec<store::Record> = Vec::new();
@@ -560,7 +878,7 @@ pub(super) fn load_status_cached(
         HashSet::with_capacity(all_heads.len());
 
     for (kind, id, revision, digest) in all_heads {
-        if kind == "human_request" || kind == "package_review" {
+        if kind == "human_request" {
             continue;
         }
         if kind == "config" && id != "runtime" {
@@ -570,7 +888,10 @@ pub(super) fn load_status_cached(
         let record = if let Some(cached) = cache.status_parts.head_records.get(&key) {
             cached.clone()
         } else {
-            let body = read_verified_json(db, &digest)?;
+            let mut body = read_verified_json(db, &digest)?;
+            if kind == "persona" {
+                ensure_persona_origin(&mut body);
+            }
             let built = store::Record {
                 reference: store::Reference {
                     kind: kind.clone(),
@@ -599,6 +920,8 @@ pub(super) fn load_status_cached(
             "acceptance" => acceptances.push(record),
             "agreement" => agreements.push(record),
             "agreement_position" => agreement_positions.push(record),
+            "adoption" => adoptions.push(record),
+            "package_review" => package_reviews.push(record),
             "outcome" => outcomes.push(record),
             "delivery" => deliveries.push(record),
             "handoff" => handoffs_raw.push(record),
@@ -663,80 +986,7 @@ pub(super) fn load_status_cached(
         map
     };
 
-    let parts_by_id: HashMap<&str, &store::Record> = participation
-        .iter()
-        .map(|r| (r.reference.id.as_str(), r))
-        .collect();
-    let mut outcome_ownership = BTreeMap::new();
-    for o in &outcomes {
-        let b = &o.body;
-        if b["owner"].is_null()
-            && (b["released_by_departure"].is_string()
-                || b["released_by_dissolution"].is_string())
-        {
-            outcome_ownership.insert(
-                o.reference.handle(),
-                json!({
-                    "state": "unowned",
-                    "follow_through_gap": false,
-                    "responsible": null,
-                    "original_author": b["original_author"],
-                    "departure": b["released_by_departure"],
-                    "dissolution": b["released_by_dissolution"],
-                    "accepted_handoff": null,
-                    "accepted_responsibility": null,
-                }),
-            );
-            continue;
-        }
-        let (Some(w), Some(owner)) = (b["work"].as_str(), b["owner"].as_str()) else {
-            return Err(neural::failure("Incomplete outcome ownership"));
-        };
-        let part_key = format!("{w}/{owner}");
-        let member = parts_by_id.get(part_key.as_str()).copied();
-        let continuation = member.and_then(|r| r.body["continuation"]["kind"].as_str());
-        let pending_resume = member.is_some_and(|r| !r.body["pending_resume"].is_null());
-        let unfinished = b["state"] != "withdrawn"
-            && (b["state"] != "claimed_complete"
-                || b["remaining"]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty()));
-        let state = if b["state"] == "withdrawn" {
-            "withdrawn"
-        } else if !unfinished {
-            "claimed_complete"
-        } else if member.is_none_or(|r| {
-            r.body["accepted"] != true
-                || r.body["declined"] == true
-                || r.body["departure"].is_string()
-                || r.body["closed_by_activity"].is_string()
-        }) || (continuation == Some("stop") && !pending_resume)
-        {
-            "follow_through_gap"
-        } else if continuation == Some("ready")
-            || (pending_resume && matches!(continuation, Some("wait" | "stop")))
-        {
-            "ready_owner"
-        } else if continuation == Some("wait") {
-            "waiting_owner"
-        } else {
-            "follow_through_gap"
-        };
-        outcome_ownership.insert(
-            o.reference.handle(),
-            json!({
-                "state": state,
-                "follow_through_gap": state == "follow_through_gap",
-                "responsible": owner,
-                "continuation": continuation,
-                "original_author": b.get("original_author").unwrap_or(&b["owner"]),
-                "accepted_handoff": b["accepted_handoff"],
-                "accepted_responsibility": b["accepted_responsibility"],
-                "departure": b["released_by_departure"],
-                "dissolution": b["released_by_dissolution"],
-            }),
-        );
-    }
+    let outcome_ownership = compute_outcome_ownership(&outcomes, &participation)?;
 
     let outcomes_by_id: HashMap<&str, &store::Record> = outcomes
         .iter()
@@ -827,9 +1077,11 @@ pub(super) fn load_status_cached(
         "acceptances": acceptances,
         "delivery_reviews": delivery_reviews,
         "delivery_package_reviews": delivery_package_reviews,
+        "package_reviews": package_reviews,
         "delivery_mandates": delivery_mandates,
         "agreements": agreements,
         "agreement_positions": agreement_positions,
+        "adoptions": adoptions,
         "outcomes": outcomes,
         "outcome_ownership": outcome_ownership,
         "handoffs": handoffs,

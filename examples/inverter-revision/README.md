@@ -1,6 +1,6 @@
 # Receive the revised bench inverter
 
-**Manufacturing hold.** [Download Arden’s exact edition](inverter-revision-manufacturing-hold.zip) for engineering review. The editable sources and placement data improved, but three vias still open into solder paste on a board specified for ordinary tented vias. [Read Cleo’s exact buyer reply](cleo-receiving-verdict.md) or the [full comparison](../../docs/inverter-shop-return.md).
+**Manufacturing hold.** [Download Arden’s exact edition](inverter-revision-manufacturing-hold.zip) for engineering review. The editable sources and placement data improved, but three vias still open into solder paste on a board specified for ordinary tented vias. [Read Cleo’s exact buyer reply](cleo-receiving-verdict.md).
 
 | Evidence | Contents |
 |---|---|

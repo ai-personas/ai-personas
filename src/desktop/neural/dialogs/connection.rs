@@ -1,8 +1,7 @@
 use super::*;
 use crate::desktop::{
     colab_ui::ColabPanel,
-    helpers,
-    journal::{self, CodexPaths},
+    helpers::{self, CodexPaths},
     local_llm_ui::LocalLlmPanel,
 };
 use ai_personas::{neural::runner::AuthRoute, provider::AccessMode};
@@ -478,6 +477,453 @@ fn spawn_file_dialog(
     rx
 }
 
+struct BoxLabelEntry {
+    badge: String,
+    title: String,
+    guarantees: String,
+    live_summary: String,
+}
+
+struct CachedBoxLabels {
+    meta_line: String,
+    workspace_inspected: bool,
+    labels: Vec<BoxLabelEntry>,
+    pretty_json: String,
+    notice: Option<String>,
+}
+
+fn json_u64(v: &Value) -> u64 {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .unwrap_or(0)
+}
+
+fn sum_json_map(v: &Value) -> u64 {
+    v.as_object()
+        .map(|m| m.values().map(json_u64).sum::<u64>())
+        .unwrap_or(0)
+}
+
+fn summarize_str_list(v: &Value, max_items: usize) -> String {
+    let Some(arr) = v.as_array() else {
+        return "none".to_owned();
+    };
+    let items: Vec<&str> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|item| !item.is_empty())
+        .collect();
+    if items.is_empty() {
+        return "none".to_owned();
+    }
+    if items.len() <= max_items {
+        items.join(", ")
+    } else {
+        format!(
+            "{} (+{} more)",
+            items[..max_items].join(", "),
+            items.len() - max_items
+        )
+    }
+}
+
+fn short_digest(hex: &str) -> String {
+    if hex.is_empty() {
+        "none".to_owned()
+    } else {
+        hex.chars().take(12).collect()
+    }
+}
+
+fn summarize_box_labels(box_labels: &Value) -> Vec<BoxLabelEntry> {
+    let static_hint = "Static declaration (workspace not inspected)";
+
+    let l1 = &box_labels["character_compass_interface"];
+    let e1 = BoxLabelEntry {
+        badge: format!("{:02}", l1["label_number"].as_u64().unwrap_or(1)),
+        title: l1["title"]
+            .as_str()
+            .unwrap_or("Character compass interface")
+            .to_owned(),
+        guarantees: format!(
+            "Contract v{} ({}) · {}→{} compass · private single-owner weights · no background mutation or decay timers · separate wrapper & numerical digests.",
+            l1["feature_contract_version"].as_u64().unwrap_or(0),
+            short_digest(l1["feature_contract_digest"].as_str().unwrap_or("")),
+            json_u64(&l1["input_count"]),
+            json_u64(&l1["output_count"]),
+        ),
+        live_summary: if let Some(live) = l1["live_personas"].as_object() {
+            let distinct_weights = live
+                .get("distinct_active_weight_digests")
+                .filter(|v| !v.is_null())
+                .or_else(|| live.get("distinct_active_model_digests"))
+                .unwrap_or(&Value::Null);
+            format!(
+                "Live: {} personas ({} active, {} bootstrap, {} retired) · {} distinct weight digests.",
+                json_u64(live.get("total").unwrap_or(&Value::Null)),
+                json_u64(live.get("active").unwrap_or(&Value::Null)),
+                json_u64(live.get("bootstrap").unwrap_or(&Value::Null)),
+                json_u64(live.get("retired").unwrap_or(&Value::Null)),
+                json_u64(distinct_weights),
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l2 = &box_labels["direct_reasoning_provider"];
+    let e2 = BoxLabelEntry {
+        badge: format!("{:02}", l2["label_number"].as_u64().unwrap_or(2)),
+        title: l2["title"]
+            .as_str()
+            .unwrap_or("Direct reasoning provider")
+            .to_owned(),
+        guarantees: format!(
+            "{} direct access modes · no Codex CLI orchestrator in reasoning path · auth helper outside generation · account SHA-256 digests only (zero raw secrets).",
+            l2["supported_access_modes"].as_array().map_or(0, Vec::len),
+        ),
+        live_summary: if let Some(live) = l2["live_configuration"].as_object() {
+            let route = live
+                .get("runtime_route")
+                .and_then(|r| r["kind"].as_str())
+                .unwrap_or("unconfigured");
+            let modes = summarize_str_list(live.get("configured_modes").unwrap_or(&Value::Null), 3);
+            let models =
+                summarize_str_list(live.get("configured_models").unwrap_or(&Value::Null), 3);
+            let acct_count = live
+                .get("configured_account_sha256s")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!(
+                "Live: route {route} · modes [{modes}] · models [{models}] · {acct_count} account SHA-256s."
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l3 = &box_labels["persistence_and_atomic_recovery"];
+    let e3 = BoxLabelEntry {
+        badge: format!("{:02}", l3["label_number"].as_u64().unwrap_or(3)),
+        title: l3["title"]
+            .as_str()
+            .unwrap_or("Persistence & atomic recovery")
+            .to_owned(),
+        guarantees: format!(
+            "SQLite ({}) · {} + {} · atomic 5+1 gate · outbox committed before dispatch · Lanes A/B/C with destination check (no blind replay).",
+            l3["store_format"]
+                .as_str()
+                .unwrap_or(ai_personas::neural::manifest::STORE_FORMAT),
+            l3["journal_mode_required"].as_str().unwrap_or("WAL"),
+            l3["synchronous_contract"].as_str().unwrap_or("FULL"),
+        ),
+        live_summary: if let Some(live) = l3["live_persistence"].as_object() {
+            let jm = live
+                .get("journal_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let sync = live
+                .get("synchronous")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let fk = if live
+                .get("foreign_keys")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "ON"
+            } else {
+                "OFF"
+            };
+            let auth_idx = if live
+                .get("one_decision_authority_index_present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "present"
+            } else {
+                "missing"
+            };
+            let inv_total = sum_json_map(
+                live.get("invocations_by_state").unwrap_or(&Value::Null),
+            );
+            let outbox_total = sum_json_map(live.get("outbox_by_state").unwrap_or(&Value::Null));
+            let uncertain = json_u64(
+                live.get("uncertain_outside_effects")
+                    .unwrap_or(&Value::Null),
+            );
+            format!(
+                "Live: journal={jm}, sync={sync}, FK={fk}, authority-idx={auth_idx} · {inv_total} invocations · {outbox_total} outbox ({uncertain} uncertain)."
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l4 = &box_labels["execution_and_live_controls"];
+    let e4 = BoxLabelEntry {
+        badge: format!("{:02}", l4["label_number"].as_u64().unwrap_or(4)),
+        title: l4["title"]
+            .as_str()
+            .unwrap_or("Execution & live controls")
+            .to_owned(),
+        guarantees: format!(
+            "{} host tools · instant pause/cancel/stop · controls never wake sleeping stops · no stale-PID trust across reboots · SHA-256 workspace concurrency.",
+            json_u64(&l4["host_tool_catalog_count"]),
+        ),
+        live_summary: if let Some(live) = l4["live_execution"].as_object() {
+            let controls = live
+                .get("controls")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let non_running = controls
+                .iter()
+                .filter(|c| c["state"].as_str() != Some("running"))
+                .count();
+            let jobs_total = sum_json_map(live.get("jobs_by_state").unwrap_or(&Value::Null));
+            let wd = live
+                .get("working_directory")
+                .and_then(Value::as_str)
+                .filter(|dir| !dir.is_empty());
+            if let Some(dir) = wd {
+                format!(
+                    "Live: {} controls ({non_running} paused/stopped) · {jobs_total} jobs · working dir recorded ({dir}).",
+                    controls.len(),
+                )
+            } else {
+                format!(
+                    "Live: {} controls ({non_running} paused/stopped) · {jobs_total} jobs · working dir unset.",
+                    controls.len(),
+                )
+            }
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l5 = &box_labels["clear_workbench_assembly"];
+    let rc = &l5["recovery_contract"];
+    let e5 = BoxLabelEntry {
+        badge: format!("{:02}", l5["label_number"].as_u64().unwrap_or(5)),
+        title: l5["title"]
+            .as_str()
+            .unwrap_or("Clear-workbench assembly")
+            .to_owned(),
+        guarantees: format!(
+            "{} recessed trays · lexical & regex search (no hidden vector DB or semantic picker) · byte-exact slices · zero-scissors recovery (no silent truncation or image downsampling).",
+            l5["recessed_trays"].as_array().map_or(4, Vec::len),
+        ),
+        live_summary: format!(
+            "Contract: RECOVERY_CONTRACT {} ({} B, sha256 {}) · {} core discovery tools.",
+            if rc["present"].as_bool().unwrap_or(false) {
+                "present"
+            } else {
+                "missing"
+            },
+            json_u64(&rc["bytes"]),
+            short_digest(rc["sha256"].as_str().unwrap_or("")),
+            l5["core_discovery_tools"].as_array().map_or(0, Vec::len),
+        ),
+    };
+
+    let l6 = &box_labels["lifetime_experience_continuity"];
+    let e6 = BoxLabelEntry {
+        badge: format!("{:02}", l6["label_number"].as_u64().unwrap_or(6)),
+        title: l6["title"]
+            .as_str()
+            .unwrap_or("Lifetime experience continuity")
+            .to_owned(),
+        guarantees: format!(
+            "Single-event deduplication · {} epistemic source types · identity-level task-surviving development items · non-revisionist late reviews · no host-authored morals.",
+            l6["epistemic_source_types"].as_array().map_or(5, Vec::len),
+        ),
+        live_summary: if let Some(live) = l6["live_experience"].as_object() {
+            format!(
+                "Live: {} events · {} open / {} closed development items · {} relationship notes.",
+                json_u64(live.get("events_total").unwrap_or(&Value::Null)),
+                json_u64(live.get("open_development_items").unwrap_or(&Value::Null)),
+                json_u64(live.get("closed_development_items").unwrap_or(&Value::Null)),
+                json_u64(live.get("relationship_notes_total").unwrap_or(&Value::Null)),
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l7 = &box_labels["off_stage_comparison_setup"];
+    let e7 = BoxLabelEntry {
+        badge: format!("{:02}", l7["label_number"].as_u64().unwrap_or(7)),
+        title: l7["title"]
+            .as_str()
+            .unwrap_or("Off-stage comparison setup")
+            .to_owned(),
+        guarantees: format!(
+            "{} matched blind-twin evaluation · zero live tool or ledger authority · {} scientific verdicts (no single maturity score) · full observed evidence required for adoption.",
+            l7["assessment_tool"].as_str().unwrap_or("persona.assess"),
+            l7["supported_scientific_verdicts"]
+                .as_array()
+                .map_or(6, Vec::len),
+        ),
+        live_summary: if let Some(live) = l7["live_assessment"].as_object() {
+            format!(
+                "Live: {} assessments · {} candidates.",
+                json_u64(live.get("assessments_total").unwrap_or(&Value::Null)),
+                json_u64(live.get("candidates_total").unwrap_or(&Value::Null)),
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l8 = &box_labels["observability_and_full_cost_meter"];
+    let e8 = BoxLabelEntry {
+        badge: format!("{:02}", l8["label_number"].as_u64().unwrap_or(8)),
+        title: l8["title"]
+            .as_str()
+            .unwrap_or("Observability & full cost meter")
+            .to_owned(),
+        guarantees: format!(
+            "Separate ledgers ({}) · unmeasured reported as \"{}\" (never 0) · meters failed calls, retries & assessments · tamper-evident character-use receipts.",
+            summarize_str_list(&l8["separate_cost_ledgers"], 4),
+            l8["unmeasured_metric_sentinel"]
+                .as_str()
+                .unwrap_or("unknown"),
+        ),
+        live_summary: if let Some(live) = l8["live_observability"].as_object() {
+            format!(
+                "Live: {} character-use receipts · {} retained provider outputs.",
+                json_u64(
+                    live.get("character_use_receipts_total")
+                        .unwrap_or(&Value::Null),
+                ),
+                json_u64(
+                    live.get("provider_outputs_retained_total")
+                        .unwrap_or(&Value::Null),
+                ),
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l9 = &box_labels["truthful_migration_policy"];
+    let e9 = BoxLabelEntry {
+        badge: format!("{:02}", l9["label_number"].as_u64().unwrap_or(9)),
+        title: l9["title"]
+            .as_str()
+            .unwrap_or("Truthful migration policy")
+            .to_owned(),
+        guarantees: format!(
+            "Origins ({}) · no ghost second system prompt · synthetic backfilled comparisons blocked · preserves open promises, sleeping stops & Lane C checks.",
+            summarize_str_list(&l9["supported_persona_origins"], 3),
+        ),
+        live_summary: if let Some(live) = l9["live_migration"].as_object() {
+            let origins = live.get("personas_by_origin").unwrap_or(&Value::Null);
+            let lane_c_outbox = json_u64(
+                live.get("unresolved_lane_c_outbox_entries")
+                    .unwrap_or(&Value::Null),
+            );
+            let lane_c_invocations = json_u64(
+                live.get("unresolved_lane_c_invocations")
+                    .unwrap_or(&Value::Null),
+            );
+            let lane_c_total = lane_c_outbox.saturating_add(lane_c_invocations);
+            let lane_c_detail = if lane_c_total == 0 {
+                "0 unresolved Lane C".to_owned()
+            } else {
+                format!(
+                    "{lane_c_total} unresolved Lane C ({lane_c_outbox} outbox, {lane_c_invocations} calls)"
+                )
+            };
+            format!(
+                "Live: origins fresh={}, prose={}, compass={} · {} participations ({} sleeping stops) · {lane_c_detail}.",
+                json_u64(&origins["fresh_seed"]),
+                json_u64(&origins["imported_prose"]),
+                json_u64(&origins["imported_compass"]),
+                json_u64(live.get("participations_total").unwrap_or(&Value::Null)),
+                json_u64(live.get("sleeping_stops_preserved").unwrap_or(&Value::Null)),
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    let l10 = &box_labels["governance_sharing_and_privacy"];
+    let e10 = BoxLabelEntry {
+        badge: format!("{:02}", l10["label_number"].as_u64().unwrap_or(10)),
+        title: l10["title"]
+            .as_str()
+            .unwrap_or("Governance, sharing & privacy")
+            .to_owned(),
+        guarantees: "Private weights never shared on Pegboard · inline enduring warnings · secret scanning & credential redaction at export border · honest local-only erasure.".to_owned(),
+        live_summary: if let Some(live) = l10["live_governance"].as_object() {
+            format!(
+                "Live: {} active / {} resolved Pegboard warnings · {} issued deliveries.",
+                json_u64(live.get("active_pegboard_warnings").unwrap_or(&Value::Null)),
+                json_u64(
+                    live.get("resolved_pegboard_warnings")
+                        .unwrap_or(&Value::Null),
+                ),
+                json_u64(live.get("issued_deliveries_total").unwrap_or(&Value::Null)),
+            )
+        } else {
+            static_hint.to_owned()
+        },
+    };
+
+    vec![e1, e2, e3, e4, e5, e6, e7, e8, e9, e10]
+}
+
+fn load_studio_box_labels(state_root: std::path::PathBuf) -> Result<CachedBoxLabels, String> {
+    let mut notice: Option<String> = None;
+    let value = if !state_root.as_os_str().is_empty() && state_root.exists() {
+        let resolved = state_root
+            .canonicalize()
+            .unwrap_or_else(|_| state_root.clone());
+        if resolved.join("neural.sqlite").is_file() {
+            match ai_personas::neural::store::open_inspection(&resolved) {
+                Ok(db) => ai_personas::neural::manifest::build(Some(&db), Some(resolved.as_path()))
+                    .map_err(|e| e.to_string())?,
+                Err(err) => {
+                    notice = Some(format!(
+                        "Read-only workspace inspection unavailable ({err}); showing static runtime declaration."
+                    ));
+                    ai_personas::neural::manifest::build(None, Some(resolved.as_path()))
+                        .map_err(|e| e.to_string())?
+                }
+            }
+        } else {
+            ai_personas::neural::manifest::build(None, Some(resolved.as_path()))
+                .map_err(|e| e.to_string())?
+        }
+    } else {
+        ai_personas::neural::manifest::build(None, None).map_err(|e| e.to_string())?
+    };
+
+    let pretty_json = serde_json::to_string_pretty(&value)
+        .map_err(|e| format!("Failed to serialize Studio Box Labels manifest: {e}"))?;
+    let schema = value["schema"]
+        .as_str()
+        .unwrap_or(ai_personas::neural::manifest::SCHEMA);
+    let runtime_version = value["runtime_version"]
+        .as_str()
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let store_format = value["store_format"]
+        .as_str()
+        .unwrap_or(ai_personas::neural::manifest::STORE_FORMAT);
+    let workspace_inspected = value["workspace_inspected"].as_bool().unwrap_or(false);
+    let labels = summarize_box_labels(&value["box_labels"]);
+
+    Ok(CachedBoxLabels {
+        meta_line: format!("{schema} · v{runtime_version} · {store_format}"),
+        workspace_inspected,
+        labels,
+        pretty_json,
+        notice,
+    })
+}
+
 pub(in crate::desktop::neural) struct Form {
     pub(super) active_tab: SettingsTab,
     choice: Option<Choice>,
@@ -502,6 +948,7 @@ pub(in crate::desktop::neural) struct Form {
     colab_switch_force_cancel: bool,
     resume_workspace_after_colab: bool,
     workspace_colab_model: Option<String>,
+    colab_session_check_started: Option<std::time::Instant>,
     footer_height_cache: Option<((bool, bool, bool, bool), f32)>,
     codex_switch_model: String,
     codex_switch_effort: String,
@@ -529,6 +976,11 @@ pub(in crate::desktop::neural) struct Form {
     edit_effort: String,
     edit_reason: String,
     local_error: Option<String>,
+    box_labels: Option<CachedBoxLabels>,
+    box_labels_root: Option<std::path::PathBuf>,
+    box_labels_error: Option<String>,
+    box_labels_rx: Option<std::sync::mpsc::Receiver<Result<CachedBoxLabels, String>>>,
+    box_labels_copied: bool,
 }
 
 impl Drop for Form {
@@ -725,6 +1177,31 @@ impl Form {
         } else if let Some(active_model) = &workspace_colab_model {
             colab.set_selected_model_fallback(active_model);
         }
+        // Seed initial live Compute Units balance from `app.llm_tracker.colab_live` so
+        // Frame 1 immediately matches the topbar live balance instead of falling back to
+        // a stale boot-time snapshot from `session.json`.
+        if let Some(live_cu) = app
+            .llm_tracker
+            .colab_live
+            .as_ref()
+            .filter(|s| s.connected)
+        {
+            if let Some(balance) = live_cu.balance_compute_units.filter(|b| b.is_finite()) {
+                let mode_matches = ai_personas::colab_cli::ColabAuthMode::parse(&live_cu.auth_mode)
+                    .is_none_or(|m| m == colab.auth_mode());
+                if mode_matches {
+                    colab.seed_usage_info(ai_personas::colab_cli::ColabUsageInfo {
+                        balance_compute_units: balance,
+                        consumption_rate_hourly: live_cu
+                            .consumption_rate_hourly
+                            .filter(|r| r.is_finite() && *r >= 0.0)
+                            .unwrap_or(0.0),
+                        active_assignments: live_cu.active_assignments.unwrap_or(0),
+                        probed_unix: live_cu.retrieved_unix,
+                    });
+                }
+            }
+        }
         let last_colab_auth_mode = colab.auth_mode();
         let cached_colab_signed_in = has_valid_cached_colab_auth(last_colab_auth_mode);
         Self {
@@ -751,6 +1228,7 @@ impl Form {
             colab_switch_force_cancel: false,
             resume_workspace_after_colab: false,
             workspace_colab_model,
+            colab_session_check_started: None,
             footer_height_cache: None,
             codex_switch_model: if any_local {
                 "gpt-5.4".into()
@@ -774,11 +1252,37 @@ impl Form {
             edit_effort: String::new(),
             edit_reason: String::new(),
             local_error: None,
+            box_labels: None,
+            box_labels_root: None,
+            box_labels_error: None,
+            box_labels_rx: None,
+            box_labels_copied: false,
         }
     }
 
     fn poll_async(&mut self, ctx: &egui::Context, app: &mut App) -> Option<Command> {
         self.poll_key_file(ctx);
+        if let Some(rx) = &self.box_labels_rx {
+            match rx.try_recv() {
+                Ok(Ok(cached)) => {
+                    self.box_labels_rx = None;
+                    self.box_labels = Some(cached);
+                    self.box_labels_error = None;
+                }
+                Ok(Err(err)) => {
+                    self.box_labels_rx = None;
+                    self.box_labels = None;
+                    self.box_labels_error = Some(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.box_labels_rx = None;
+                    self.box_labels = None;
+                    self.box_labels_error =
+                        Some("Studio Box Labels inspection stopped unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some((kind, rx)) = &self.file_picker {
             match rx.try_recv() {
                 Ok(chosen) => {
@@ -1359,14 +1863,19 @@ impl Form {
             egui::Margin::same(MODAL_FRAME_MARGIN),
         );
         let frame_chrome = frame.total_margin().sum();
-        let max_inner = (viewport.size() - frame_chrome - egui::vec2(2.0_f32, 2.0_f32))
-            .max(egui::vec2(260.0_f32, 260.0_f32));
+        let max_outer_h = (screen.height() - 48.0_f32).max(360.0_f32);
+        let max_inner_w = (viewport.width() - frame_chrome.x - 2.0_f32).max(260.0_f32);
+        let max_inner_h = (max_outer_h - frame_chrome.y - 2.0_f32)
+            .min((viewport.height() - frame_chrome.y - 2.0_f32).max(200.0_f32))
+            .max(200.0_f32);
         let target_w = (screen.width() * 0.72_f32)
             .clamp(860.0_f32, 1080.0_f32)
-            .min(max_inner.x);
+            .min(max_inner_w)
+            .floor();
         let target_h = (screen.height() * 0.84_f32)
             .clamp(600.0_f32, 900.0_f32)
-            .min(max_inner.y);
+            .min(max_inner_h)
+            .floor();
         let fixed_inner = egui::vec2(target_w, target_h);
 
         let window_id = egui::Id::new("studio-workspace-settings");
@@ -1383,9 +1892,17 @@ impl Form {
         } else {
             "Workspace settings"
         };
+        let operator_desk_open = ctx.memory(|m| {
+            let desk_layer =
+                egui::LayerId::new(egui::Order::Foreground, egui::Id::new("operator-desk"));
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .any(|layer| layer == desk_layer)
+        });
         let dismissible = !app.busy;
-        let allow_scrim = self.is_clean() && !app.workspace_find.open;
-        let allow_escape = !app.workspace_find.open;
+        let allow_scrim = self.is_clean() && !app.workspace_find.open && !operator_desk_open;
+        let allow_escape = !app.workspace_find.open && !operator_desk_open;
 
         let mut header_closed = false;
         let mut close_clicked = false;
@@ -1408,8 +1925,9 @@ impl Form {
             .vscroll(false);
 
         let win_resp = window.show(ctx, |ui| {
-            ui.set_min_size(fixed_inner);
-            ui.set_max_size(fixed_inner);
+            let inner_size = ui.max_rect().size().min(fixed_inner);
+            ui.set_min_size(inner_size);
+            ui.set_max_size(inner_size);
             let p = theme::palette(ui);
 
             // ── Pinned Top Header (title + settings tabs) ──
@@ -1424,8 +1942,20 @@ impl Form {
             }
             let body_fresh = fresh || tab_changed;
 
-            // Reserve exact footer height so the pinned bottom footer never clips off-screen
-            // and the modal never jumps vertically when sections toggle.
+            // Drain any ready Colab background probe results before measuring footer
+            // reservation and rendering the top status banner so both stay in lockstep.
+            if self.active_tab == SettingsTab::Connection && self.choice == Some(Choice::Colab) {
+                if self.colab.is_probing() {
+                    self.colab_session_check_started
+                        .get_or_insert_with(std::time::Instant::now);
+                }
+                let _ = self.colab.poll(ctx);
+                self.sync_cached_colab_auth();
+            }
+
+            // Reserve exact footer height + inter-widget spacing + bottom clearance so
+            // the pinned bottom footer (`Ctrl+Enter to apply`, `Close`, primary CTA) is
+            // always 100% visible, unclipped, and clickable at any screen height.
             let has_summary_pre = self.active_tab == SettingsTab::Connection
                 && matches!(self.choice, Some(Choice::Colab | Choice::LocalLlm));
             let has_action_pre = self.has_colab_action_required();
@@ -1435,30 +1965,39 @@ impl Form {
                 app.error.is_some(),
                 has_action_pre,
             );
-            let est_footer_h = 54.0_f32
-                + if has_summary_pre { 26.0_f32 } else { 0.0_f32 }
-                + if app.submitting_dialog { 28.0_f32 } else { 0.0_f32 }
-                + if app.error.is_some() { 54.0_f32 } else { 0.0_f32 }
-                + if has_action_pre { 48.0_f32 } else { 0.0_f32 };
+            let est_footer_h = 60.0_f32
+                + if has_summary_pre { 32.0_f32 } else { 0.0_f32 }
+                + if app.submitting_dialog { 30.0_f32 } else { 0.0_f32 }
+                + if app.error.is_some() { 64.0_f32 } else { 0.0_f32 }
+                + if has_action_pre { 58.0_f32 } else { 0.0_f32 };
+            let avail_h = ui.available_height().max(120.0_f32);
+            let body_footer_gap = ui.spacing().item_spacing.y;
+            let footer_bottom_safety = 4.0_f32;
+            let min_body_h = 80.0_f32;
+            let max_footer_h =
+                (avail_h - min_body_h - body_footer_gap - footer_bottom_safety).max(60.0_f32);
             let reserved_footer_h = self
                 .footer_height_cache
                 .filter(|(k, _)| *k == footer_key)
-                .map(|(_, h)| h)
+                .map(|(_, h)| h.max(44.0_f32))
                 .unwrap_or(est_footer_h)
-                .min((ui.available_height() - 120.0_f32).max(54.0_f32));
-            let body_h = (ui.available_height() - reserved_footer_h).max(120.0_f32);
+                .min(max_footer_h);
+            let body_h = (avail_h - reserved_footer_h - body_footer_gap - footer_bottom_safety)
+                .max(min_body_h);
+            let body_w = ui.available_width().max(1.0_f32);
 
             // ── Single Scrollable Middle Body ──
             let mut outcome_opt: Option<SettingsBodyOutcome> = None;
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), body_h),
+                egui::vec2(body_w, body_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    ui.set_min_size(egui::vec2(ui.available_width(), body_h));
-                    ui.set_max_size(egui::vec2(ui.available_width(), body_h));
+                    ui.set_min_size(egui::vec2(body_w, body_h));
+                    ui.set_max_size(egui::vec2(body_w, body_h));
                     let mut area = egui::ScrollArea::vertical()
                         .id_salt(active_scroll_identity)
                         .max_height(body_h)
+                        .min_scrolled_height(body_h.min(64.0_f32))
                         .auto_shrink([false, false]);
                     if body_fresh {
                         area = area.vertical_scroll_offset(0.0_f32);
@@ -1491,7 +2030,13 @@ impl Form {
                 start_workspace = outcome.start_workspace;
             }
             if let Some(archive) = outcome.backup_path {
-                app.command(ctx, Command::Backup { archive });
+                app.command(
+                    ctx,
+                    Command::Backup {
+                        archive,
+                        allow_secrets: false,
+                    },
+                );
             }
 
             let shortcut_submit = consume_submit_shortcut(
@@ -1509,21 +2054,24 @@ impl Form {
                 ui.add_space(6.0_f32);
 
                 if app.submitting_dialog {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        design::inline_calm_spinner(ui, 13.0_f32, p.accent);
-                        let submitting_text = ctx
-                            .data(|d| {
-                                d.get_temp::<&'static str>(egui::Id::new(
-                                    SETTINGS_SUBMITTING_LABEL_ID,
-                                ))
-                            })
-                            .unwrap_or("Applying connection…");
-                        ui.label(
-                            RichText::new(submitting_text)
-                                .size(theme::SMALL_TEXT)
-                                .color(p.muted),
-                        );
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 18.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0_f32;
+                            design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                            let submitting_text = ctx
+                                .data(|d| {
+                                    d.get_temp::<&'static str>(egui::Id::new(
+                                        SETTINGS_SUBMITTING_LABEL_ID,
+                                    ))
+                                })
+                                .unwrap_or("Applying connection…");
+                            ui.label(
+                                RichText::new(submitting_text)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.muted),
+                            );
+                        });
                     });
                     ui.add_space(5.0_f32);
                 }
@@ -1559,18 +2107,23 @@ impl Form {
                 }
 
                 if let Some(summary) = outcome.selection_summary.as_deref() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        ui.label(
-                            design::semibold("Selected:", 12.0_f32).color(p.muted_subtle()),
-                        );
-                        let lbl = ui.add(
-                            egui::Label::new(design::mono_bold(summary, 11.5_f32).color(p.text))
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 18.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            ui.label(
+                                design::semibold("Selected:", 12.0_f32).color(p.muted_subtle()),
+                            );
+                            let lbl = ui.add(
+                                egui::Label::new(
+                                    design::mono_bold(summary, 11.5_f32).color(p.text),
+                                )
                                 .truncate(),
-                        );
-                        if let Some(tip) = outcome.selection_summary_hover.as_deref() {
-                            lbl.on_hover_text(tip);
-                        }
+                            );
+                            if let Some(tip) = outcome.selection_summary_hover.as_deref() {
+                                lbl.on_hover_text(tip);
+                            }
+                        });
                     });
                     ui.add_space(6.0_f32);
                 }
@@ -1645,7 +2198,7 @@ impl Form {
                 });
             });
 
-            let actual_footer_h = footer_resp.response.rect.height();
+            let actual_footer_h = footer_resp.response.rect.height().ceil();
             let actual_key = (
                 outcome.selection_summary.is_some(),
                 app.submitting_dialog,
@@ -1705,6 +2258,9 @@ impl Form {
             if scrim_clicked || escape_pressed {
                 dismissed = true;
             }
+        }
+        if dismissed {
+            ctx.request_repaint();
         }
         let keep_open = !dismissed;
         if keep_open {
@@ -2025,7 +2581,7 @@ impl Form {
                 }
                 self.local_error = None;
                 let target_path = if !self.openrouter_key_file.trim().is_empty() {
-                    journal::expand(std::path::Path::new(self.openrouter_key_file.trim()))
+                    helpers::expand(std::path::Path::new(self.openrouter_key_file.trim()))
                 } else {
                     default_openrouter_key_path()
                 };
@@ -2070,7 +2626,7 @@ impl Form {
                     ),
                 });
                 Some(Command::ConnectPlatform {
-                    platform_key_file: journal::expand(std::path::Path::new(self.key_file.trim())),
+                    platform_key_file: helpers::expand(std::path::Path::new(self.key_file.trim())),
                 })
             }
             Some(Choice::Codex) => {
@@ -2087,11 +2643,11 @@ impl Form {
                     }
                 });
                 Some(Command::ConnectCodex(AuthRoute {
-                    codex_executable: journal::expand(std::path::Path::new(
+                    codex_executable: helpers::expand(std::path::Path::new(
                         self.codex.executable.trim(),
                     )),
-                    host_home: journal::expand(std::path::Path::new(self.codex.host_home.trim())),
-                    codex_home: journal::expand(std::path::Path::new(self.codex.codex_home.trim())),
+                    host_home: helpers::expand(std::path::Path::new(self.codex.host_home.trim())),
+                    codex_home: helpers::expand(std::path::Path::new(self.codex.codex_home.trim())),
                 }))
             }
         }
@@ -2158,10 +2714,60 @@ impl Form {
                 && s(c, "scope").starts_with("persona:")
                 && c["origin"]["kind"] == "runtime"
         });
+        let colab_initial_probing = self.choice == Some(Choice::Colab) && self.colab.is_probing();
+        if self.choice == Some(Choice::Colab) {
+            if colab_initial_probing {
+                self.colab_session_check_started
+                    .get_or_insert_with(std::time::Instant::now);
+            }
+            let _ = self.colab.poll(ctx);
+            self.sync_cached_colab_auth();
+        }
+        let cached_live_colab = self.colab.live_state();
+        let cached_live_starting =
+            cached_live_colab.is_some_and(|s| s.status.eq_ignore_ascii_case("starting"));
+        let cached_live_running = cached_live_colab.is_some_and(|s| {
+            !s.status.eq_ignore_ascii_case("starting") && !s.status.eq_ignore_ascii_case("stopped")
+        });
+        let colab_live_hw = self
+            .colab
+            .running_instance_label()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cached_live_colab.map(|s| s.accelerator.short_label(s.high_mem).to_owned())
+            });
         let colab_running = self.colab.is_live_bridge_ready();
         let colab_booting = self.colab.is_starting()
+            || cached_live_starting
             || ai_personas::colab_cli::in_flight_colab_boot_status().is_some();
         let colab_stopping = self.colab.is_stopping();
+        let colab_has_cached_live = colab_live_hw.is_some() || cached_live_running;
+        let colab_probing_now =
+            colab_initial_probing || self.colab.is_probing() || self.colab_probing();
+        if colab_running
+            || colab_booting
+            || colab_stopping
+            || (!colab_has_cached_live && !colab_probing_now)
+        {
+            self.colab_session_check_started = None;
+        } else if colab_has_cached_live || colab_probing_now {
+            self.colab_session_check_started
+                .get_or_insert_with(std::time::Instant::now);
+        }
+        let colab_check_elapsed_secs = self
+            .colab_session_check_started
+            .map_or(0.0_f32, |t| t.elapsed().as_secs_f32());
+        let colab_checking_session = !colab_running
+            && !colab_booting
+            && !colab_stopping
+            && (colab_probing_now
+                || (colab_has_cached_live && colab_check_elapsed_secs < 12.0_f32));
+        let colab_live_unverified = !colab_running
+            && !colab_booting
+            && !colab_stopping
+            && !colab_checking_session
+            && colab_has_cached_live;
         if run_active {
             let target_hw = self
                 .colab
@@ -2188,7 +2794,7 @@ impl Form {
                                 format!(
                                     "Finishing active turn before switching Google Colab to {target_hw}… Your workspace run will automatically resume once connected."
                                 )
-                            } else if colab_running {
+                            } else if colab_running || colab_has_cached_live {
                                 format!(
                                     "Closing workspace runner before switching Google Colab to {target_hw}… Your workspace run will automatically resume once connected."
                                 )
@@ -2224,40 +2830,127 @@ impl Form {
                     });
                 ui.add_space(8.0_f32);
             } else {
-                let msg = if self.choice == Some(Choice::Colab) {
+                let (banner_tone, show_spinner, msg) = if self.choice == Some(Choice::Colab) {
                     if colab_booting {
-                        "Workspace run is open while Google Colab is provisioning below. You can finish the run or adjust your GPU/TPU & model once startup settles."
-                            .to_owned()
-                    } else if colab_stopping {
-                        "Workspace run is open while Google Colab is stopping below.".to_owned()
-                    } else if !colab_running && all_personas_paused {
-                        format!(
-                            "Workspace run is open, but Colab is stopped and personas are paused. Configure your GPU/TPU & model below and click “Start {target_hw} & Resume” to start Colab and resume."
+                        (
+                            palette.teal,
+                            false,
+                            "Workspace run is open while Google Colab is provisioning below. You can finish the run or adjust your GPU/TPU & model once startup settles."
+                                .to_owned(),
                         )
-                    } else if !colab_running {
+                    } else if colab_stopping {
+                        (
+                            palette.amber,
+                            false,
+                            "Workspace run is open while Google Colab is stopping below."
+                                .to_owned(),
+                        )
+                    } else if colab_checking_session {
+                        let checking_msg = match (colab_live_hw.as_deref(), all_personas_paused) {
+                            (Some(hw), true) => format!(
+                                "Checking live Colab session ({hw})… Personas are currently paused; once verified below, click Resume to continue or switch hardware below."
+                            ),
+                            (Some(hw), false) => format!(
+                                "Checking live Colab session ({hw})… Verifying loopback bridge health below."
+                            ),
+                            (None, true) => "Checking live Colab session… Personas are currently paused while session status is verified below.".to_owned(),
+                            (None, false) => "Checking live Colab session… Verifying authentication and loopback bridge status below.".to_owned(),
+                        };
+                        (palette.teal, true, checking_msg)
+                    } else if colab_running {
+                        if all_personas_paused {
+                            let live_msg = match colab_live_hw.as_deref() {
+                                Some(hw) => format!(
+                                    "Colab session is live ({hw}); personas are currently paused — click Resume to continue, or pick another GPU/TPU & model below to switch."
+                                ),
+                                None => "Colab session is live; personas are currently paused — click Resume to continue, or pick another GPU/TPU & model below to switch."
+                                    .to_owned(),
+                            };
+                            (palette.teal, false, live_msg)
+                        } else {
+                            (
+                                palette.amber,
+                                false,
+                                "Workspace run is active. Pick another GPU/TPU or model below and click “Finish Turn & Switch” (or “Switch Now” to cancel in-flight turns immediately)."
+                                    .to_owned(),
+                            )
+                        }
+                    } else if colab_live_unverified {
+                        let unverified_msg = match (colab_live_hw.as_deref(), all_personas_paused) {
+                            (Some(hw), true) => format!(
+                                "Colab session ({hw}) is active, but the loopback bridge is busy or unreachable and personas are paused. Check session status below or reconnect."
+                            ),
+                            (Some(hw), false) => format!(
+                                "Colab session ({hw}) is active, but the loopback bridge is busy or unreachable. Check session status below or reconnect."
+                            ),
+                            (None, true) => "A Colab session is active, but the loopback bridge is busy or unreachable and personas are paused. Check session status below or reconnect.".to_owned(),
+                            (None, false) => "A Colab session is active, but the loopback bridge is busy or unreachable. Check session status below or reconnect.".to_owned(),
+                        };
+                        (palette.amber, false, unverified_msg)
+                    } else if all_personas_paused {
+                        (
+                            palette.amber,
+                            false,
+                            format!(
+                                "Workspace run is open, but Colab is stopped and personas are paused. Configure your GPU/TPU & model below and click “Start {target_hw} & Resume” to start Colab and resume."
+                            ),
+                        )
+                    } else {
                         let cta = if has_active_turns {
                             format!("Finish Turn & Start {target_hw}")
                         } else {
                             format!("Start {target_hw} & Resume")
                         };
-                        format!(
-                            "Workspace run is open, but Colab is currently stopped. Configure your GPU/TPU & model below and click “{cta}” to start Colab and reconnect."
+                        (
+                            palette.amber,
+                            false,
+                            format!(
+                                "Workspace run is open, but Colab is currently stopped. Configure your GPU/TPU & model below and click “{cta}” to start Colab and reconnect."
+                            ),
                         )
-                    } else if all_personas_paused {
-                        "Workspace run is open, and all personas are paused. Inspect your running Colab instance below, or pick another GPU/TPU & model to switch and resume."
-                            .to_owned()
-                    } else {
-                        "Workspace run is active. Pick another GPU/TPU or model below and click “Finish Turn & Switch” (or “Switch Now” to cancel in-flight turns immediately)."
-                            .to_owned()
                     }
                 } else if all_personas_paused {
-                    "A workspace run is open, but all personas are paused. Finish the run before switching to another provider (or select Google Colab to start or switch instances)."
-                        .to_owned()
+                    (
+                        palette.amber,
+                        false,
+                        "A workspace run is open, but all personas are paused. Finish the run before switching to another provider (or select Google Colab to start or switch instances)."
+                            .to_owned(),
+                    )
                 } else {
-                    "A workspace run is currently active. Finish the run before switching to another provider (or select Google Colab to drain & switch instances)."
-                        .to_owned()
+                    (
+                        palette.amber,
+                        false,
+                        "A workspace run is currently active. Finish the run before switching to another provider (or select Google Colab to drain & switch instances)."
+                            .to_owned(),
+                    )
                 };
-                modal_notice(ui, palette.amber, &msg);
+                if show_spinner {
+                    let fill = palette.wash(banner_tone);
+                    let ink = palette.ink_on(banner_tone, fill);
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(0.8_f32, palette.border_for(banner_tone)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                design::inline_calm_spinner(ui, 13.0_f32, ink);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&msg)
+                                            .size(theme::SMALL_TEXT)
+                                            .color(ink),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                } else {
+                    modal_notice(ui, banner_tone, &msg);
+                }
                 ui.add_space(6.0_f32);
                 app.finish_run_button(ui);
                 ui.add_space(8.0_f32);
@@ -2340,6 +3033,7 @@ impl Form {
             self.pending_colab_drain_switch = false;
             self.colab_switch_force_cancel = false;
             self.resume_workspace_after_colab = false;
+            self.colab_session_check_started = None;
             if prev_choice == Some(Choice::LocalLlm) && self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }
@@ -2677,10 +3371,10 @@ impl Form {
                 if !self.colab.auto_stop_on_exit() {
                     match cu_rate_desc.as_deref() {
                         Some(rate) => hover.push_str(&format!(
-                            " Warning: Auto-stop is OFF — Colab VM stays running & burning compute units ({rate}) after Studio exits."
+                            " Warning: Stays on at exit — Colab VM stays running & burning compute units ({rate}) after Studio exits (exit auto-stop is off, separate from Colab's remote idle timeout)."
                         )),
                         None => hover.push_str(
-                            " Warning: Auto-stop is OFF — Colab VM stays running & burning compute units after Studio exits.",
+                            " Warning: Stays on at exit — Colab VM stays running & burning compute units after Studio exits (exit auto-stop is off, separate from Colab's remote idle timeout).",
                         ),
                     }
                 }
@@ -3085,8 +3779,11 @@ impl Form {
             };
         }
 
-        let live_colab = ai_personas::colab_cli::load_live_colab_state()
-            .filter(|s| s.status.eq_ignore_ascii_case("running") && !s.model_id.trim().is_empty());
+        let live_colab = self
+            .colab
+            .live_state()
+            .filter(|s| s.status.eq_ignore_ascii_case("running") && !s.model_id.trim().is_empty())
+            .cloned();
         let effective_persona_model = |settings: &Value| -> (String, Option<String>) {
             let stored = s(settings, "model").trim();
             if parse_access_mode(&settings["mode"]) == Some(AccessMode::ColabCli) {
@@ -3615,6 +4312,12 @@ impl Form {
             }
         });
 
+        ui.add_space(12.0_f32);
+        design::divider_h(ui);
+        ui.add_space(12.0_f32);
+
+        self.show_studio_box_labels_section(ui, ctx, app, p);
+
         SettingsBodyOutcome {
             immediate_command: async_cmd,
             start_workspace: false,
@@ -3630,5 +4333,194 @@ impl Form {
             colab_action_required: None,
             backup_path,
         }
+    }
+
+    fn trigger_box_labels_inspect(&mut self, ctx: &egui::Context, root: &std::path::Path) {
+        let state_root = root.to_path_buf();
+        self.box_labels_root = Some(state_root.clone());
+        self.box_labels_error = None;
+        self.box_labels_copied = false;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = load_studio_box_labels(state_root);
+            let _ = tx.send(result);
+            wake_ctx.request_repaint();
+        });
+        self.box_labels_rx = Some(rx);
+        ctx.request_repaint();
+    }
+
+    fn show_studio_box_labels_section(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        app: &App,
+        p: theme::Palette,
+    ) {
+        if self
+            .box_labels_root
+            .as_ref()
+            .is_some_and(|r| r != &app.root)
+            && self.box_labels_rx.is_none()
+        {
+            self.box_labels = None;
+            self.box_labels_error = None;
+            self.box_labels_copied = false;
+        }
+
+        egui::CollapsingHeader::new(
+            design::semibold("Studio Box Labels (10)", 13.5_f32).color(p.text),
+        )
+        .id_salt("settings-studio-box-labels")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_space(4.0_f32);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Open runtime guarantees and live read-only workspace state. Raw credentials, API keys, tokens, and seed prose are excluded.",
+                    )
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0_f32);
+
+            if self.box_labels.is_none()
+                && self.box_labels_error.is_none()
+                && self.box_labels_rx.is_none()
+            {
+                self.trigger_box_labels_inspect(ctx, &app.root);
+            }
+            let loading = self.box_labels_rx.is_some();
+
+            let mut want_refresh = false;
+            let mut copy_json: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 6.0_f32);
+                let action_label = if loading {
+                    if self.box_labels.is_some() {
+                        "Refreshing…"
+                    } else {
+                        "Inspecting…"
+                    }
+                } else if self.box_labels.is_some() {
+                    "Refresh"
+                } else {
+                    "Inspect Studio Box Labels"
+                };
+                if ui
+                    .add_enabled_ui(!loading, |ui| theme::ghost_btn(ui, action_label))
+                    .inner
+                    .on_hover_text(
+                        "Read-only snapshot of the Ten Studio Box Labels manifest (never locks or mutates the workspace).",
+                    )
+                    .clicked()
+                {
+                    want_refresh = true;
+                }
+                if let Some(cached) = &self.box_labels {
+                    if theme::tinted_btn(ui, "Copy manifest JSON", TEAL)
+                        .on_hover_text(
+                            "Copy the full canonical studio-box-labels-v1 JSON manifest (zero secrets).",
+                        )
+                        .clicked()
+                    {
+                        copy_json = Some(cached.pretty_json.clone());
+                    }
+                    if self.box_labels_copied {
+                        modal_pill(ui, "Copied", p.green);
+                    }
+                    modal_pill(
+                        ui,
+                        if cached.workspace_inspected {
+                            "Live workspace"
+                        } else {
+                            "Static declaration"
+                        },
+                        if cached.workspace_inspected {
+                            TEAL
+                        } else {
+                            p.amber
+                        },
+                    );
+                    ui.label(
+                        RichText::new(cached.meta_line.as_str())
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted_subtle()),
+                    );
+                } else if loading {
+                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                    ui.label(
+                        RichText::new("Inspecting read-only workspace state…")
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                    );
+                }
+            });
+
+            if want_refresh {
+                self.trigger_box_labels_inspect(ctx, &app.root);
+            }
+            if let Some(json) = copy_json {
+                ctx.copy_text(json);
+                self.box_labels_copied = true;
+                ctx.request_repaint();
+            }
+
+            if let Some(err) = &self.box_labels_error {
+                ui.add_space(6.0_f32);
+                modal_notice(ui, theme::CORAL, err.as_str());
+            }
+
+            if let Some(cached) = &self.box_labels {
+                if let Some(notice) = &cached.notice {
+                    ui.add_space(6.0_f32);
+                    modal_notice(ui, p.amber, notice.as_str());
+                }
+                ui.add_space(8.0_f32);
+                for (idx, entry) in cached.labels.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(6.0_f32);
+                    }
+                    egui::Frame::new()
+                        .fill(if p.dark { p.plinth } else { p.header })
+                        .stroke(Stroke::new(0.8_f32, p.hairline))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 3.0_f32);
+                                modal_pill(ui, entry.badge.as_str(), TEAL);
+                                ui.label(
+                                    design::semibold(entry.title.as_str(), 13.0_f32).color(p.text),
+                                );
+                            });
+                            ui.add_space(3.0_f32);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(entry.guarantees.as_str())
+                                        .size(12.0_f32)
+                                        .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(2.0_f32);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(entry.live_summary.as_str())
+                                        .size(11.5_f32)
+                                        .color(p.muted_subtle()),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+            }
+        });
     }
 }

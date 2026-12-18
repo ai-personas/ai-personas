@@ -1,6 +1,6 @@
 # P124 rear adhesive · BC-17 Rev A
 
-**[Original cutter ZIP](BC17-A-cut-package.zip)** · [Mara’s dispatch](shop-dispatch.txt) · [Shop drawing](BC-17-A.txt) · [Study and operator findings](../../docs/solar-bond-strip.md).
+**[Original cutter ZIP](BC17-A-cut-package.zip)** · [Mara’s dispatch](shop-dispatch.txt) · [Shop drawing](BC-17-A.txt).
 
 The one-piece SVG meets the shop drawing on the full specified tolerance stack. Inside the ZIP, `PLACEMENT.txt` gives the orientation and datum; `DIMENSIONAL-CHECK.txt` is the issuer’s calculation. The two limit conditions at the wire aisle leave no extra margin for errors **outside** the stated allowance.
 

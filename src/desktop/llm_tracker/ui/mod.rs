@@ -20,7 +20,11 @@ pub use fmt::{
     fmt_usd_short,
 };
 
-use self::fmt::{badge, clip_str, plural, segmented_tabs_tagged};
+use self::fmt::{
+    badge, clip_str, fmt_billed_usd, fmt_billed_usd_short, fmt_bytes_compact,
+    fmt_colab_cu_compact, fmt_market_equiv_usd, fmt_market_equiv_usd_short,
+    fmt_tokens_with_unknown, plural, segmented_tabs_tagged,
+};
 use super::{
     pricing::now_unix,
     store::{
@@ -89,9 +93,19 @@ pub fn paint_topbar_pill(
     } else {
         0.0
     };
+    let colab_est_str = (colab_est_cu > 0.005).then(|| fmt_colab_cu_compact(colab_est_cu));
+    let is_colab_billed = is_colab_only
+        || (summary.has_data
+            && summary.actual_usd <= 0.0005
+            && colab_est_cu > 0.005
+            && summary.open_weight_tokens.saturating_mul(2) >= summary.total_tokens);
+    let has_unknown_cost = summary.unreported_cost_calls > 0 && !is_colab_billed;
+    let tok_label = fmt_tokens_with_unknown(summary.total_tokens, summary.unreported_token_calls);
     let tone = if has_alert {
         alert_tone
-    } else if summary.has_data && is_colab_only {
+    } else if has_unknown_cost {
+        p.amber
+    } else if summary.has_data && is_colab_billed {
         p.blue
     } else if summary.has_data {
         p.teal
@@ -106,26 +120,23 @@ pub fn paint_topbar_pill(
             if compact {
                 colab_bal
                     .map(|bal| format!("Low CU · {bal:.1}"))
-                    .unwrap_or_else(|| format!("Low CU · {}", compact_tokens(summary.total_tokens)))
+                    .unwrap_or_else(|| format!("Low CU · {tok_label}"))
             } else {
                 colab_bal
                     .map(|bal| format!("Low Colab CU · {bal:.1} CU left"))
-                    .unwrap_or_else(|| {
-                        format!("Low Colab CU · {} tok", compact_tokens(summary.total_tokens))
-                    })
+                    .unwrap_or_else(|| format!("Low Colab CU · {tok_label} tok"))
             }
         } else if alert_is_disconnect {
-            format!("502 disconnect · {}", compact_tokens(summary.total_tokens))
+            format!("502 disconnect · {tok_label}")
         } else if compact {
-            format!("Quota alert · {}", compact_tokens(summary.total_tokens))
-        } else if summary.actual_usd > 0.0005 {
+            format!("Quota alert · {tok_label}")
+        } else if summary.actual_usd > 0.0005 || has_unknown_cost {
             format!(
-                "Quota alert · {} tok · {} billed",
-                compact_tokens(summary.total_tokens),
-                fmt_usd_short(summary.actual_usd)
+                "Quota alert · {tok_label} tok · {} billed",
+                fmt_billed_usd_short(summary.actual_usd, summary.unreported_cost_calls)
             )
         } else {
-            format!("Quota alert · {} tok", compact_tokens(summary.total_tokens))
+            format!("Quota alert · {tok_label} tok")
         }
     } else if !summary.has_data {
         if is_colab_empty {
@@ -152,71 +163,101 @@ pub fn paint_topbar_pill(
             "API · 0 tok".to_owned()
         }
     } else if compact {
-        if is_colab_only {
-            if let Some(cu) = colab_bal {
-                format!("Colab · {} · {cu:.1} CU", compact_tokens(summary.total_tokens))
-            } else {
-                format!("Colab · {}", compact_tokens(summary.total_tokens))
+        if is_colab_billed {
+            match (colab_est_str.as_deref(), colab_bal) {
+                (Some(est), Some(bal)) => {
+                    format!("Colab · {tok_label} · ~{est} CU · {bal:.1} left")
+                }
+                (None, Some(bal)) => format!("Colab · {tok_label} · {bal:.1} CU left"),
+                (Some(est), None) => format!("Colab · {tok_label} · ~{est} CU"),
+                (None, None) => format!("Colab · {tok_label}"),
             }
-        } else if is_local_only {
-            format!("Local · {}", compact_tokens(summary.total_tokens))
+        } else if is_local_only && !has_unknown_cost {
+            format!("Local · {tok_label}")
         } else if is_open_weight {
-            format!("Open-weight · {}", compact_tokens(summary.total_tokens))
+            format!("Open-weight · {tok_label}")
         } else {
             let prefix = if global_label { "API " } else { "" };
-            if summary.actual_usd > 0.0005 {
+            if has_unknown_cost {
                 format!(
-                    "{prefix}{} · {}",
-                    compact_tokens(summary.total_tokens),
-                    fmt_usd_short(summary.actual_usd)
+                    "{prefix}{tok_label} · {}",
+                    fmt_billed_usd_short(summary.actual_usd, summary.unreported_cost_calls)
                 )
+            } else if summary.actual_usd > 0.0005 {
+                format!("{prefix}{tok_label} · {}", fmt_usd_short(summary.actual_usd))
+            } else if summary.unreported_token_calls > 0 && summary.total_tokens == 0 {
+                format!("{prefix}tokens unknown (+{} unk)", summary.unreported_token_calls)
+            } else if summary.unreported_token_calls > 0 {
+                if summary.market_equiv_usd > 1e-9 {
+                    format!(
+                        "{prefix}{tok_label} · ~{} +{} unk",
+                        fmt_usd_short(summary.market_equiv_usd),
+                        summary.unreported_token_calls,
+                    )
+                } else {
+                    format!("{prefix}{tok_label} · +{} unk", summary.unreported_token_calls)
+                }
             } else {
                 format!(
-                    "{prefix}{} · ~{}",
-                    compact_tokens(summary.total_tokens),
+                    "{prefix}{tok_label} · ~{}",
                     fmt_usd_short(summary.market_equiv_usd)
                 )
             }
         }
     } else {
-        let tok = compact_tokens(summary.total_tokens);
         let cache_part = summary
             .cache_hit_pct
             .map(|pct| format!(" · {:.0}% cache", pct))
             .unwrap_or_default();
-        if is_colab_only {
-            if let Some(bal) = colab_bal {
-                format!("Colab · {tok} tok{cache_part} · {bal:.1} CU left")
-            } else if colab_est_cu > 0.005 {
-                format!("Colab · {tok} tok{cache_part} · ~{colab_est_cu:.2} CU")
-            } else {
-                format!("Colab · {tok} tok{cache_part} · $0 API")
+        if is_colab_billed {
+            match (colab_est_str.as_deref(), colab_bal) {
+                (Some(est), Some(bal)) => {
+                    format!("Colab · {tok_label} tok{cache_part} · ~{est} CU · {bal:.1} left")
+                }
+                (None, Some(bal)) => {
+                    format!("Colab · {tok_label} tok{cache_part} · {bal:.1} CU left")
+                }
+                (Some(est), None) => {
+                    format!("Colab · {tok_label} tok{cache_part} · ~{est} CU")
+                }
+                (None, None) => format!("Colab · {tok_label} tok{cache_part} · $0 API"),
             }
-        } else if is_local_only {
-            format!("Local · {tok} tok{cache_part} · $0 API")
+        } else if is_local_only && !has_unknown_cost {
+            format!("Local · {tok_label} tok{cache_part} · $0 API")
         } else if is_open_weight {
-            format!("Open-weight · {tok} tok{cache_part} · $0 API")
+            format!("Open-weight · {tok_label} tok{cache_part} · $0 API")
         } else {
             let prefix = if global_label { "API · " } else { "" };
-            let cost_part = if summary.actual_usd > 0.0005
+            let cost_part = if has_unknown_cost {
+                fmt_billed_usd_short(summary.actual_usd, summary.unreported_cost_calls)
+            } else if summary.actual_usd > 0.0005
                 && (summary.actual_usd - summary.market_equiv_usd).abs() < 0.01
             {
                 fmt_usd_short(summary.actual_usd)
             } else {
+                let actual_label =
+                    if summary.actual_usd <= 1e-9 && summary.measured_cost_calls == 0 {
+                        "unbilled".to_owned()
+                    } else {
+                        fmt_usd_short(summary.actual_usd)
+                    };
                 format!(
-                    "{} / ~{} eq",
-                    fmt_usd_short(summary.actual_usd),
-                    fmt_usd_short(summary.market_equiv_usd)
+                    "{actual_label} / {} eq",
+                    fmt_market_equiv_usd_short(
+                        summary.market_equiv_usd,
+                        summary.total_tokens,
+                        summary.unreported_token_calls,
+                    )
                 )
             };
-            format!("{prefix}{tok} tok{cache_part} · {cost_part}")
+            format!("{prefix}{tok_label} tok{cache_part} · {cost_part}")
         }
     };
 
     let fill = if has_alert {
         p.panel
             .lerp_to_gamma(alert_tone, if dark { 0.22 } else { 0.14 })
-    } else if summary.has_data && is_colab_only {
+    } else if summary.has_data && is_colab_billed {
         p.panel
             .lerp_to_gamma(p.blue, if dark { 0.14 } else { 0.09 })
     } else if summary.has_data {
@@ -227,7 +268,7 @@ pub fn paint_topbar_pill(
     };
     let border = if has_alert {
         alert_tone.gamma_multiply(0.72)
-    } else if summary.has_data && is_colab_only {
+    } else if summary.has_data && is_colab_billed {
         p.blue.gamma_multiply(0.55)
     } else if summary.has_data {
         p.teal.gamma_multiply(0.45)
@@ -285,7 +326,7 @@ pub fn paint_topbar_pill(
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
-            let title = if is_colab_only || is_colab_empty {
+            let title = if is_colab_billed || is_colab_empty {
                 "Live Google Colab CLI Tracker"
             } else if is_local_only || is_local_empty {
                 "Live Local LLM Tracker"
@@ -294,7 +335,7 @@ pub fn paint_topbar_pill(
             } else {
                 "Live LLM API Tracker"
             };
-            let spend_label = if is_colab_only
+            let spend_label = if is_colab_billed
                 || is_colab_empty
                 || is_local_only
                 || is_local_empty
@@ -304,14 +345,77 @@ pub fn paint_topbar_pill(
             } else {
                 "Actual paid"
             };
+            let tokens_tip = if summary.unreported_token_calls > 0 && summary.total_tokens == 0 {
+                format!(
+                    "unknown ({} {} unreported)",
+                    summary.unreported_token_calls,
+                    plural(summary.unreported_token_calls, "call", "calls")
+                )
+            } else if summary.unreported_token_calls > 0 {
+                format!(
+                    "{} (+ {} {} unreported)",
+                    fmt_int(summary.total_tokens),
+                    summary.unreported_token_calls,
+                    plural(summary.unreported_token_calls, "call", "calls")
+                )
+            } else {
+                fmt_int(summary.total_tokens)
+            };
+            let actual_tip = if is_colab_billed && summary.actual_usd <= 1e-9 {
+                if colab_est_cu > 0.005 {
+                    format!("~{colab_est_cu:.2} CU (Colab compute)")
+                } else {
+                    "$0.00 (Colab compute)".to_owned()
+                }
+            } else if summary.actual_usd <= 1e-9
+                && summary.measured_cost_calls == 0
+                && summary.unreported_cost_calls == 0
+            {
+                "unbilled / plan".to_owned()
+            } else {
+                fmt_billed_usd(summary.actual_usd, summary.unreported_cost_calls)
+            };
             let mut tip = format!(
-                "{title} ({} {})\nTokens: {}\n{spend_label}: {}\nCommercial API market value (hypothetical): ~{}",
+                "{title} ({} {})\nTokens: {tokens_tip}\n{spend_label}: {actual_tip} (measured {} across {} {}, est. {})\nCommercial API market value (hypothetical): {}",
                 fmt_int(summary.calls),
                 plural(summary.calls, "call", "calls"),
-                fmt_int(summary.total_tokens),
-                fmt_usd(summary.actual_usd),
-                fmt_usd(summary.market_equiv_usd),
+                fmt_usd(summary.measured_usd),
+                fmt_int(summary.measured_cost_calls),
+                plural(summary.measured_cost_calls, "call", "calls"),
+                fmt_usd(summary.estimated_usd),
+                fmt_market_equiv_usd(
+                    summary.market_equiv_usd,
+                    summary.total_tokens,
+                    summary.unreported_token_calls,
+                ),
             );
+            if summary.uncertain_calls > 0 {
+                tip.push_str(&format!(
+                    "\nUncertain (Lane C): {} {} dispatched before crash — remote tokens & cost unknown",
+                    summary.uncertain_calls,
+                    plural(summary.uncertain_calls, "call", "calls"),
+                ));
+            }
+            if summary.prompt_bytes > 0
+                || summary.request_bytes > 0
+                || summary.schema_bytes > 0
+                || summary.stream_bytes > 0
+            {
+                let mut byte_parts = Vec::new();
+                if summary.prompt_bytes > 0 {
+                    byte_parts.push(format!("{} prompt", fmt_bytes_compact(summary.prompt_bytes)));
+                }
+                if summary.request_bytes > 0 {
+                    byte_parts.push(format!("{} req", fmt_bytes_compact(summary.request_bytes)));
+                }
+                if summary.schema_bytes > 0 {
+                    byte_parts.push(format!("{} schema", fmt_bytes_compact(summary.schema_bytes)));
+                }
+                if summary.stream_bytes > 0 {
+                    byte_parts.push(format!("{} stream", fmt_bytes_compact(summary.stream_bytes)));
+                }
+                tip.push_str(&format!("\nRaw bytes: {}", byte_parts.join(" · ")));
+            }
             if is_colab_only || is_colab_empty || colab_bal.is_some() || colab_est_cu > 0.005 {
                 if let Some(h) = &colab_hint {
                     if let Some(accel) = &h.accelerator_label {
@@ -320,7 +424,7 @@ pub fn paint_topbar_pill(
                 }
                 if let Some(obs) = summary
                     .colab_observed_cu_delta
-                    .filter(|d| d.is_finite() && *d > 0.005)
+                    .filter(|d| d.is_finite() && *d > 0.005 && (*d - colab_est_cu).abs() > 0.01)
                 {
                     tip.push_str(&format!("\nObserved Colab CU delta: {obs:.2} CU"));
                 }
@@ -539,6 +643,8 @@ pub fn show_console(
     ui.add_space(10.0);
 
     let Some(rollup) = rollup_opt else {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
         ui.add_space(16.0);
         design::state_card(
             ui,

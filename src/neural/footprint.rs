@@ -67,8 +67,8 @@ fn staging(path: &Path, found: &mut Vec<Value>) {
 }
 
 pub fn observe(db: &Connection, root: &Path, archives: &[PathBuf]) -> Result<Value> {
-    let asset_bytes="SELECT json_extract(CAST(o.bytes AS TEXT),'$.blob') FROM versions v JOIN objects o ON v.digest=o.digest WHERE v.kind='asset'";
-    let current_asset_bytes="SELECT json_extract(CAST(o.bytes AS TEXT),'$.blob') FROM heads h JOIN objects o ON h.digest=o.digest WHERE h.kind='asset'";
+    let asset_bytes="SELECT json_extract(CAST(o.bytes AS TEXT),'$.blob') FROM versions v JOIN objects o ON v.digest=o.digest WHERE v.kind='asset' AND json_valid(CAST(o.bytes AS TEXT))";
+    let current_asset_bytes="SELECT json_extract(CAST(o.bytes AS TEXT),'$.blob') FROM heads h JOIN objects o ON h.digest=o.digest WHERE h.kind='asset' AND json_valid(CAST(o.bytes AS TEXT))";
     let mut roles = serde_json::Map::new();
     for (name, selection) in [
         ("all_retained_asset_content", asset_bytes),
@@ -122,7 +122,9 @@ pub fn observe(db: &Connection, root: &Path, archives: &[PathBuf]) -> Result<Val
         {
             files.push(measured_file(&entry.path()));
         }
-        if (name.starts_with(".personas-init-") || name.starts_with(".personas-restore-"))
+        if (name.starts_with(".personas-init-")
+            || name.starts_with(".personas-restore-")
+            || name.starts_with(".personas-archive-"))
             && entry.file_type()?.is_dir()
         {
             staging(&entry.path(), &mut files);
@@ -151,9 +153,15 @@ pub fn observe(db: &Connection, root: &Path, archives: &[PathBuf]) -> Result<Val
         .collect::<BTreeSet<_>>();
     let archives: Vec<_> = unique.iter().map(|p| measured_file(p)).collect();
     let unknown_files = files.iter().filter(|f| f["bytes"].is_null()).count();
+    let unknown_archives = archives.iter().filter(|f| f["bytes"].is_null()).count();
+    let status = if unknown_files > 0 || unknown_archives > 0 {
+        "partial"
+    } else {
+        "complete"
+    };
     Ok(
-        json!({"observed_at_unix":super::now(),"workspace":root,"database_files_and_observed_staging":files,
-        "known_workspace_file_bytes":total,"workspace_files_with_unknown_size":unknown_files,
+        json!({"status":status,"observed_at_unix":super::now(),"workspace":root,"database_files_and_observed_staging":files,
+        "known_workspace_file_bytes":total,"workspace_files_with_unknown_size":unknown_files,"selected_external_files_with_unknown_size":unknown_archives,
         "sqlite_page_size":page_size,"sqlite_pages":page_count,"sqlite_free_pages":free_pages,"sqlite_object_page_bytes":internal_pages,
         "distinct_object_payload":all,"private_provider_output":super::provider_evidence::storage(db)?,"overlapping_payload_roles":roles,"selected_external_files":archives,
         "unmeasured":["unlisted backups, exports and other copies","previous peak temporary storage","external working directory and caches","provider-side storage"]}),

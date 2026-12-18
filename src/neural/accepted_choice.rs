@@ -1,33 +1,13 @@
 //! Bind an operation or published event to the exact ordinary decision that produced it.
 use super::Result;
 use crate::neural::{
-    agreements, failure, operations, protocol::Operation, provider_evidence, relationships, store,
-    tools,
+    agreements, asset_feedback, failure, handoff, operations, protocol::Operation,
+    provider_evidence, relationships, store, tools, tray,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-
-const RESOLVABLE_OBJECT_KEYS: &[&str] = &[
-    "reference",
-    "references",
-    "companions",
-    "sources",
-    "context_sources",
-    "base",
-    "artifacts",
-    "review",
-    "reviews",
-    "inputs",
-    "review_inputs",
-    "delivery",
-    "deliveries",
-    "evidence",
-    "development",
-    "agreement",
-    "previous",
-];
 
 fn collect_value_alias_refs(value: &Value, out: &mut BTreeSet<String>) {
     match value {
@@ -44,7 +24,7 @@ fn collect_value_alias_refs(value: &Value, out: &mut BTreeSet<String>) {
                 if key == "parameters" {
                     continue;
                 }
-                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
+                if operations::RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
                     collect_value_alias_refs(v, out);
                 } else if v.is_object() {
                     collect_value_alias_refs(v, out);
@@ -86,17 +66,7 @@ fn collect_operation_alias_refs(raw: &Value) -> BTreeSet<String> {
 }
 
 fn can_bind_same_turn_alias(raw: &Value) -> bool {
-    let Some(tool) = raw["tool"].as_str() else {
-        return false;
-    };
-    if operations::returns_alias(tool) {
-        return true;
-    }
-    if tool == "workspace.write" {
-        return serde_json::from_value::<tools::WorkspaceWrite>(raw["input"].clone())
-            .is_ok_and(|w| w.overwrite && w.expected_sha256.is_none());
-    }
-    false
+    raw["tool"].as_str().is_some_and(operations::returns_alias)
 }
 
 /// Mirror `operations::adopt`'s stable topological `$id` ordering (Kahn's
@@ -221,13 +191,6 @@ pub(super) fn matches_document_effect(
         if earlier.next().is_some() {
             return Ok(false);
         }
-        if let Some((write_id, write_ref)) = operations::same_turn_write_alias(db, prior)? {
-            if write_id != alias || actual.as_str() != Some(write_ref.as_str()) {
-                return Ok(false);
-            }
-            aliases.insert(alias.to_owned(), write_ref);
-            continue;
-        }
         let Some(reference) = actual.as_str().filter(|r| r.starts_with("asset:")) else {
             return Ok(false);
         };
@@ -294,7 +257,7 @@ impl Choice {
     pub(super) fn load(db: &Connection, owner: &str, work: &str, call: &str) -> Result<Self> {
         let choice = Self::recorded(db, owner, call)?;
         let s = &choice.accepted.snapshot;
-        if s.work != work || s.model.is_none() || !s.data["context_recovery"].is_null() {
+        if s.work != work || s.model.is_none() || tray::has_context_recovery(&s.data) {
             return Err(failure(
                 "This action has no accepted ordinary decision in the request’s activity",
             ));
@@ -439,10 +402,6 @@ impl Choice {
         let mut preceding = self.first;
         for &idx in &order[..limit] {
             let raw = &ops[idx];
-            if let Some((write_id, reference)) = operations::same_turn_write_alias(db, raw)? {
-                aliases.insert(write_id, reference);
-                continue;
-            }
             let Some((seq, receipt)) = raw["id"]
                 .as_str()
                 .and_then(|id| results.get(id))
@@ -538,7 +497,6 @@ impl Choice {
                                 == Some(witness)
                     } else {
                         snapshot.supplied_references.iter().any(|s| s == r)
-                            || same_turn_write_matches(db, accepted, &op.id, r)?
                     };
                     if !matches || result["registered_from"] != r {
                         return Ok(false);
@@ -592,6 +550,27 @@ impl Choice {
                     &snapshot.work,
                     &change,
                 );
+                if let Some(adapted) = change
+                    .pegboard
+                    .as_ref()
+                    .and_then(|m| m.adapted_from.as_deref())
+                {
+                    let Ok(ancestor) = store::exact(db, adapted) else {
+                        return Ok(false);
+                    };
+                    if ancestor.reference.kind != "asset" || ancestor.reference.handle() != adapted {
+                        return Ok(false);
+                    }
+                    let adapted_from_author = ancestor.body["last_content_author"]
+                        .as_str()
+                        .or_else(|| ancestor.body["owner"].as_str())
+                        .or_else(|| ancestor.body["created_by"].as_str())
+                        .unwrap_or("unknown");
+                    expected["pegboard_lineage"] = json!({
+                        "adapted_from": adapted,
+                        "adapted_from_author": adapted_from_author,
+                    });
+                }
                 expected == *b
             }
             "work.outcome" => operations::outcome::matches(db, snapshot, op, record)?,
@@ -610,7 +589,20 @@ impl Choice {
                 if snapshot.development_version <= 4 && b.get("mandate").is_none() {
                     expected.as_object_mut().unwrap().remove("mandate");
                 }
-                record.reference.kind == "delivery" && result["user_accepted"] == false && *b == expected
+                // `operations.rs` records candid, non-vetoing verification
+                // metadata on the stored delivery body when unresolved peer
+                // concerns or failed receiving checks exist; strip those
+                // DB-derived keys so declared delivery fields are still
+                // validated byte-exactly.
+                let mut actual = b.clone();
+                if let Some(map) = actual.as_object_mut() {
+                    map.remove("verification_status");
+                    map.remove("unresolved_concerns");
+                    map.remove("failed_checks");
+                }
+                record.reference.kind == "delivery"
+                    && result["user_accepted"] == false
+                    && actual == expected
             }
             "human.request" | "human.issue_packet" | "human.withdraw" => {
                 record.reference.kind == "human_request"
@@ -618,6 +610,91 @@ impl Choice {
                     && b["work"] == snapshot.work
             }
             "result.review" => record.reference.kind == "package_review",
+            "work.handoff" => {
+                let Ok(action) = serde_json::from_value::<handoff::Handoff>(op.input.clone())
+                else {
+                    return Ok(false);
+                };
+                let r = &record.reference;
+                if r.kind != "handoff" || b["work"] != snapshot.work {
+                    return Ok(false);
+                }
+                match action {
+                    handoff::Handoff::Offer {
+                        outcome,
+                        to,
+                        reason,
+                    } => {
+                        r.revision == 1
+                            && b["brief"] == snapshot.data["work"]["reference"]
+                            && b["state"] == "offered"
+                            && b["outcome"] == outcome
+                            && b["from"] == snapshot.actor
+                            && b["to"] == to
+                            && b["reason"] == reason
+                            && b["offered_by_decision"] == snapshot.invocation
+                            && result["state"] == "offered"
+                            && result["responsible"] == snapshot.actor
+                    }
+                    handoff::Handoff::Answer {
+                        offer,
+                        accept,
+                        reason,
+                    } => {
+                        let expected_state = if accept { "accepted" } else { "declined" };
+                        r.revision > 1
+                            && format!("handoff:{}@{}", r.id, r.revision - 1) == offer
+                            && b["to"] == snapshot.actor
+                            && b["state"] == expected_state
+                            && b["answer"]
+                                == json!({
+                                    "actor": snapshot.actor,
+                                    "decision": snapshot.invocation,
+                                    "reason": reason,
+                                })
+                            && result["prior_offer"] == offer
+                            && result["state"] == expected_state
+                            && result["reason"] == reason
+                    }
+                    handoff::Handoff::Withdraw { offer, reason } => {
+                        r.revision > 1
+                            && format!("handoff:{}@{}", r.id, r.revision - 1) == offer
+                            && b["from"] == snapshot.actor
+                            && b["state"] == "withdrawn"
+                            && b["answer"]
+                                == json!({
+                                    "actor": snapshot.actor,
+                                    "decision": snapshot.invocation,
+                                    "reason": reason,
+                                })
+                            && result["prior_offer"] == offer
+                            && result["state"] == "withdrawn"
+                            && result["reason"] == reason
+                    }
+                }
+            }
+            "asset.feedback" => {
+                let Ok(feedback) =
+                    serde_json::from_value::<asset_feedback::Feedback>(op.input.clone())
+                else {
+                    return Ok(false);
+                };
+                let kind = feedback.kind.trim();
+                record.reference.kind == "asset_feedback"
+                    && record.reference.revision == 1
+                    && b["reference"] == record.reference.handle()
+                    && b["asset"] == feedback.reference
+                    && b["kind"] == kind
+                    && b["author"] == snapshot.actor
+                    && b["author_kind"] == "persona"
+                    && b["work"] == snapshot.work
+                    && b["decision"] == snapshot.invocation
+                    && b["text"] == feedback.text
+                    && b["evidence"] == json!(feedback.evidence)
+                    && b["reply_to"] == json!(feedback.reply_to)
+                    && result["asset"] == feedback.reference
+                    && result["kind"] == kind
+            }
             "relationship.record" | "relationship.retire" => {
                 record.reference.kind == "relationship"
             }
@@ -682,35 +759,4 @@ impl Choice {
             _ => false,
         })
     }
-}
-
-fn same_turn_write_matches(
-    db: &Connection,
-    accepted: &provider_evidence::Accepted,
-    op_id: &str,
-    reference: &str,
-) -> Result<bool> {
-    let Some(ops) = accepted.response["operations"].as_array() else {
-        return Ok(false);
-    };
-    if ops.iter().filter(|o| o["id"] == op_id).count() != 1 {
-        return Ok(false);
-    }
-    let Some(ordinal) = ops.iter().position(|o| o["id"] == op_id) else {
-        return Ok(false);
-    };
-    let Ok(order) = execution_order(ops) else {
-        return Ok(false);
-    };
-    let Some(exec_pos) = order.iter().position(|&idx| idx == ordinal) else {
-        return Ok(false);
-    };
-    for &prior_idx in &order[..exec_pos] {
-        if let Some((_, write_ref)) = operations::same_turn_write_alias(db, &ops[prior_idx])? {
-            if write_ref == reference {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }

@@ -11,7 +11,7 @@ mod work_card;
 
 use super::super::{widgets, TEAL};
 use super::{
-    model::{clip, Node, PersonaNow, WorkNode},
+    model::{clip, Entry, Node, PersonaNow, StageModel, WorkNode},
     stream::StreamMonitorState,
     Action, Actions, Focus, View,
 };
@@ -33,14 +33,11 @@ const CORAL_ISSUE: Color32 = Color32::from_rgb(237, 133, 130);
 const HEADER_H: f32 = 28.0_f32;
 const HEADER_GAP: f32 = 8.0_f32;
 const COL_INSET_X: f32 = 4.0_f32;
-const MIN_GUTTER_W: f32 = 28.0_f32;
 const MIN_COL1_W: f32 = 212.0_f32;
 const MIN_COL2_W: f32 = 168.0_f32;
 const MIN_COL3_W: f32 = 198.0_f32;
 const MIN_GAP1_W: f32 = 26.0_f32;
 const MIN_GAP2_W: f32 = 24.0_f32;
-const MIN_STAGE_W: f32 =
-    MIN_GUTTER_W + MIN_COL1_W + MIN_GAP1_W + MIN_COL2_W + MIN_GAP2_W + MIN_COL3_W;
 
 /// Shared in-place Visual Delta Stage state coordinated across Canvas, Focus Drawer, and Live Dock.
 pub(crate) struct StageDeltaView {
@@ -228,9 +225,13 @@ struct LayoutMetrics {
 }
 
 impl LayoutMetrics {
-    fn compute(stage: Rect) -> Self {
-        let avail_w = stage.width().max(MIN_STAGE_W);
-        let gutter_w = if avail_w >= 780.0_f32 { 40.0_f32 } else { MIN_GUTTER_W };
+    fn min_stage_width(gutter_w: f32) -> f32 {
+        gutter_w + MIN_COL1_W + MIN_GAP1_W + MIN_COL2_W + MIN_GAP2_W + MIN_COL3_W
+    }
+
+    fn compute(stage: Rect, gutter_w: f32) -> Self {
+        let min_stage_w = Self::min_stage_width(gutter_w);
+        let avail_w = stage.width().max(min_stage_w);
         let gap1_w = if avail_w >= 820.0_f32 { 38.0_f32 } else { MIN_GAP1_W };
         let gap2_w = if avail_w >= 820.0_f32 { 34.0_f32 } else { MIN_GAP2_W };
         let min_cols_sum = MIN_COL1_W + MIN_COL2_W + MIN_COL3_W;
@@ -315,17 +316,6 @@ pub(crate) fn show(
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.ctx().memory(|m| m.top_modal_layer().is_none());
 
-    if (delta_view.expanded || *focus != Focus::None)
-        && keyboard_free
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        if delta_view.expanded {
-            delta_view.collapse();
-        } else {
-            *focus = Focus::None;
-        }
-    }
-
     let stage_rect = ui.available_rect_before_wrap();
 
     if model.personas.is_empty() {
@@ -339,30 +329,50 @@ pub(crate) fn show(
         Some(wid) => model.works.iter().filter(|w| w.id == wid).collect(),
         None => model.works.iter().collect(),
     };
-    let scoped_personas: Vec<&PersonaNow> = match view.scope_work {
-        Some(wid) => {
-            let member_ids: HashSet<&str> = model
-                .work(wid)
-                .map(|w| w.members.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            let delivery_owners: HashSet<&str> = model
-                .deliveries
-                .iter()
-                .filter(|d| d.work == wid)
-                .map(|d| d.owner.as_str())
-                .collect();
-            model
-                .personas
-                .iter()
-                .filter(|person| {
-                    person.work.as_deref() == Some(wid)
-                        || person.works.iter().any(|w| w == wid)
-                        || member_ids.contains(person.id.as_str())
-                        || delivery_owners.contains(person.id.as_str())
-                })
-                .collect()
+    let scoped_personas: Vec<&PersonaNow> = {
+        let persona_display_work = view.scope_work.or(match &*focus {
+            Focus::Work(wid) => Some(wid.as_str()),
+            _ => None,
+        });
+        match view.scope_work {
+            Some(wid) => {
+                let member_ids: HashSet<&str> = model
+                    .work(wid)
+                    .map(|w| {
+                        w.members
+                            .iter()
+                            .chain(w.invited_members.iter())
+                            .map(String::as_str)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let delivery_owners: HashSet<&str> = model
+                    .deliveries
+                    .iter()
+                    .filter(|d| d.work == wid)
+                    .map(|d| d.owner.as_str())
+                    .collect();
+                model
+                    .personas
+                    .iter()
+                    .filter(|person| {
+                        person.work.as_deref() == Some(wid)
+                            || person.works.iter().any(|w| w == wid)
+                            || member_ids.contains(person.id.as_str())
+                            || delivery_owners.contains(person.id.as_str())
+                    })
+                    .map(|person| model.persona_in_work(&person.id, wid).unwrap_or(person))
+                    .collect()
+            }
+            None => match persona_display_work {
+                Some(wid) => model
+                    .personas
+                    .iter()
+                    .map(|person| model.persona_in_work(&person.id, wid).unwrap_or(person))
+                    .collect(),
+                None => model.personas.iter().collect(),
+            },
         }
-        None => model.personas.iter().collect(),
     };
 
     // Only animate when at least one persona is live or settling (strict 0.0 Hz when idle).
@@ -401,9 +411,11 @@ pub(crate) fn show(
 
     let has_focus = *focus != Focus::None;
     let active_lit = resolve_active_lit_cached(state, view, focus);
+    let gutter_w = edges::required_left_gutter_width(ui, view, &scoped_personas);
+    let min_stage_w = LayoutMetrics::min_stage_width(gutter_w);
 
     let mut render_stage = |ui: &mut Ui, canvas_rect: Rect| {
-        let layout = LayoutMetrics::compute(canvas_rect);
+        let layout = LayoutMetrics::compute(canvas_rect, gutter_w);
 
         // Recessed architectural column bays behind Columns 01, 02, and 03 (cleanly clear of Col 1's left peer-arc gutter)
         paint_column_bays(ui.painter(), &layout, p, dark);
@@ -528,6 +540,7 @@ pub(crate) fn show(
             &conn_painter,
             view,
             &layout,
+            &scoped_personas,
             &persona_order,
             &active_lit,
             time,
@@ -569,6 +582,7 @@ pub(crate) fn show(
         edges::paint_anchor_ports(
             &conn_painter,
             view,
+            &scoped_personas,
             &persona_rects,
             &persona_has_outgoing,
             &work_rects,
@@ -586,14 +600,14 @@ pub(crate) fn show(
         }
     };
 
-    if stage_rect.width() < MIN_STAGE_W {
+    if stage_rect.width() < min_stage_w {
         // Guarantee mathematically zero card overlap on narrow windows via smooth horizontal pan
         let scroll_out = egui::ScrollArea::horizontal()
             .id_salt("stage-canvas-hscroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let h = (stage_rect.height() - 10.0_f32).max(180.0_f32);
-                let (virtual_rect, _) = ui.allocate_exact_size(vec2(MIN_STAGE_W, h), Sense::hover());
+                let (virtual_rect, _) = ui.allocate_exact_size(vec2(min_stage_w, h), Sense::hover());
                 render_stage(ui, virtual_rect);
             });
         let can_scroll_left = scroll_out.state.offset.x > 2.0_f32;
@@ -884,7 +898,18 @@ fn paint_empty_workspace(
                             .x
                             + btn_pad_x)
                             .ceil();
-                        let row_w = persona_w + btn_gap + brief_w;
+                        let tea_w = (WidgetText::from("+ Evening Tea")
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Button,
+                            )
+                            .size()
+                            .x
+                            + btn_pad_x)
+                            .ceil();
+                        let row_w = persona_w + btn_gap + brief_w + btn_gap + tea_w;
                         let row_h = ui.spacing().interact_size.y;
                         ui.allocate_ui_with_layout(
                             vec2(row_w.min(inner_w), row_h),
@@ -914,6 +939,17 @@ fn paint_empty_workspace(
                                     .clicked()
                                 {
                                     actions.push(Action::NewBrief);
+                                }
+                                if ui
+                                    .add_sized(
+                                        [tea_w, row_h],
+                                        egui::Button::new("+ Evening Tea")
+                                            .wrap_mode(TextWrapMode::Extend),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    actions.push(Action::NewConversation);
                                 }
                             },
                         );
@@ -1058,6 +1094,74 @@ pub(super) fn paint_tracked_col_header(
     }
 }
 
+/// Returns the social (Evening Tea) work(s) driving Column 3's `"ROOM EXCHANGES"` mode
+/// when scoped to an Evening Tea room, or when all open works on Stage are social and
+/// no formal deliverables exist.
+pub(super) fn social_room_mode_works<'a>(view: &View<'a>) -> Option<Vec<&'a WorkNode>> {
+    let model = view.model;
+    if let Some(wid) = view.scope_work {
+        let w = model.work(wid)?;
+        let has_deliveries = model.deliveries.iter().any(|d| d.work == wid);
+        if w.is_social() && !has_deliveries {
+            return Some(vec![w]);
+        }
+        return None;
+    }
+    if !model.deliveries.is_empty() {
+        return None;
+    }
+    let open_works: Vec<&WorkNode> = model.works.iter().filter(|w| w.is_open()).collect();
+    if !open_works.is_empty() && open_works.iter().all(|w| w.is_social()) {
+        Some(open_works)
+    } else {
+        None
+    }
+}
+
+/// Collect newest-first fellowship exchanges (`message`, `reply`, `user_message`,
+/// `invitation_response`) for the given Evening Tea room(s).
+pub(super) fn collect_social_room_exchanges<'a>(
+    model: &'a StageModel,
+    social_works: &[&WorkNode],
+    max_items: usize,
+) -> Vec<&'a Entry> {
+    let is_exchange = |e: &Entry| {
+        matches!(
+            e.kind.as_str(),
+            "message" | "reply" | "user_message" | "invitation_response"
+        )
+    };
+    let mut seen_seqs: HashSet<i64> = HashSet::new();
+    let mut out: Vec<&'a Entry> = Vec::new();
+    for w in social_works {
+        if let Some(seqs) = model.recent_by_work.get(&w.id) {
+            for &seq in seqs {
+                if seen_seqs.insert(seq) {
+                    if let Some(entry) = model.entry(seq) {
+                        if is_exchange(entry) {
+                            out.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(seqs) = model.recent_dialogue_by_work.get(&w.id) {
+            for &seq in seqs {
+                if seen_seqs.insert(seq) {
+                    if let Some(entry) = model.entry(seq) {
+                        if is_exchange(entry) {
+                            out.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.seq.cmp(&a.seq));
+    out.truncate(max_items);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_micro_header(
     ui: &mut Ui,
@@ -1094,26 +1198,49 @@ fn paint_micro_header(
     let c3_left = layout.col3.left() + COL_INSET_X;
     let c3_right = layout.col3.right() - COL_INSET_X;
 
-    let delivery_count = match view.scope_work {
-        Some(wid) => view
-            .model
-            .deliveries
-            .iter()
-            .filter(|d| d.work == wid)
-            .count(),
-        None => view.model.deliveries.len(),
-    };
-
-    let col3_full = if delivery_count > 0 {
-        format!("DELIVERABLES · {delivery_count}")
-    } else {
-        "DELIVERABLES".to_owned()
-    };
-    let col3_short_cnt = if delivery_count > 0 {
-        format!("OUTPUTS · {delivery_count}")
-    } else {
-        "OUTPUTS".to_owned()
-    };
+    let social_mode_works = social_room_mode_works(view);
+    let (col3_full, col3_base, col3_short_cnt, col3_short) =
+        if let Some(ref social_works) = social_mode_works {
+            let listed_count = collect_social_room_exchanges(view.model, social_works, 24).len();
+            let exchange_count = social_works
+                .iter()
+                .map(|w| w.social_exchange_count)
+                .sum::<usize>()
+                .max(listed_count);
+            let full = if exchange_count > 0 {
+                format!("ROOM EXCHANGES · {exchange_count}")
+            } else {
+                "ROOM EXCHANGES".to_owned()
+            };
+            let short_cnt = if exchange_count > 0 {
+                format!("EXCHANGES · {exchange_count}")
+            } else {
+                "EXCHANGES".to_owned()
+            };
+            (full, "ROOM EXCHANGES", short_cnt, "EXCHANGES")
+        } else {
+            let delivery_count = match view.scope_work {
+                Some(wid) => view
+                    .model
+                    .deliveries
+                    .iter()
+                    .filter(|d| d.work == wid)
+                    .count(),
+                None => view.model.deliveries.len(),
+            };
+            let full = if delivery_count > 0 {
+                format!("DELIVERABLES · {delivery_count}")
+            } else {
+                "DELIVERABLES".to_owned()
+            };
+            let short_cnt = if delivery_count > 0 {
+                format!("OUTPUTS · {delivery_count}")
+            } else {
+                "OUTPUTS".to_owned()
+            };
+            (full, "DELIVERABLES", short_cnt, "OUTPUTS")
+        };
+    const COL3_TITLE_PILL_GAP: f32 = 14.0_f32;
     let col3_title_w = WidgetText::from(
         RichText::new(&col3_full)
             .font(FontId::monospace(10.5_f32))
@@ -1123,7 +1250,17 @@ fn paint_micro_header(
     .size()
     .x
     .ceil();
-    let col3_title_reserve = col3_title_w + 10.0_f32;
+    let col3_short_w = WidgetText::from(
+        RichText::new(&col3_short_cnt)
+            .font(FontId::monospace(10.5_f32))
+            .extra_letter_spacing(1.0_f32),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+    .size()
+    .x
+    .ceil();
+    let col3_title_reserve = col3_title_w + COL3_TITLE_PILL_GAP;
+    let col3_short_reserve = col3_short_w + COL3_TITLE_PILL_GAP;
 
     // Right-aligned calm control pills first, keeping generous space for column medallions & titles.
     let mut right_x = c3_right;
@@ -1179,16 +1316,29 @@ fn paint_micro_header(
         }
     }
     if has_focus {
-        let scope_reserve = if has_scope { 48.0_f32 } else { 0.0_f32 };
-        let esc_galley = if !very_narrow_col3 {
-            let (g, w) = shape_header_pill(ui, "Esc · all");
-            if (right_x - c3_left) >= col3_title_reserve + w + scope_reserve {
-                g
-            } else {
-                shape_header_pill(ui, "×").0
-            }
+        let rem_full = right_x - c3_left - col3_title_reserve;
+        let rem_short = right_x - c3_left - col3_short_reserve;
+        let esc_candidates: &[&str] = if has_scope {
+            &["Esc · Clear focus", "Esc · clear", "Esc"]
         } else {
-            shape_header_pill(ui, "×").0
+            &["Esc · all", "Esc"]
+        };
+        let esc_galley = if !very_narrow_col3 {
+            esc_candidates
+                .iter()
+                .find_map(|&lbl| {
+                    let (g, w) = shape_header_pill(ui, lbl);
+                    (w <= rem_full).then_some(g)
+                })
+                .or_else(|| {
+                    esc_candidates.iter().find_map(|&lbl| {
+                        let (g, w) = shape_header_pill(ui, lbl);
+                        (w <= rem_short).then_some(g)
+                    })
+                })
+                .unwrap_or_else(|| shape_header_pill(ui, "Esc").0)
+        } else {
+            shape_header_pill(ui, "Esc").0
         };
         if let Some(res) = paint_header_pill_galley(
             ui,
@@ -1208,27 +1358,35 @@ fn paint_micro_header(
             }
             right_x = res.rect.left() - 5.0_f32;
         }
-    }
-    if let Some(wid) = view.scope_work {
-        let rem_for_scope = right_x - c3_left - col3_title_reserve;
-        let scope_galley = if !narrow_col3 {
-            let full_scope = format!("Scope: {} ×", clip(view.model.work_title(wid), 18));
-            let (g, w) = shape_header_pill(ui, &full_scope);
-            if w <= rem_for_scope {
-                g
-            } else {
-                shape_header_pill(ui, "Scope ×").0
-            }
-        } else {
-            shape_header_pill(ui, "×").0
-        };
+    } else if let Some(wid) = view.scope_work {
+        let rem_full = right_x - c3_left - col3_title_reserve;
+        let rem_short = right_x - c3_left - col3_short_reserve;
+        let scope_candidates: &[&str] = &["All works", "All"];
+        let scope_galley = scope_candidates
+            .iter()
+            .find_map(|&lbl| {
+                let (g, w) = shape_header_pill(ui, lbl);
+                (w <= rem_full).then_some(g)
+            })
+            .or_else(|| {
+                scope_candidates.iter().find_map(|&lbl| {
+                    let (g, w) = shape_header_pill(ui, lbl);
+                    (w <= rem_short).then_some(g)
+                })
+            })
+            .unwrap_or_else(|| shape_header_pill(ui, "All").0);
+        let scope_title = view.model.work_title(wid);
+        let scope_tip = format!(
+            "Scoped to \"{}\" — click or press Esc to return to All works",
+            clip(scope_title, 72)
+        );
         if let Some(res) = paint_header_pill_galley(
             ui,
             right_x,
             cy,
             scope_galley,
             TEAL,
-            "Clear work filter and show all work",
+            &scope_tip,
             "stage-clear-scope",
             allow_tooltips,
             hscroll_cover_x,
@@ -1304,14 +1462,20 @@ fn paint_micro_header(
         p,
     );
 
-    // DELIVERABLES header (clipped strictly left of horizontal scroll `›` cue)
+    // DELIVERABLES / ROOM EXCHANGES header (with clean breathing room left of pills and hscroll cue)
     let col3_clip_right = header_clip.right().min(hscroll_label_limit);
     let col3_header_clip = Rect::from_min_max(
         header_clip.min,
         pos2(col3_clip_right.max(header_clip.left()), header_clip.bottom()),
     );
     let col3_painter = ui.painter().with_clip_rect(col3_header_clip);
-    let col3_max_x = (right_x - 4.0_f32).min(c3_right).min(col3_clip_right);
+    let has_col3_pills = right_x < c3_right;
+    let col3_max_x = (if has_col3_pills {
+        right_x - 7.0_f32
+    } else {
+        c3_right
+    })
+    .min(col3_clip_right);
     paint_tracked_col_header(
         ui,
         &col3_painter,
@@ -1320,9 +1484,9 @@ fn paint_micro_header(
         cy,
         &[
             col3_full.as_str(),
-            "DELIVERABLES",
+            col3_base,
             col3_short_cnt.as_str(),
-            "OUTPUTS",
+            col3_short,
         ],
         p,
     );

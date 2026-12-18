@@ -167,7 +167,7 @@ fn paint_parameter_heatmap(
     card(ui).inner_margin(10).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            eyebrow(ui, "Signed weight matrix");
+            eyebrow(ui, "Enduring climate weights · U, c, b, W, V");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new("Hover any cell · click to filter")
@@ -571,16 +571,16 @@ impl App {
 
         let (cathedral_basis_label, cathedral_basis_tone) = match (&eval_pair, self.character_input)
         {
-            (Some((_, false)), _) => ("Baseline", theme::ACCENT),
-            (Some((_, true)), InputView::Recorded) => ("Contextual (Recorded)", TEAL),
-            (Some((_, true)), InputView::Next) => ("Contextual (Next)", TEAL),
-            (Some((_, true)), InputView::Baseline) => ("Baseline", theme::ACCENT),
-            (None, InputView::Recorded) => ("Recorded unavailable", p.muted),
-            (None, InputView::Next) => ("Next unavailable", p.muted),
-            (None, InputView::Baseline) => ("Baseline", theme::ACCENT),
+            (Some((_, false)), _) => ("Climate baseline · all unknown", theme::ACCENT),
+            (Some((_, true)), InputView::Recorded) => ("Passing Weather · Recorded", TEAL),
+            (Some((_, true)), InputView::Next) => ("Passing Weather · Next", TEAL),
+            (Some((_, true)), InputView::Baseline) => ("Climate baseline · all unknown", theme::ACCENT),
+            (None, InputView::Recorded) => ("Recorded weather unavailable", p.muted),
+            (None, InputView::Next) => ("Next weather unavailable", p.muted),
+            (None, InputView::Baseline) => ("Climate baseline · all unknown", theme::ACCENT),
         };
         let topo_label = format!(
-            "{} → {} ReLU → {} · {} coeff",
+            "Weather v → Climate (U,c,b,W,V) · {} → {} ReLU → {} ({} coeff)",
             contract.inputs.len(),
             character.model.hidden_units,
             contract.outputs.len(),
@@ -1227,16 +1227,20 @@ impl App {
             if hov {
                 let outgoing = geom.in_out_deg[i];
                 resp.on_hover_text(format!(
-                    "{}\n{}\n{}\nClick to pin or unpin pathway spotlight",
+                    "{}\n{}\n{}\nUntested Ignorance (0.00, known = 0) ≠ Checked Neutral (0.00, known = 1)\nClick to pin or unpin pathway spotlight",
                     title(&axis.id),
                     axis.meaning,
                     match input_values[i] {
+                        Some(v) if v.abs() < 1e-6_f64 => format!(
+                            "Checked Neutral: value = 0.0000, known = 1 (explicitly evaluated at zero) · {}",
+                            counted(outgoing as u64, "outgoing weight", "outgoing weights")
+                        ),
                         Some(v) => format!(
-                            "Recorded value: {v:+.4} · {}",
+                            "Passing Weather observed: value = {v:+.4}, known = 1 · {}",
                             counted(outgoing as u64, "outgoing weight", "outgoing weights")
                         ),
                         None => format!(
-                            "Unknown input (value = 0, known = 0) · {}",
+                            "Untested Ignorance: value = 0.0000, known = 0 (omitted input) · {}",
                             counted(outgoing as u64, "outgoing weight", "outgoing weights")
                         ),
                     }
@@ -1793,7 +1797,7 @@ impl App {
             .count();
         let left_hdr_w = (left_inset - 18.0_f32).max(60.0_f32);
         let left_hdr_g = egui::WidgetText::from(
-            RichText::new("APPRAISAL INPUTS").monospace().size(10.5_f32),
+            RichText::new("PASSING WEATHER · v, VAD").monospace().size(10.5_f32),
         )
         .into_galley(
             ui,
@@ -1810,14 +1814,14 @@ impl App {
         p.text(
             egui::pos2(left - 8.0_f32, rect.top() + 43.5_f32),
             egui::Align2::RIGHT_CENTER,
-            "● value   ○ known",
+            "● val  ◎ k=1  ○ k=0",
             FontId::proportional(10.0_f32),
             palette.muted,
         );
         p.text(
             egui::pos2(mid, rect.top() + 30.0_f32),
             egui::Align2::CENTER_CENTER,
-            "HIDDEN · ReLU",
+            "CLIMATE · U, c (ReLU)",
             FontId::monospace(10.5_f32),
             palette.muted,
         );
@@ -2098,11 +2102,13 @@ impl App {
                 );
             }
 
+            let is_checked_neutral = val.is_some_and(|v| v.abs() < 1e-6_f64);
             let port_color = match val {
+                Some(_) if is_checked_neutral => pos_ink,
                 Some(v) if is_vad => palette.ink(vad_semantic_hue(&axis.id, v)),
                 Some(v) if v >= 0.0_f64 => pos_ink,
                 Some(_) => neg_ink,
-                None => palette.muted.gamma_multiply(if focused { 0.85_f32 } else { 0.45_f32 }),
+                None => palette.muted.gamma_multiply(if focused { 0.80_f32 } else { 0.42_f32 }),
             };
             let port_col_eff = if has_spotlight && !focused {
                 port_color.gamma_multiply(0.35_f32)
@@ -2110,7 +2116,8 @@ impl App {
                 port_color
             };
 
-            // Value port (solid dot) & Known-mask port (ring)
+            // Value port (solid dot) & Known-mask port:
+            // Distinct high-contrast ring for Checked Neutral (0.00, known=1) vs dim hollow ring for Untested Ignorance (known=0).
             let val_port = pos - egui::vec2(0.0_f32, 3.5_f32);
             let known_port = pos + egui::vec2(0.0_f32, 3.5_f32);
             if val.is_some() && focused {
@@ -2120,11 +2127,27 @@ impl App {
                     port_col_eff.gamma_multiply(if dark { 0.25_f32 } else { 0.16_f32 }),
                 );
             }
-            p.circle_filled(val_port, 3.1_f32, port_col_eff);
             if val.is_some() {
-                p.circle_filled(known_port, 2.7_f32, port_col_eff.gamma_multiply(0.28_f32));
+                p.circle_filled(val_port, 3.1_f32, port_col_eff);
+                if is_checked_neutral {
+                    // Checked Neutral (0.00, known=1): high-contrast outer ring + crisp inner dot
+                    p.circle_filled(
+                        known_port,
+                        4.8_f32,
+                        port_col_eff.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 }),
+                    );
+                    p.circle_filled(known_port, 3.2_f32, palette.panel);
+                    p.circle_stroke(known_port, 3.2_f32, Stroke::new(1.75_f32, port_col_eff));
+                    p.circle_filled(known_port, 1.35_f32, port_col_eff);
+                } else {
+                    p.circle_filled(known_port, 2.8_f32, port_col_eff.gamma_multiply(0.36_f32));
+                    p.circle_stroke(known_port, 2.8_f32, Stroke::new(1.35_f32, port_col_eff));
+                }
+            } else {
+                // Untested Ignorance (0.00, known=0): hollow muted ports
+                p.circle_stroke(val_port, 2.7_f32, Stroke::new(0.95_f32, port_col_eff));
+                p.circle_stroke(known_port, 2.5_f32, Stroke::new(0.9_f32, port_col_eff));
             }
-            p.circle_stroke(known_port, 2.7_f32, Stroke::new(1.1_f32, port_col_eff));
 
             let label_col = if is_primary {
                 palette.text
@@ -2141,16 +2164,38 @@ impl App {
                 } else {
                     port_color
                 };
+                if is_checked_neutral {
+                    p.text(
+                        pos - egui::vec2(10.0_f32, 0.0_f32),
+                        egui::Align2::RIGHT_CENTER,
+                        "0.00 k=1",
+                        FontId::monospace(9.5_f32),
+                        val_txt_col,
+                    );
+                    pos.x - 62.0_f32
+                } else {
+                    p.text(
+                        pos - egui::vec2(10.0_f32, 0.0_f32),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("{v:+.2}"),
+                        FontId::monospace(10.0_f32),
+                        val_txt_col,
+                    );
+                    pos.x - 48.0_f32
+                }
+            } else {
                 p.text(
                     pos - egui::vec2(10.0_f32, 0.0_f32),
                     egui::Align2::RIGHT_CENTER,
-                    format!("{v:+.2}"),
-                    FontId::monospace(10.0_f32),
-                    val_txt_col,
+                    "k=0",
+                    FontId::monospace(9.0_f32),
+                    palette.muted.gamma_multiply(if has_spotlight && !focused {
+                        0.38_f32
+                    } else {
+                        0.68_f32
+                    }),
                 );
-                pos.x - 48.0_f32
-            } else {
-                pos.x - 12.0_f32
+                pos.x - 34.0_f32
             };
             let min_label_x = rect.left() + 16.0_f32;
             let max_in_label_w = (name_right - min_label_x).max(32.0_f32);

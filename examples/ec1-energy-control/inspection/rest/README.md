@@ -6,8 +6,6 @@ The two end ledges carry the short edges of the [EC1 board](../../). The top sta
 
 To inspect the print file, import `EC1-rest.stl` **in millimetres at 100%, flat base down**. Expect **61 × 41 × 9.2 mm**. The receiving setup specified a 160 × 160 × 120 mm build space, PLA, a 0.4 mm nozzle and 0.20 mm layers with supports off. To edit, open `EC1-rest.scad` in OpenSCAD; the board dimensions, clearance, ledges and stops are named at the top. It needs no external library. The fit record applies to the unmodified design only.
 
-![Studio displaying Kit’s issued STL alongside the editable source and two notes, with the measured envelope above the mesh.](../../../../docs/assets/studio-ec1-inspection-rest.jpg)
-
 In Studio, choose `EC1-inspection-rest/EC1-rest.stl` under **Delivery → File preview** to orbit the mesh beside Kit’s supported use and open items. **Open full file ↗** gives it more room. The envelope is in file coordinates; Kit’s placement note supplies the millimetre unit.
 
 ## What fits in the digital model

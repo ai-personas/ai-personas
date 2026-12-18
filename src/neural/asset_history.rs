@@ -217,9 +217,12 @@ impl<'a> Reader<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let bytes_available = size.is_some();
+        let ending = super::discovery::classify_ending(self.db, &file.body, bytes_available);
         json!({"reference":file.reference,"revision":file.revision,"current":self.head.as_deref()==Some(file.reference.as_str()),"current_reference":self.head,
             "created":file.created,"path":file.body["path"].as_str(),"retired":file.body["retired"].as_bool().unwrap_or(false),
-            "record_verified":file.body.is_object(),"bytes_verified":size.is_some(),"bytes":size,"sha256":size.and_then(|_|file.body["blob"].as_str()),
+            "ending":ending,"bytes_available":bytes_available,
+            "record_verified":file.body.is_object(),"bytes_verified":bytes_available,"bytes":size,"sha256":size.and_then(|_|file.body["blob"].as_str()),
             "tool":editor["tool"],"editor":editor,"content_origin":origin,"previous":previous.map(|p|&p.reference),
             "changes":{"content":changes,"previous_path":previous.and_then(|p|p.body["path"].as_str()),"fields":fields}})
     }
@@ -238,6 +241,7 @@ const PUBLIC_FIELDS: &[&str] = &[
     "origin_operation",
     "owner",
     "path",
+    "pegboard",
     "previous_revision",
     "qualifications",
     "resource",
@@ -340,12 +344,20 @@ pub(super) fn shared(db: &Connection, query: &Lookup) -> Result<Value> {
             .filter(|v| {
                 matches!(
                     v.as_str(),
-                    Some("blob" | "path" | "cues" | "qualifications" | "resource" | "retired")
+                    Some(
+                        "blob"
+                            | "path"
+                            | "cues"
+                            | "qualifications"
+                            | "resource"
+                            | "retired"
+                            | "pegboard"
+                    )
                 )
             })
             .collect::<Vec<_>>();
         rows.push(json!({"reference":r["reference"],"revision":r["revision"],"previous":r["previous"],"current":r["current"],"selected":r["selected"],
-            "path":r["path"],"retired":r["retired"],"bytes":r["bytes"],"tool":r["tool"],"editor":r["editor"]["person"],
+            "path":r["path"],"retired":r["retired"],"ending":r["ending"],"bytes_available":r["bytes_available"],"bytes":r["bytes"],"tool":r["tool"],"editor":r["editor"]["person"],
             "content_origin":r["content_origin"]["person"],"content_revision":r["content_origin"]["reference"],"content_tool":r["content_origin"]["tool"],
             "changes":{"content":r["changes"]["content"],"fields":fields,"previous_path":r["changes"]["previous_path"]}}));
     }

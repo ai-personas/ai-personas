@@ -1,6 +1,6 @@
 //! Enhancement B: In-Place Visual Delta Stage, revision helpers, file chips,
 //! provenance source strip, filmstrip scrubber, and empty delta surface.
-use super::super::super::{widgets, TEAL};
+use super::super::super::widgets;
 use super::super::{
     clock,
     model::{clip, DeliveryNode, Node, PersonaNow},
@@ -10,7 +10,7 @@ use super::super::{
 use super::{
     edges::paint_peer_arcs, paint_header_pill, paint_single_column_bay, paint_tracked_col_header,
     persona_card::paint_personas_column, resolve_active_lit_cached, tooltips_allowed,
-    DeltaSurfaceCache, LayoutMetrics, StageDeltaView, State, COL_INSET_X, CORAL_ISSUE, HEADER_GAP,
+    DeltaSurfaceCache, LayoutMetrics, StageDeltaView, State, COL_INSET_X, HEADER_GAP,
 };
 use crate::desktop::{
     delta::{
@@ -21,8 +21,8 @@ use crate::desktop::{
     design, theme,
 };
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, Margin, Rect, RichText, Sense,
-    Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetText,
+    self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, RichText,
+    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetText,
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -106,10 +106,10 @@ fn archive_compact_stat(a: &ArchiveDeltaData, p: theme::Palette) -> Option<(Stri
     let rem = a.removed.len();
     if add > 0 && modif == 0 && rem == 0 {
         let noun = if add == 1 { "file" } else { "files" };
-        Some((format!("+{add} {noun}"), theme::GREEN))
+        Some((format!("+{add} {noun}"), p.green))
     } else if rem > 0 && add == 0 && modif == 0 {
         let noun = if rem == 1 { "file" } else { "files" };
-        Some((format!("−{rem} {noun}"), CORAL_ISSUE))
+        Some((format!("−{rem} {noun}"), p.coral))
     } else if modif > 0 && add == 0 && rem == 0 {
         let noun = if modif == 1 { "file" } else { "files" };
         Some((format!("~{modif} {noun}"), p.amber))
@@ -130,13 +130,13 @@ fn archive_compact_stat(a: &ArchiveDeltaData, p: theme::Palette) -> Option<(Stri
     }
 }
 
-fn line_delta_stat(added: usize, removed: usize) -> Option<(String, Color32)> {
+fn line_delta_stat(added: usize, removed: usize, p: theme::Palette) -> Option<(String, Color32)> {
     match (added, removed) {
         (0, 0) => None,
-        (a, 0) => Some((format!("+{a}"), theme::GREEN)),
-        (0, r) => Some((format!("−{r}"), CORAL_ISSUE)),
+        (a, 0) => Some((format!("+{a}"), p.green)),
+        (0, r) => Some((format!("−{r}"), p.coral)),
         (a, r) => {
-            let tone = if a >= r { theme::GREEN } else { CORAL_ISSUE };
+            let tone = if a >= r { p.green } else { p.coral };
             Some((format!("+{a} −{r}"), tone))
         }
     }
@@ -150,12 +150,12 @@ pub(super) fn revision_compact_stat(
     if let Some(d) = delta {
         match &d.visual {
             DeltaVisual::Code(c) => {
-                if let Some(s) = line_delta_stat(c.added_lines, c.removed_lines) {
+                if let Some(s) = line_delta_stat(c.added_lines, c.removed_lines, p) {
                     return Some(s);
                 }
             }
             DeltaVisual::Document(doc) => {
-                if let Some(s) = line_delta_stat(doc.added_lines, doc.removed_lines) {
+                if let Some(s) = line_delta_stat(doc.added_lines, doc.removed_lines, p) {
                     return Some(s);
                 }
                 if !doc.modified_sections.is_empty() {
@@ -164,7 +164,7 @@ pub(super) fn revision_compact_stat(
             }
             DeltaVisual::Metrics(m) => {
                 if let Some((b, a)) = m.row_delta {
-                    let tone = if a >= b { TEAL } else { p.amber };
+                    let tone = if a >= b { p.teal } else { p.amber };
                     return Some((format!("{b}→{a}r"), tone));
                 }
                 if let Some(hero) = m
@@ -174,7 +174,7 @@ pub(super) fn revision_compact_stat(
                 {
                     let b = hero.numeric_before.unwrap_or(0.0);
                     let a = hero.numeric_after.unwrap_or(0.0);
-                    let tone = if a >= b { theme::GREEN } else { CORAL_ISSUE };
+                    let tone = if a >= b { p.green } else { p.coral };
                     return Some((
                         format!("{}→{}", compact_stat_num(b), compact_stat_num(a)),
                         tone,
@@ -201,13 +201,13 @@ pub(super) fn revision_compact_stat(
             }
             DeltaVisual::Image(img) => {
                 if let Some(pct) = img.changed_pct {
-                    return Some((format!("{pct:.0}% Δ"), TEAL));
+                    return Some((format!("{pct:.0}% Δ"), p.teal));
                 }
-                return Some((format!("{}×{}", img.after_size[0], img.after_size[1]), TEAL));
+                return Some((format!("{}×{}", img.after_size[0], img.after_size[1]), p.teal));
             }
             DeltaVisual::RichPreview(r) => {
                 if let Some(h) = &r.secondary_hunks {
-                    if let Some(s) = line_delta_stat(h.added_lines, h.removed_lines) {
+                    if let Some(s) = line_delta_stat(h.added_lines, h.removed_lines, p) {
                         return Some(s);
                     }
                 }
@@ -225,9 +225,9 @@ pub(super) fn revision_compact_stat(
     }
     if let Some(bd) = rev.byte_delta() {
         if bd > 0 {
-            return Some((format!("+{}", compact_bytes(bd.unsigned_abs())), theme::GREEN));
+            return Some((format!("+{}", compact_bytes(bd.unsigned_abs())), p.green));
         } else if bd < 0 {
-            return Some((format!("−{}", compact_bytes(bd.unsigned_abs())), CORAL_ISSUE));
+            return Some((format!("−{}", compact_bytes(bd.unsigned_abs())), p.coral));
         }
     }
     rev.current.bytes.map(|b| (compact_bytes(b), p.muted))
@@ -424,7 +424,7 @@ pub(super) fn paint_expanded_delta_stage(
                 right_edge,
                 cy,
                 "All personas",
-                TEAL,
+                p.teal,
                 "Show visual deltas across all personas",
                 "delta-rail-all-personas",
                 allow_tooltips,
@@ -439,7 +439,7 @@ pub(super) fn paint_expanded_delta_stage(
                 right_edge = res.rect.left() - 6.0_f32;
             }
         }
-        let rail_painter = ui.painter().with_clip_rect(rail_header);
+        let rail_painter = ui.painter().with_clip_rect(rail_header.intersect(ui.clip_rect()));
         let rail_full = if scoped_personas.is_empty() {
             "PERSONAS".to_owned()
         } else {
@@ -502,12 +502,13 @@ pub(super) fn paint_expanded_delta_stage(
             col2: Rect::NOTHING,
             col3: Rect::NOTHING,
         };
-        let conn_painter = ui.painter().with_clip_rect(body_clip);
+        let conn_painter = ui.painter().with_clip_rect(body_clip.intersect(ui.clip_rect()));
         paint_peer_arcs(
             ui,
             &conn_painter,
             view,
             &rail_layout,
+            scoped_personas,
             &persona_order,
             &active_lit,
             time,
@@ -776,6 +777,12 @@ fn paint_delta_surface(
         dark,
     );
 
+    // Match the left `PERSONAS` rail body top edge (`DELTA_HEADER_H + HEADER_GAP`).
+    let header_extra_gap = (HEADER_GAP - ui.spacing().item_spacing.y).max(0.0_f32);
+    if header_extra_gap > 0.0_f32 {
+        ui.add_space(header_extra_gap);
+    }
+
     if total == 0 {
         let empty_h = (delta_rect.bottom() - ui.cursor().min.y).max(180.0_f32);
         paint_delta_empty_surface(ui, delta_view, surface_w, empty_h, p, dark);
@@ -861,7 +868,7 @@ fn paint_delta_surface(
 
 fn revision_source_badge(source: &RevisionSource, p: theme::Palette) -> (&'static str, Color32) {
     match source {
-        RevisionSource::Workspace { .. } => ("WORKSPACE", TEAL),
+        RevisionSource::Workspace { .. } => ("WORKSPACE", p.teal),
         RevisionSource::Asset { .. } => ("ASSET", p.purple),
     }
 }
@@ -915,7 +922,7 @@ fn paint_delta_revision_source_strip(
         view.model.label(&rev.persona_id)
     };
     let person_col = if rev.persona_id.is_empty() {
-        TEAL
+        p.teal
     } else {
         view.color(&rev.persona_id)
     };
@@ -965,7 +972,7 @@ fn paint_delta_revision_source_strip(
                         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
                         let ssz = src_g.size();
                         let (src_rect, src_resp) = ui.allocate_exact_size(
-                            vec2(ssz.x + 10.0_f32, (ssz.y + 3.0_f32).clamp(15.0_f32, height)),
+                            vec2(ssz.x.ceil() + 10.0_f32, (ssz.y.ceil() + 3.0_f32).clamp(15.0_f32, height)),
                             Sense::hover(),
                         );
                         ui.painter().rect_filled(src_rect, CornerRadius::same(4), src_fill);
@@ -1271,7 +1278,7 @@ fn paint_delta_micro_header(
                         ui,
                         "All",
                         "Show changes across all files",
-                        TEAL,
+                        p.teal,
                         all_sel,
                         true,
                         allow_tooltips,
@@ -1283,16 +1290,29 @@ fn paint_delta_micro_header(
                     for f in top_files {
                         let is_sel =
                             cur_file_filter.as_deref() == Some(f.full_path.as_str());
+                        let avail = ui.available_width();
                         let label = stream::elide_filename_middle_chars(&f.short_name, 18);
                         let (galley, est_w) = shape_delta_chip(ui, &label);
-                        if est_w > ui.available_width() {
-                            if !is_sel {
-                                continue;
-                            }
-                            if est_w > ui.available_width() + 8.0_f32 {
+                        let galley = if est_w <= avail {
+                            galley
+                        } else if !is_sel {
+                            continue;
+                        } else if avail < 42.0_f32 {
+                            break;
+                        } else {
+                            let text_cap = (avail - DELTA_CHIP_PAD_X).max(16.0_f32);
+                            let fitted = theme::elide_filename_to_width(
+                                ui,
+                                &f.short_name,
+                                text_cap,
+                                |s| design::mono_bold(s, 10.0_f32),
+                            );
+                            let (g, fitted_w) = shape_delta_chip(ui, fitted.as_ref());
+                            if fitted_w > avail + 0.5_f32 {
                                 break;
                             }
-                        }
+                            g
+                        };
                         if paint_delta_chip_btn_galley(
                             ui,
                             galley,
@@ -1324,15 +1344,16 @@ fn paint_delta_micro_header(
                 // `egui::Sides` right closure lays out right-to-left: add rightmost widgets FIRST.
                 ui.spacing_mut().item_spacing.x = 4.0_f32;
 
-                // Rightmost: `[↙ Stage graph]` button
+                // Rightmost: `[← Stage graph]` button
                 let back_label = if compact_controls {
-                    "↙ Graph"
+                    "Graph"
                 } else {
-                    "↙ Stage graph"
+                    "Stage graph"
                 };
-                if paint_delta_chip_btn(
+                if paint_delta_icon_chip_btn(
                     ui,
-                    back_label,
+                    DeltaChipIcon::BackArrow,
+                    Some(back_label),
                     "Return to 3-column Stage graph (Esc)",
                     p.accent,
                     true,
@@ -1344,21 +1365,21 @@ fn paint_delta_micro_header(
                     delta_view.collapse();
                 }
 
-                // `[Live ●]` toggle
-                let live_label = if delta_view.follow_live {
-                    "Live ●"
-                } else {
-                    "Live ○"
-                };
-                if paint_delta_chip_btn(
+                ui.add_space(2.0_f32);
+
+                // `[● Live]` / `[○ Live]` toggle with crisp vector status indicator
+                if paint_delta_icon_chip_btn(
                     ui,
-                    live_label,
+                    DeltaChipIcon::LiveDot {
+                        live: delta_view.follow_live,
+                    },
+                    Some("Live"),
                     if delta_view.follow_live {
                         "Following newest file changes live (click to lock step)"
                     } else {
                         "Jump to newest change and follow live updates"
                     },
-                    TEAL,
+                    p.teal,
                     delta_view.follow_live,
                     true,
                     allow_tooltips,
@@ -1378,15 +1399,21 @@ fn paint_delta_micro_header(
                 }
 
                 // `[▶ Play]` / `[|| Pause]`
-                let play_label = if delta_view.playing {
-                    if compact_controls { "||" } else { "|| Pause" }
-                } else if compact_controls {
-                    "▶"
+                let play_icon = if delta_view.playing {
+                    DeltaChipIcon::Pause
                 } else {
-                    "▶ Play"
+                    DeltaChipIcon::Play
                 };
-                if paint_delta_chip_btn(
+                let play_label = if compact_controls {
+                    None
+                } else if delta_view.playing {
+                    Some("Pause")
+                } else {
+                    Some("Play")
+                };
+                if paint_delta_icon_chip_btn(
                     ui,
+                    play_icon,
                     play_label,
                     if delta_view.playing {
                         "Pause visual diff playback"
@@ -1416,11 +1443,14 @@ fn paint_delta_micro_header(
                     }
                 }
 
+                ui.add_space(2.0_f32);
+
                 // `[▶]` step right (older revision)
                 let can_older = total > 0 && selected_idx.saturating_add(1) < total;
-                if paint_delta_chip_btn(
+                if paint_delta_icon_chip_btn(
                     ui,
-                    "▶",
+                    DeltaChipIcon::StepNext,
+                    None,
                     "Older revision (→)",
                     p.muted,
                     false,
@@ -1458,9 +1488,10 @@ fn paint_delta_micro_header(
 
                 // `[◀]` step left (newer revision)
                 let can_newer = total > 0 && *selected_idx > 0;
-                if paint_delta_chip_btn(
+                if paint_delta_icon_chip_btn(
                     ui,
-                    "◀",
+                    DeltaChipIcon::StepPrev,
+                    None,
                     "Newer revision (←)",
                     p.muted,
                     false,
@@ -1490,10 +1521,93 @@ fn paint_delta_micro_header(
     }
 }
 
+const DELTA_CHIP_PAD_X: f32 = 14.0_f32;
+const DELTA_CHIP_ICON_W: f32 = 8.0_f32;
+const DELTA_CHIP_ICON_GAP: f32 = 4.5_f32;
+
+#[derive(Clone, Copy)]
+enum DeltaChipIcon {
+    LiveDot { live: bool },
+    Play,
+    Pause,
+    StepPrev,
+    StepNext,
+    BackArrow,
+}
+
+fn paint_delta_chip_icon(painter: &egui::Painter, center: Pos2, icon: DeltaChipIcon, ink: Color32) {
+    match icon {
+        DeltaChipIcon::LiveDot { live } => {
+            if live {
+                painter.circle_filled(center, 4.4_f32, ink.gamma_multiply(0.22_f32));
+                painter.circle_filled(center, 2.7_f32, ink);
+            } else {
+                painter.circle_stroke(center, 2.65_f32, Stroke::new(1.25_f32, ink));
+            }
+        }
+        DeltaChipIcon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(center.x - 2.3_f32, center.y - 3.3_f32),
+                    pos2(center.x + 3.2_f32, center.y),
+                    pos2(center.x - 2.3_f32, center.y + 3.3_f32),
+                ],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        DeltaChipIcon::Pause => {
+            let bar_h = 6.6_f32;
+            let bar_w = 1.9_f32;
+            let left_bar = Rect::from_center_size(pos2(center.x - 1.85_f32, center.y), vec2(bar_w, bar_h));
+            let right_bar = Rect::from_center_size(pos2(center.x + 1.85_f32, center.y), vec2(bar_w, bar_h));
+            painter.rect_filled(left_bar, CornerRadius::same(1), ink);
+            painter.rect_filled(right_bar, CornerRadius::same(1), ink);
+        }
+        DeltaChipIcon::StepPrev => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(center.x + 2.2_f32, center.y - 3.2_f32),
+                    pos2(center.x - 2.8_f32, center.y),
+                    pos2(center.x + 2.2_f32, center.y + 3.2_f32),
+                ],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        DeltaChipIcon::StepNext => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(center.x - 2.2_f32, center.y - 3.2_f32),
+                    pos2(center.x + 2.8_f32, center.y),
+                    pos2(center.x - 2.2_f32, center.y + 3.2_f32),
+                ],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        DeltaChipIcon::BackArrow => {
+            let st = Stroke::new(1.25_f32, ink);
+            painter.line_segment(
+                [pos2(center.x - 2.6_f32, center.y), pos2(center.x + 3.4_f32, center.y)],
+                st,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pos2(center.x - 0.1_f32, center.y - 2.7_f32),
+                    pos2(center.x - 3.0_f32, center.y),
+                    pos2(center.x - 0.1_f32, center.y + 2.7_f32),
+                ],
+                st,
+            ));
+        }
+    }
+}
+
 fn shape_delta_chip(ui: &Ui, label: &str) -> (Arc<egui::Galley>, f32) {
     let galley = WidgetText::from(design::mono_bold(label, 10.0_f32))
         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-    let w = galley.size().x.ceil() + 12.0_f32;
+    let w = (galley.size().x.ceil() + DELTA_CHIP_PAD_X).max(22.0_f32);
     (galley, w)
 }
 
@@ -1510,7 +1624,24 @@ fn paint_delta_chip_btn(
     dark: bool,
 ) -> bool {
     let (galley, _) = shape_delta_chip(ui, label);
-    paint_delta_chip_btn_galley(ui, galley, || tip, tone, active, enabled, allow_tooltips, p, dark)
+    paint_delta_chip_btn_impl(ui, None, Some(galley), || tip, tone, active, enabled, allow_tooltips, p, dark)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_icon_chip_btn(
+    ui: &mut Ui,
+    icon: DeltaChipIcon,
+    label: Option<&str>,
+    tip: &str,
+    tone: Color32,
+    active: bool,
+    enabled: bool,
+    allow_tooltips: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let galley = label.map(|txt| shape_delta_chip(ui, txt).0);
+    paint_delta_chip_btn_impl(ui, Some(icon), galley, || tip, tone, active, enabled, allow_tooltips, p, dark)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1525,15 +1656,47 @@ fn paint_delta_chip_btn_galley<T: Into<WidgetText>>(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let sz = galley.size();
+    paint_delta_chip_btn_impl(ui, None, Some(galley), tip_fn, tone, active, enabled, allow_tooltips, p, dark)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_chip_btn_impl<T: Into<WidgetText>>(
+    ui: &mut Ui,
+    icon: Option<DeltaChipIcon>,
+    galley: Option<Arc<egui::Galley>>,
+    tip_fn: impl FnOnce() -> T,
+    tone: Color32,
+    active: bool,
+    enabled: bool,
+    allow_tooltips: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let (desired_w, desired_h) = match (icon, galley.as_ref()) {
+        (Some(_), Some(g)) => {
+            let sz = g.size();
+            let w = (7.5_f32 + DELTA_CHIP_ICON_W + DELTA_CHIP_ICON_GAP + sz.x + 8.0_f32).ceil();
+            let h = (sz.y.ceil() + 7.0_f32).clamp(20.0_f32, DELTA_HEADER_H);
+            (w, h)
+        }
+        (Some(_), None) => (22.0_f32, 20.0_f32),
+        (None, Some(g)) => {
+            let sz = g.size();
+            let w = (sz.x.ceil() + DELTA_CHIP_PAD_X).max(22.0_f32);
+            let h = (sz.y.ceil() + 7.0_f32).clamp(20.0_f32, DELTA_HEADER_H);
+            (w, h)
+        }
+        (None, None) => (22.0_f32, 20.0_f32),
+    };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(
-        vec2(sz.x + 11.0_f32, (sz.y + 5.0_f32).clamp(19.0_f32, DELTA_HEADER_H)),
-        sense,
-    );
+    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, desired_h), sense);
     let hovered = enabled && resp.hovered();
     let fill = if !enabled {
-        p.field.gamma_multiply(0.55_f32)
+        if dark {
+            p.plinth.lerp_to_gamma(p.field, 0.50_f32)
+        } else {
+            p.canvas.lerp_to_gamma(p.field, 0.45_f32)
+        }
     } else if active {
         p.panel.lerp_to_gamma(tone, if dark { 0.24_f32 } else { 0.14_f32 })
     } else if hovered {
@@ -1542,7 +1705,7 @@ fn paint_delta_chip_btn_galley<T: Into<WidgetText>>(
         p.field
     };
     let ink = if !enabled {
-        p.muted_subtle()
+        p.muted.gamma_multiply(if dark { 0.62_f32 } else { 0.68_f32 })
     } else if active {
         p.ink_on(tone, fill)
     } else if tone == p.muted {
@@ -1551,11 +1714,11 @@ fn paint_delta_chip_btn_galley<T: Into<WidgetText>>(
         p.ink_on(tone, fill)
     };
     let stroke_col = if !enabled {
-        p.hairline
+        p.border.gamma_multiply(if dark { 0.55_f32 } else { 0.72_f32 })
     } else if active {
-        ink.gamma_multiply(0.72_f32)
+        ink.gamma_multiply(if dark { 0.72_f32 } else { 0.62_f32 })
     } else if hovered {
-        p.border.lerp_to_gamma(ink, 0.45_f32)
+        p.border.lerp_to_gamma(ink, 0.48_f32)
     } else {
         p.border
     };
@@ -1564,14 +1727,33 @@ fn paint_delta_chip_btn_galley<T: Into<WidgetText>>(
     painter.rect_stroke(
         rect,
         CornerRadius::same(7),
-        Stroke::new(if active { 1.0_f32 } else { 0.75_f32 }, stroke_col),
+        Stroke::new(if active { 1.0_f32 } else { 0.8_f32 }, stroke_col),
         StrokeKind::Inside,
     );
-    painter.galley(
-        pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
-        galley,
-        ink,
-    );
+    match (icon, galley) {
+        (Some(ic), Some(g)) => {
+            let sz = g.size();
+            let icon_center = pos2(
+                rect.left() + 7.5_f32 + DELTA_CHIP_ICON_W * 0.5_f32,
+                rect.center().y,
+            );
+            paint_delta_chip_icon(painter, icon_center, ic, ink);
+            let text_x = rect.left() + 7.5_f32 + DELTA_CHIP_ICON_W + DELTA_CHIP_ICON_GAP;
+            painter.galley(pos2(text_x, rect.center().y - sz.y * 0.5_f32), g, ink);
+        }
+        (Some(ic), None) => {
+            paint_delta_chip_icon(painter, rect.center(), ic, ink);
+        }
+        (None, Some(g)) => {
+            let sz = g.size();
+            painter.galley(
+                pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+                g,
+                ink,
+            );
+        }
+        (None, None) => {}
+    }
     let mut resp = if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -1699,7 +1881,7 @@ fn paint_delta_filmstrip(
                         );
                         let is_selected = i == *selected_idx;
                         let person_col = if rev.persona_id.is_empty() {
-                            TEAL
+                            p.teal
                         } else {
                             view.color(&rev.persona_id)
                         };
@@ -1882,7 +2064,7 @@ fn paint_delta_filmstrip(
                     gap: DELTA_STEP_GAP,
                     edge_pad_x,
                     nudge_id,
-                    tone: TEAL,
+                    tone: p.teal,
                     bg: p.plinth,
                     top_lane_h: None,
                 },
@@ -1935,7 +2117,7 @@ fn paint_delta_empty_surface(
                 ui.add_space(12.0_f32);
                 let btn_pad_x = ui.spacing().button_padding.x * 2.0_f32 + 2.0_f32;
                 let btn_gap = 8.0_f32;
-                let back_w = (WidgetText::from("↙ Stage graph")
+                let back_w = (WidgetText::from("← Stage graph")
                     .into_galley(
                         ui,
                         Some(TextWrapMode::Extend),
@@ -1990,7 +2172,7 @@ fn paint_delta_empty_surface(
                         if ui
                             .add_sized(
                                 [back_w, row_h],
-                                egui::Button::new("↙ Stage graph")
+                                egui::Button::new("← Stage graph")
                                     .wrap_mode(TextWrapMode::Extend),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)

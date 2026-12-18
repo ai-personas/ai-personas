@@ -263,7 +263,7 @@ impl App {
                 total_questions += 1;
                 if !matches!(
                     s(&q["body"]["interpretation"], "disposition"),
-                    "closed" | "rejected"
+                    "closed_no_change" | "closed" | "no_change" | "rejected"
                 ) {
                     open_questions += 1;
                 }
@@ -274,7 +274,10 @@ impl App {
         for d in &self.character_decisions {
             if d["actor"] == id {
                 decisions_count += 1;
-                if d["maintenance"]["kind"] == "trial" {
+                if matches!(
+                    d["maintenance"]["kind"].as_str(),
+                    Some("change" | "update" | "trial")
+                ) {
                     trials_count += 1;
                 }
             }
@@ -605,7 +608,7 @@ impl App {
             dev_sub_parts.push(format!("{open_questions}Q"));
         }
         if trials_count > 0 {
-            dev_sub_parts.push(format!("{trials_count}T"));
+            dev_sub_parts.push(format!("{trials_count}Δ"));
         }
         let dev_sub = dev_sub_parts.join(" · ");
         let dev_tint = if open_questions > 0 || trials_count > 0 {
@@ -973,8 +976,8 @@ impl App {
                                     ),
                                     counted(
                                         trials_count as u64,
-                                        "character trial",
-                                        "character trials",
+                                        "character change",
+                                        "character changes",
                                     ),
                                 ));
                                 ui.weak("Click to open Character Lab");

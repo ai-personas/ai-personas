@@ -27,6 +27,7 @@ struct SearchCache {
     matches: Arc<Vec<usize>>,
     match_len: usize,
     valid: bool,
+    capped: bool,
     rev: u64,
 }
 
@@ -57,10 +58,11 @@ impl SearchCache {
         if self.matches_key(search_query, search_hex, window_offset, window_size) {
             return;
         }
-        let (hits, match_len, valid) = find_matches(slice, search_query, search_hex);
+        let (hits, match_len, valid, capped) = find_matches(slice, search_query, search_hex);
         self.matches = Arc::new(hits);
         self.match_len = match_len;
         self.valid = valid;
+        self.capped = capped;
         self.rev = self.rev.wrapping_add(1);
         self.key = Some(SearchCacheKey {
             search_query: search_query.to_owned(),
@@ -230,41 +232,44 @@ fn parse_hex_needle(input: &str) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn find_matches(slice: &[u8], query: &str, hex_mode: bool) -> (Vec<usize>, usize, bool) {
+fn find_matches(slice: &[u8], query: &str, hex_mode: bool) -> (Vec<usize>, usize, bool, bool) {
     if query.trim().is_empty() || slice.is_empty() {
-        return (Vec::new(), 0, true);
+        return (Vec::new(), 0, true, false);
     }
     let mut hits = Vec::new();
+    let mut capped = false;
     if hex_mode {
         let Some(needle) = parse_hex_needle(query) else {
-            return (Vec::new(), 0, false);
+            return (Vec::new(), 0, false, false);
         };
         let nlen = needle.len();
         if nlen > 0 && nlen <= slice.len() {
             for (pos, win) in slice.windows(nlen).enumerate() {
                 if win == needle.as_slice() {
-                    hits.push(pos);
                     if hits.len() >= MAX_SEARCH_MATCHES {
+                        capped = true;
                         break;
                     }
+                    hits.push(pos);
                 }
             }
         }
-        (hits, nlen, true)
+        (hits, nlen, true, capped)
     } else {
         let needle = query.as_bytes();
         let nlen = needle.len();
         if nlen > 0 && nlen <= slice.len() {
             for (pos, win) in slice.windows(nlen).enumerate() {
                 if win.eq_ignore_ascii_case(needle) {
-                    hits.push(pos);
                     if hits.len() >= MAX_SEARCH_MATCHES {
+                        capped = true;
                         break;
                     }
+                    hits.push(pos);
                 }
             }
         }
-        (hits, nlen, true)
+        (hits, nlen, true, capped)
     }
 }
 
@@ -788,6 +793,7 @@ impl ByteWindow {
                     }
                     let matches_ref = Arc::clone(&state.search_cache.matches);
                     let search_valid = state.search_cache.valid;
+                    let search_capped = state.search_cache.capped;
                     if !state.search_query.trim().is_empty() {
                         if !search_valid {
                             ui.label(
@@ -809,11 +815,7 @@ impl ByteWindow {
                                 .add(egui::Button::new(RichText::new("◀").size(10.5_f32)).small())
                                 .on_hover_text("Previous match")
                                 .clicked();
-                            let cap_note = if matches_ref.len() >= MAX_SEARCH_MATCHES {
-                                "+"
-                            } else {
-                                ""
-                            };
+                            let cap_note = if search_capped { "+" } else { "" };
                             ui.label(
                                 design::mono_bold(
                                     format!(
@@ -1817,7 +1819,7 @@ mod renderer_adapter {
             );
         }
 
-        fn cached_matches(&self) -> (Arc<Vec<usize>>, bool) {
+        fn cached_matches(&self) -> (Arc<Vec<usize>>, bool, bool) {
             let slice = self.active_slice();
             let base = self.base_offset();
             if self.state.search_cache.matches_key(
@@ -1829,11 +1831,12 @@ mod renderer_adapter {
                 (
                     Arc::clone(&self.state.search_cache.matches),
                     self.state.search_cache.valid,
+                    self.state.search_cache.capped,
                 )
             } else {
-                let (hits, _, valid) =
+                let (hits, _, valid, capped) =
                     find_matches(slice, &self.state.search_query, self.state.search_hex);
-                (Arc::new(hits), valid)
+                (Arc::new(hits), valid, capped)
             }
         }
 
@@ -1929,13 +1932,21 @@ mod renderer_adapter {
             if self.state.search_query.trim().is_empty() {
                 return None;
             }
-            let (matches, valid) = self.cached_matches();
+            let (matches, valid, _) = self.cached_matches();
             if !valid || matches.is_empty() {
                 Some((0, 0))
             } else {
                 let cur = self.state.match_index.min(matches.len() - 1) + 1;
                 Some((cur, matches.len()))
             }
+        }
+
+        fn find_matches_capped(&self) -> bool {
+            if self.state.search_query.trim().is_empty() {
+                return false;
+            }
+            let (_, valid, capped) = self.cached_matches();
+            valid && capped
         }
 
         fn metadata_chips(&self) -> Vec<MetadataChip> {
@@ -1955,12 +1966,17 @@ mod renderer_adapter {
                 MetadataChip::plain("16 B/row"),
             ];
             if !self.state.search_query.trim().is_empty() {
-                let (matches, valid) = self.cached_matches();
+                let (matches, valid, capped) = self.cached_matches();
                 let count = if valid { matches.len() } else { 0 };
+                let suffix = if valid && capped { "+" } else { "" };
                 chips.push(MetadataChip::tinted(
                     format!(
-                        "{count} {} (this page)",
-                        if count == 1 { "match" } else { "matches" }
+                        "{count}{suffix} {} (this page)",
+                        if count == 1 && !capped {
+                            "match"
+                        } else {
+                            "matches"
+                        }
                     ),
                     if count > 0 {
                         theme::GREEN

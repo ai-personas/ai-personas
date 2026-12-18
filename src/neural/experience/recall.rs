@@ -1,76 +1,16 @@
 //! Find earlier occasions the owner explicitly considered for character maintenance,
 //! even if their verdict was no change. A cue is an address, not an observation.
 use super::{metadata, VISIBLE};
-use crate::neural::{context::Snapshot, failure, provider_evidence, Result};
+use crate::neural::{context::Snapshot, failure, provider_evidence, tray, Result};
 use rusqlite::{params, Connection};
-use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(tag = "by", rename_all = "snake_case")]
-enum Channel {
-    OwnTool {
-        tool: String,
-    },
-    Correspondent {
-        author: String,
-        event_kind: String,
-        persona_authored: bool,
-    },
-}
-
-fn channel(
-    owner: &str,
-    kind: &str,
-    author: &str,
-    target: &str,
-    invoked: bool,
-    tool: Option<&str>,
-) -> Option<Channel> {
-    if matches!(
-        kind,
-        "decision_rejected"
-            | "provider_failure"
-            | "inference_recovery_scheduled"
-            | "recovered_invocation"
-            | "runner_failure"
-    ) {
-        return None;
-    }
-    if kind == "tool_result" {
-        let tool = tool?;
-        return (invoked && author == owner && target == owner)
-            .then(|| Channel::OwnTool { tool: tool.into() });
-    }
-    ((target == owner || target == "*") && !(invoked && author == owner)).then(|| {
-        Channel::Correspondent {
-            author: author.into(),
-            event_kind: kind.into(),
-            persona_authored: invoked,
-        }
-    })
-}
-
-#[derive(Clone, Serialize)]
-struct Pair {
-    reference: String,
-    considered: String,
-}
-
-#[derive(Default)]
-struct Occasions {
-    arrivals: BTreeSet<i64>,
-    count: usize,
-    first: Option<Pair>,
-    latest: Option<Pair>,
-}
 
 /// Join a citation to its exact event and to the recorded owner/input/output of
 /// the decision that considered it. No developmental question or edit required.
 fn pairs() -> String {
-    format!("FROM invocations i JOIN objects reply ON reply.digest=i.response
-        CROSS JOIN json_each(CAST(reply.bytes AS TEXT),'$.considered_experience') cite
+    format!(
+        "FROM invocations i JOIN objects reply ON reply.digest=i.response
+        CROSS JOIN json_each({}) cite
         JOIN events e ON e.seq=CAST(substr(cite.value,length('experience:event-')+1) AS INTEGER)
             AND cite.value='experience:event-'||e.seq||'@1'
         JOIN objects envelope ON envelope.digest=e.digest
@@ -78,171 +18,9 @@ fn pairs() -> String {
         WHERE i.actor=?1 AND i.state='accepted' AND {VISIBLE}
             AND json_extract(CAST(binding.bytes AS TEXT),'$.response')='object:'||i.response
             AND json_extract(CAST(binding.bytes AS TEXT),'$.snapshot')='object:'||i.snapshot
-            AND json_extract(CAST(binding.bytes AS TEXT),'$.owner')=?1")
-}
-
-/// Only accepted, active choices by this owner, and only exact event citations
-/// in their considered_experience. Inspect only the earliest and latest matching
-/// choices for the automatic cards, not a lifetime of bodies. Each channel is descriptive:
-/// the same tool or correspondent can mean quite different things on two occasions.
-pub(in crate::neural) fn cues(
-    db: &Connection,
-    owner: &str,
-    work: &str,
-    events: &[Value],
-) -> Result<Vec<Value>> {
-    let mut matches: BTreeMap<Channel, Occasions> = BTreeMap::new();
-    for e in events {
-        let (Some(kind), Some(author), Some(target), Some(seq)) = (
-            e["kind"].as_str(),
-            e["actor"].as_str(),
-            e["target"].as_str(),
-            e["event"].as_i64(),
-        ) else {
-            continue;
-        };
-        if let Some(key) = channel(
-            owner,
-            kind,
-            author,
-            target,
-            e["invocation"].is_string(),
-            e["body"]["tool"].as_str(),
-        ) {
-            matches.entry(key).or_default().arrivals.insert(seq);
-        }
-    }
-    if matches.is_empty() {
-        return Ok(vec![]);
-    }
-    // Read the persona's own accepted declarations, not keywords in notes,
-    // proposals, assessment samples or another person's copy of an experience.
-    let sql = format!(
-        "SELECT DISTINCT i.rowid,i.id,e.seq,e.kind,e.actor,e.target,e.invocation IS NOT NULL,
-        CASE WHEN e.kind='tool_result' THEN json_extract(CAST(envelope.bytes AS TEXT),'$.tool') END
-        {} ORDER BY i.rowid,e.seq",
-        pairs()
-    );
-    let mut query = db.prepare_cached(&sql)?;
-    let mut rows = query.query(params![owner])?;
-    while let Some(row) = rows.next()? {
-        let key = channel(
-            owner,
-            row.get_ref(3)?.as_str()?,
-            row.get_ref(4)?.as_str()?,
-            row.get_ref(5)?.as_str()?,
-            row.get(6)?,
-            row.get::<_, Option<String>>(7)?.as_deref(),
-        );
-        let Some(group) = key.and_then(|k| matches.get_mut(&k)) else {
-            continue;
-        };
-        let seq: i64 = row.get(2)?;
-        if group.arrivals.contains(&seq) {
-            continue;
-        }
-        let call: String = row.get(1)?;
-        let pair = Pair {
-            reference: format!("experience:{call}@1"),
-            considered: format!("experience:event-{seq}@1"),
-        };
-        group.first.get_or_insert_with(|| pair.clone());
-        group.latest = Some(pair);
-        group.count += 1;
-    }
-    // Failure to reconstruct optional history must not invent a past choice
-    // or block unrelated present work. A deliberate read still fails closed.
-    let offered = |pair: &Pair| {
-        card(db, owner, work, pair).unwrap_or_else(|_| json!({
-        "status":"unavailable","reason":"The historical choice and observation could not be verified. No facts from that pair are supplied."}))
-    };
-    let is_routine_own_tool_card = |c: &Value| {
-        c["maintenance"] == "no_change"
-            && c["process_observed_then"]["exit_code"].as_i64() == Some(0)
-            && c["process_observed_then"]["success"] != false
-            && c["process_observed_then"]["timed_out"] != true
-            && c["process_observed_then"]["cancelled"] != true
-    };
-    const MAX_ARRIVALS_PER_GROUP: usize = 6;
-    let mut cues = Vec::new();
-    for (channel, group) in matches {
-        let Some(first) = group.first else { continue };
-        let total_arrivals = group.arrivals.len();
-        let arrivals: Vec<_> = group
-            .arrivals
-            .iter()
-            .skip(total_arrivals.saturating_sub(MAX_ARRIVALS_PER_GROUP))
-            .map(|n| format!("experience:event-{n}@1"))
-            .collect();
-        let first_choice = offered(&first);
-        let latest = group.latest.filter(|_| group.count > 1);
-        let latest_choice = latest.as_ref().map(|p| offered(p));
-        let compact = matches!(channel, Channel::OwnTool { .. })
-            && is_routine_own_tool_card(&first_choice)
-            && latest_choice
-                .as_ref()
-                .is_none_or(|c| is_routine_own_tool_card(c));
-        if compact {
-            let latest_pair = latest.as_ref().unwrap_or(&first);
-            let mut cue = json!({
-                "match": channel,
-                "arrivals": arrivals,
-                "prior_decision_event_pairs": group.count,
-                "latest": latest_pair,
-            });
-            if total_arrivals > MAX_ARRIVALS_PER_GROUP {
-                cue["total_arrivals"] = json!(total_arrivals);
-            }
-            cues.push(cue);
-            continue;
-        }
-        let mut cue = json!({"match":channel,"arrivals":arrivals,
-            "prior_decision_event_pairs":group.count,"first":first,"first_choice":first_choice});
-        if total_arrivals > MAX_ARRIVALS_PER_GROUP {
-            cue["total_arrivals"] = json!(total_arrivals);
-        }
-        if let (Some(latest), Some(latest_choice)) = (latest, latest_choice) {
-            cue["latest_choice"] = latest_choice;
-            cue["latest"] = json!(latest);
-        }
-        cues.push(cue);
-    }
-    Ok(cues)
-}
-
-/// Show facts of the earlier choice immediately. Do not automatically supply
-/// its brief, event text, stdout, tool arguments, private rationale from another
-/// activity, images, numerical hypothesis, or any later outcome. These are not
-/// full observations for a trial. A tool call is a choice, not a successful effect.
-fn card(db: &Connection, owner: &str, work: &str, pair: &Pair) -> Result<Value> {
-    let prior = material(db, owner, &pair.reference, &pair.considered, false)?;
-    let choice = &prior["choice_then"];
-    let observation = &prior["observation_then"];
-    let tools = choice["operations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|op| &op["tool"])
-        .collect::<Vec<_>>();
-    let mut card = json!({"choice_work":prior["work"],"appraisal_used":choice["basis"],"work_status":choice["judgment"]["status"],
-        "tools_chosen":tools,"maintenance":choice["maintenance"]["kind"],"continuation":choice["continuation"]["kind"]});
-    if prior["work"] == work
-        && (observation["work"] == work || observation["record"]["work"] == work)
-    {
-        if let Some(reason) = choice["maintenance"]["reason"].as_str() {
-            card["own_reason_then"] = json!(reason);
-        }
-    }
-    let e = &observation["event"];
-    if e["kind"] == "tool_result" && e["body"]["tool"] == "command.local" {
-        let run = &e["supplied_result"]["result"];
-        if run["format"] == "local-project-run-v1" {
-            card["process_observed_then"] = json!({"started":run["process_started"].as_bool(),"exit_code":run["exit_code"].as_i64(),
-                "signal":run["signal"].as_i64(),"timed_out":run["timed_out"].as_bool(),"cancelled":run["cancelled"].as_bool(),
-                "success":run["success"].as_bool()});
-        }
-    }
-    Ok(card)
+            AND json_extract(CAST(binding.bytes AS TEXT),'$.owner')=?1",
+        tray::SQL_DECISION_CONSIDERED_EXPERIENCE_JSON
+    )
 }
 
 /// Deliberate search, unlike automatic choice cards. Match the actual
@@ -279,7 +57,7 @@ pub(in crate::neural) fn search(
         if s.actor != owner || s.invocation != call || s.work != work {
             return Err(failure("Consideration has a different source identity"));
         }
-        if s.model.is_none() || !s.data["context_recovery"].is_null() {
+        if s.model.is_none() || tray::has_context_recovery(&s.data) {
             continue;
         }
         let event = format!("experience:event-{}@1", row.get::<_, i64>(4)?);
@@ -310,14 +88,20 @@ pub(in crate::neural) fn search(
 }
 
 pub(in crate::neural) fn previous_observation(input: &Snapshot, event: &str) -> Option<Value> {
-    let events = || input.data["new_events"].as_array().into_iter().flatten();
-    if let Some(e) = events().find(|e| e["experience"] == event) {
+    if let Some(e) = tray::new_events(&input.data)
+        .iter()
+        .find(|e| e["experience"] == event)
+    {
         return Some(
             json!({"via":"inbox","at_decision":input.invocation,"work":input.work,"event":e}),
         );
     }
     if let Some(record) = crate::neural::context::reconsideration::operator_observation(input, event) {
-        let via = if input.data["decision_continuity"]["unfinished_choice"].is_object() { "unfinished_choice" } else { "wait_reconsideration" };
+        let via = if tray::decision_continuity(&input.data)["unfinished_choice"].is_object() {
+            "unfinished_choice"
+        } else {
+            "wait_reconsideration"
+        };
         return Some(json!({"via":via,"at_decision":input.invocation,"record":record}));
     }
     if let Some(record) = whole_read(input, event) {
@@ -327,11 +111,11 @@ pub(in crate::neural) fn previous_observation(input: &Snapshot, event: &str) -> 
             json!({"via":"experience_read","at_decision":input.invocation,"record":record}),
         );
     }
-    input.data["selected_resources"].as_array().into_iter().flatten()
+    tray::selected_resources(&input.data)
+        .iter()
         .find(|v| authentic_selection(input, v) && v["considered"] == event)
         .and_then(|v| v.get("observation_then"))
         .cloned()
-        .or_else(|| crate::neural::development::deliberation::observed(input, event).cloned())
 }
 
 /// Did this input actually contain this particular event envelope? A reference
@@ -339,7 +123,9 @@ pub(in crate::neural) fn previous_observation(input: &Snapshot, event: &str) -> 
 /// every file or command stream it names.
 pub(in crate::neural) fn contains_event(s: &Snapshot, record: &Value) -> bool {
     let Some(reference) = record["reference"].as_str() else { return false };
-    if !s.data["context_recovery"].is_null() { return false; }
+    if tray::has_context_recovery(&s.data) {
+        return false;
+    }
     previous_observation(s, reference).is_some_and(|obs| matches_event(&obs, record))
 }
 
@@ -358,8 +144,13 @@ pub(in crate::neural) fn matches_event(observed: &Value, record: &Value) -> bool
             "body",
         ];
         return read.as_object().is_some_and(|obj| {
-            obj.keys()
-                .all(|k| CANONICAL_KEYS.contains(&k.as_str()) || k == "already_replied_by_you")
+            obj.keys().all(|k| {
+                CANONICAL_KEYS.contains(&k.as_str())
+                    || matches!(
+                        k.as_str(),
+                        "already_replied_by_you" | "epistemic_source" | "testimony_origin"
+                    )
+            })
         }) && CANONICAL_KEYS.iter().all(|k| read[k] == record[k]);
     }
     let e = &observed["event"];
@@ -374,26 +165,33 @@ pub(in crate::neural) fn matches_event(observed: &Value, record: &Value) -> bool
 /// The record supplied to this input, not a discovery pointer, excerpt or
 /// working note. A full experience read can come from selection or a tool.
 pub(super) fn whole_read<'a>(input: &'a Snapshot, reference: &str) -> Option<&'a Value> {
-    let reads = input.data["new_events"].as_array().into_iter().flatten()
-        .filter(|e| e["kind"] == "tool_result"
-            && matches!(e["body"]["tool"].as_str(), Some("asset.read" | "persona.read")))
+    let reads = tray::new_events(&input.data)
+        .iter()
+        .filter(|e| {
+            e["kind"] == "tool_result"
+                && matches!(e["body"]["tool"].as_str(), Some("asset.read" | "persona.read"))
+        })
         .filter_map(|e| e.get("supplied_result"));
-    input.data["selected_resources"].as_array().into_iter().flatten().chain(reads)
-        .find(|v| v["reference"] == reference && v["record"]["reference"] == reference
-            && v["record"]["body"].is_object())
+    tray::selected_resources(&input.data)
+        .iter()
+        .chain(reads)
+        .find(|v| {
+            v["reference"] == reference
+                && v["record"]["reference"] == reference
+                && v["record"]["body"].is_object()
+        })
         .map(|v| &v["record"])
 }
 
 /// A pointer in a cue, arbitrary JSON in an asset, or a recovery card is not a
 /// supplied pair. A historical working choice is not its whole input either.
 pub(in crate::neural) fn authentic_selection(input: &Snapshot, item: &Value) -> bool {
-    input.development_version >= 7
-        && input.data["context_recovery"].is_null()
+    !tray::has_context_recovery(&input.data)
         && item["view"] == "own_considered_experience"
         && item["owner"] == input.actor
         && item["observation_then"].is_object()
         && item["choice_then"].is_object()
-        && input.data["participation"]["selection"]["references"]
+        && tray::participation(&input.data)["selection"]["references"]
             .as_array()
             .is_some_and(|selections| {
                 selections.iter().any(|s| {
@@ -403,20 +201,15 @@ pub(in crate::neural) fn authentic_selection(input: &Snapshot, item: &Value) -> 
 }
 
 pub(in crate::neural) fn supplied(input: &Snapshot, reference: &str) -> bool {
-    input.data["selected_resources"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|item| {
-            authentic_selection(input, item)
-                && (item["reference"] == reference
-                    || item["considered"] == reference
-                    || (input.development_version >= 8
-                        && item["action_before_observation"]["owner"] == input.actor
-                        && item["action_before_observation"]["decision"] == reference
-                        && item["action_before_observation"]["outcome"] == item["considered"]
-                        && item["action_before_observation"]["performed"].is_object()))
-        })
+    tray::selected_resources(&input.data).iter().any(|item| {
+        authentic_selection(input, item)
+            && (item["reference"] == reference
+                || item["considered"] == reference
+                || (item["action_before_observation"]["owner"] == input.actor
+                    && item["action_before_observation"]["decision"] == reference
+                    && item["action_before_observation"]["outcome"] == item["considered"]
+                    && item["action_before_observation"]["performed"].is_object()))
+    })
 }
 
 /// A current-choice alias can only refer to a pair this very response authors.
@@ -426,9 +219,8 @@ pub(in crate::neural) fn current(
     considered: &[String],
     event: &str,
 ) -> Result<String> {
-    if input.development_version < 7
-        || input.model.is_none()
-        || !input.data["context_recovery"].is_null()
+    if input.model.is_none()
+        || tray::has_context_recovery(&input.data)
         || !event.starts_with("experience:event-")
         || !considered.iter().any(|e| e == event)
         || previous_observation(input, event).is_none()
@@ -446,16 +238,6 @@ pub(in crate::neural) fn read(
     decision: &str,
     event: &str,
 ) -> Result<Value> {
-    material(db, owner, decision, event, true)
-}
-
-fn material(
-    db: &Connection,
-    owner: &str,
-    decision: &str,
-    event: &str,
-    verify_prompt: bool,
-) -> Result<Value> {
     let choice = metadata(db, Some(owner), decision)?;
     let call = choice["invocation"]
         .as_str()
@@ -467,14 +249,14 @@ fn material(
         ));
     }
     let original = metadata(db, Some(owner), event)?;
-    let accepted = provider_evidence::accepted(db, owner, call, verify_prompt)?;
+    let accepted = provider_evidence::accepted(db, owner, call, true)?;
     let s = &accepted.snapshot;
     let r = &accepted.response;
     if s.model.is_none()
-        || !s.data["context_recovery"].is_null()
-        || !r["considered_experience"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v == event))
+        || tray::has_context_recovery(&s.data)
+        || !tray::decision_considered_experience(r)
+            .iter()
+            .any(|v| v == event)
     {
         return Err(failure(
             "That ordinary decision did not cite this event in considered_experience",
@@ -520,31 +302,31 @@ fn material(
         .flatten()
         .map(|op| json!({"id":op["id"],"tool":op["tool"]}))
         .collect::<Vec<_>>();
-    let (basis, evaluation) = if s.data["last_contextual_evaluation"]["outputs"].is_object() {
-        ("contextual", &s.data["last_contextual_evaluation"])
+    let basis = if tray::is_contextual_basis(&s.data) {
+        "contextual"
     } else {
-        ("baseline", &s.data["baseline_character"])
+        "baseline"
     };
+    let evaluation = tray::evaluation_reference(&s.data);
+    let maintenance = tray::decision_character_maintenance(r);
     let mut view = json!({"reference":decision,"considered":event,"owner":owner,"work":s.work,"view":"own_considered_experience",
         "source_response":choice["source"],"response_binding":accepted.binding,
         "observation_then":observation,"choice_then":{"judgment":r["work"],"operations":operations,
-        "continuation":r["continuation"],"maintenance":r["persona_maintenance"],"package":s.model,"epoch":s.epoch,
-        "basis":basis,"evaluation":evaluation["reference"]},
+        "continuation":r["continuation"],"maintenance":maintenance,"package":s.model,"epoch":s.epoch,
+        "basis":basis,"evaluation":evaluation},
         "scope":"The earlier observation as supplied in JSON and your choice, not a current result or its later consequence. Referenced images and files are not attached by recall. Read the decision separately for later outcome addresses."});
-    if verify_prompt {
-        // Only on deliberate retrieval: do not automatically replay earlier prose in other work.
-        match super::action::origin(
-            db,
-            owner,
-            original["work"]
-                .as_str()
-                .ok_or_else(|| failure("Missing event work"))?,
-            event,
-        ) {
-            Ok(Some(action)) => view["action_before_observation"] = action,
-            Ok(None) => {}
-            Err(_) => view["action_origin_status"] = json!("unavailable"),
-        }
+    // Only on deliberate retrieval: do not automatically replay earlier prose in other work.
+    match super::action::origin(
+        db,
+        owner,
+        original["work"]
+            .as_str()
+            .ok_or_else(|| failure("Missing event work"))?,
+        event,
+    ) {
+        Ok(Some(action)) => view["action_before_observation"] = action,
+        Ok(None) => {}
+        Err(_) => view["action_origin_status"] = json!("unavailable"),
     }
     Ok(view)
 }

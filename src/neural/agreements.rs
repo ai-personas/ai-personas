@@ -1,5 +1,5 @@
 //! Voluntary, edition-specific terms and the positions actually taken on them.
-use super::{context, failure, id, relationships::Contact, store, Result};
+use super::{context, failure, id, relationships::Contact, store, tray, Result};
 use clap::{Args, ValueEnum};
 use rusqlite::{params, Connection};
 use schemars::JsonSchema;
@@ -159,31 +159,23 @@ impl Author<'_> {
             let supplied_resource = context::supplied_resources(&s.data).iter().any(|supply| {
                 supply.value["reference"] == reference && supply.value["record"] == record.body
             });
-            let supplied_by_event = s.data["new_events"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|event| {
-                    event["kind"] == "agreement_proposed"
-                        && event["body"]["reference"] == reference
-                        && event["body"]["full_terms_supplied"] != json!(false)
-                        && event["body"]["work"] == record.body["work"]
-                        && event["body"]["title"] == record.body["title"]
-                        && event["body"]["scope"] == record.body["scope"]
-                        && event["body"]["terms"] == record.body["terms"]
-                });
-            let supplied_in_agreements = s.data["agreements"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|entry| {
-                    entry["reference"] == reference
-                        && entry["full_terms_supplied"] == json!(true)
-                        && entry["title"] == record.body["title"]
-                        && entry["scope"] == record.body["scope"]
-                        && entry["terms"] == record.body["terms"]
-                });
-            if !s.data["context_recovery"].is_null()
+            let supplied_by_event = tray::new_events(&s.data).iter().any(|event| {
+                event["kind"] == "agreement_proposed"
+                    && event["body"]["reference"] == reference
+                    && event["body"]["full_terms_supplied"] != json!(false)
+                    && event["body"]["work"] == record.body["work"]
+                    && event["body"]["title"] == record.body["title"]
+                    && event["body"]["scope"] == record.body["scope"]
+                    && event["body"]["terms"] == record.body["terms"]
+            });
+            let supplied_in_agreements = tray::agreements(&s.data).iter().any(|entry| {
+                entry["reference"] == reference
+                    && entry["full_terms_supplied"] == json!(true)
+                    && entry["title"] == record.body["title"]
+                    && entry["scope"] == record.body["scope"]
+                    && entry["terms"] == record.body["terms"]
+            });
+            if tray::has_context_recovery(&s.data)
                 || (!supplied_resource && !supplied_by_event && !supplied_in_agreements)
             {
                 return Err(failure(format!("Read the complete terms of {reference} with work.agreements or asset.read before acting on them")));
@@ -251,6 +243,10 @@ pub(super) fn propose(
     let (terms_view, full_terms_supplied) = inline_terms(&proposal.terms);
     notice["terms"] = json!(terms_view);
     notice["full_terms_supplied"] = json!(full_terms_supplied);
+    if !full_terms_supplied {
+        notice["terms_via"] = json!("work.agreements");
+        notice["total_bytes"] = json!(proposal.terms.len());
+    }
     let seq = store::event(
         db,
         work,
@@ -337,6 +333,16 @@ pub(super) fn respond(
     } else {
         notice["reason"] = json!(truncate_utf8(&response.reason, MAX_INLINE_TERMS_BYTES));
         notice["full_reason_supplied"] = json!(false);
+        notice["terms_via"] = json!("work.agreements");
+        notice["total_bytes"] = json!(response.reason.len());
+    }
+    if response.position == Position::Withdraw {
+        notice["terms_via"] = json!("work.agreements");
+        if notice.get("total_bytes").is_none() {
+            if let Some(terms) = subject.body["terms"].as_str() {
+                notice["total_bytes"] = json!(terms.len());
+            }
+        }
     }
     let seq = store::event(
         db,
@@ -364,11 +370,6 @@ pub(super) fn respond(
         }
     }
     Ok(receipt)
-}
-
-pub(super) fn available(db: &Connection, work: &str) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE work=?1 AND target='*' AND kind='agreement_proposed')",
-        [work], |row| row.get(0))?)
 }
 
 struct PositionSummary {
@@ -556,6 +557,11 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
             item["current_brief"] = json!(current_brief);
             item["positions"] = summary.counts_json();
             item["status"] = json!(summary.status(accepted_personas.len(), current_brief));
+            item["full_terms_supplied"] = json!(false);
+            item["terms_via"] = json!("work.agreements");
+            if let Some(terms) = body["terms"].as_str() {
+                item["total_bytes"] = json!(terms.len());
+            }
         }
         items.push(item);
     }

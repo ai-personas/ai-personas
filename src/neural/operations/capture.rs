@@ -2,7 +2,7 @@
 //! Continuity already links the receipts seen in the preceding accepted choice.
 //! Resolve a deliberately named byte object against that observation on demand;
 //! don't replay an output list, infer a host filename or grow supplied_references.
-use crate::neural::{commands, context::Snapshot, failure, provider_evidence, store, Result};
+use crate::neural::{commands, context::Snapshot, failure, provider_evidence, store, tray, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,10 +15,10 @@ pub(in crate::neural) fn observed(
     reference: &str,
     linked: Option<&[Value]>,
 ) -> Result<Option<Value>> {
-    if seen.model.is_none() || !seen.data["context_recovery"].is_null() {
+    if seen.model.is_none() || tray::has_context_recovery(&seen.data) {
         return Ok(None);
     }
-    for e in seen.data["new_events"].as_array().into_iter().flatten() {
+    for e in tray::new_events(&seen.data) {
         let body = &e["body"];
         let tool = &body["tool"];
         if e["kind"] != "tool_result"
@@ -139,7 +139,7 @@ fn previous_command(
     current: &Snapshot,
     reference: &str,
 ) -> Result<Option<Value>> {
-    let continuity = &current.data["decision_continuity"];
+    let continuity = tray::decision_continuity(&current.data);
     let prior = &continuity["previous_work_decision"];
     let Some(cues) =
         continuity["same_tool_sequence"]["results_available_to_previous_decision"].as_array()
@@ -173,8 +173,11 @@ fn previous_command(
     observed(db, &accepted.snapshot, reference, Some(cues))
 }
 
-/// Verify a byte object emitted by the actor's own completed workspace/image
-/// tool receipt in this activity at or before `current`'s observation boundary.
+/// Verify a byte object emitted by a completed workspace/image/web tool receipt
+/// in this activity at or before `current`'s observation boundary. Accepted
+/// participants in the same activity may also register verified shared web
+/// captures (`web.fetch`, `web.search`, `web.browse`) produced by peers,
+/// preserving `captured_by` provenance.
 fn recorded_tool_capture(
     db: &Connection,
     current: &Snapshot,
@@ -193,11 +196,14 @@ fn recorded_tool_capture(
     else {
         return Ok(None);
     };
-    let cutoff = current
+    let own_cutoff = current
         .observation_through
         .map_or(current.cursor, |through| current.cursor.min(through));
+    let peer_cutoff = current.observation_through.unwrap_or(current.cursor);
+    let allow_shared_web = tray::participation(&current.data)["accepted"] == true
+        || store::is_accepted_participant(db, &current.work, &current.actor)?;
     let mut stmt = db.prepare(
-        "SELECT e.seq, e.digest, o.operation, o.result, i.id, o.ordinal
+        "SELECT e.seq, e.actor, e.digest, o.operation, o.result, i.id, o.ordinal
          FROM events e
          JOIN objects eb ON eb.digest = e.digest
          JOIN outbox o ON o.invocation = e.invocation
@@ -209,34 +215,50 @@ fn recorded_tool_capture(
           AND i.actor = e.actor
           AND i.work = e.work
          WHERE e.work = ?1
-           AND e.actor = ?2
-           AND e.target = ?2
+           AND e.target = e.actor
            AND e.kind = 'tool_result'
-           AND e.seq <= ?3
            AND o.state = 'completed'
            AND o.result IS NOT NULL
            AND i.state = 'accepted'
            AND i.rowid < (SELECT rowid FROM invocations WHERE id = ?4 AND actor = ?2 AND work = ?1)
            AND json_valid(CAST(eb.bytes AS TEXT))
            AND json_extract(CAST(eb.bytes AS TEXT), '$.context') = 'complete'
-           AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
-               'workspace.bundle', 'workspace.write', 'workspace.edit', 'image.read'
+           AND (
+             (
+               e.actor = ?2
+               AND e.seq <= ?3
+               AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
+                   'workspace.bundle', 'workspace.write', 'workspace.edit', 'image.read',
+                   'web.fetch', 'web.search', 'web.browse'
+               )
+             )
+             OR (
+               ?5
+               AND e.actor != ?2
+               AND e.seq <= ?6
+               AND json_extract(CAST(eb.bytes AS TEXT), '$.tool') IN (
+                   'web.fetch', 'web.search', 'web.browse'
+               )
+             )
            )
          ORDER BY e.seq DESC",
     )?;
     let mut rows = stmt.query(params![
         current.work,
         current.actor,
-        cutoff,
-        current.invocation
+        own_cutoff,
+        current.invocation,
+        allow_shared_web,
+        peer_cutoff
     ])?;
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
-        let ev_digest: String = row.get(1)?;
-        let op_digest: String = row.get(2)?;
-        let res_digest: String = row.get(3)?;
-        let call: String = row.get(4)?;
-        let ordinal: i64 = row.get(5)?;
+        let ev_actor: String = row.get(1)?;
+        let ev_digest: String = row.get(2)?;
+        let op_digest: String = row.get(3)?;
+        let res_digest: String = row.get(4)?;
+        let call: String = row.get(5)?;
+        let ordinal: i64 = row.get(6)?;
         let body: Value = store::object(db, &ev_digest)?;
         let Some(tool) = body["tool"].as_str() else {
             continue;
@@ -257,11 +279,26 @@ fn recorded_tool_capture(
             }
             "workspace.write" | "workspace.edit" => {
                 if returned["object"] == reference {
+                    let paths_match = match (
+                        returned["path"].as_str(),
+                        command["input"]["path"].as_str(),
+                    ) {
+                        (Some(ret_path), Some(cmd_path)) => {
+                            ret_path == cmd_path
+                                || crate::neural::workspace::normalize_relative_path(ret_path)
+                                    .ok()
+                                    .zip(
+                                        crate::neural::workspace::normalize_relative_path(cmd_path)
+                                            .ok(),
+                                    )
+                                    .is_some_and(|(a, b)| a == b)
+                        }
+                        _ => false,
+                    };
                     (returned["sha256"] == digest
                         && returned["bytes"].as_i64() == Some(size)
-                        && returned["path"] == command["input"]["path"]
-                        && returned["path"].is_string())
-                    .then(|| ("object", returned["path"].as_str()))
+                        && paths_match)
+                        .then(|| ("object", returned["path"].as_str()))
                 } else {
                     None
                 }
@@ -307,7 +344,7 @@ fn recorded_tool_capture(
         let Some((field, source_path)) = matched else {
             continue;
         };
-        let acting = provider_evidence::accepted(db, &current.actor, &call, true)?;
+        let acting = provider_evidence::accepted(db, &ev_actor, &call, true)?;
         let chosen = usize::try_from(ordinal)
             .ok()
             .and_then(|idx| acting.response["operations"].get(idx));
@@ -336,6 +373,9 @@ fn recorded_tool_capture(
             "object": reference,
             "bytes": size,
         });
+        if ev_actor != current.actor || matches!(tool, "web.fetch" | "web.search" | "web.browse") {
+            witness["captured_by"] = json!(ev_actor);
+        }
         if let Some(path) = source_path {
             witness["source_path"] = json!(path);
         }
@@ -349,7 +389,7 @@ pub(in crate::neural) fn previous(
     current: &Snapshot,
     reference: &str,
 ) -> Result<Option<Value>> {
-    if current.model.is_none() || !current.data["context_recovery"].is_null() {
+    if current.model.is_none() || tray::has_context_recovery(&current.data) {
         return Ok(None);
     }
     if let Some(witness) = previous_command(db, current, reference)? {

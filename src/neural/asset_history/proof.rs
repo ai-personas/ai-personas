@@ -82,6 +82,27 @@ pub(in crate::neural) fn metadata(
     {
         return Ok(false);
     }
+    let declared_pegboard = match op.input.get("pegboard") {
+        Some(raw) if !raw.is_null() => {
+            let Ok(parsed) = serde_json::from_value::<Option<tools::PegboardMeta>>(raw.clone())
+            else {
+                return Ok(false);
+            };
+            parsed
+        }
+        _ => None,
+    };
+    let expected_pegboard = match declared_pegboard {
+        Some(pegboard) => serde_json::to_value(pegboard)?,
+        None => previous
+            .as_ref()
+            .and_then(|p| p.body.get("pegboard"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    };
+    if body.get("pegboard").unwrap_or(&Value::Null) != &expected_pegboard {
+        return Ok(false);
+    }
     if let Some(creator) = body.get("created_by") {
         let original = store::exact(db, &format!("asset:{}@1", r.id))?;
         if creator != &original.body["owner"] {
@@ -182,16 +203,6 @@ pub(in crate::neural) fn verified_source(
         let Some(resolved) = actual.as_str() else {
             return Ok(false);
         };
-        if prior["tool"] == "workspace.write" {
-            let Some((write_id, write_ref)) = operations::same_turn_write_alias(db, prior)? else {
-                return Ok(false);
-            };
-            if write_id != alias || write_ref != resolved {
-                return Ok(false);
-            }
-            aliases.insert(alias.to_owned(), write_ref);
-            continue;
-        }
         let Some(prior_tool) = prior["tool"].as_str() else {
             return Ok(false);
         };

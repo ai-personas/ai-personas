@@ -126,17 +126,20 @@ impl Window {
         let bounds = viewport.size().max(egui::vec2(300.0_f32, 220.0_f32));
         let size = egui::vec2(720.0_f32, 590.0_f32).min(bounds);
         let mut visible = true;
-        if !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            visible = false;
-        }
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let win_id = egui::Id::new("requested-activities");
+        let scrim_id = win_id.with("scrim");
+        let scrim_layer = egui::LayerId::new(egui::Order::Foreground, scrim_id);
+        let win_layer = egui::LayerId::new(egui::Order::Foreground, win_id);
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(scrim_layer, win_layer);
         let mut reload = self.reader.is_none() && self.cursor != cursor;
         let mut action = None;
         egui::Window::new("Requested activities")
-            .id(egui::Id::new("requested-activities"))
+            .id(win_id)
+            .order(egui::Order::Foreground)
             .title_bar(false)
+            .collapsible(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
@@ -470,6 +473,16 @@ impl Window {
                         ui.add_space(6.0_f32);
                     });
             });
+        if visible
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && (scrim_resp.clicked()
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
+        {
+            visible = false;
+        }
         if !visible || action.is_some() {
             *self = Self::default();
         } else if reload {

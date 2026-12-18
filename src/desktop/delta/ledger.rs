@@ -283,6 +283,67 @@ impl<'de> Deserialize<'de> for ReasonOnly {
     }
 }
 
+struct MaintenanceReason(Option<String>);
+
+impl<'de> Deserialize<'de> for MaintenanceReason {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MaintVisitor;
+        impl<'de> Visitor<'de> for MaintVisitor {
+            type Value = MaintenanceReason;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("unified maintenance value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut archive = None;
+                let mut direct = None;
+                let mut character = None;
+                while let Some(JsonKey(key)) = map.next_key::<JsonKey<'de>>()? {
+                    match key.as_ref() {
+                        "archive" => archive = map.next_value::<ReasonOnly>()?.0,
+                        "reason" => direct = map.next_value::<PermissiveString>()?.0,
+                        "character" => character = map.next_value::<ReasonOnly>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let pick = |opt: Option<String>| opt.filter(|s| !s.trim().is_empty());
+                Ok(MaintenanceReason(
+                    pick(archive)
+                        .or_else(|| pick(direct))
+                        .or_else(|| pick(character)),
+                ))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MaintenanceReason(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(MaintenanceReason(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaintenanceReason(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaintenanceReason(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaintenanceReason(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaintenanceReason(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MaintenanceReason(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaintenanceReason(None))
+            }
+        }
+        deserializer.deserialize_any(MaintVisitor)
+    }
+}
+
 struct ContinuationOnly {
     purpose: Option<String>,
     reason: Option<String>,
@@ -492,8 +553,10 @@ impl<'de> DeserializeSeed<'de> for InvResponseSeed {
 
                 while let Some(JsonKey(key)) = map.next_key::<JsonKey<'de>>()? {
                     match key.as_ref() {
-                        "asset_maintenance" => {
-                            maint_reason = map.next_value::<ReasonOnly>()?.0;
+                        "maintenance" => {
+                            if let Some(reason) = map.next_value::<MaintenanceReason>()?.0 {
+                                maint_reason = Some(reason);
+                            }
                         }
                         "work" => {
                             work_reason = map.next_value::<ReasonOnly>()?.0;

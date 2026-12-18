@@ -201,15 +201,55 @@ impl Desk {
         }
     }
 
+    fn is_temp_dir_referenced(&self, dir: &tempfile::TempDir) -> bool {
+        let root = dir.path();
+        let canonical = std::fs::canonicalize(root).ok();
+        let matches_dir = |path: &Path| {
+            path.starts_with(root)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|canon| path.starts_with(canon))
+        };
+        self.files.iter().any(|entry| matches_dir(&entry.path))
+            || self.selected.as_deref().is_some_and(matches_dir)
+    }
+
+    fn prune_unreferenced_temp_dirs(&mut self) {
+        if self.retained_dirs.len() <= MAX_RETAINED_TEMP_DIRS {
+            return;
+        }
+        let mut idx = 0;
+        while self.retained_dirs.len() > MAX_RETAINED_TEMP_DIRS && idx < self.retained_dirs.len() {
+            if self.is_temp_dir_referenced(&self.retained_dirs[idx]) {
+                idx += 1;
+            } else {
+                self.retained_dirs.remove(idx);
+            }
+        }
+    }
+
     fn retain_temp_dirs(&mut self, dirs: Vec<Arc<tempfile::TempDir>>) {
+        let new_start = self.retained_dirs.len();
         for dir in dirs {
-            if !self.retained_dirs.iter().any(|existing| Arc::ptr_eq(existing, &dir)) {
+            if !self
+                .retained_dirs
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &dir))
+            {
                 self.retained_dirs.push(dir);
             }
         }
         if self.retained_dirs.len() > MAX_RETAINED_TEMP_DIRS {
-            let excess = self.retained_dirs.len() - MAX_RETAINED_TEMP_DIRS;
-            self.retained_dirs.drain(..excess);
+            let mut idx = 0;
+            let mut limit = new_start;
+            while self.retained_dirs.len() > MAX_RETAINED_TEMP_DIRS && idx < limit {
+                if self.is_temp_dir_referenced(&self.retained_dirs[idx]) {
+                    idx += 1;
+                } else {
+                    self.retained_dirs.remove(idx);
+                    limit -= 1;
+                }
+            }
         }
     }
 
@@ -321,6 +361,7 @@ impl Desk {
                 self.viewer.clear_selection();
             }
         }
+        self.prune_unreferenced_temp_dirs();
     }
 
     fn toggle_path_field(&mut self) {
@@ -729,7 +770,7 @@ impl Desk {
                                 )
                                 .clicked()
                         {
-                            open_path = Some(super::journal::expand(Path::new(value.trim())));
+                            open_path = Some(super::helpers::expand(Path::new(value.trim())));
                         }
                         if escape
                             || ui

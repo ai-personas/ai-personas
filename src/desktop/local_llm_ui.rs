@@ -23,6 +23,11 @@ use std::{
 
 const MAX_EXTRA_MODELS: usize = 48;
 
+fn scrub_secrets(input: &str) -> String {
+    let live = ai_personas::secret_hygiene::collect_live_secrets(&[]);
+    ai_personas::secret_hygiene::redact_text(input, &live).text
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SortMode {
     Recommended,
@@ -1854,7 +1859,20 @@ impl LocalLlmPanel {
             .iter()
             .find(|m| m.spec.model_id == self.selected_model_id)
             .filter(|m| !local_model_is_runnable(m, &self.hw))
-            .map(|m| m.estimate.fit_note.clone());
+            .map(|m| {
+                let req = m.estimate.required_memory_gb.max(m.spec.size_gb());
+                if m.estimate.fit.runnable()
+                    && self.hw.ram_available_gb.is_finite()
+                    && self.hw.ram_available_gb > 0.0
+                {
+                    format!(
+                        "{} (requires ~{req:.1} GB, but only {:.1} GB free RAM is currently available)",
+                        m.estimate.fit_note, self.hw.ram_available_gb
+                    )
+                } else {
+                    m.estimate.fit_note.clone()
+                }
+            });
         if let Some(note) = &selected_too_large_note {
             ui.add_space(6.0_f32);
             let best_fit_spec = self
@@ -1992,7 +2010,8 @@ impl LocalLlmPanel {
         }
 
         // 5c. WOW 4-Stage Live Download & Startup Stepper Card
-        if let Some(prog) = self.progress.clone() {
+        if let Some(mut prog) = self.progress.clone() {
+            prog.message = scrub_secrets(&prog.message);
             ui.add_space(7.0_f32);
             let cancelling = self.cancel.load(Ordering::Acquire);
             if paint_download_progress_card(ui, &prog, cancelling, p, dark) {
@@ -2003,6 +2022,7 @@ impl LocalLlmPanel {
 
         // 5d. Status Notice Banner (subtle teal semantic wash)
         if let Some(notice) = &self.notice {
+            let notice = scrub_secrets(notice);
             ui.add_space(6.0_f32);
             let notice_fill = p.wash(p.teal);
             let notice_ink = p.ink_on(p.teal, notice_fill);
@@ -2023,7 +2043,8 @@ impl LocalLlmPanel {
         }
 
         // 5e. WOW Structured Error Recovery Card
-        if let Some(err) = self.error.clone() {
+        if let Some(raw_err) = self.error.clone() {
+            let err = scrub_secrets(&raw_err);
             ui.add_space(7.0_f32);
             let (diag_title, diag_hint) = diagnose_local_llm_error(&err);
             let detail_text = if diag_hint.is_empty() {
@@ -2676,7 +2697,7 @@ fn paint_server_lifecycle_strip(
             (
                 p.amber,
                 "STOPPED".to_owned(),
-                vec![format!(":{port}"), st.detail.clone()],
+                vec![format!(":{port}"), scrub_secrets(&st.detail)],
             )
         }
         None => (
@@ -3148,7 +3169,7 @@ fn format_pull_telemetry(prog: &PullProgress) -> String {
         }
         s
     } else if !prog.message.trim().is_empty() {
-        prog.message.clone()
+        scrub_secrets(&prog.message)
     } else {
         "Preparing local runtime…".to_owned()
     }
@@ -3165,7 +3186,8 @@ fn fmt_eta(secs: u64) -> String {
 }
 
 fn compact_hf_refresh_error(err: &str) -> String {
-    let lower = err.to_ascii_lowercase();
+    let scrubbed = scrub_secrets(err);
+    let lower = scrubbed.to_ascii_lowercase();
     if lower.contains("429") || lower.contains("rate limit") {
         "HF refresh rate-limited (using cached & curated catalog)".to_owned()
     } else if lower.contains("401") || lower.contains("403") {
@@ -3177,7 +3199,7 @@ fn compact_hf_refresh_error(err: &str) -> String {
     {
         "HF Hub offline (using cached & curated catalog)".to_owned()
     } else {
-        let first_line = err.lines().next().unwrap_or(err).trim();
+        let first_line = scrubbed.lines().next().unwrap_or(&scrubbed).trim();
         if first_line.is_empty() {
             "HF refresh unavailable (using cached & curated catalog)".to_owned()
         } else {
@@ -3435,17 +3457,29 @@ fn local_model_is_runnable(m: &RankedLocalModel, hw: &LocalHardwareProfile) -> b
     if !req.is_finite() || req <= 0.0 {
         return true;
     }
+    let hw_known = (hw.ram_total_gb.is_finite() && hw.ram_total_gb > 0.5)
+        || (hw.total_vram_gb.is_finite() && hw.total_vram_gb > 0.5);
+    if !hw_known {
+        return true;
+    }
     let is_unified = !hw.gpus.is_empty() && hw.gpus.iter().all(|g| g.unified_memory);
+    let ram_budget = if hw.ram_available_gb.is_finite() && hw.ram_available_gb > 0.0 {
+        hw.ram_available_gb
+    } else if hw.ram_total_gb.is_finite() && hw.ram_total_gb > 0.5 {
+        hw.ram_total_gb * 0.5
+    } else {
+        0.0
+    };
     let max_usable = if hw.has_gpu() && hw.total_vram_gb > 0.5 {
         if is_unified {
             hw.total_vram_gb
         } else {
-            hw.total_vram_gb + hw.ram_available_gb.max(hw.ram_total_gb * 0.86)
+            hw.total_vram_gb + ram_budget
         }
     } else {
-        hw.ram_available_gb.max(hw.ram_total_gb * 0.86)
+        ram_budget
     };
-    max_usable <= 0.5 || req <= max_usable
+    req <= max_usable
 }
 
 /// High-contrast opaque 1-click toggle chip (for served models and endpoint presets).

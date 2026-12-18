@@ -4,7 +4,7 @@ use super::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const TOOL: &str = "submit_decision";
+const TOOL: &str = "submit_decision";
 
 const MAX_CACHE_BREAKPOINTS: usize = 4;
 const INITIAL_ACCUMULATOR_CAPACITY: usize = 4096;
@@ -97,38 +97,10 @@ fn image_blocks(images: &[ImageInput]) -> Result<Vec<Value>, Failure> {
     Ok(blocks)
 }
 
-pub(super) fn current(
-    prompt: &str,
-    boundary: Option<usize>,
-    stable_user_prefix_bytes: Option<usize>,
-    images: &[ImageInput],
-) -> Result<Value, Failure> {
-    validate_boundary(prompt, boundary)?;
-    let prefix_offset = boundary.unwrap_or(0);
-    let changing = &prompt[prefix_offset..];
-    let mut content = Vec::with_capacity(2 + images.len());
-    let mut split_applied = false;
-    if let Some(split) = stable_user_prefix_bytes {
-        if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
-            let rel = split - prefix_offset;
-            let (stable_part, volatile_part) = changing.split_at(rel);
-            if !stable_part.is_empty() && !volatile_part.is_empty() {
-                content.push(json!({"type": "text", "text": stable_part}));
-                content.push(json!({"type": "text", "text": volatile_part}));
-                split_applied = true;
-            }
-        }
-    }
-    if !split_applied {
-        content.push(json!({"type": "text", "text": changing}));
-    }
-    content.extend(image_blocks(images)?);
-    Ok(json!({"role": "user", "content": content}))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &str,
-    boundary: Option<usize>, stable_user_prefix_bytes: Option<usize>, images: &[ImageInput],
+    boundary: Option<usize>, stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize], images: &[ImageInput],
     history: Option<&InputHistory>, schema: &Value, max_output_tokens: Option<u64>) -> Result<Value, Failure> {
     let max = max_output_tokens.filter(|n| *n > 0).ok_or(Failure::Configuration)?;
     validate_boundary(prompt, boundary)?;
@@ -180,30 +152,57 @@ pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &st
     }
     let prefix_offset = boundary.unwrap_or(0);
     let changing = &prompt[prefix_offset..];
-    let mut current_content = Vec::with_capacity(2 + images.len());
-    let mut split_applied = false;
-    if let Some(split) = stable_user_prefix_bytes {
-        if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
-            let rel = split - prefix_offset;
-            let (stable_part, volatile_part) = changing.split_at(rel);
-            if !stable_part.is_empty() && !volatile_part.is_empty() {
-                if breakpoints < MAX_CACHE_BREAKPOINTS {
+    let boundaries = normalized_user_boundaries(
+        prompt,
+        prefix_offset,
+        stable_user_prefix_bytes,
+        user_checkpoint_boundaries,
+    );
+    let mut current_content = Vec::with_capacity(boundaries.len() + 1 + images.len());
+    if boundaries.is_empty() {
+        current_content.push(json!({"type": "text", "text": changing}));
+    } else {
+        let mut chunks: Vec<&str> = Vec::with_capacity(boundaries.len() + 1);
+        let mut cursor = prefix_offset;
+        for &b in &boundaries {
+            let chunk = &prompt[cursor..b];
+            if !chunk.is_empty() {
+                chunks.push(chunk);
+            }
+            cursor = b;
+        }
+        let tail = &prompt[cursor..];
+        if !tail.is_empty() {
+            chunks.push(tail);
+        }
+        if chunks.len() <= 1 {
+            current_content.push(json!({"type": "text", "text": changing}));
+        } else {
+            let prefix_chunk_count = chunks.len() - 1;
+            let remaining = MAX_CACHE_BREAKPOINTS.saturating_sub(breakpoints);
+            let mut cached_indices = BTreeSet::new();
+            if remaining >= prefix_chunk_count {
+                cached_indices.extend(0..prefix_chunk_count);
+            } else if remaining == 1 {
+                cached_indices.insert(prefix_chunk_count - 1);
+            } else if remaining >= 2 {
+                cached_indices.insert(0);
+                let tail_count = remaining - 1;
+                cached_indices.extend((prefix_chunk_count - tail_count)..prefix_chunk_count);
+            }
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if cached_indices.contains(&idx) && breakpoints < MAX_CACHE_BREAKPOINTS {
                     current_content.push(json!({
                         "type": "text",
-                        "text": stable_part,
+                        "text": chunk,
                         "cache_control": {"type": "ephemeral"},
                     }));
                     breakpoints += 1;
                 } else {
-                    current_content.push(json!({"type": "text", "text": stable_part}));
+                    current_content.push(json!({"type": "text", "text": chunk}));
                 }
-                current_content.push(json!({"type": "text", "text": volatile_part}));
-                split_applied = true;
             }
         }
-    }
-    if !split_applied {
-        current_content.push(json!({"type": "text", "text": changing}));
     }
     current_content.extend(image_blocks(images)?);
     let _ = breakpoints;
@@ -235,7 +234,7 @@ pub(super) fn retained_decision_matches(items: &Value, expected: &[u8]) -> Optio
 }
 
 pub(super) enum Stream {
-    Responses { collector: sse::Collector, model: String },
+    Responses { collector: sse::Collector },
     Messages(Messages),
     ChatCompletions(chat_completions::ChatCompletions),
 }
@@ -268,7 +267,7 @@ impl Stream {
             .with_decision_carrier(carrier)
             .with_web_search(web_search)
             .with_public_reply(cancellation, invocation, &settings.effort);
-        Self::Responses { collector, model: settings.model.clone() }
+        Self::Responses { collector }
     }
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         match self {
@@ -300,7 +299,7 @@ impl Stream {
     }
     pub fn receipt(&self, r: &mut AttemptReceipt, failed: bool) {
         match self {
-            Self::Responses { collector:c, model } => {
+            Self::Responses { collector: c } => {
                 r.stream_bytes_observed = c.observed as u64;
                 r.event_count = c.events as u64;
                 r.response_completed = c.completed;
@@ -312,7 +311,7 @@ impl Stream {
                 r.web_search = c.web_search_receipt();
                 r.reported_effort = c.reported_effort.clone();
                 r.previous_reported_effort = c.previous_reported_effort.clone();
-                r.reported_model = c.reported_model.clone().or_else(|| c.completed.then(|| model.clone()));
+                r.reported_model = c.reported_model.clone();
                 r.usage = c.usage.clone();
                 r.stream_progress = Some(c.progress_receipt());
             }
@@ -320,9 +319,11 @@ impl Stream {
                 r.stream_bytes_observed = c.frame.observed_bytes() as u64;
                 r.event_count = c.events;
                 r.response_completed = c.stopped && c.stop_reason.as_deref() == Some("tool_use");
-                r.reported_terminal_status = c.stop_reason.as_ref().map(|reason| if reason == "tool_use" {
-                    ReportedTerminalStatus::Completed
-                } else { ReportedTerminalStatus::Incomplete });
+                r.reported_terminal_status = c.stop_reason.as_deref().map(|reason| match reason {
+                    "tool_use" => ReportedTerminalStatus::Completed,
+                    "max_tokens" | "refusal" | "pause_turn" => ReportedTerminalStatus::Incomplete,
+                    _ => ReportedTerminalStatus::Failed,
+                });
                 r.stream_diagnostic = c.diagnostic.clone();
                 r.response_id = c.id.as_deref().and_then(RetainedResponseId::from_wire);
                 r.response_id_sha256 = c.id.as_ref().map(|id| digest(id.as_bytes()));
@@ -381,8 +382,10 @@ pub(super) struct Messages {
     remote_error_event: Option<Vec<u8>>,
     public_reply: Option<super::reply_progress::Projection>,
     cancellation: Cancellation,
-    public_reply_rev: u64,
-    public_reply_active: bool,
+    live_preview: super::public_reply::LivePreviewTracker,
+    last_json_preview_block: Option<u64>,
+    last_text_preview_block: Option<u64>,
+    last_thinking_preview_block: Option<u64>,
 }
 impl Messages {
     fn progress_receipt(&self) -> Value {
@@ -456,25 +459,41 @@ impl Messages {
             remote_error_event: None,
             public_reply,
             cancellation: cancellation.clone(),
-            public_reply_rev: 0,
-            public_reply_active: false,
+            live_preview: super::public_reply::LivePreviewTracker::new(),
+            last_json_preview_block: None,
+            last_text_preview_block: None,
+            last_thinking_preview_block: None,
         }
     }
-    fn sync_public_reply_state(&mut self) {
-        if self.public_reply.is_none() {
+    fn update_live_preview(&mut self) {
+        let has_active_reply = self
+            .public_reply
+            .as_ref()
+            .is_some_and(super::reply_progress::Projection::has_active_reply);
+        if has_active_reply {
+            self.live_preview.note_reply_streaming(&self.cancellation);
             return;
         }
-        if let Some((rev, reply)) = self.cancellation.public_reply_since(self.public_reply_rev) {
-            self.public_reply_rev = rev;
-            self.public_reply_active = reply.is_some();
-            if self.public_reply_active {
-                self.cancellation.clear_live_preview();
+        if let Some(idx) = self.last_json_preview_block {
+            if let Some(buf) = self.partial.get(&idx).filter(|s| !s.is_empty()) {
+                self.live_preview.observe_json(&self.cancellation, buf);
+                return;
+            }
+        }
+        if let Some(idx) = self.last_thinking_preview_block {
+            if let Some(buf) = self.thinking_buffers.get(&idx).filter(|s| !s.is_empty()) {
+                self.live_preview.observe_reasoning(&self.cancellation, buf);
+                return;
+            }
+        }
+        if let Some(idx) = self.last_text_preview_block {
+            if let Some(buf) = self.text_buffers.get(&idx).filter(|s| !s.is_empty()) {
+                self.live_preview.observe_reasoning(&self.cancellation, buf);
             }
         }
     }
     fn limit(&mut self, stage: &'static str, event_type: Option<&'static str>, field: &'static str) -> Failure {
         self.public_reply = None;
-        self.public_reply_active = false;
         self.cancellation.clear_live_preview();
         let event_index = if stage == "sse_frame" {
             self.events.saturating_add(1)
@@ -508,12 +527,12 @@ impl Messages {
             .map_err(|err| self.map_frame_error(err))?;
         let mut remaining = bytes;
         while !remaining.is_empty() {
-            if let Some(data) = self
+            if let Some(frame) = self
                 .frame
-                .try_next_direct_data(&mut remaining)
+                .try_next_direct_frame(&mut remaining)
                 .map_err(|err| self.map_frame_error(err))?
             {
-                self.consume_frame_data(None, Cow::Borrowed(data))?;
+                self.consume_frame_data(frame.event, Cow::Borrowed(frame.data))?;
                 continue;
             }
             let Some(event) = self
@@ -525,6 +544,11 @@ impl Messages {
             };
             self.consume_frame_data(event.event.as_deref(), Cow::Owned(event.data))?;
         }
+        // Coalesce ReplyProgress Mutex lock & excerpt update to once per incoming network chunk.
+        if let Some(pub_reply) = &mut self.public_reply {
+            pub_reply.flush();
+        }
+        self.update_live_preview();
         Ok(())
     }
     fn consume_frame_data(
@@ -591,19 +615,14 @@ impl Messages {
         if let Some(pub_reply) = &mut self.public_reply {
             if self.tool_use_blocks == 1 {
                 if let Some(buf) = self.partial.get(&index) {
-                    pub_reply.observe_item(index as usize, buf, false);
+                    pub_reply.observe_item_buffered(index as usize, buf, false);
                 }
             } else {
-                pub_reply.unbind_item();
-            }
-        }
-        self.sync_public_reply_state();
-        if !self.public_reply_active && !piece.is_empty() {
-            if let Some(buf) = self.partial.get(&index) {
-                self.cancellation.record_live_preview(buf);
+                pub_reply.unbind_item_buffered();
             }
         }
         if !piece.is_empty() {
+            self.last_json_preview_block = Some(index);
             self.substantive_events = self.substantive_events.saturating_add(1);
         }
         Ok(())
@@ -707,8 +726,8 @@ impl Messages {
                             self.total_text_bytes += initial.len();
                             self.text_buffers.insert(index, preallocated_buffer(initial));
                             self.text_rep_check.insert(index, 0);
-                            if !initial.is_empty() && !self.public_reply_active {
-                                self.cancellation.record_live_preview(initial);
+                            if !initial.is_empty() {
+                                self.last_text_preview_block = Some(index);
                             }
                         } else if kind == "thinking" {
                             let initial_thinking = block["thinking"].as_str().unwrap_or_default();
@@ -720,8 +739,8 @@ impl Messages {
                             self.thinking_rep_check.insert(index, 0);
                             self.signature_buffers
                                 .insert(index, preallocated_buffer(initial_sig));
-                            if !initial_thinking.is_empty() && !self.public_reply_active {
-                                self.cancellation.record_live_preview(initial_thinking);
+                            if !initial_thinking.is_empty() {
+                                self.last_thinking_preview_block = Some(index);
                             }
                         }
                     }
@@ -779,10 +798,8 @@ impl Messages {
                                 "runaway_repetition",
                             ));
                         }
-                        if !piece.is_empty() && !self.public_reply_active {
-                            if let Some(buf) = self.text_buffers.get(&index) {
-                                self.cancellation.record_live_preview(buf);
-                            }
+                        if !piece.is_empty() {
+                            self.last_text_preview_block = Some(index);
                         }
                     }
                     2 => {
@@ -816,10 +833,8 @@ impl Messages {
                                 "runaway_repetition",
                             ));
                         }
-                        if !piece.is_empty() && !self.public_reply_active {
-                            if let Some(buf) = self.thinking_buffers.get(&index) {
-                                self.cancellation.record_live_preview(buf);
-                            }
+                        if !piece.is_empty() {
+                            self.last_thinking_preview_block = Some(index);
                         }
                     }
                     _ => {
@@ -877,7 +892,21 @@ impl Messages {
                     };
                     block["input"] = crate::files::parse_json_unique(effective.as_bytes()).map_err(|_| Failure::Protocol)?;
                     if !block["input"].is_object() { return Err(Failure::Protocol); }
+                    if self.tool_use_blocks == 1 {
+                        if let Some(pub_reply) = &mut self.public_reply {
+                            pub_reply.observe_item_buffered(index as usize, &effective, true);
+                        }
+                    }
                     self.raw_inputs.insert(index, effective);
+                }
+                if self.last_json_preview_block == Some(index) {
+                    self.last_json_preview_block = None;
+                }
+                if self.last_text_preview_block == Some(index) {
+                    self.last_text_preview_block = None;
+                }
+                if self.last_thinking_preview_block == Some(index) {
+                    self.last_thinking_preview_block = None;
                 }
                 self.substantive_events = self.substantive_events.saturating_add(1);
             }
@@ -889,8 +918,26 @@ impl Messages {
                     .filter(|val| !val.is_null())
                 {
                     let reason = reason_val.as_str().ok_or(Failure::Protocol)?;
-                    if self.stop_reason.is_none() {
-                        self.stop_reason = Some(reason.into());
+                    match self.stop_reason.as_deref() {
+                        None => {
+                            self.stop_reason = Some(reason.into());
+                        }
+                        Some(prev) if prev == reason => {}
+                        Some(prev) => {
+                            if prev == "tool_use" {
+                                self.stop_reason = Some(reason.into());
+                            }
+                            self.diagnostic = Some(
+                                StreamDiagnostic::new(
+                                    "message_delta",
+                                    Some(self.events),
+                                    "conflicting_stop_reason",
+                                )
+                                .with_event_type(Some("message_delta"))
+                                .with_field("stop_reason"),
+                            );
+                            return Err(Failure::Protocol);
+                        }
                     }
                 }
                 self.observe_usage(&v["usage"])?;
@@ -950,13 +997,8 @@ impl Messages {
         self.usage.cache_write_5m_input_tokens = self.raw_cache_write_5m_tokens;
         self.usage.cache_write_1h_input_tokens = self.raw_cache_write_1h_tokens;
         self.usage.output_tokens = self.raw_output_tokens;
-        self.usage.input_tokens = if self.raw_input_tokens.is_some()
-            || self.raw_cache_read_tokens.is_some()
-            || effective_cache_write.is_some()
-        {
-            let total_input = self
-                .raw_input_tokens
-                .unwrap_or(0)
+        self.usage.input_tokens = if let Some(raw_input) = self.raw_input_tokens {
+            let total_input = raw_input
                 .checked_add(self.raw_cache_read_tokens.unwrap_or(0))
                 .and_then(|sum| sum.checked_add(effective_cache_write.unwrap_or(0)))
                 .ok_or(Failure::Unrepresentable)?;
@@ -981,7 +1023,78 @@ impl Messages {
             ));
             return Err(Failure::Protocol);
         }
-        if self.stop_reason.as_deref() != Some("tool_use") { return Err(Failure::RemoteFailure); }
+        match self.stop_reason.as_deref() {
+            Some("tool_use") => {}
+            Some("max_tokens") => {
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "message_delta",
+                        Some(self.events),
+                        "stop_reason_max_tokens",
+                    )
+                    .with_field("stop_reason")
+                    .with_incomplete_reason("max_output_tokens"),
+                );
+                return Err(Failure::RemoteFailure);
+            }
+            Some("refusal") => {
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "message_delta",
+                        Some(self.events),
+                        "stop_reason_refusal",
+                    )
+                    .with_field("stop_reason")
+                    .with_incomplete_reason("content_filter"),
+                );
+                return Err(Failure::RemoteFailure);
+            }
+            Some("pause_turn") => {
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "message_delta",
+                        Some(self.events),
+                        "stop_reason_pause_turn",
+                    )
+                    .with_field("stop_reason")
+                    .with_incomplete_reason("pause_turn"),
+                );
+                return Err(Failure::RemoteFailure);
+            }
+            Some("end_turn") => {
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "message_delta",
+                        Some(self.events),
+                        "stop_reason_end_turn",
+                    )
+                    .with_field("stop_reason"),
+                );
+                return Err(Failure::RemoteFailure);
+            }
+            Some("stop_sequence") => {
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "message_delta",
+                        Some(self.events),
+                        "stop_reason_stop_sequence",
+                    )
+                    .with_field("stop_reason"),
+                );
+                return Err(Failure::RemoteFailure);
+            }
+            _ => {
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "message_delta",
+                        Some(self.events),
+                        "stop_reason_unsupported",
+                    )
+                    .with_field("stop_reason"),
+                );
+                return Err(Failure::RemoteFailure);
+            }
+        }
         let mut tools = self.blocks.iter().filter(|(_,v)| v["type"] == "tool_use");
         let (index, _) = tools.next().ok_or(Failure::Protocol)?;
         if tools.next().is_some() { return Err(Failure::Protocol); }

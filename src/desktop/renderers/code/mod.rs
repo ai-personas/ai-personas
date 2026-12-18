@@ -14,8 +14,8 @@ use crate::desktop::theme;
 use eframe::egui::Color32;
 use std::sync::Arc;
 
-pub use code_view::CodeRenderer;
-pub use markdown_view::MarkdownDocRenderer;
+use code_view::CodeRenderer;
+use markdown_view::MarkdownDocRenderer;
 pub(crate) use markdown_view::upgrade_markdown_find_highlights;
 
 /// Register both `MarkdownDocRenderer` (priority 90) and `CodeRenderer` (80 source / 45 text).

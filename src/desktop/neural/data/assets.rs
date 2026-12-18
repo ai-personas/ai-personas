@@ -145,6 +145,10 @@ fn extract_effect_target(tool: &str, input: &Value) -> Option<String> {
         "web.fetch" | "web.search" | "web.browse" => {
             first_non_empty_str(input, &["url", "query"]).and_then(|s| clip_target(s, 96))
         }
+        "asset.feedback" | "asset.feedback_history" => {
+            first_non_empty_str(input, &["reference", "reply_to", "asset"])
+                .and_then(|s| clip_target(s, 96))
+        }
         "message.send" | "peer.message" => {
             first_non_empty_str(input, &["to"]).and_then(|s| clip_target(s, 96))
         }
@@ -608,6 +612,86 @@ fn collect_cited_asset_refs(status: &Value) -> BTreeSet<String> {
     refs
 }
 
+fn asset_feedback_signature(db: &Connection) -> neural::Result<(i64, i64)> {
+    Ok(db.query_row(
+        "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM versions WHERE kind='asset_feedback'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+fn extract_asset_id_from_ref(asset_ref_or_id: &str) -> &str {
+    let stripped = asset_ref_or_id
+        .strip_prefix("asset:")
+        .unwrap_or(asset_ref_or_id);
+    stripped.rsplit_once('@').map_or(stripped, |(id, _)| id)
+}
+
+fn load_active_warnings_by_asset(
+    db: &Connection,
+    feedback_sig: (i64, i64),
+) -> neural::Result<HashMap<String, Vec<Value>>> {
+    if feedback_sig.0 == 0 {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT v.created, v.digest, o.bytes
+         FROM versions v
+         LEFT JOIN objects o ON o.digest = v.digest
+         WHERE v.kind = 'asset_feedback'
+         ORDER BY v.rowid ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut warnings: Vec<(i64, String, Value)> = Vec::new();
+    let mut resolved = HashSet::<String>::new();
+    while let Some(r) = rows.next()? {
+        let created: i64 = r.get(0)?;
+        let digest: String = r.get(1)?;
+        let bytes: Option<Vec<u8>> = r.get(2)?;
+        let report = decode_verified_json(&digest, bytes)?;
+        let Some(asset_id) = report["asset_id"]
+            .as_str()
+            .or_else(|| report["asset"].as_str().map(extract_asset_id_from_ref))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        match report["kind"].as_str().unwrap_or("note") {
+            "warning" => warnings.push((created, asset_id, report)),
+            "resolved" => {
+                if let Some(target_ref) = report["reply_to"].as_str() {
+                    resolved.insert(target_ref.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut by_asset: HashMap<String, Vec<Value>> = HashMap::new();
+    for (created, asset_id, report) in warnings {
+        let Some(reference) = report["reference"].as_str() else {
+            continue;
+        };
+        if resolved.contains(reference) {
+            continue;
+        }
+        by_asset.entry(asset_id.clone()).or_default().push(json!({
+            "reference": reference,
+            "asset": report["asset"],
+            "asset_id": asset_id,
+            "kind": "warning",
+            "author": report["author"],
+            "author_kind": report["author_kind"],
+            "work": report["work"],
+            "text": report["text"],
+            "evidence": report["evidence"],
+            "experience": report["experience"],
+            "created": created,
+        }));
+    }
+    Ok(by_asset)
+}
+
 /// Phase 0 asset load: resolve only artifacts cited by deliveries and
 /// human_requests via a single joined query per cited ref so Stage Delivery
 /// cards show accurate names/sizes/media on Frame 1 without loading 2,000+
@@ -621,6 +705,8 @@ pub(super) fn load_assets_delivery_only(
         db.query_row("SELECT COUNT(*) FROM heads WHERE kind='asset'", [], |r| {
             r.get(0)
         })?;
+    let feedback_sig = asset_feedback_signature(db)?;
+    let warnings_by_asset = load_active_warnings_by_asset(db, feedback_sig)?;
     let mut delivery_refs = BTreeSet::new();
     for delivery in status["deliveries"].as_array().into_iter().flatten() {
         for reference in delivery["body"]["artifacts"]
@@ -683,6 +769,10 @@ pub(super) fn load_assets_delivery_only(
         }
         blob_meta.push((size, media.clone()));
         let handle = record.reference.handle();
+        let active_warnings = warnings_by_asset
+            .get(&record.reference.id)
+            .cloned()
+            .unwrap_or_default();
         assets.push(json!({
             "reference": handle,
             "body": record.body,
@@ -691,6 +781,7 @@ pub(super) fn load_assets_delivery_only(
             "created": created,
             "revision": record.reference.revision,
             "current": is_current,
+            "active_warnings": active_warnings,
         }));
     }
     for reference in &request_refs {
@@ -731,6 +822,10 @@ pub(super) fn load_assets_delivery_only(
         }
         blob_meta.push((size, media.clone()));
         let handle = record.reference.handle();
+        let active_warnings = warnings_by_asset
+            .get(&record.reference.id)
+            .cloned()
+            .unwrap_or_default();
         assets.push(json!({
             "reference": handle,
             "body": record.body,
@@ -739,6 +834,7 @@ pub(super) fn load_assets_delivery_only(
             "created": created,
             "revision": record.reference.revision,
             "current": is_current,
+            "active_warnings": active_warnings,
         }));
     }
 
@@ -752,6 +848,7 @@ pub(super) fn load_assets_delivery_only(
         heads: head_keys,
         historical_refs,
         blob_meta,
+        feedback_sig,
     };
     cache.assets_version = cache.assets_version.wrapping_add(1).max(1);
     cache.cached_assets = SharedVec::from_vec(assets);
@@ -773,6 +870,7 @@ pub(super) fn load_assets_full(
     cache: &mut SnapshotCache,
 ) -> neural::Result<(SharedVec<Value>, u64, bool)> {
     let cited_refs = collect_cited_asset_refs(status);
+    let feedback_sig = asset_feedback_signature(db)?;
 
     if cache.asset_heads_complete {
         let mut head_keys = Vec::new();
@@ -799,11 +897,14 @@ pub(super) fn load_assets_full(
             if sig.complete
                 && sig.heads == head_keys
                 && sig.historical_refs == historical_only
+                && sig.feedback_sig == feedback_sig
                 && !sig.has_missing_blob()
             {
                 return Ok((cache.cached_assets.clone(), cache.assets_version, false));
             }
         }
+
+        let warnings_by_asset = load_active_warnings_by_asset(db, feedback_sig)?;
 
         let mut assets = Vec::with_capacity(head_keys.len() + historical_only.len());
         let mut blob_meta = Vec::with_capacity(head_keys.len() + historical_only.len());
@@ -902,6 +1003,7 @@ pub(super) fn load_assets_full(
             active_asset_keys.insert(asset_key);
             blob_meta.push((size, media.clone()));
             let handle = format!("asset:{id}@{revision}");
+            let active_warnings = warnings_by_asset.get(id).cloned().unwrap_or_default();
             assets.push(json!({
                 "reference": handle,
                 "body": body,
@@ -910,6 +1012,7 @@ pub(super) fn load_assets_full(
                 "created": created,
                 "revision": revision,
                 "current": true,
+                "active_warnings": active_warnings,
             }));
         }
 
@@ -973,6 +1076,10 @@ pub(super) fn load_assets_full(
             active_asset_keys.insert((record.reference.id.clone(), record.reference.revision));
             blob_meta.push((size, media.clone()));
             let handle = record.reference.handle();
+            let active_warnings = warnings_by_asset
+                .get(&record.reference.id)
+                .cloned()
+                .unwrap_or_default();
             assets.push(json!({
                 "reference": handle,
                 "body": record.body,
@@ -981,6 +1088,7 @@ pub(super) fn load_assets_full(
                 "created": created,
                 "revision": record.reference.revision,
                 "current": false,
+                "active_warnings": active_warnings,
             }));
         }
 
@@ -999,6 +1107,7 @@ pub(super) fn load_assets_full(
             heads: head_keys,
             historical_refs: historical_only,
             blob_meta,
+            feedback_sig,
         };
         if cache.assets_signature.as_ref() == Some(&new_sig) {
             return Ok((cache.cached_assets.clone(), cache.assets_version, false));
@@ -1010,6 +1119,7 @@ pub(super) fn load_assets_full(
     }
 
     // Cold single-JOIN bulk load (Phase 1): replaces 4,000+ N+1 queries with 1 query.
+    let warnings_by_asset = load_active_warnings_by_asset(db, feedback_sig)?;
     let mut head_keys = Vec::new();
     let mut current_handles = HashSet::new();
     let mut assets = Vec::new();
@@ -1068,6 +1178,7 @@ pub(super) fn load_assets_full(
             current_handles.insert(handle.clone());
             head_keys.push(head_key);
             blob_meta.push((size, media.clone()));
+            let active_warnings = warnings_by_asset.get(&id).cloned().unwrap_or_default();
             assets.push(json!({
                 "reference": handle,
                 "body": body,
@@ -1076,6 +1187,7 @@ pub(super) fn load_assets_full(
                 "created": created,
                 "revision": revision,
                 "current": true,
+                "active_warnings": active_warnings,
             }));
         }
     }
@@ -1145,6 +1257,10 @@ pub(super) fn load_assets_full(
         active_asset_keys.insert((record.reference.id.clone(), record.reference.revision));
         blob_meta.push((size, media.clone()));
         let handle = record.reference.handle();
+        let active_warnings = warnings_by_asset
+            .get(&record.reference.id)
+            .cloned()
+            .unwrap_or_default();
         assets.push(json!({
             "reference": handle,
             "body": record.body,
@@ -1153,6 +1269,7 @@ pub(super) fn load_assets_full(
             "created": created,
             "revision": record.reference.revision,
             "current": false,
+            "active_warnings": active_warnings,
         }));
     }
 
@@ -1172,6 +1289,7 @@ pub(super) fn load_assets_full(
         heads: head_keys,
         historical_refs: historical_only,
         blob_meta,
+        feedback_sig,
     };
     if cache.assets_signature.as_ref() == Some(&new_sig) {
         return Ok((cache.cached_assets.clone(), cache.assets_version, false));
@@ -1722,7 +1840,7 @@ fn project_decision_row(
             let meta: CharacterUseMeta = serde_json::from_slice(bytes)?;
             (
                 Some(format!("character_use:{invocation}@{rev}")),
-                Some(if meta.contextual_is_object {
+                Some(if meta.contextual_has_outputs {
                     "contextual"
                 } else {
                     "baseline"
@@ -1747,7 +1865,48 @@ fn project_decision_row(
     } else {
         Value::Null
     };
-    let maintenance = decision["persona_maintenance"].take();
+    let (maintenance, archive_maintenance) = {
+        let mut unified = decision["maintenance"].take();
+        if unified.is_null() {
+            (
+                decision["persona_maintenance"].take(),
+                decision["asset_maintenance"].take(),
+            )
+        } else if unified.as_str() == Some("no_change") {
+            let nc = json!({"kind": "no_change"});
+            (nc.clone(), nc)
+        } else if unified["kind"] == "no_change" {
+            (unified.clone(), unified)
+        } else {
+            let char_m = if !unified["character"].is_null() {
+                unified["character"].take()
+            } else if !unified["persona"].is_null() {
+                unified["persona"].take()
+            } else if !unified["detailed"]["character"].is_null() {
+                unified["detailed"]["character"].take()
+            } else if !unified["detailed"]["persona"].is_null() {
+                unified["detailed"]["persona"].take()
+            } else if unified["kind"] == "detailed" {
+                json!({"kind": "no_change"})
+            } else {
+                unified.clone()
+            };
+            let arch_m = if !unified["archive"].is_null() {
+                unified["archive"].take()
+            } else if !unified["asset"].is_null() {
+                unified["asset"].take()
+            } else if !unified["detailed"]["archive"].is_null() {
+                unified["detailed"]["archive"].take()
+            } else if !unified["detailed"]["asset"].is_null() {
+                unified["detailed"]["asset"].take()
+            } else if unified["kind"] == "detailed" {
+                json!({"kind": "no_change"})
+            } else {
+                unified
+            };
+            (char_m, arch_m)
+        }
+    };
     let deferred_questions = if maintenance["kind"] == "defer" {
         neural::development::deferred_revisions(db, &invocation)?
     } else {
@@ -1799,6 +1958,7 @@ fn project_decision_row(
     map.insert("judgment".into(), judgment);
     map.insert("continuation".into(), continuation);
     map.insert("maintenance".into(), maintenance);
+    map.insert("archive_maintenance".into(), archive_maintenance);
     map.insert("behavior".into(), behavior);
     map.insert("next_model".into(), next_model);
     map.insert("next_appraisal".into(), next_appraisal);
@@ -2038,10 +2198,6 @@ pub(super) fn load_active_calls(
             "updated": updated,
             "stage": stage,
         });
-        if call["state"] == "uncertain" {
-            uncertain_calls.push(call);
-            continue;
-        }
         // Never substitute the current persona settings or infer an assessment
         // arm's selection from its owner's latest ordinary decision.
         if let Some(rev) = cached.persona_revision {
@@ -2062,6 +2218,10 @@ pub(super) fn load_active_calls(
             if let Some(sel) = selection {
                 call["prepared_selection"] = sel.clone();
             }
+        }
+        if call["state"] == "uncertain" {
+            uncertain_calls.push(call);
+            continue;
         }
         active.push(call);
     }

@@ -43,6 +43,107 @@ fn scroll_or_inline<R>(
 
 const GHOST_BRONZE: Color32 = Color32::from_rgb(196, 152, 108);
 
+pub(in crate::desktop::neural) fn short_digest(raw: &str) -> String {
+    let trimmed = raw.trim().strip_prefix("object:").unwrap_or(raw.trim());
+    if trimmed.is_empty() {
+        return "—".to_owned();
+    }
+    let short: String = trimmed.chars().take(10).collect();
+    if trimmed.chars().count() > 10 {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+pub(in crate::desktop::neural) fn parse_persona_origin(
+    person: &Value,
+) -> ai_personas::neural::protocol::PersonaOrigin {
+    person
+        .get("origin")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+pub(in crate::desktop::neural) fn paint_persona_origin_badge(
+    ui: &mut Ui,
+    origin: &ai_personas::neural::protocol::PersonaOrigin,
+    epoch: u64,
+    p: theme::Palette,
+) {
+    use ai_personas::neural::protocol::PersonaOrigin;
+    let retired_suffix = if epoch >= 1 {
+        "\nStarting seed prose is retired to historical origin provenance at Epoch ≥ 1 (never injected as a ghost second system prompt)."
+    } else {
+        ""
+    };
+    match origin {
+        PersonaOrigin::FreshSeed => {
+            let tip = format!(
+                "Origin: Fresh Seed · Epoch 1 compass authored from the starting profile.{retired_suffix}"
+            );
+            tip_badge(ui, "Origin · Fresh Seed", TEAL, Some(&tip));
+        }
+        PersonaOrigin::ImportedProse { source } => {
+            let src = if source.trim().is_empty() {
+                "external prose".to_owned()
+            } else {
+                source.trim().to_owned()
+            };
+            let tip = format!(
+                "Origin: Imported Prose ({src}) · bio retired to origin archive once Epoch 1 compass is active.{retired_suffix}"
+            );
+            tip_badge(ui, "Origin · Imported Prose", PURPLE, Some(&tip));
+        }
+        PersonaOrigin::ImportedCompass {
+            package_digest,
+            source,
+        } => {
+            let src = if source.trim().is_empty() {
+                "external compass".to_owned()
+            } else {
+                source.trim().to_owned()
+            };
+            let tip = format!(
+                "Origin: Imported Compass ({}) from {src} · exact weights preserved at Epoch 1; fresh live proof is still required in this workspace.{retired_suffix}",
+                short_digest(package_digest)
+            );
+            tip_badge(ui, "Origin · Imported Compass", p.amber, Some(&tip));
+        }
+    }
+}
+
+pub(in crate::desktop::neural) fn paint_identity_triptych(
+    ui: &mut Ui,
+    wrapper_hash: &str,
+    weight_digest: Option<&str>,
+    output_diff_label: &str,
+    output_diff_tone: Color32,
+    extra_tip: Option<&str>,
+    p: theme::Palette,
+) {
+    let wrap_short = short_digest(wrapper_hash);
+    let weight_short = weight_digest.map(short_digest).unwrap_or_else(|| "—".to_owned());
+    let mut tip = format!(
+        "Wrapper Hash ≠ Weight Digest ≠ Output Diff\n• Wrapper hash (metadata + intent + evidence): {}\n• Weight digest (canonical sparse U, c, b, W, V): {}\n• Output diff (input-dependent): {output_diff_label}",
+        if wrapper_hash.trim().is_empty() { "—" } else { wrapper_hash.trim() },
+        weight_digest.filter(|s| !s.trim().is_empty()).unwrap_or("unavailable"),
+    );
+    if let Some(extra) = extra_tip.filter(|s| !s.trim().is_empty()) {
+        tip.push_str("\n\n");
+        tip.push_str(extra);
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 2.0_f32);
+        tip_badge(ui, &format!("Wrapper {wrap_short}"), p.muted, Some(&tip));
+        ui.label(RichText::new("≠").size(10.5_f32).color(p.muted));
+        tip_badge(ui, &format!("Weights {weight_short}"), TEAL, Some(&tip));
+        ui.label(RichText::new("≠").size(10.5_f32).color(p.muted));
+        tip_badge(ui, output_diff_label, output_diff_tone, Some(&tip));
+    });
+}
+
 fn bezier_bounds(ctrl: [egui::Pos2; 4]) -> [f32; 4] {
     let mut min_x = ctrl[0].x;
     let mut max_x = ctrl[0].x;
@@ -141,12 +242,154 @@ fn output_meaning<'a>(contract: &'a FeatureContract, axis: &str) -> Option<&'a s
         .map(|a| a.meaning.as_str())
 }
 
+pub(in crate::desktop::neural) fn adoption_body(rec: &Value) -> &Value {
+    rec.get("body").filter(|b| b.is_object()).unwrap_or(rec)
+}
+
+pub(in crate::desktop::neural) fn adoption_handle(rec: &Value) -> Option<String> {
+    if let Some(h) = rec["reference"].as_str().filter(|v| !v.trim().is_empty()) {
+        return Some(h.to_owned());
+    }
+    let id = rec["reference"]["id"]
+        .as_str()
+        .filter(|v| !v.trim().is_empty())?;
+    let rev = rec["reference"]["revision"].as_i64()?;
+    let kind = rec["reference"]["kind"]
+        .as_str()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("adoption");
+    Some(format!("{kind}:{id}@{rev}"))
+}
+
+pub(in crate::desktop::neural) fn find_adoption<'a>(
+    adoptions: &'a [Value],
+    owner: &str,
+    epoch: u64,
+) -> Option<&'a Value> {
+    if owner.is_empty() || epoch == 0 {
+        return None;
+    }
+    adoptions.iter().rev().find(|rec| {
+        let body = adoption_body(rec);
+        body["owner"].as_str() == Some(owner) && body["epoch"].as_u64() == Some(epoch)
+    })
+}
+
+pub(in crate::desktop::neural) fn adoption_status_badge(
+    status: &str,
+    p: theme::Palette,
+) -> (String, Color32) {
+    match status {
+        "active_under_observation" => ("Active under observation".to_owned(), PURPLE),
+        "supported" => ("Supported".to_owned(), TEAL),
+        "regressed" => ("Regressed".to_owned(), theme::ACCENT),
+        "rolled_back" => ("Rolled back".to_owned(), p.amber),
+        other => (title(other), p.muted),
+    }
+}
+
+pub(in crate::desktop::neural) fn paint_adoption_status_badge(
+    ui: &mut Ui,
+    adoption: &Value,
+    p: theme::Palette,
+) {
+    let body = adoption_body(adoption);
+    let status = body["status"].as_str().map(str::trim).unwrap_or("");
+    if status.is_empty() {
+        return;
+    }
+    let (label, tone) = adoption_status_badge(status, p);
+    let mut tip = format!("Adoption lifecycle status: {label}");
+    if let Some(handle) = adoption_handle(adoption) {
+        tip.push_str(&format!("\nRecord: {handle}"));
+    }
+    if let Some(sup) = body["superseded_by_adoption"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        tip.push_str(&format!("\nSuperseded by: {sup}"));
+    }
+    if let Some(reason) = body["status_reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        tip.push_str(&format!("\nReason: {reason}"));
+    }
+    tip_badge(ui, &label, tone, Some(&tip));
+}
+
+pub(in crate::desktop::neural) fn paint_adoption_details(
+    ui: &mut Ui,
+    adoption: &Value,
+    p: theme::Palette,
+    open_ref: &mut Option<String>,
+) {
+    let body = adoption_body(adoption);
+    let status_reason = body["status_reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let superseded = body["superseded_by_adoption"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let handle = adoption_handle(adoption);
+
+    if status_reason.is_none() && superseded.is_none() && handle.is_none() {
+        return;
+    }
+    if let Some(reason) = status_reason {
+        ui.add_space(2.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("Adoption status note: {reason}"))
+                    .size(11.0_f32)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+    }
+    if handle.is_some() || superseded.is_some() {
+        ui.add_space(2.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+            if let Some(h) = &handle {
+                if ui
+                    .small_button(format!("{h} ↗"))
+                    .on_hover_text("Open first-class adoption record")
+                    .clicked()
+                {
+                    *open_ref = Some(h.clone());
+                }
+            }
+            if let Some(sup) = superseded {
+                if ui
+                    .small_button(format!("Superseded by {sup} ↗"))
+                    .on_hover_text("Open superseding rollback adoption record")
+                    .clicked()
+                {
+                    *open_ref = Some(sup.to_owned());
+                }
+            }
+        });
+    }
+}
+
 fn disposition_color(kind: &str, p: theme::Palette) -> Color32 {
     match kind {
         "supported" | "confirmed" | "adopted" | "change" | "activate" | "consistent" => TEAL,
-        "trial" | "observed" | "practice" | "practice_observed" | "assessed" | "next_time"
+        "adopted_and_under_observation"
+        | "trial"
+        | "observed"
+        | "practice"
+        | "practice_observed"
+        | "assessed"
+        | "next_time"
         | "revisit" => PURPLE,
-        "refuted" | "rejected" | "regressed" | "contrary" | "rollback" | "closed" => theme::ACCENT,
+        "refuted" | "rejected" | "regressed" | "contrary" | "rollback" | "closed"
+        | "closed_no_change" | "no_change" => theme::ACCENT,
         "defer" | "deferred" | "open" | "undecided" | "investigating" | "awaiting_evidence" => {
             theme::BLUE
         }
@@ -191,18 +434,18 @@ impl App {
         for (view, label, tip) in [
             (
                 InputView::Next,
-                "Next",
-                "Evaluate using the next scheduled decision input for this activity",
+                "Next weather",
+                "Passing Weather (v, (value, known), VAD) — evaluate active Enduring Climate (U, c, b, W, V) on the next scheduled decision input",
             ),
             (
                 InputView::Recorded,
-                "Recorded",
-                "Evaluate using the latest saved contextual appraisal for this activity",
+                "Recorded weather",
+                "Passing Weather (v, (value, known), VAD) — evaluate active Enduring Climate (U, c, b, W, V) on the latest saved contextual appraisal",
             ),
             (
                 InputView::Baseline,
-                "Baseline",
-                "Evaluate the active model with all appraisal inputs unknown",
+                "Climate baseline",
+                "Enduring Climate (U, c, b, W, V) at rest — evaluate with all situational inputs unknown (0.00, known=0)",
             ),
         ] {
             let resp = ui
@@ -638,12 +881,8 @@ impl App {
             6 | 8 => 4,
             _ => 0,
         };
-        let evolution_badge_count = comparison_count + revision_count;
-        let evolution_label = if epoch > 1 {
-            format!("Evolution · E1→E{epoch}")
-        } else {
-            "Evolution & Maturation".to_owned()
-        };
+        let proof_summary = self.six_rung_proof_summary(&character, epoch);
+        let revision_lens_label = proof_summary.lens_tab_label(epoch);
         let mut selected_lens = active_lens;
         let lens_items: [(usize, &str, Option<usize>); 5] = [
             (0, "Stance & Voice", None),
@@ -652,11 +891,7 @@ impl App {
                 "Synaptic Cathedral",
                 Some(character.model.parameters.len()),
             ),
-            (
-                2,
-                evolution_label.as_str(),
-                (evolution_badge_count > 0).then_some(evolution_badge_count),
-            ),
+            (2, revision_lens_label.as_str(), None),
             (3, "What-If Synth", None),
             (4, "Life & Bonds", None),
         ];
@@ -749,8 +984,9 @@ impl App {
 
         // --- PERSISTENT SPLIT-STAGE LIVING MIND STUDIO ---
         let avail_w = ui.available_width();
-        let avail_h = ui.available_height().max(420.0_f32);
-        let split = avail_w >= 920.0_f32;
+        let raw_h = ui.available_height();
+        let avail_h = raw_h.max(180.0_f32);
+        let split = avail_w >= 920.0_f32 && raw_h >= 420.0_f32;
 
         if split {
             let left_w = (avail_w * 0.30_f32).clamp(300.0_f32, 344.0_f32);
@@ -978,20 +1214,81 @@ impl App {
                                 theme::badge(ui, "Unactivated", p.muted);
                             }
                         });
-                        ui.label(
-                            RichText::new(format!(
-                                "{} in · {} hid · {} out · {} coeff",
-                                contract.inputs.len(),
-                                character.model.hidden_units,
-                                contract.outputs.len(),
-                                character.model.parameters.len(),
-                            ))
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(p.muted),
-                        );
+                        let persona_origin = parse_persona_origin(person);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 2.0_f32);
+                            paint_persona_origin_badge(ui, &persona_origin, epoch, p);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} in · {} hid · {} out · {} coeff",
+                                    contract.inputs.len(),
+                                    character.model.hidden_units,
+                                    contract.outputs.len(),
+                                    character.model.parameters.len(),
+                                ))
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.muted),
+                            );
+                        });
                     });
                 });
+                ui.add_space(4.0_f32);
+                let (diff_label, diff_tone, diff_extra) = if let Some((ev, is_ctx)) = eval_pair {
+                    if *is_ctx {
+                        let shifted = contract
+                            .outputs
+                            .iter()
+                            .filter(|ax| {
+                                let cur = ev.outputs.get(&ax.id).map(|o| o.value).unwrap_or(0.0);
+                                let base = character
+                                    .baseline
+                                    .outputs
+                                    .get(&ax.id)
+                                    .map(|o| o.value)
+                                    .unwrap_or(0.0);
+                                (cur - base).abs() >= 1e-4_f64
+                            })
+                            .count();
+                        (
+                            format!("Out Δ {shifted}/{} vs base", contract.outputs.len()),
+                            if shifted > 0 { PURPLE } else { p.muted },
+                            Some("Passing Weather (v, (value, known), VAD) shifting Enduring Climate (U, c, b, W, V)."),
+                        )
+                    } else if let Some(e1_base) = &character.epoch1_baseline {
+                        let shifted = contract
+                            .outputs
+                            .iter()
+                            .filter(|ax| {
+                                let cur = ev.outputs.get(&ax.id).map(|o| o.value).unwrap_or(0.0);
+                                let e1 = e1_base.outputs.get(&ax.id).map(|o| o.value).unwrap_or(0.0);
+                                (cur - e1).abs() >= 1e-4_f64
+                            })
+                            .count();
+                        (
+                            format!("Base Δ {shifted}/{} vs E1", contract.outputs.len()),
+                            if shifted > 0 { PURPLE } else { p.amber },
+                            Some("Baseline uses all-unknown inputs (0.00, known=0): zero baseline diff does not rule out contextual weight shifts."),
+                        )
+                    } else {
+                        (
+                            "Out Δ baseline only".to_owned(),
+                            p.muted,
+                            Some("All-unknown baseline (0.00, known=0); contextual inputs move Passing Weather needles."),
+                        )
+                    }
+                } else {
+                    ("Out Δ —".to_owned(), p.muted, None)
+                };
+                paint_identity_triptych(
+                    ui,
+                    &character.baseline.model,
+                    Some(&character.numerical),
+                    &diff_label,
+                    diff_tone,
+                    diff_extra,
+                    p,
+                );
             });
 
         ui.add_space(stage_gap);
@@ -1112,20 +1409,24 @@ impl App {
                         ui.label(
                             RichText::new(if is_what_if {
                                 if *contextual {
-                                    "● What-If live"
+                                    "● Passing Weather (What-If)"
                                 } else {
-                                    "● Baseline preview"
+                                    "● Enduring Climate (baseline)"
                                 }
                             } else if *contextual {
-                                "● Live contextual"
+                                "● Passing Weather (contextual)"
                             } else {
-                                "● Active baseline"
+                                "● Enduring Climate (baseline)"
                             })
                             .size(10.5_f32)
                             .color(hue_ink),
                         );
                         if *contextual {
-                            ui.label(RichText::new("○ Baseline").size(10.5_f32).color(p.muted));
+                            ui.label(
+                                RichText::new("○ Climate baseline")
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
                         }
                         if let Some((_, same_app)) = &e1_resolved {
                             ui.label(

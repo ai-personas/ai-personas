@@ -74,8 +74,22 @@ impl ProcessJsonRpcPeerFactory {
 
     fn command(&self) -> std::process::Command {
         let mut command = std::process::Command::new(&self.executable);
-        // Host proxy/tool settings remain available. The explicitly selected
-        // home locations override only the corresponding inherited values.
+        // Strip unrelated secret/credential env vars while preserving non-secret
+        // host runtime/tool settings (PATH, USER, LANG, LC_*, SSL_*, XDG_*, TMPDIR,
+        // non-credential proxies, etc.). The explicitly selected home locations
+        // override only the corresponding inherited values.
+        command.env_clear();
+        for (name, value) in std::env::vars_os() {
+            let key = name.to_string_lossy();
+            if crate::secret_hygiene::is_secret_env_key(&key) {
+                continue;
+            }
+            let val = value.to_string_lossy();
+            if crate::secret_hygiene::env_value_contains_secret(&key, &val) {
+                continue;
+            }
+            command.env(name, value);
+        }
         command.args(&self.args)
             .env("HOME", &self.host_home)
             .env("CODEX_HOME", &self.codex_home);

@@ -4,8 +4,8 @@ use super::common::{
     counted, format_count, hairline_bar_26, json_scalar_cell, rows_to_tsv, MAX_STRUCTURED_BYTES,
 };
 use crate::desktop::renderers::{
-    shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-    RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+    chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
+    RenderedView, RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
 };
 use crate::desktop::{data_view, theme};
 use eframe::egui::{self, RichText, Ui};
@@ -117,6 +117,7 @@ impl FileRenderer for JsonTableRenderer {
                     pointer: "/features (properties)".to_owned(),
                     rows,
                     header: Some(true),
+                    truncation: None,
                 });
             }
         }
@@ -133,6 +134,7 @@ impl FileRenderer for JsonTableRenderer {
                 pointer: ds.pointer.clone(),
                 rows: ds.rows.clone(),
                 header: ds.header,
+                truncation: ds.truncation.clone(),
             });
         }
 
@@ -156,6 +158,12 @@ impl FileRenderer for JsonTableRenderer {
                     "dataset",
                     "datasets",
                 )));
+            }
+            if let Some(trunc) = &ds.truncation {
+                let lbl = trunc.chip_label();
+                if !lbl.is_empty() {
+                    chips.push(MetadataChip::tinted(lbl, chrome_kit::AMBER_TONE));
+                }
             }
             dataset_chips.push(chips);
             let name = if ds.pointer.is_empty() {
@@ -248,8 +256,20 @@ impl RenderedView for JsonTableView {
         self.dataset_chips[self.active].clone()
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        self.datasets
+            .get(self.active)
+            .and_then(|ds| ds.truncation.as_ref())
+            .map(data_view::DatasetTruncation::summary)
+    }
+
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
         let p = theme::palette(ui);
+        if !shell::shell_truncation_banner_active(ui.ctx()) {
+            if let Some(msg) = self.truncation_notice() {
+                chrome_kit::amber_notice_banner(ui, &msg);
+            }
+        }
         if self.datasets.len() > 1 {
             let safe = shell::hud_safe_zones(ui.ctx());
             let bar_w = ui.available_width().max(1.0_f32);

@@ -19,13 +19,13 @@ mod xml_tree;
 use super::RendererRegistry;
 use std::sync::Arc;
 
-pub use config_outline::ConfigOutlineRenderer;
-pub use csv_table::CsvTableRenderer;
-pub use json_table::JsonTableRenderer;
-pub use json_tree::JsonTreeRenderer;
-pub use jsonl::JsonlRenderer;
-pub use kicad_sexpr::KicadSexprRenderer;
-pub use xml_tree::XmlTreeRenderer;
+use config_outline::ConfigOutlineRenderer;
+use csv_table::CsvTableRenderer;
+use json_table::JsonTableRenderer;
+use json_tree::JsonTreeRenderer;
+use jsonl::JsonlRenderer;
+use kicad_sexpr::KicadSexprRenderer;
+use xml_tree::XmlTreeRenderer;
 
 pub fn register(reg: &mut RendererRegistry) {
     reg.register(Arc::new(JsonTreeRenderer::new()));

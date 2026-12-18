@@ -42,8 +42,7 @@ pub(super) fn accepted(
         character::verify_input(db, &snapshot, call, &attempt)?;
     }
     let mut binding = "accepted_record";
-    if snapshot.development_version >= 3 || store::head(db, "provider_completion", call)?.is_some()
-    {
+    if store::head(db, "provider_completion", call)?.is_some() {
         store::verify_completion(
             db,
             call,
@@ -134,8 +133,6 @@ pub(super) fn save(db: &Connection, attempt: &provider::AttemptReceipt) -> Resul
     let (digest, bytes) =
         take_items(&mut public)?.ok_or_else(|| failure("Missing returned provider items"))?;
     let receipt = store::put(db, &public)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS provider_outputs(
-        receipt TEXT PRIMARY KEY REFERENCES objects(digest),digest TEXT NOT NULL,bytes BLOB NOT NULL)")?;
     let stored_bytes: std::borrow::Cow<'_, [u8]> = if bytes.len() >= 128 {
         if let Ok(comp) = zstd::bulk::compress(&bytes, 3) {
             if comp.len() + 16 < bytes.len() {

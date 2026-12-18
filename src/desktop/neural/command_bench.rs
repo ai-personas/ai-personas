@@ -596,7 +596,19 @@ impl Bench {
         }
         let mut open = true;
         let popup_open_before = egui::Popup::is_any_open(ctx);
-        let can_dismiss = !app.workspace_find.open && !self.file_picker.is_busy();
+        let bench_id = egui::Id::new("command-bench");
+        let bench_scrim_id = bench_id.with("scrim");
+        let bench_layer = egui::LayerId::new(egui::Order::Foreground, bench_id);
+        let bench_scrim_layer = egui::LayerId::new(egui::Order::Foreground, bench_scrim_id);
+        let operator_desk_open = ctx.memory(|m| {
+            let desk_layer =
+                egui::LayerId::new(egui::Order::Foreground, egui::Id::new("operator-desk"));
+            m.areas().visible_layer_ids().contains(&desk_layer)
+        });
+        let can_dismiss = app.dialog.is_none()
+            && !app.workspace_find.open
+            && !operator_desk_open
+            && !self.file_picker.is_busy();
         let subtitle = format!("Operator · {}", app.operator);
         let history_count = self.history.as_ref().map(|h| h.total);
         let spec = design::ModalSheetSpec::new("command-bench", "Command bench")
@@ -688,7 +700,9 @@ impl Bench {
                     let cmd_enter = can_submit
                         && !popup_open_before
                         && !egui::Popup::is_any_open(ctx)
+                        && app.dialog.is_none()
                         && !app.workspace_find.open
+                        && !operator_desk_open
                         && ctx.memory(|m| m.top_modal_layer().is_none())
                         && ctx.input_mut(|i| {
                             i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
@@ -739,12 +753,32 @@ impl Bench {
                 }
             }
         });
+        let top_fg_allows = ctx.memory(|m| {
+            let areas = m.areas();
+            areas
+                .top_layer_id(egui::Order::Foreground)
+                .is_none_or(|top| {
+                    top == bench_layer
+                        || top == bench_scrim_layer
+                        || !areas.visible_layer_ids().contains(&top)
+                        || matches!(
+                            top.id,
+                            id if id == egui::Id::new("stage-tool-sheet")
+                                || id == egui::Id::new("stage-tool-sheet-canvas")
+                                || id == egui::Id::new("stage-tool-sheet-persona")
+                                || id == egui::Id::new("stage-tool-sheet-usage")
+                        )
+                })
+        });
         if self.open
             && open
             && !popup_open_before
             && !egui::Popup::is_any_open(ctx)
+            && app.dialog.is_none()
             && !app.workspace_find.open
+            && !operator_desk_open
             && !self.file_picker.is_busy()
+            && top_fg_allows
             && ctx.memory(|m| m.top_modal_layer().is_none())
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {

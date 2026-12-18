@@ -6,7 +6,6 @@ use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-mod returns;
 
 #[derive(Clone, Debug, clap::Args, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -34,105 +33,26 @@ pub(super) fn package(db: &Connection, digest: &str, owner: &str) -> Result<Mode
     Ok(package)
 }
 
-/// Identify the earlier pause only when its alternatives and evidence actually
-/// reached this accepted decision. Later reuse of the same evaluation, or a
-/// neighboring decision by the same person, is not such a link.
+/// Historical pre-action deliberation routes were retired in favor of the
+/// canonical Slot-4 two-turn weather refresh (`AppraisalChoice::Refresh`).
 pub fn pre_action_source(
-    db: &Connection,
-    owner: &str,
-    work: &str,
-    call: &str,
+    _db: &Connection,
+    _owner: &str,
+    _work: &str,
+    _call: &str,
 ) -> Result<Option<String>> {
-    Ok(received_pause(db, owner, work, call)?.map(|(source, _)| source))
+    Ok(None)
 }
 
-/// Return the verified choice itself so a historical view cannot pair the
-/// authentic pause address with appraisals or actions from some other input.
+/// Historical pause lookup retained for callers inspecting archived runs.
+#[allow(dead_code)]
 pub(super) fn received_pause(
-    db: &Connection,
-    owner: &str,
-    work: &str,
-    call: &str,
+    _db: &Connection,
+    _owner: &str,
+    _work: &str,
+    _call: &str,
 ) -> Result<Option<(String, super::provider_evidence::Accepted)>> {
-    let accepted = super::provider_evidence::accepted(db, owner, call, true)?;
-    if accepted.snapshot.work != work {
-        return Err(failure("The recorded decision belongs to another activity"));
-    }
-    Ok(verified_pause_source(db, &accepted)?.map(|source| (source, accepted)))
-}
-
-/// `accepted` must include input verification. Use the same checked frame for
-/// ordinary history, inspection and isolated replay; none of them infers a
-/// comparison merely from a prior purpose, an appraisal or a working note.
-pub(super) fn verified_pause_source(
-    db: &Connection, accepted: &super::provider_evidence::Accepted,
-) -> Result<Option<String>> {
-    let s = &accepted.snapshot;
-    let (owner, work) = (s.actor.as_str(), s.work.as_str());
-    let supplied = &s.data["decision_continuity"]["before_action"];
-    if supplied.is_null() {
-        return Ok(None);
-    }
-    let id = store::exact(db, &format!("persona:{owner}@{}", s.persona_revision))?;
-    let p: super::protocol::Persona = serde_json::from_value(id.body)?;
-    if s.model.is_none()
-        || s.model != p.model
-        || s.epoch != p.epoch
-        || p.id != owner
-        || !s.data["context_recovery"].is_null()
-        || s.data["last_contextual_evaluation"]["model"] != serde_json::to_value(&p.model)?
-        || super::development::deliberation::carry(db, &s.data, &s.image_blobs, owner, work, &p)?.as_ref()
-            != Some(supplied)
-    {
-        return Err(failure(
-            "The supplied pre-action frame does not match the earlier pause",
-        ));
-    }
-    let e = &s.data["last_contextual_evaluation"];
-    let source = e["selection"]["decision"]
-        .as_str()
-        .ok_or_else(|| failure("Missing appraisal source"))?;
-    let seq = e["provenance"]["event"]
-        .as_i64()
-        .filter(|seq| *seq <= s.observation_through.unwrap_or(s.cursor))
-        .ok_or_else(|| failure("Missing pre-action observation boundary"))?;
-    let digest: String = db.query_row("SELECT digest FROM events WHERE seq=?1 AND invocation=?2 AND work=?3 AND actor=?4 AND target=actor AND kind='appraisal_selected'", rusqlite::params![seq,source,work,owner], |row|row.get(0))?;
-    let receipt: Value = store::object(db, &digest)?;
-    let result: Value = store::object(
-        db,
-        receipt["result"]
-            .as_str()
-            .and_then(|r| r.strip_prefix("object:"))
-            .ok_or_else(|| failure("Missing appraisal result"))?,
-    )?;
-    let model = package(
-        db,
-        p.model
-            .as_deref()
-            .ok_or_else(|| failure("Missing character package"))?,
-        owner,
-    )?;
-    let appraisal = serde_json::from_value(e["appraisal"].clone())?;
-    let computed = model
-        .evaluate(&FeatureContract::standard(), &appraisal)
-        .map_err(failure)?;
-    let computed_ref = format!(
-        "object:{}",
-        crate::store::sha256_bytes(&serde_json::to_vec(&computed)?)
-    );
-    if receipt["method"] != "before_action"
-        || e["provenance"]["record"] != format!("object:{digest}")
-        || result["evaluation"] != computed_ref
-        || e["reference"] != computed_ref
-        || result.get("route_responses") != supplied.get("route_responses")
-        || result["result"] != serde_json::to_value(&computed)?
-        || e["outputs"] != serde_json::to_value(computed.inclinations())?
-    {
-        return Err(failure(
-            "The recorded pause and supplied numerical result disagree",
-        ));
-    }
-    Ok(Some(format!("experience:{source}@1")))
+    Ok(None)
 }
 
 pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Value> {
@@ -268,49 +188,6 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
     }
     if !accepted.snapshot.image_blobs.is_empty() {
         report["ordered_image_inputs"] = serde_json::to_value(super::image_inputs::ordered(db, &accepted.snapshot.image_blobs)?)?;
-    }
-    let frame = &accepted.snapshot.data["decision_continuity"]["before_action"];
-    if !frame.is_null() {
-        let source = pre_action_source(db, owner, &accepted.snapshot.work, call)?
-            .ok_or_else(|| failure("Cannot identify the pause behind this choice"))?;
-        // Both columns are from this frozen input. This is not a comparison
-        // with another decision or with an earlier set of weights.
-        let baseline = &verified["baseline"]["outputs"];
-        let differences = contract.outputs.iter().filter_map(|axis| {
-            let id = &axis.id;
-            (baseline[id] != supply["outputs"][id]).then(|| json!({
-                "axis":id,"baseline":baseline[id],"contextual":supply["outputs"][id]
-            }))
-        }).collect::<Vec<_>>();
-        report["received_pause"] = json!({"decision":source,"reason":frame["reason"],
-            "alternatives":frame["alternatives"],"appraisal":appraisal,"different_from_baseline":differences});
-        for field in ["route_responses", "shared_input", "peer_reports_then"] {
-            if let Some(value) = frame.get(field) { report["received_pause"][field] = value.clone(); }
-        }
-        if let Some(events) = frame["evidence_then"].as_array() {
-            returns::attach(db, &mut report["received_pause"], &appraisal, events);
-        }
-        if frame["reselected_images"].is_array() {
-            report["images_from_pause"] = frame["reselected_images"].clone();
-        }
-    }
-    // These resources grounded the *requested next* appraisal, not the values
-    // above. A pause alone does not establish a subsequent model input.
-    let next = &choice["next_context"];
-    if next["appraisal"]["kind"] == "before_action" {
-        let (appraisal, alternatives, reason) = super::development::deliberation::requested(&next["appraisal"])?;
-        let selection: Vec<_> = serde_json::from_value(next["references"].clone())?;
-        let grounds = super::development::deliberation::comparison(db, &accepted.snapshot, &appraisal, &alternatives, &selection)?.grounds;
-        report["requested_pause"] = json!({"reason":reason,
-            "alternatives":next["appraisal"].get("alternatives").unwrap_or(&json!([])),"appraisal":appraisal});
-        if !grounds.peer_reports.is_empty() { report["requested_pause"]["peer_reports_then"] = json!(grounds.peer_reports); }
-        returns::attach(db, &mut report["requested_pause"], &appraisal, &grounds.events);
-        if !grounds.images.is_empty() {
-            report["images_selected_for_next_choice"] = serde_json::to_value(grounds.images)?;
-        }
-        if !grounds.text.is_empty() {
-            report["selected_text_for_next_choice"] = serde_json::to_value(grounds.text)?;
-        }
     }
     Ok(report)
 }

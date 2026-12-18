@@ -404,12 +404,14 @@ fn show_shifts_card(
     true
 }
 
+#[derive(Clone)]
 pub(super) struct BehavioralStance {
-    leading_drives: Vec<String>,
-    restrained_axes: Vec<String>,
-    discretionary_effect: String,
+    pub(super) leading_drives: Vec<String>,
+    pub(super) restrained_axes: Vec<String>,
+    pub(super) discretionary_effect: String,
 }
 
+#[derive(Clone)]
 pub(super) struct LatestStance {
     pub(super) stance: BehavioralStance,
     pub(super) accepted_utc: String,
@@ -417,6 +419,7 @@ pub(super) struct LatestStance {
     pub(super) judgment_reason: String,
     pub(super) response_ref: String,
     pub(super) has_character_use: bool,
+    pub(super) synthesized: bool,
     pub(super) decision: Value,
 }
 
@@ -571,7 +574,11 @@ fn paint_stance_causal_strip(
             } else if let Some(r) = first_restraint {
                 format!("↓ {}", title(&r))
             } else if !latest.stance.discretionary_effect.is_empty() {
-                "Voice recorded".to_owned()
+                if latest.synthesized {
+                    excerpt(&latest.stance.discretionary_effect, 26)
+                } else {
+                    "Voice recorded".to_owned()
+                }
             } else {
                 "Recorded".to_owned()
             };
@@ -591,7 +598,13 @@ fn paint_stance_causal_strip(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut tip = String::from("03 Stance · Latest recorded behavioral stance");
+            let mut tip = if latest.synthesized {
+                String::from(
+                    "03 Stance · Synthesized from DecisionV4 judgment/reply/operations and active compass poles",
+                )
+            } else {
+                String::from("03 Stance · Latest recorded behavioral stance")
+            };
             if !drives_str.is_empty() {
                 tip.push_str(&format!("\nDrives: ↑ {drives_str}"));
             }
@@ -627,10 +640,13 @@ fn paint_stance_causal_strip(
                 .unwrap_or_else(|| "Latest".to_owned());
             let clean_reason = document::excerpt(&latest.judgment_reason, 180);
             let clean_effect = document::excerpt(&latest.stance.discretionary_effect, 180);
+            let ops_summary = decision_operations_summary(&latest.decision);
             let primary = if !clean_reason.is_empty() {
                 clean_reason.clone()
             } else if !clean_effect.is_empty() {
                 clean_effect
+            } else if !ops_summary.is_empty() {
+                ops_summary.clone()
             } else {
                 "Decision recorded".to_owned()
             };
@@ -644,6 +660,8 @@ fn paint_stance_causal_strip(
             );
             if !clean_reason.is_empty() {
                 tip.push_str(&format!("\n{clean_reason}"));
+            } else if !ops_summary.is_empty() {
+                tip.push_str(&format!("\n{ops_summary}"));
             }
             let r = (!latest.response_ref.is_empty()).then(|| latest.response_ref.clone());
             if r.is_some() {
@@ -929,6 +947,140 @@ fn stance_axis_id(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn decision_operations_summary(decision: &Value) -> String {
+    let tools: Vec<&str> = decision["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|op| op["tool"].as_str().map(str::trim).filter(|t| !t.is_empty()))
+        .collect();
+    if tools.is_empty() {
+        String::new()
+    } else if tools.len() <= 3 {
+        format!("Operations: {}", tools.join(", "))
+    } else {
+        format!(
+            "Operations: {} +{} more",
+            tools[..3].join(", "),
+            tools.len() - 3
+        )
+    }
+}
+
+pub(super) fn synthesize_decision_v4_stance(decision: &Value) -> Option<BehavioralStance> {
+    let judgment_reason = s(&decision["judgment"], "reason").trim();
+    let reply_text = decision
+        .get("reply")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let ops_summary = decision_operations_summary(decision);
+    let cont_text = decision["continuation"]["purpose"]
+        .as_str()
+        .or_else(|| decision["continuation"]["reason"].as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+
+    let discretionary_effect = if !judgment_reason.is_empty() {
+        judgment_reason.to_owned()
+    } else if let Some(reply) = reply_text {
+        reply.to_owned()
+    } else if !ops_summary.is_empty() {
+        ops_summary
+    } else if let Some(cont) = cont_text {
+        cont.to_owned()
+    } else {
+        String::new()
+    };
+
+    let mut leading_drives = Vec::new();
+    let mut restrained_axes = Vec::new();
+    if let Some(st) = decision.get("character_state").filter(|v| v.is_object()) {
+        leading_drives = parse_poles(st, "dominant_poles")
+            .into_iter()
+            .take(3)
+            .map(|(axis, _)| axis.to_owned())
+            .collect();
+        restrained_axes = parse_poles(st, "restrained_poles")
+            .into_iter()
+            .take(2)
+            .map(|(axis, _)| axis.to_owned())
+            .collect();
+    }
+
+    if discretionary_effect.is_empty()
+        && leading_drives.is_empty()
+        && restrained_axes.is_empty()
+        && !decision["character_use"].is_string()
+        && s(decision, "response").is_empty()
+    {
+        return None;
+    }
+
+    Some(BehavioralStance {
+        leading_drives,
+        restrained_axes,
+        discretionary_effect,
+    })
+}
+
+fn enrich_synthesized_stance(
+    latest: &LatestStance,
+    character_state: Option<&Value>,
+    evaluation: &Evaluation,
+    contract: &FeatureContract,
+) -> LatestStance {
+    if !latest.synthesized
+        || (!latest.stance.leading_drives.is_empty() || !latest.stance.restrained_axes.is_empty())
+    {
+        return latest.clone();
+    }
+    let mut enriched = latest.clone();
+    if let Some(st) = character_state {
+        enriched.stance.leading_drives = parse_poles(st, "dominant_poles")
+            .into_iter()
+            .take(3)
+            .map(|(axis, _)| axis.to_owned())
+            .collect();
+        enriched.stance.restrained_axes = parse_poles(st, "restrained_poles")
+            .into_iter()
+            .take(2)
+            .map(|(axis, _)| axis.to_owned())
+            .collect();
+    }
+    if enriched.stance.leading_drives.is_empty() && enriched.stance.restrained_axes.is_empty() {
+        let mut pos: Vec<(&str, f64)> = Vec::new();
+        let mut neg: Vec<(&str, f64)> = Vec::new();
+        for ax in &contract.outputs {
+            if let Some(v) = evaluation
+                .outputs
+                .get(&ax.id)
+                .map(|o| o.value)
+                .filter(|v| v.is_finite())
+            {
+                if v >= 0.20_f64 {
+                    pos.push((ax.id.as_str(), v));
+                } else if v <= -0.20_f64 {
+                    neg.push((ax.id.as_str(), v));
+                }
+            }
+        }
+        pos.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        neg.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        enriched.stance.leading_drives = pos
+            .into_iter()
+            .take(3)
+            .map(|(a, _)| a.to_owned())
+            .collect();
+        enriched.stance.restrained_axes = neg
+            .into_iter()
+            .take(2)
+            .map(|(a, _)| a.to_owned())
+            .collect();
+    }
+    enriched
+}
+
 pub(super) fn parse_behavioral_stance(value: &Value) -> Option<BehavioralStance> {
     let obj = value.as_object()?;
     let list = |key: &str| -> Vec<String> {
@@ -997,7 +1149,25 @@ fn show_latest_stance_card(
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                ui.label(design::semibold("Latest behavioral stance", 15.0_f32).color(p.text));
+                ui.label(
+                    design::semibold(
+                        if latest.synthesized {
+                            "Latest decision stance"
+                        } else {
+                            "Latest behavioral stance"
+                        },
+                        15.0_f32,
+                    )
+                    .color(p.text),
+                );
+                if latest.synthesized {
+                    tip_badge(
+                        ui,
+                        "DecisionV4",
+                        PURPLE,
+                        Some("Synthesized from DecisionV4 work.reason, reply/operations, and dominant compass poles (no legacy character_stance field)."),
+                    );
+                }
                 ui.label(
                     RichText::new(&subtitle)
                         .size(theme::SMALL_TEXT)
@@ -1334,13 +1504,18 @@ impl App {
                     &self.work,
                 ));
 
+                // Resolve DecisionV4 synthesized stance with active character_state poles when legacy character_stance is absent
+                let resolved_stance_owned = latest_stance
+                    .map(|l| enrich_synthesized_stance(l, character_state, evaluation, contract));
+                let effective_stance = resolved_stance_owned.as_ref();
+
                 // 0. Compact Painted `Trait → Hidden → Stance → Action` Causal Chain Ribbon (~32px)
                 let mut causal_action = paint_stance_causal_strip(
                     ui,
                     evaluation,
                     &ranked_axes,
                     character.model.hidden_units,
-                    latest_stance,
+                    effective_stance,
                     contextual,
                     contract,
                     hue,
@@ -1371,7 +1546,7 @@ impl App {
                     None
                 };
                 let mut stance_action = None;
-                if let Some(latest) = latest_stance {
+                if let Some(latest) = effective_stance {
                     stance_action = show_latest_stance_card(
                         ui,
                         latest,
@@ -1548,7 +1723,60 @@ impl App {
                     document::message_markdown(ui, &character.model.intent);
                     ui.add_space(8.0_f32);
                     ui.collapsing("Starting profile & attribution", |ui| {
-                        ui.small(format!("From {}", s(person, "seed_author")));
+                        let epoch_now = person["epoch"].as_u64().unwrap_or(0);
+                        let origin_val = person.get("origin");
+                        let parsed_origin: ai_personas::neural::protocol::PersonaOrigin = origin_val
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(format!("From {}", s(person, "seed_author")));
+                            match &parsed_origin {
+                                ai_personas::neural::protocol::PersonaOrigin::FreshSeed => {
+                                    tip_badge(
+                                        ui,
+                                        "Origin · Fresh Seed",
+                                        TEAL,
+                                        Some("Born from a starting prose seed; Epoch 1 weights authored by the persona."),
+                                    );
+                                }
+                                ai_personas::neural::protocol::PersonaOrigin::ImportedProse { source } => {
+                                    tip_badge(
+                                        ui,
+                                        "Origin · Imported Prose",
+                                        PURPLE,
+                                        Some(&format!(
+                                            "Imported prose bio from {source}; retired to origin archive after Epoch 1 activation."
+                                        )),
+                                    );
+                                }
+                                ai_personas::neural::protocol::PersonaOrigin::ImportedCompass {
+                                    package_digest,
+                                    source,
+                                } => {
+                                    tip_badge(
+                                        ui,
+                                        "Origin · Imported Compass",
+                                        p.amber,
+                                        Some(&format!(
+                                            "Imported pre-existing compass ({}) from {source} at Epoch 1. Fresh live proof is required in this workspace.",
+                                            package_digest.chars().take(12).collect::<String>()
+                                        )),
+                                    );
+                                }
+                            }
+                        });
+                        if epoch_now >= 1 {
+                            ui.add_space(3.0_f32);
+                            ui.label(
+                                RichText::new(
+                                    "Retired seed provenance (Epoch ≥ 1): this starting profile is archived history only — live decisions are steered by active numerical weights, never by injecting retired seed prose as a ghost second system prompt.",
+                                )
+                                .size(11.0_f32)
+                                .color(p.muted),
+                            );
+                        }
+                        ui.add_space(3.0_f32);
                         document::message_markdown(ui, s(person, "seed"));
                     });
                     ui.add_space(4.0_f32);

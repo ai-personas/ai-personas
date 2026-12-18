@@ -52,6 +52,7 @@ impl Monitor {
         self.live_preemptions = 0;
         self.last_cursor = 0;
         self.last_active.clear();
+        self.last_uncertain_calls.clear();
         self.last_active_effects.clear();
         self.working_directory.clear();
         self.last_toolchain_scan = None;
@@ -124,6 +125,7 @@ impl Monitor {
                 self.version = Some(version);
                 self.last_cursor = outcome.snapshot.cursor;
                 self.last_active = outcome.snapshot.active.clone();
+                self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                 self.last_active_effects = outcome.snapshot.active_effects.clone();
                 if self.working_directory != outcome.snapshot.directory {
                     self.working_directory = outcome.snapshot.directory.clone();
@@ -167,6 +169,7 @@ impl Monitor {
                 self.version = Some(version);
                 self.last_cursor = outcome.snapshot.cursor;
                 self.last_active = outcome.snapshot.active.clone();
+                self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                 self.last_active_effects = outcome.snapshot.active_effects.clone();
                 if self.working_directory != outcome.snapshot.directory {
                     self.working_directory = outcome.snapshot.directory.clone();
@@ -219,6 +222,7 @@ impl Monitor {
                 self.version = Some(version);
                 self.last_cursor = outcome.snapshot.cursor;
                 self.last_active = outcome.snapshot.active.clone();
+                self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                 self.last_active_effects = outcome.snapshot.active_effects.clone();
                 if self.working_directory != outcome.snapshot.directory {
                     self.working_directory = outcome.snapshot.directory.clone();
@@ -268,6 +272,7 @@ impl Monitor {
                         self.version = Some(version);
                         self.last_cursor = outcome.snapshot.cursor;
                         self.last_active = outcome.snapshot.active.clone();
+                        self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                         self.last_active_effects = outcome.snapshot.active_effects.clone();
                         if self.working_directory != outcome.snapshot.directory {
                             self.working_directory = outcome.snapshot.directory.clone();
@@ -325,6 +330,7 @@ impl Monitor {
                     self.version = Some(version);
                     self.last_cursor = outcome.snapshot.cursor;
                     self.last_active = outcome.snapshot.active.clone();
+                    self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                     self.last_active_effects = outcome.snapshot.active_effects.clone();
                     if self.working_directory != outcome.snapshot.directory {
                         self.working_directory = outcome.snapshot.directory.clone();
@@ -346,6 +352,7 @@ impl Monitor {
                         self.last_cursor,
                         &self.cache,
                         &self.last_active,
+                        &self.last_uncertain_calls,
                         &self.last_active_effects,
                         &self.working_directory,
                     ) {
@@ -409,6 +416,7 @@ impl Monitor {
                     self.version = Some(version);
                     self.last_cursor = outcome.snapshot.cursor;
                     self.last_active = outcome.snapshot.active.clone();
+                    self.last_uncertain_calls = outcome.snapshot.uncertain_calls.clone();
                     self.last_active_effects = outcome.snapshot.active_effects.clone();
                     if self.working_directory != outcome.snapshot.directory {
                         self.working_directory = outcome.snapshot.directory.clone();
@@ -496,7 +504,10 @@ impl Monitor {
                         });
                     if progress.reply_draft.is_some()
                         && (c["state"] != "dispatched"
-                            || c["stage"] != "ordinary"
+                            || !matches!(
+                                c["stage"].as_str(),
+                                Some("ordinary" | "context_recovery")
+                            )
                             || !worker_active)
                     {
                         progress.reply_draft = None;
@@ -750,6 +761,7 @@ fn phase2_backfill_chunk(
     last_cursor: i64,
     cache: &SnapshotCache,
     last_active: &[Value],
+    last_uncertain_calls: &[Value],
     last_active_effects: &[Value],
     working_directory: &Path,
 ) -> neural::Result<BackfillChunkOutcome> {
@@ -825,7 +837,7 @@ fn phase2_backfill_chunk(
             assessments: Vec::new(),
             character_decisions,
             active: last_active.to_vec(),
-            uncertain_calls: Vec::new(),
+            uncertain_calls: last_uncertain_calls.to_vec(),
             inference_recovery: BTreeMap::new(),
             active_effects: last_active_effects.to_vec(),
             directory: working_directory.to_path_buf(),

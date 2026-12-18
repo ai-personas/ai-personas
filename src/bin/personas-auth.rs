@@ -1,10 +1,13 @@
-//! Explicit host-side SIWC access actions and fixed in-process native launch.
+//! Explicit host-side SIWC sign-in, refresh, and account status helper.
 //!
-//! Native-run retains the selected Store execution owner and vault lock through
-//! the selected run. Capability evidence digests are operator pins, not proof of
-//! actual model capability. Generic Exec remains disabled.
-//! After renewal, use an explicit migrate-provider when saved expiry, model,
-//! or account bindings differ. The runtime independently checks its saved pins.
+//! Authentication runs outside generation and establishes an account grant only,
+//! never model capability. Capability evidence digests are operator pins, not
+//! proof of actual model capability.
+//! After renewal, regenerate settings with `personas-provider` and apply them
+//! explicitly via `ai-personas neural connect-provider-config --provider-config <FILE>`,
+//! or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-local-llm`/`connect-colab`
+//! or `ai-personas neural configure` when saved expiry, model, or account
+//! bindings differ. The runtime independently checks its saved pins.
 
 use ai_personas::auth::{
     AuthError, AuthFlow, Clock, CredentialRecord, Entropy, IdTokenVerifier, LockedVault, OsEntropy,
@@ -32,14 +35,16 @@ type Result<T> = std::result::Result<T, AuthError>;
 const ISSUER: &str = "https://auth.openai.com";
 const DISCOVERY: &str = "https://auth.openai.com/.well-known/openid-configuration";
 const TOKEN_ENDPOINT: &str = "https://auth.openai.com/api/accounts/oauth/token";
-const MIGRATION_NOTICE: &str = "A separate explicit ai-personas migrate-provider is required when saved expiry, model, or account bindings differ. Refresh does not update saved runtime configuration.";
+const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_CALLBACK_HEADER_BYTES: usize = 16 * 1024;
+const CONFIGURATION_NOTICE: &str = "Refresh does not update saved runtime configuration. Re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-local-llm`/`connect-colab` or `ai-personas neural configure` when saved expiry, model, or account bindings differ.";
 
 #[derive(Parser)]
 #[command(
     name = "personas-auth",
     version,
     about = "Explicit host-side Personas SIWC sign-in, refresh, and status",
-    after_help = "Select an explicit --vault path. Relative paths and existing aliases resolve to the same account location and lock. No credential discovery occurs. Open the authorization URL in a browser on the same host as this helper. Authentication establishes a grant, not model capability; no inference is performed by sign-in, refresh, or status. Capability digests are structural checks, not proof of actual capability. Native-run requires an explicit --state-root, --operator, and exactly one --need, --work, or --delegation. Optional --intake-delegation selects an exact grant only with --work and creates no opportunity. It performs only the fixed in-process execution-owner-bound exact saved-configuration handoff. After refresh, use a separate explicit ai-personas migrate-provider when saved expiry, model, or account bindings differ. Native-run adds no grant, refresh, probe, migration, fallback or general resume."
+    after_help = "Select an explicit --vault path. Relative paths and existing aliases resolve to the same account location and lock. No credential discovery occurs. Open the authorization URL in a browser on the same host as this helper. Authentication establishes a grant, not model capability; no inference is performed by sign-in, refresh, or status. Capability digests are structural checks, not proof of actual capability. Refresh does not modify saved workspace configuration; re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-local-llm`/`connect-colab` or `ai-personas neural configure` when saved expiry, model, or account bindings differ."
 )]
 pub(crate) struct Cli {
     /// Selected credential file; relative paths and existing aliases are accepted.
@@ -63,8 +68,7 @@ enum Command {
         json_events: bool,
     },
     /// Explicitly renew the selected grant; saved runtime configuration is unchanged.
-    Refresh {
-    },
+    Refresh,
 }
 
 #[tokio::main]
@@ -168,14 +172,13 @@ pub(crate) async fn run(cli: Cli) -> Result<i32> {
             }
         }
         Command::SignIn {
-            
             callback_port,
             json_events,
         } => {
             let vault = cli.vault.ok_or(AuthError::Vault)?;
             cancellable(sign_in(&vault, callback_port, json_events)).await?;
         }
-        Command::Refresh {} => {
+        Command::Refresh => {
             let vault = cli.vault.ok_or(AuthError::Vault)?;
             cancellable(refresh(&vault)).await?;
         }
@@ -390,7 +393,7 @@ pub(crate) fn record_status(record: &CredentialRecord, clock: &dyn Clock) -> ser
             "scopes": metadata.scopes
         },
         "runtime_configuration_updated": false,
-        "migration_notice": MIGRATION_NOTICE
+        "configuration_notice": CONFIGURATION_NOTICE
     })
 }
 
@@ -413,6 +416,8 @@ impl HttpsTransport {
     pub(crate) fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
             .https_only(true)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connection_verbose(false)
@@ -453,6 +458,12 @@ impl HttpsTransport {
                 return Err(AuthError::Protocol);
             }
         }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_HTTP_RESPONSE_BYTES as u64)
+        {
+            return Err(AuthError::Protocol);
+        }
         let status = response.status().as_u16();
         let mut stream = response.bytes_stream();
         let mut body = Vec::new();
@@ -461,6 +472,9 @@ impl HttpsTransport {
             match stream.next().await {
                 Some(chunk) => {
                     let chunk = chunk.map_err(http_error)?;
+                    if body.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+                        return Err(AuthError::Protocol);
+                    }
                     body.extend_from_slice(&chunk);
                 }
                 None => return Ok(TokenResponse { status, body }),
@@ -567,7 +581,11 @@ fn valid_percent_encoding(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn parse_callback_request(bytes: &[u8], port: u16) -> Result<String> {
-    if port == 0 || !bytes.is_ascii() || !bytes.ends_with(b"\r\n\r\n") {
+    if port == 0
+        || bytes.len() > MAX_CALLBACK_HEADER_BYTES
+        || !bytes.is_ascii()
+        || !bytes.ends_with(b"\r\n\r\n")
+    {
         return Err(AuthError::Protocol);
     }
     let end = bytes
@@ -653,8 +671,16 @@ async fn read_callback(stream: &mut TcpStream, port: u16) -> Result<String> {
         if count == 0 {
             return Err(AuthError::Protocol);
         }
+        let prev_len = bytes.len();
+        if prev_len.saturating_add(count) > MAX_CALLBACK_HEADER_BYTES {
+            return Err(AuthError::Protocol);
+        }
         bytes.extend_from_slice(&buffer[..count]);
-        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        let scan_start = prev_len.saturating_sub(3);
+        if bytes[scan_start..]
+            .windows(4)
+            .any(|window| window == b"\r\n\r\n")
+        {
             return parse_callback_request(&bytes, port);
         }
     }

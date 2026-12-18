@@ -90,7 +90,7 @@ If a delivery is a single archive, **Save original ZIP…** in the heading saves
 
 **Delivery desk** and the retained **File viewer** also include specialized local inspection views: select a row number or **Record** in a CSV or workbook table to read and copy fields without horizontal scrolling; select an STL in **File preview → Inside this archive** and choose **Measure mesh…** to inspect its envelope and measure a line through the original file; use **Centerlines** and **Copy dimensions** on straight-line SVGs to inspect cut paths without altering the file; select a Tajima DST member to inspect the needle path with **Show travel** and **Copy measurements**; and choose **Print preview** on a saved HTML document to inspect its paginated print layout and save that PDF. Studio and the personas use local WeasyPrint for layout and the Poppler programs `pdfinfo` and `pdftoppm` on PATH to display individual PDF pages; a PDF attachment keeps its original bytes and its page receipts.
 
-[Desktop guide](https://github.com/ai-personas/ai-personas-runtime/blob/main/docs/desktop.md) · [Numerical workspace and terminal guide](https://github.com/ai-personas/ai-personas-runtime/blob/main/docs/editable-persona-models.md) · [Implementation and live observations](https://github.com/ai-personas/ai-personas-runtime/blob/main/docs/design-conformance.md)
+[AI Personas Design](https://github.com/ai-personas/ai-personas-design)
 GUIDE
 if [ "$platform" = Linux ]; then
     cat > "$output/Personas" <<'LAUNCHER'

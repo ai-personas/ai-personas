@@ -2827,7 +2827,7 @@ impl App {
                 .is_some_and(|a| a.phase == "dissolved");
         let (scope_label, scope_color) = match s(b, "scope") {
             "partial" => ("Partial delivery", theme::ACCENT),
-            "claimed_complete" => ("Claims complete", TEAL),
+            "claimed_complete" => ("Claimed complete", TEAL),
             _ => ("Delivered", TEAL),
         };
         let supported_use = s(b, "supported_use").trim();
@@ -2912,12 +2912,12 @@ impl App {
                         );
                     }
 
-                    // Max 3 high-signal header pills: Status, Scope, Key Warning/Check.
+                    // Strictly separate, non-masking pills: Human acceptance, Scope, Peer review, Checks/Warnings.
                     pill_badge(
                         ui,
-                        "Awaiting review",
+                        "Pending human acceptance",
                         PURPLE,
-                        "No operator review verdict has been recorded for this delivery edition yet",
+                        "No human operator acceptance verdict has been recorded for this delivery edition yet",
                     );
                     pill_badge(
                         ui,
@@ -2925,7 +2925,18 @@ impl App {
                         scope_color,
                         "Issuer's declared scope for this delivery edition",
                     );
-                    // Explicit compact check status pill (matching Profile) instead of ambiguous medallion.
+                    let (peer_label, peer_color, peer_hover) =
+                        self.peer_review_badge(href, b, palette.muted);
+                    pill_badge(ui, &peer_label, peer_color, &peer_hover);
+                    if let Some(drift_msg) = self.brief_drift_warning(href) {
+                        pill_badge(
+                            ui,
+                            "! Brief drifted",
+                            theme::ACCENT,
+                            &drift_msg,
+                        );
+                    }
+                    // Explicit compact check status pill (never masks peer concerns or human acceptance).
                     let check_badge = cached_check.and_then(|c| c.badge.as_ref());
                     let mut check_or_warning_used = false;
                     let mut showed_ended_pill = false;

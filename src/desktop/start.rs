@@ -1,5 +1,5 @@
 //! New desktop workspaces use the same initialization and task interface as the CLI.
-use super::{design, file_desk, file_picker::AsyncFilePicker, helpers, journal, neural, theme};
+use super::{design, file_desk, file_picker::AsyncFilePicker, helpers, neural, theme};
 mod library;
 mod restore;
 use ai_personas::{
@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -29,16 +30,16 @@ struct PersonaDraft {
 #[derive(Clone, Copy)]
 pub(crate) struct PersonaPreset {
     pub(crate) name: &'static str,
-    pub(crate) archetype: &'static str,
+    pub(crate) temperament: &'static str,
     pub(crate) traits: &'static str,
     pub(crate) profile: &'static str,
 }
 
 pub(crate) const PRESET_SOLIS: PersonaPreset = PersonaPreset {
     name: "Solis",
-    archetype: "Inventor",
+    temperament: "Bold · restless",
     traits: "High exploration · challenge · persistence · initiative",
-    profile: "Relentless, spark-driven inventor who strips unfamiliar puzzles down to bare \
+    profile: "Relentless, spark-driven mind who strips unfamiliar puzzles down to bare \
               first principles and refuses to settle for partial substitutes or stop while the \
               original need remains unsolved. Unambiguously led by bold exploration, direct \
               challenge, stubborn persistence, and high initiative, firmly resisting premature \
@@ -56,9 +57,9 @@ pub(crate) const PRESET_SOLIS: PersonaPreset = PersonaPreset {
 
 pub(crate) const PRESET_KESTREL: PersonaPreset = PersonaPreset {
     name: "Kestrel",
-    archetype: "Synthesizer",
+    temperament: "Warm · steady",
     traits: "High integration · collaboration · warmth · persistence",
-    profile: "Warm, steady bridge-builder who connects divergent ideas and independent \
+    profile: "Warm, steady presence who connects divergent ideas and independent \
               experiments into coherent shared work while keeping every unfinished core need \
               clearly visible. Strongly driven by integration, collaboration, warmth, \
               dependable persistence, and thoughtful clarification so vital threads never slip \
@@ -75,9 +76,9 @@ pub(crate) const PRESET_KESTREL: PersonaPreset = PersonaPreset {
 
 pub(crate) const PRESET_VERITAS: PersonaPreset = PersonaPreset {
     name: "Veritas",
-    archetype: "Challenger",
+    temperament: "Crisp · exacting",
     traits: "High verification · challenge · assertiveness · persistence",
-    profile: "Crisp, exacting challenger who separates tested findings from unverified claims \
+    profile: "Crisp, exacting mind who separates tested findings from unverified claims \
               and pushes back firmly against weak premises, premature consensus, or partial \
               substitutes that miss the real core goal. Strongly driven by discriminating \
               verification, direct challenge, clear assertiveness, and stubborn persistence \
@@ -94,9 +95,9 @@ pub(crate) const PRESET_VERITAS: PersonaPreset = PersonaPreset {
 
 pub(crate) const PRESET_LYRA: PersonaPreset = PersonaPreset {
     name: "Lyra",
-    archetype: "Deep explorer",
+    temperament: "Patient · deep",
     traits: "High exploration · persistence · detail · challenge",
-    profile: "Patient, deeply absorbing explorer who stays with hard uncharted puzzles and \
+    profile: "Patient, deeply absorbing mind who stays with hard uncharted puzzles and \
               refuses to settle for easy conventional substitutes before uncovering an \
               original deeper structure. Strongly led by fearless deep exploration, stubborn \
               unhurried persistence, fine-grained detail, and quiet challenge against easy \
@@ -117,9 +118,9 @@ pub(crate) const PRESET_LYRA: PersonaPreset = PersonaPreset {
 
 pub(crate) const PRESET_ORION: PersonaPreset = PersonaPreset {
     name: "Orion",
-    archetype: "Frontier builder",
+    temperament: "Independent · inventive",
     traits: "High exploration · persistence · initiative · challenge",
-    profile: "Independent, hands-on frontier builder who originates new frameworks, custom \
+    profile: "Independent, hands-on mind who originates new frameworks, custom \
               tools, and working prototypes from scratch whenever existing approaches fall \
               short. Unmistakably led by bold exploration, stubborn persistence, self-directed \
               initiative, and direct challenge, treating detail and verification as modest \
@@ -137,7 +138,7 @@ pub(crate) const PRESET_ORION: PersonaPreset = PersonaPreset {
               independent; unresolved gaps sharpen inventive drive and self-reliant focus.",
 };
 
-pub(crate) const ARCHETYPE_PRESETS: [PersonaPreset; 5] = [
+pub(crate) const TEMPERAMENT_PRESETS: [PersonaPreset; 5] = [
     PRESET_SOLIS,
     PRESET_KESTREL,
     PRESET_VERITAS,
@@ -178,7 +179,7 @@ pub(crate) fn preset_for_profile(profile: &str) -> Option<&'static PersonaPreset
     if trimmed.is_empty() {
         return None;
     }
-    ARCHETYPE_PRESETS
+    TEMPERAMENT_PRESETS
         .iter()
         .find(|preset| preset.profile == trimmed)
 }
@@ -240,6 +241,45 @@ fn persona_slug_ids(personas: &[PersonaDraft]) -> Vec<String> {
         ids.push(id);
     }
     ids
+}
+
+fn persona_display_name(persona: &PersonaDraft, idx: usize) -> String {
+    let trimmed = persona.name.trim();
+    if trimmed.is_empty() {
+        format!("Persona {}", idx + 1)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn detect_initial_provider_route(
+    colab: &super::colab_ui::ColabPanel,
+    local_llm: &super::local_llm_ui::LocalLlmPanel,
+) -> ProviderRoute {
+    if colab.is_selected_running()
+        || colab.running_instance_label().is_some()
+        || ai_personas::colab_cli::load_live_colab_state().is_some()
+    {
+        ProviderRoute::ColabCli
+    } else if local_llm.is_selected_running()
+        || ai_personas::local_llm::load_live_server_state().is_some()
+    {
+        ProviderRoute::LocalLlm
+    } else {
+        ProviderRoute::Codex
+    }
+}
+
+fn default_invitees_for_mode(
+    personas: &[PersonaDraft],
+    opening_kind: OpeningKind,
+) -> BTreeSet<String> {
+    let ids = persona_slug_ids(personas);
+    let count = match opening_kind {
+        OpeningKind::Social => ids.len().min(3),
+        OpeningKind::Task => ids.len().min(1),
+    };
+    ids.into_iter().take(count).collect()
 }
 
 fn slugify_workspace_tokens(text: &str) -> Option<String> {
@@ -387,6 +427,12 @@ enum ProviderRoute {
     ColabCli,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpeningKind {
+    Task,
+    Social,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathFieldTarget {
     OpenRouterKeyFile,
@@ -407,7 +453,7 @@ enum Update {
     OpenRouterModels(Result<Value, String>),
     Account(Result<Value, String>),
     LoginEvent(Value),
-    Codex(journal::CodexPaths),
+    Codex(helpers::CodexPaths),
     ClonedEnsemble(Result<Vec<PersonaDraft>, String>),
 }
 
@@ -439,7 +485,7 @@ pub struct App {
     library_gen: u64,
     library_totals: LibraryTotals,
     library_filter_cache: LibraryFilterCache,
-    codex: journal::CodexPaths,
+    codex: helpers::CodexPaths,
     codex_probed: bool,
     models: Value,
     models_auto_loaded: bool,
@@ -458,8 +504,12 @@ pub struct App {
     pending_create_after_local_llm: bool,
     colab: super::colab_ui::ColabPanel,
     personas: Vec<PersonaDraft>,
+    initial_invitees: BTreeSet<String>,
+    invitees_unassigned: bool,
+    invitees_customized: bool,
     expanded_persona: Option<usize>,
     show_folder_settings: bool,
+    opening_kind: OpeningKind,
     initial_brief: String,
     auto_run_brief: bool,
     create_mode: bool,
@@ -650,7 +700,7 @@ fn path_field(
 /// Canonical 12-axis behavioral inclination profiles matching `design::CANONICAL_AXES`:
 /// [exploration, verification, clarification, collaboration, challenge, revision,
 ///  integration, persistence, initiative, warmth, assertiveness, detail].
-fn archetype_canonical_axes(name: &str) -> Option<[f32; 12]> {
+fn preset_canonical_axes(name: &str) -> Option<[f32; 12]> {
     if name.eq_ignore_ascii_case(PRESET_SOLIS.name) {
         Some([0.92, 0.34, -0.36, -0.18, 0.78, 0.52, -0.42, 0.82, 0.86, -0.58, 0.48, 0.22])
     } else if name.eq_ignore_ascii_case(PRESET_KESTREL.name) {
@@ -666,90 +716,19 @@ fn archetype_canonical_axes(name: &str) -> Option<[f32; 12]> {
     }
 }
 
-/// Synthesizes a deterministic, jewel-cut 12-axis Optical Astrolabe preview crystal
-/// from a persona's identifier/name and optional character seed prose.
-/// Built-in archetypes map directly to their canonical 12-axis trait profiles;
-/// custom personas synthesize deterministic harmonic facets.
+/// Builds an Optical Astrolabe preview crystal for a launch-wizard persona draft.
+/// Built-in temperament seeds map directly to their canonical 12-axis trait profiles;
+/// custom personas render the honest geometric seed crystal without synthetic trait peaks.
 fn seeded_crystal_spec(
     seed_key: &str,
     profile_text: &str,
     epoch: u64,
 ) -> design::PersonaSigilSpec {
-    let mut h: u32 = 0x811c_9dc5;
-    for byte in seed_key.bytes().chain([0x1f_u8]).chain(profile_text.bytes()) {
-        h ^= u32::from(byte);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2_ae35);
-    h ^= h >> 16;
-    let seed = h | 1;
-
-    let canonical_axes = preset_for_profile(profile_text)
-        .and_then(|preset| archetype_canonical_axes(preset.name))
-        .or_else(|| {
-            // Library cards/spotlight pass `(id, label)` without full seed prose.
-            let trimmed_profile = profile_text.trim();
-            if trimmed_profile.len() < 40 {
-                archetype_canonical_axes(seed_key.trim())
-                    .or_else(|| archetype_canonical_axes(trimmed_profile))
-            } else {
-                None
-            }
-        });
-
-    let inclinations = if let Some(axes) = canonical_axes {
-        axes
-    } else {
-        let mut prng = seed;
-        let mut next_f = || -> f32 {
-            let mut x = prng;
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            prng = x;
-            ((x >> 8) as f32) / 16_777_216.0_f32
-        };
-
-        // Harmonic dual-lobe envelope + persona-specific dominant peaks for crisp optical facets.
-        let phase_a = next_f() * std::f32::consts::TAU;
-        let phase_b = next_f() * std::f32::consts::TAU;
-        let peak_primary = (seed as usize) % 12;
-        let peak_secondary = (peak_primary + 3 + ((seed >> 5) as usize % 5)) % 12;
-        let peak_tertiary = (peak_primary + 8 + ((seed >> 9) as usize % 3)) % 12;
-        let has_prose = !profile_text.trim().is_empty();
-        let prose_boost = if has_prose { 0.14_f32 } else { 0.0_f32 };
-
-        let mut custom = [0.0_f32; 12];
-        for (k, slot) in custom.iter_mut().enumerate() {
-            let theta = (k as f32) * std::f32::consts::TAU / 12.0_f32;
-            let harmonic = 0.34_f32 * (theta * 2.0_f32 + phase_a).cos()
-                + 0.24_f32 * (theta * 3.0_f32 + phase_b).sin();
-            let jitter = (next_f() - 0.5_f32) * 0.44_f32;
-            let mut v = harmonic + jitter;
-            if k == peak_primary {
-                v = (0.72_f32 + prose_boost + next_f() * 0.16_f32).min(0.95_f32);
-            } else if k == peak_secondary {
-                v = (0.48_f32 + prose_boost * 0.7_f32 + next_f() * 0.20_f32).min(0.86_f32);
-            } else if k == peak_tertiary {
-                v = (-0.52_f32 - next_f() * 0.24_f32).max(-0.86_f32);
-            }
-            *slot = v.clamp(-0.88_f32, 0.95_f32);
-        }
-        custom
-    };
-
-    design::PersonaSigilSpec {
-        inclinations: Some(inclinations),
-        baseline: None,
-        epoch,
-        vad: None,
-        contextual: false,
-        active: false,
-        seed,
-    }
+    let mut spec = design::PersonaSigilSpec::seeded(seed_key);
+    spec.epoch = epoch;
+    spec.inclinations = preset_for_profile(profile_text)
+        .and_then(|preset| preset_canonical_axes(preset.name));
+    spec
 }
 
 fn onboarding_card(
@@ -872,6 +851,7 @@ pub(super) struct SavedWorkspace {
     pub(super) deliveries: usize,
     pub(super) open_human_requests: usize,
     pub(super) paused_controls: usize,
+    pub(super) canceled_controls: usize,
     pub(super) active_brief: Option<String>,
     pub(super) route_tag: Option<String>,
     pub(super) display_title: String,
@@ -920,6 +900,7 @@ struct SavedSummaryData {
     deliveries: usize,
     open_human_requests: usize,
     paused_controls: usize,
+    canceled_controls: usize,
     active_brief: Option<String>,
     route_tag: Option<String>,
     last_activity: Option<std::time::SystemTime>,
@@ -1073,11 +1054,11 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
             accepted_turns,
         });
     }
-    // Order personas by real accepted-turn share descending so lead contributors drive spectrum & spotlight.
+    // Order studio peers in stable alphabetical roster order (egalitarian Voluntary Society).
     people.sort_by(|a, b| {
-        b.accepted_turns
-            .cmp(&a.accepted_turns)
-            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -1165,14 +1146,22 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
         )
         .unwrap_or(0)
         .max(0) as usize;
-    let paused_controls = database
+    let (paused_controls, canceled_controls) = database
         .query_row(
-            "SELECT COUNT(*) FROM controls WHERE state != 'running' AND scope NOT LIKE 'job:%'",
+            "SELECT
+                 COALESCE(SUM(CASE WHEN state = 'paused' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN state = 'canceled' THEN 1 ELSE 0 END), 0)
+             FROM controls
+             WHERE state IN ('paused', 'canceled') AND scope NOT LIKE 'job:%'",
             [],
-            |row| row.get::<_, i64>(0),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as usize,
+                    row.get::<_, i64>(1)?.max(0) as usize,
+                ))
+            },
         )
-        .unwrap_or(0)
-        .max(0) as usize;
+        .unwrap_or((0, 0));
 
     let active_brief = database
         .query_row(
@@ -1219,6 +1208,7 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
         deliveries,
         open_human_requests,
         paused_controls,
+        canceled_controls,
         active_brief,
         route_tag,
         last_activity,
@@ -1279,7 +1269,7 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .chain(journal::candidates())
+        .chain(helpers::candidates())
     {
         if root.join("neural.sqlite").is_file() {
             let modified = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
@@ -1366,6 +1356,7 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
                 deliveries: summary.deliveries,
                 open_human_requests: summary.open_human_requests,
                 paused_controls: summary.paused_controls,
+                canceled_controls: summary.canceled_controls,
                 active_brief: summary.active_brief,
                 route_tag: summary.route_tag,
                 display_title,
@@ -1447,7 +1438,7 @@ impl App {
         }
         let (tx, rx) = mpsc::channel();
         let (state_base, data_base) = Self::workspace_base_dirs();
-        let (default_workspace_id, name_error) = match journal::id("workspace") {
+        let (default_workspace_id, name_error) = match helpers::id("workspace") {
             Ok(id) => (id, None),
             Err(err) => ("new-workspace".to_owned(), Some(err)),
         };
@@ -1471,7 +1462,7 @@ impl App {
                 .map(|p| p.join(".codex").to_string_lossy().into_owned())
                 .unwrap_or_else(|| ".codex".to_owned())
         });
-        let codex = journal::CodexPaths {
+        let codex = helpers::CodexPaths {
             executable: String::new(),
             host_home: home,
             codex_home,
@@ -1481,6 +1472,11 @@ impl App {
             .filter(|_| existing.is_none())
             .unwrap_or_else(|| state_base.join(&default_workspace_id));
         let working = data_base.join(&default_workspace_id);
+        let initial_personas = drafts_from_preset(&PRESET_FOUR_DIVERSE);
+        let initial_invitees = default_invitees_for_mode(&initial_personas, OpeningKind::Task);
+        let local_llm = super::local_llm_ui::LocalLlmPanel::new();
+        let colab = super::colab_ui::ColabPanel::new();
+        let initial_provider_route = detect_initial_provider_route(&colab, &local_llm);
         let mut app = Self {
             signal_close,
             gl: cc.gl.clone(),
@@ -1520,7 +1516,7 @@ impl App {
             model: String::new(),
             effort: "high".into(),
             provider_file: String::new(),
-            provider_route: ProviderRoute::Codex,
+            provider_route: initial_provider_route,
             platform_key: String::new(),
             openrouter_key_input: String::new(),
             openrouter_key_file: {
@@ -1535,12 +1531,16 @@ impl App {
             openrouter_models: Value::Null,
             openrouter_free_only: true,
             openrouter_model_filter: String::new(),
-            local_llm: super::local_llm_ui::LocalLlmPanel::new(),
+            local_llm,
             pending_create_after_local_llm: false,
-            colab: super::colab_ui::ColabPanel::new(),
-            personas: drafts_from_preset(&PRESET_FOUR_DIVERSE),
+            colab,
+            personas: initial_personas,
+            initial_invitees,
+            invitees_unassigned: false,
+            invitees_customized: false,
             expanded_persona: None,
             show_folder_settings: false,
+            opening_kind: OpeningKind::Task,
             initial_brief: String::new(),
             auto_run_brief: true,
             library_filter: String::new(),
@@ -1557,8 +1557,8 @@ impl App {
             restore_desk: None,
             create_mode: explicit_new_state,
             was_create_mode: explicit_new_state,
-            local_llm_needs_probe: false,
-            colab_needs_probe: false,
+            local_llm_needs_probe: explicit_new_state,
+            colab_needs_probe: explicit_new_state,
             llm_tracker: super::llm_tracker::TrackerController::new(None, None),
             show_global_tracker: false,
         };
@@ -1566,6 +1566,49 @@ impl App {
             app.open(ctx, root);
         }
         app
+    }
+
+    fn begin_new_workspace(&mut self, ctx: &egui::Context) {
+        self.show_global_tracker = false;
+        self.restore_desk = None;
+        self.open_path = false;
+        self.create_mode = true;
+        self.expanded_persona = None;
+        self.show_folder_settings = false;
+        self.error = None;
+        self.provider_route = detect_initial_provider_route(&self.colab, &self.local_llm);
+        self.local_llm_needs_probe = true;
+        self.colab_needs_probe = true;
+        self.opening_kind = OpeningKind::Task;
+        self.invitees_customized = false;
+        self.invitees_unassigned = false;
+        self.initial_invitees = default_invitees_for_mode(&self.personas, self.opening_kind);
+        self.refresh_default_paths();
+        self.ensure_codex_probed(ctx);
+    }
+
+    fn sync_initial_invitees(&mut self) {
+        let valid_ids = persona_slug_ids(&self.personas);
+        let valid_set: BTreeSet<&str> = valid_ids.iter().map(String::as_str).collect();
+        self.initial_invitees
+            .retain(|id| valid_set.contains(id.as_str()));
+        if !self.invitees_unassigned && self.initial_invitees.is_empty() {
+            self.initial_invitees = default_invitees_for_mode(&self.personas, self.opening_kind);
+        }
+    }
+
+    fn invited_and_hallway_names(&self, persona_ids: &[String]) -> (Vec<String>, Vec<String>) {
+        let mut invited = Vec::new();
+        let mut hallway = Vec::new();
+        for (idx, (persona, slug)) in self.personas.iter().zip(persona_ids.iter()).enumerate() {
+            let name = persona_display_name(persona, idx);
+            if self.initial_invitees.contains(slug.as_str()) {
+                invited.push(name);
+            } else {
+                hallway.push(name);
+            }
+        }
+        (invited, hallway)
     }
 
     fn workspace_base_dirs() -> (PathBuf, PathBuf) {
@@ -1600,11 +1643,11 @@ impl App {
 
     fn refresh_default_paths(&mut self) {
         let trimmed_state = self.state_root.trim();
-        if !trimmed_state.is_empty() && !journal::expand(&PathBuf::from(trimmed_state)).exists() {
+        if !trimmed_state.is_empty() && !helpers::expand(&PathBuf::from(trimmed_state)).exists() {
             self.sync_auto_workspace_paths();
             return;
         }
-        self.default_workspace_id = match journal::id("workspace") {
+        self.default_workspace_id = match helpers::id("workspace") {
             Ok(id) => id,
             Err(err) => {
                 self.error = Some(err);
@@ -1624,7 +1667,7 @@ impl App {
             && self.models.is_null()
             && !self.codex.executable.trim().is_empty()
         {
-            let executable = journal::expand(&PathBuf::from(self.codex.executable.trim()));
+            let executable = helpers::expand(&PathBuf::from(self.codex.executable.trim()));
             if executable.is_file() {
                 self.models_auto_loaded = true;
                 self.load_models(ctx, true);
@@ -1744,7 +1787,7 @@ impl App {
         } else if !key_path.is_empty() {
             match ai_personas::neural::platform_key::read_key_for_mode(
                 ai_personas::provider::AccessMode::OpenRouterApiKey,
-                &journal::expand(&PathBuf::from(&key_path)),
+                &helpers::expand(&PathBuf::from(&key_path)),
             ) {
                 Ok(k) => k,
                 Err(e) => {
@@ -1804,12 +1847,18 @@ impl App {
         self.cancellable = false;
         self.error = None;
         let operator = self.operator.trim().to_owned();
-        let root = journal::expand(&PathBuf::from(self.state_root.trim()));
-        let directory = journal::expand(&PathBuf::from(self.working_directory.trim()));
+        let root = helpers::expand(&PathBuf::from(self.state_root.trim()));
+        let directory = helpers::expand(&PathBuf::from(self.working_directory.trim()));
         let route_is_openrouter = self.provider_route == ProviderRoute::OpenRouter;
         let route_is_local_llm = self.provider_route == ProviderRoute::LocalLlm;
         let route_is_colab = self.provider_route == ProviderRoute::ColabCli;
+        self.sync_initial_invitees();
         let persona_ids = persona_slug_ids(&self.personas);
+        let selected_invitees: Vec<String> = persona_ids
+            .iter()
+            .filter(|id| self.initial_invitees.contains(id.as_str()))
+            .cloned()
+            .collect();
         let seeds = json!({"personas": self.personas.iter().zip(persona_ids.iter()).map(|(p, id)| {
             let mut obj = json!({"id": id, "label": p.name.trim(), "seed": p.profile});
             let pm = p.model.trim();
@@ -1818,6 +1867,7 @@ impl App {
             }
             obj
         }).collect::<Vec<_>>()});
+        let opening_kind = self.opening_kind;
         let initial_brief = self.initial_brief.trim().to_owned();
         let auto_run_brief = self.auto_run_brief;
         let mut c = self.codex.clone();
@@ -1827,18 +1877,18 @@ impl App {
         let model = self.model.trim().to_owned();
         let effort = self.effort.trim().to_owned();
         let platform_key_file = (self.provider_route == ProviderRoute::OpenAi)
-            .then(|| journal::expand(&PathBuf::from(self.platform_key.trim())));
+            .then(|| helpers::expand(&PathBuf::from(self.platform_key.trim())));
         let openrouter_key_input = (self.provider_route == ProviderRoute::OpenRouter)
             .then(|| self.openrouter_key_input.trim().to_owned())
             .filter(|s| !s.is_empty());
         let openrouter_key_file_selected = (self.provider_route == ProviderRoute::OpenRouter)
             .then(|| self.openrouter_key_file.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .map(|s| journal::expand(&PathBuf::from(s)));
+            .map(|s| helpers::expand(&PathBuf::from(s)));
         let default_openrouter_key_path = base_directory("XDG_STATE_HOME", ".local/state")
             .join("ai-personas/keys/openrouter.key");
         let provider = (self.provider_route == ProviderRoute::Config)
-            .then(|| journal::expand(&PathBuf::from(self.provider_file.trim())));
+            .then(|| helpers::expand(&PathBuf::from(self.provider_file.trim())));
         let local_llm_endpoint = route_is_local_llm
             .then(|| self.local_llm.endpoint_base.trim().to_owned())
             .filter(|s| !s.is_empty());
@@ -1965,17 +2015,27 @@ impl App {
                     .block_on(cli::execute(&root, &operator, command))
                     .map_err(|e| e.to_string())?;
                 let mut auto_work = None;
-                if !initial_brief.is_empty() {
-                    let request_command = cli::Command::Request {
-                        need: initial_brief,
-                        from_edition: None,
-                        invite: persona_ids,
-                        files: Default::default(),
+                let has_opening_activity =
+                    opening_kind == OpeningKind::Social || !initial_brief.is_empty();
+                if has_opening_activity {
+                    let has_invitees = !selected_invitees.is_empty();
+                    let activity_command = match opening_kind {
+                        OpeningKind::Task => cli::Command::Request {
+                            need: initial_brief,
+                            from_edition: None,
+                            invite: selected_invitees,
+                            files: Default::default(),
+                        },
+                        OpeningKind::Social => cli::Command::Social {
+                            topic: initial_brief,
+                            invite: selected_invitees,
+                            files: Default::default(),
+                        },
                     };
                     let value = runtime
-                        .block_on(cli::execute(&root, &operator, request_command))
+                        .block_on(cli::execute(&root, &operator, activity_command))
                         .map_err(|e| e.to_string())?;
-                    if auto_run_brief {
+                    if auto_run_brief && has_invitees {
                         if let Some(work_id) = value["work"].as_str().filter(|s| !s.is_empty()) {
                             auto_work = Some(work_id.to_owned());
                         }
@@ -2001,12 +2061,17 @@ impl App {
             Ok((root, auto_work)) => {
                 self.restore_desk = None;
                 if clear_brief {
+                    self.opening_kind = OpeningKind::Task;
                     self.initial_brief.clear();
                     self.openrouter_key_input.clear();
                     self.working_dir_customized = false;
                     self.state_root_customized = false;
                     self.show_folder_settings = false;
                     self.expanded_persona = None;
+                    self.invitees_unassigned = false;
+                    self.invitees_customized = false;
+                    self.initial_invitees.clear();
+                    self.sync_initial_invitees();
                     self.refresh_default_paths();
                 }
                 let remembered = root.clone();
@@ -2186,6 +2251,10 @@ impl App {
                     match result {
                         Ok(drafts) => {
                             self.personas = drafts;
+                            self.invitees_unassigned = false;
+                            self.invitees_customized = false;
+                            self.initial_invitees.clear();
+                            self.sync_initial_invitees();
                             self.expanded_persona = None;
                             self.show_folder_settings = false;
                             self.create_mode = true;
@@ -2428,7 +2497,11 @@ impl App {
                                 (
                                     2usize,
                                     "03",
-                                    "Brief",
+                                    if self.opening_kind == OpeningKind::Social {
+                                        "Evening Tea"
+                                    } else {
+                                        "Brief"
+                                    },
                                     progress.workspace_ready,
                                 ),
                             ];
@@ -2595,13 +2668,39 @@ impl App {
     }
 
     fn create_launch_bar(&mut self, ctx: &egui::Context, wide: bool) {
+        self.sync_initial_invitees();
         let progress = self.setup_progress();
         let valid = progress.missing.is_empty();
+        let is_social = self.opening_kind == OpeningKind::Social;
         let has_brief = !self.initial_brief.trim().is_empty();
-        let primary_label = if has_brief {
-            "Create & Start Task"
-        } else {
-            "Create workspace"
+        let has_opening = is_social || has_brief;
+        let persona_ids = persona_slug_ids(&self.personas);
+        let (invited_names, _) = self.invited_and_hallway_names(&persona_ids);
+        let invited_count = invited_names.len();
+        let has_invitees = invited_count > 0;
+        let primary_label: Cow<'static, str> = match self.opening_kind {
+            OpeningKind::Social => {
+                if self.auto_run_brief && has_invitees {
+                    format!("Create & Start Evening Tea ({invited_count})").into()
+                } else if has_invitees {
+                    format!("Create & Open Evening Tea ({invited_count})").into()
+                } else {
+                    "Create & Open Evening Tea".into()
+                }
+            }
+            OpeningKind::Task => {
+                if has_brief {
+                    if self.auto_run_brief && has_invitees {
+                        format!("Create & Start Task ({invited_count})").into()
+                    } else if has_invitees {
+                        format!("Create & Queue Task ({invited_count})").into()
+                    } else {
+                        "Create & Queue Task".into()
+                    }
+                } else {
+                    "Create workspace".into()
+                }
+            }
         };
         let p = theme::Palette::new(self.library_dark);
         let colab_action = (self.provider_route == ProviderRoute::ColabCli)
@@ -2611,7 +2710,6 @@ impl App {
             && (colab_action.is_some()
                 || self.colab.has_action_required()
                 || self.colab.has_error());
-        let persona_ids = persona_slug_ids(&self.personas);
         let mut launch = false;
         let mut back = false;
 
@@ -2638,7 +2736,7 @@ impl App {
                                 ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 6.0_f32);
                                 if ui
                                     .add_enabled_ui(!self.busy && !self.closing && valid, |ui| {
-                                        theme::primary_btn(ui, primary_label)
+                                        theme::primary_btn(ui, primary_label.as_ref())
                                     })
                                     .inner
                                     .on_disabled_hover_text(if self.closing {
@@ -2751,37 +2849,49 @@ impl App {
                                                 }
                                             }
                                         };
-                                        let persona_noun = if self.personas.len() == 1 {
-                                            "persona"
+                                        let armed_summary = if has_opening {
+                                            format!(
+                                                "{} studio · {invited_count} invited · {route_label}",
+                                                self.personas.len()
+                                            )
                                         } else {
-                                            "personas"
+                                            let persona_noun = if self.personas.len() == 1 {
+                                                "persona"
+                                            } else {
+                                                "personas"
+                                            };
+                                            format!(
+                                                "{} {persona_noun} · {route_label}",
+                                                self.personas.len()
+                                            )
                                         };
-                                        let armed_summary = format!(
-                                            "{} {persona_noun} · {route_label}",
-                                            self.personas.len()
-                                        );
                                         let max_dots = if wide { 6 } else { 4 };
                                         let shown_dots = self.personas.len().min(max_dots);
                                         let overflow =
                                             self.personas.len().saturating_sub(shown_dots);
-                                        let dot_colors: Vec<Color32> = persona_ids
+                                        let dot_specs: Vec<(Color32, bool)> = persona_ids
                                             .iter()
                                             .take(shown_dots)
-                                            .map(|slug| neural::persona_color(slug))
+                                            .map(|slug| {
+                                                (
+                                                    neural::persona_color(slug),
+                                                    !has_opening
+                                                        || self
+                                                            .initial_invitees
+                                                            .contains(slug.as_str()),
+                                                )
+                                            })
                                             .collect();
-                                        let roster_tip: Vec<(String, Color32)> = self
+                                        let roster_tip: Vec<(String, Color32, bool)> = self
                                             .personas
                                             .iter()
                                             .zip(persona_ids.iter())
                                             .enumerate()
                                             .map(|(i, (persona, slug))| {
-                                                let trimmed = persona.name.trim();
-                                                let name = if trimmed.is_empty() {
-                                                    format!("Persona {}", i + 1)
-                                                } else {
-                                                    trimmed.to_owned()
-                                                };
-                                                (name, neural::persona_color(slug))
+                                                let name = persona_display_name(persona, i);
+                                                let invited =
+                                                    self.initial_invitees.contains(slug.as_str());
+                                                (name, neural::persona_color(slug), invited)
                                             })
                                             .collect();
                                         let route_tip = route_label.clone();
@@ -2801,18 +2911,32 @@ impl App {
                                                         egui::Sense::hover(),
                                                     );
                                                     let cy = dots_rect.center().y;
-                                                    for (i, col) in dot_colors.iter().enumerate() {
+                                                    for (i, (col, active)) in
+                                                        dot_specs.iter().enumerate()
+                                                    {
                                                         let cx = dots_rect.left()
                                                             + 4.0_f32
                                                             + i as f32 * 9.0_f32;
                                                         let c = egui::Pos2::new(cx, cy);
                                                         let ink = p.ink(*col);
-                                                        ui.painter().circle_filled(
-                                                            c,
-                                                            4.2_f32,
-                                                            ink.gamma_multiply(0.22_f32),
-                                                        );
-                                                        ui.painter().circle_filled(c, 2.8_f32, ink);
+                                                        if *active {
+                                                            ui.painter().circle_filled(
+                                                                c,
+                                                                4.2_f32,
+                                                                ink.gamma_multiply(0.22_f32),
+                                                            );
+                                                            ui.painter().circle_filled(
+                                                                c,
+                                                                2.8_f32,
+                                                                ink,
+                                                            );
+                                                        } else {
+                                                            ui.painter().circle_filled(
+                                                                c,
+                                                                2.4_f32,
+                                                                ink.gamma_multiply(0.32_f32),
+                                                            );
+                                                        }
                                                     }
                                                     if overflow > 0 {
                                                         ui.label(
@@ -2844,11 +2968,28 @@ impl App {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing =
                                                     egui::vec2(6.0_f32, 3.0_f32);
-                                                for (name, col) in &roster_tip {
-                                                    ui.label(
-                                                        design::semibold(name, 12.0_f32)
-                                                            .color(tp.ink(*col)),
-                                                    );
+                                                for (name, col, invited) in &roster_tip {
+                                                    if has_opening {
+                                                        if *invited {
+                                                            ui.label(
+                                                                design::semibold(
+                                                                    format!("✓ {name}"),
+                                                                    12.0_f32,
+                                                                )
+                                                                .color(tp.ink(*col)),
+                                                            );
+                                                        } else {
+                                                            ui.label(
+                                                                design::medium(name, 12.0_f32)
+                                                                    .color(tp.muted),
+                                                            );
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            design::semibold(name, 12.0_f32)
+                                                                .color(tp.ink(*col)),
+                                                        );
+                                                    }
                                                 }
                                             });
                                         });
@@ -2879,25 +3020,50 @@ impl App {
                                         )
                                         .on_hover_text(summary);
                                     } else if valid {
-                                        let ready_copy = if self.provider_route
+                                        let will_auto_start =
+                                            has_opening && self.auto_run_brief && has_invitees;
+                                        let invited_target = match invited_names.as_slice() {
+                                            [single] => single.clone(),
+                                            other => format!("{} invited colleagues", other.len()),
+                                        };
+                                        let ready_copy: Cow<'static, str> = if self.provider_route
                                             == ProviderRoute::ColabCli
                                             && !self.colab.is_selected_running()
                                         {
-                                            if has_brief && self.auto_run_brief {
-                                                "All steps ready — creates workspace immediately while Google Colab provisions in the background, then starts personas."
+                                            if will_auto_start {
+                                                format!(
+                                                    "All steps ready — creates workspace immediately while Google Colab provisions in the background, then starts {invited_target}."
+                                                )
+                                                .into()
                                             } else {
                                                 "All steps ready — creates workspace immediately while Google Colab provisions in the background."
+                                                    .into()
                                             }
-                                        } else if has_brief && self.auto_run_brief {
-                                            "Creates workspace, issues brief, and starts personas immediately."
+                                        } else if is_social {
+                                            if will_auto_start {
+                                                format!(
+                                                    "Creates workspace, opens Evening Tea, and starts {invited_target} immediately."
+                                                )
+                                                .into()
+                                            } else {
+                                                "Creates workspace and opens Evening Tea (no reasoning calls until colleagues are invited or started)."
+                                                    .into()
+                                            }
+                                        } else if will_auto_start {
+                                            format!(
+                                                "Creates workspace, issues brief, and starts {invited_target} immediately."
+                                            )
+                                            .into()
                                         } else if has_brief {
-                                            "Creates workspace and queues your opening brief."
+                                            "Creates workspace and queues your opening brief (no reasoning calls yet)."
+                                                .into()
                                         } else {
                                             "Ready — creating a workspace makes no reasoning calls."
+                                                .into()
                                         };
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(ready_copy)
+                                                RichText::new(ready_copy.as_ref())
                                                     .size(12.5_f32)
                                                     .color(p.muted),
                                             )
@@ -3020,18 +3186,18 @@ impl App {
         } else {
             EnsemblePresetChoice::Custom
         };
-        let present_archetypes: [bool; 5] = ARCHETYPE_PRESETS.map(|preset| {
+        let present_presets: [bool; 5] = TEMPERAMENT_PRESETS.map(|preset| {
             self.personas
                 .iter()
                 .any(|draft| draft.profile.trim() == preset.profile)
         });
         let mut picked_preset_group: Option<EnsemblePresetChoice> = None;
         let mut add_blank = false;
-        let mut add_archetype: Option<PersonaPreset> = None;
+        let mut add_preset: Option<PersonaPreset> = None;
 
         let show_add_menu = |ui: &mut egui::Ui,
                              add_blank: &mut bool,
-                             add_archetype: &mut Option<PersonaPreset>| {
+                             add_preset: &mut Option<PersonaPreset>| {
             ui.menu_button(
                 design::semibold("+ Add persona ▾", 12.5_f32).color(p.text),
                 |ui| {
@@ -3062,18 +3228,18 @@ impl App {
                                 ui.add_space(4.0_f32);
                                 ui.separator();
                                 ui.add_space(3.0_f32);
-                                ui.label(design::caption("Built-in archetypes", p.muted));
+                                ui.label(design::caption("Built-in temperaments", p.muted));
                                 ui.add_space(4.0_f32);
                                 for (preset, &present) in
-                                    ARCHETYPE_PRESETS.iter().zip(present_archetypes.iter())
+                                    TEMPERAMENT_PRESETS.iter().zip(present_presets.iter())
                                 {
                                     let hue =
                                         neural::persona_color(&slugify_persona_name(preset.name));
                                     let ink = p.ink(hue);
                                     let title = if present {
-                                        format!("{} · {}  ✓", preset.name, preset.archetype)
+                                        format!("{} · {}  ✓", preset.name, preset.temperament)
                                     } else {
-                                        format!("{} · {}", preset.name, preset.archetype)
+                                        format!("{} · {}", preset.name, preset.temperament)
                                     };
                                     if ui
                                         .selectable_label(
@@ -3083,7 +3249,7 @@ impl App {
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                     {
-                                        *add_archetype = Some(*preset);
+                                        *add_preset = Some(*preset);
                                         ui.close();
                                     }
                                     ui.label(
@@ -3099,7 +3265,7 @@ impl App {
             )
             .response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Add a blank custom persona or cast a built-in archetype");
+            .on_hover_text("Add a blank custom persona or start from a temperament seed");
         };
 
         let preset_tabs = [
@@ -3111,7 +3277,7 @@ impl App {
         if ui.available_width() >= 470.0_f32 {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    show_add_menu(ui, &mut add_blank, &mut add_archetype);
+                    show_add_menu(ui, &mut add_blank, &mut add_preset);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
                         ui.label(design::caption("Ensemble", p.muted));
@@ -3140,7 +3306,7 @@ impl App {
                 ) {
                     picked_preset_group = Some(preset_choice);
                 }
-                show_add_menu(ui, &mut add_blank, &mut add_archetype);
+                show_add_menu(ui, &mut add_blank, &mut add_preset);
             });
         }
 
@@ -3148,18 +3314,34 @@ impl App {
             match group {
                 EnsemblePresetChoice::FourDiverse => {
                     self.personas = drafts_from_preset(&PRESET_FOUR_DIVERSE);
+                    self.invitees_unassigned = false;
+                    self.invitees_customized = false;
+                    self.initial_invitees.clear();
+                    self.sync_initial_invitees();
                     self.expanded_persona = None;
                 }
                 EnsemblePresetChoice::FiveDiverse => {
                     self.personas = drafts_from_preset(&PRESET_FIVE_DIVERSE);
+                    self.invitees_unassigned = false;
+                    self.invitees_customized = false;
+                    self.initial_invitees.clear();
+                    self.sync_initial_invitees();
                     self.expanded_persona = None;
                 }
                 EnsemblePresetChoice::Pair => {
                     self.personas = drafts_from_preset(&PRESET_TWO_PAIR);
+                    self.invitees_unassigned = false;
+                    self.invitees_customized = false;
+                    self.initial_invitees.clear();
+                    self.sync_initial_invitees();
                     self.expanded_persona = None;
                 }
                 EnsemblePresetChoice::Solo => {
                     self.personas = drafts_from_preset(&PRESET_SOLO);
+                    self.invitees_unassigned = false;
+                    self.invitees_customized = false;
+                    self.initial_invitees.clear();
+                    self.sync_initial_invitees();
                     self.expanded_persona = None;
                 }
                 EnsemblePresetChoice::Custom => {}
@@ -3172,13 +3354,15 @@ impl App {
                 profile: String::new(),
                 model: String::new(),
             });
+            self.sync_initial_invitees();
             self.expanded_persona = Some(idx);
-        } else if let Some(preset) = add_archetype {
+        } else if let Some(preset) = add_preset {
             self.personas.push(PersonaDraft {
                 name: preset.name.to_owned(),
                 profile: preset.profile.to_owned(),
                 model: String::new(),
             });
+            self.sync_initial_invitees();
         }
 
         if let Some(exp) = self.expanded_persona {
@@ -3197,9 +3381,6 @@ impl App {
         let openrouter_models_ref = (provider_route == ProviderRoute::OpenRouter)
             .then(|| self.openrouter_models["models"].as_array())
             .flatten();
-        let colab_models = (provider_route == ProviderRoute::ColabCli)
-            .then(|| self.colab.selectable_models())
-            .unwrap_or_default();
 
         for (i, persona) in self.personas.iter_mut().enumerate() {
             let slug_id = &persona_ids[i];
@@ -3262,7 +3443,7 @@ impl App {
                             ui.add_space(6.0_f32);
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
-                                // Row 1: Editable name + archetype tag on left; Edit seed toggle + quiet × on right
+                                // Row 1: Editable name + temperament tag on left; Edit seed toggle + quiet × on right
                                 let header_row = egui::vec2(
                                     ui.available_width().max(1.0_f32),
                                     ui.spacing().interact_size.y.max(26.0_f32),
@@ -3291,7 +3472,7 @@ impl App {
                                             .on_hover_text(if is_expanded {
                                                 "Collapse starting character editor"
                                             } else {
-                                                "Expand to edit starting character or swap archetype"
+                                                "Expand to edit starting character or swap temperament"
                                             })
                                             .clicked()
                                         {
@@ -3317,7 +3498,7 @@ impl App {
                                                 {
                                                     design::pill_tag(
                                                         ui,
-                                                        preset.archetype,
+                                                        preset.temperament,
                                                         color,
                                                         true,
                                                         false,
@@ -3370,8 +3551,10 @@ impl App {
                                     if prev_resp.clicked() {
                                         toggle_expand = Some(i);
                                     }
-                                    if provider_route != ProviderRoute::LocalLlm
-                                        && !persona.model.trim().is_empty()
+                                    if !matches!(
+                                        provider_route,
+                                        ProviderRoute::LocalLlm | ProviderRoute::ColabCli
+                                    ) && !persona.model.trim().is_empty()
                                     {
                                         ui.add_space(2.0_f32);
                                         ui.label(
@@ -3385,7 +3568,7 @@ impl App {
                             });
                         });
 
-                        // Expanded progressive-disclosure drawer: seed prose + archetype swap + optional model
+                        // Expanded progressive-disclosure drawer: seed prose + temperament swap + optional model
                         if is_expanded {
                             ui.add_space(8.0_f32);
                             design::divider_h(ui);
@@ -3399,7 +3582,7 @@ impl App {
                                     design::action_at_right(ui, |ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0_f32;
                                         ui.menu_button(
-                                            RichText::new("Swap archetype ▾")
+                                            RichText::new("Swap temperament ▾")
                                                 .size(11.5_f32)
                                                 .color(p.muted),
                                             |ui| {
@@ -3414,13 +3597,13 @@ impl App {
                                                                 ui.set_min_width(336.0_f32);
                                                                 ui.label(
                                                                     RichText::new(
-                                                                        "Swap this slot to a built-in archetype",
+                                                                        "Swap this slot to a built-in temperament seed",
                                                                     )
                                                                     .size(11.0_f32)
                                                                     .color(p.muted),
                                                                 );
                                                                 ui.add_space(4.0_f32);
-                                                                for preset in ARCHETYPE_PRESETS {
+                                                                for preset in TEMPERAMENT_PRESETS {
                                                                     let active = persona
                                                                         .profile
                                                                         .trim()
@@ -3435,15 +3618,15 @@ impl App {
                                                                         p.ink(preset_hue);
                                                                     let title = if active {
                                                                         format!(
-                                                                            "✓ {} ({})",
+                                                                            "✓ {} · {}",
                                                                             preset.name,
-                                                                            preset.archetype
+                                                                            preset.temperament
                                                                         )
                                                                     } else {
                                                                         format!(
-                                                                            "{} ({})",
+                                                                            "{} · {}",
                                                                             preset.name,
-                                                                            preset.archetype
+                                                                            preset.temperament
                                                                         )
                                                                     };
                                                                     if ui
@@ -3521,9 +3704,20 @@ impl App {
                             )
                             .labelled_by(char_label.id);
 
-                            if provider_route != ProviderRoute::LocalLlm
+                            if provider_route == ProviderRoute::ColabCli {
+                                ui.add_space(6.0_f32);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Google Colab serves one shared active model for the workspace.",
+                                        )
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            } else if provider_route != ProviderRoute::LocalLlm
                                 && (provider_route == ProviderRoute::OpenRouter
-                                    || provider_route == ProviderRoute::ColabCli
                                     || !persona.model.trim().is_empty())
                             {
                                 ui.add_space(6.0_f32);
@@ -3570,31 +3764,6 @@ impl App {
                                                     }
                                                 }
                                             });
-                                    } else if provider_route == ProviderRoute::ColabCli
-                                        && !colab_models.is_empty()
-                                    {
-                                        let selected = if persona.model.trim().is_empty() {
-                                            "Workspace default"
-                                        } else {
-                                            persona.model.trim()
-                                        };
-                                        egui::ComboBox::from_id_salt(("persona-colab-model", i))
-                                            .selected_text(selected)
-                                            .width(240.0_f32)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut persona.model,
-                                                    String::new(),
-                                                    "Workspace default",
-                                                );
-                                                for slug in &colab_models {
-                                                    ui.selectable_value(
-                                                        &mut persona.model,
-                                                        slug.clone(),
-                                                        slug.as_str(),
-                                                    );
-                                                }
-                                            });
                                     }
                                     ui.add(
                                         egui::TextEdit::singleline(&mut persona.model)
@@ -3618,6 +3787,12 @@ impl App {
             ui.add_space(7.0_f32);
         }
 
+        let updated_ids = persona_slug_ids(&self.personas);
+        for (old_id, new_id) in persona_ids.iter().zip(updated_ids.iter()) {
+            if old_id != new_id && self.initial_invitees.remove(old_id) {
+                self.initial_invitees.insert(new_id.clone());
+            }
+        }
         if let Some(idx) = toggle_expand {
             self.expanded_persona = if self.expanded_persona == Some(idx) {
                 None
@@ -3628,6 +3803,7 @@ impl App {
         if let Some(i) = remove {
             if self.personas.len() > 1 {
                 self.personas.remove(i);
+                self.sync_initial_invitees();
                 self.expanded_persona = match self.expanded_persona {
                     Some(exp) if exp == i => None,
                     Some(exp) if exp > i => Some(exp - 1),
@@ -3644,8 +3820,8 @@ impl App {
             ui.add_space(4.0_f32);
         }
 
-        // Compact inline quick-add strip: show only unadded built-in archetypes (zero `+ Name ✓` contradiction).
-        let unadded_presets: Vec<PersonaPreset> = ARCHETYPE_PRESETS
+        // Compact inline quick-add strip: show only unadded built-in temperament seeds (zero `+ Name ✓` contradiction).
+        let unadded_presets: Vec<PersonaPreset> = TEMPERAMENT_PRESETS
             .into_iter()
             .filter(|preset| {
                 !self
@@ -3658,7 +3834,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                 ui.label(
-                    RichText::new("ADD ARCHETYPE")
+                    RichText::new("ADD TEMPERAMENT")
                         .monospace()
                         .size(10.5_f32)
                         .extra_letter_spacing(0.6_f32)
@@ -3680,7 +3856,7 @@ impl App {
                         .min_size(egui::vec2(0.0_f32, 22.0_f32));
                     let hover = format!(
                         "Add {} ({}) — {}",
-                        preset.name, preset.archetype, preset.traits
+                        preset.name, preset.temperament, preset.traits
                     );
                     if ui
                         .add(btn)
@@ -3702,6 +3878,7 @@ impl App {
                             profile: preset.profile.to_owned(),
                             model: String::new(),
                         });
+                        self.sync_initial_invitees();
                     }
                 }
             });
@@ -4324,10 +4501,15 @@ impl App {
         ctx: &egui::Context,
         progress: &SetupProgress,
     ) {
+        self.sync_initial_invitees();
         let p = theme::palette(ui);
+        let is_social = self.opening_kind == OpeningKind::Social;
         let has_brief = !self.initial_brief.trim().is_empty();
-        let badge = if has_brief && self.auto_run_brief {
+        let has_opening = is_social || has_brief;
+        let badge = if has_opening && self.auto_run_brief && !self.initial_invitees.is_empty() {
             Some(("Auto-start", theme::GREEN))
+        } else if is_social {
+            Some(("Evening Tea", p.purple))
         } else if has_brief {
             Some(("Brief queued", p.accent))
         } else if !progress.workspace_ready {
@@ -4335,30 +4517,108 @@ impl App {
         } else {
             Some(("Optional", p.muted))
         };
+        let (card_eyebrow, card_title, card_subtitle) = if is_social {
+            (
+                "03 · Evening Tea",
+                "Evening Tea",
+                "Open an unhurried social conversation with no assigned deliverables — topic is optional.",
+            )
+        } else {
+            (
+                "03 · Brief",
+                "Opening brief",
+                "Describe a first task to issue as soon as the studio opens, or leave blank to explore first.",
+            )
+        };
         let resp = onboarding_card(
             ui,
-            "03 · Brief",
-            "Opening brief",
-            "Describe a first task to issue as soon as the studio opens, or leave blank to explore first.",
+            card_eyebrow,
+            card_title,
+            card_subtitle,
             badge,
-            has_brief && progress.workspace_ready,
+            has_opening && progress.workspace_ready,
             |ui| {
+                let prev_kind = self.opening_kind;
+                if design::segmented_tabs(
+                    ui,
+                    "create-opening-kind",
+                    &mut self.opening_kind,
+                    &[
+                        (OpeningKind::Task, "Task brief", None),
+                        (
+                            OpeningKind::Social,
+                            "Evening Tea (Open conversation)",
+                            None,
+                        ),
+                    ],
+                    Some(if is_social { p.purple } else { theme::ACCENT }),
+                ) {
+                    if self.opening_kind != prev_kind {
+                        if self.opening_kind == OpeningKind::Social
+                            && !self.invitees_unassigned
+                            && self.initial_invitees.len() <= 1
+                        {
+                            let ids = persona_slug_ids(&self.personas);
+                            let target = ids.len().min(3);
+                            for id in ids {
+                                if self.initial_invitees.len() >= target {
+                                    break;
+                                }
+                                self.initial_invitees.insert(id);
+                            }
+                            self.invitees_customized = false;
+                        } else if !self.invitees_customized && !self.invitees_unassigned {
+                            self.initial_invitees =
+                                default_invitees_for_mode(&self.personas, self.opening_kind);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                let is_social = self.opening_kind == OpeningKind::Social;
+                let has_opening = is_social || !self.initial_brief.trim().is_empty();
+                ui.add_space(8.0_f32);
+                let hint_text = if is_social {
+                    "Optional topic or prompt for Evening Tea (leave blank for an open room)…"
+                } else {
+                    "Describe the first task or open question…"
+                };
                 let brief_resp = ui.add(
                     egui::TextEdit::multiline(&mut self.initial_brief)
                         .font(egui::FontId::proportional(14.0_f32))
-                        .desired_rows(4)
+                        .desired_rows(if has_opening { 2 } else { 3 })
                         .desired_width(f32::INFINITY)
-                        .hint_text(
-                            "Describe what you want your ensemble to explore, design, or build…",
-                        ),
+                        .hint_text(hint_text),
                 );
                 if brief_resp.changed() {
                     self.sync_auto_workspace_paths();
                 }
-                if has_brief {
+
+                let persona_ids = persona_slug_ids(&self.personas);
+                if has_opening {
+                    let (invited_names, _) = self.invited_and_hallway_names(&persona_ids);
+                    let has_invitees = !invited_names.is_empty();
                     ui.add_space(6.0_f32);
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.auto_run_brief, "Start personas working immediately");
+                        let auto_label = match invited_names.as_slice() {
+                            [single] => {
+                                if is_social {
+                                    format!("Start conversation with {single} immediately")
+                                } else {
+                                    format!("Start {single} immediately")
+                                }
+                            }
+                            other if !other.is_empty() => {
+                                format!("Start {} invited colleagues immediately", other.len())
+                            }
+                            _ => "Start invited colleagues immediately".to_owned(),
+                        };
+                        ui.add_enabled(
+                            has_invitees,
+                            egui::Checkbox::new(&mut self.auto_run_brief, auto_label),
+                        )
+                        .on_disabled_hover_text(
+                            "Invite at least one colleague to auto-start on open; unassigned rooms wait in the studio.",
+                        );
                         design::action_at_right(ui, |ui| {
                             let len = self.initial_brief.trim().chars().count();
                             let noun = if len == 1 { "char" } else { "chars" };
@@ -4369,19 +4629,244 @@ impl App {
                             );
                         });
                     });
-                    let count = self.personas.len();
-                    let noun = if count == 1 { "persona" } else { "personas" };
-                    let note = if self.auto_run_brief {
-                        format!(
-                            "Invites all {count} {noun} and begins the run automatically once the studio opens."
-                        )
+                }
+
+                if !persona_ids.is_empty() {
+                    let dark = ui.visuals().dark_mode;
+                    let scope_hue = if is_social { p.purple } else { p.accent };
+                    let total = persona_ids.len();
+                    let mut scope_pills: Vec<(usize, String, String)> = Vec::new();
+                    scope_pills.push((
+                        1,
+                        "Solo (1)".to_owned(),
+                        "Invite 1 colleague to start (others stay in the quiet hallway)".to_owned(),
+                    ));
+                    if total >= 2 {
+                        scope_pills.push((
+                            2,
+                            "Pair (2)".to_owned(),
+                            "Invite 2 colleagues to start together".to_owned(),
+                        ));
+                    }
+                    if total >= 3 {
+                        scope_pills.push((
+                            3,
+                            "Trio (3)".to_owned(),
+                            "Invite 3 colleagues to start together".to_owned(),
+                        ));
+                    }
+                    if total > 3 {
+                        scope_pills.push((
+                            total,
+                            format!("All ({total})"),
+                            format!("Invite all {total} colleagues in this studio"),
+                        ));
+                    }
+                    scope_pills.push((
+                        0,
+                        "Open studio (0)".to_owned(),
+                        "Open the studio with zero initial invitees so colleagues can be invited voluntarily later".to_owned(),
+                    ));
+
+                    let mut clicked_scope: Option<usize> = None;
+                    let mut toggle_invitee: Option<(String, bool)> = None;
+
+                    ui.add_space(7.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        ui.label(
+                            design::semibold("Who enters the room", 12.0_f32).color(p.text),
+                        );
+                        for (target_count, label, tip) in &scope_pills {
+                            let active = self.initial_invitees.len() == *target_count;
+                            let fill = if active {
+                                p.panel.lerp_to_gamma(
+                                    scope_hue,
+                                    if dark { 0.20_f32 } else { 0.12_f32 },
+                                )
+                            } else {
+                                p.field
+                            };
+                            let text_ink = if active {
+                                p.ink_on(scope_hue, fill)
+                            } else {
+                                p.muted
+                            };
+                            let stroke_color = if active {
+                                p.border.lerp_to_gamma(scope_hue, 0.60_f32)
+                            } else {
+                                p.border
+                            };
+                            let text = if active {
+                                design::semibold(label.as_str(), 11.0_f32).color(text_ink)
+                            } else {
+                                design::medium(label.as_str(), 11.0_f32).color(text_ink)
+                            };
+                            let btn = egui::Button::new(text)
+                                .fill(fill)
+                                .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                                .corner_radius(10)
+                                .min_size(egui::vec2(0.0_f32, 21.0_f32));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip.as_str())
+                                .clicked()
+                            {
+                                clicked_scope = Some(*target_count);
+                            }
+                        }
+                    });
+
+                    ui.add_space(5.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        for (idx, (persona, slug_id)) in
+                            self.personas.iter().zip(persona_ids.iter()).enumerate()
+                        {
+                            let selected = self.initial_invitees.contains(slug_id.as_str());
+                            let hue = neural::persona_color(slug_id);
+                            let fill = if selected {
+                                p.panel
+                                    .lerp_to_gamma(hue, if dark { 0.22_f32 } else { 0.14_f32 })
+                            } else {
+                                p.field
+                            };
+                            let text_ink = if selected {
+                                p.ink_on(hue, fill)
+                            } else {
+                                p.muted
+                            };
+                            let stroke_color = if selected {
+                                p.border.lerp_to_gamma(hue, 0.65_f32)
+                            } else {
+                                p.border
+                            };
+                            let display_name = persona_display_name(persona, idx);
+                            let chip_label = if selected {
+                                format!("✓ {display_name}")
+                            } else {
+                                display_name.clone()
+                            };
+                            let btn = egui::Button::new(
+                                design::semibold(&chip_label, 11.5_f32).color(text_ink),
+                            )
+                            .fill(fill)
+                            .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                            .corner_radius(11)
+                            .min_size(egui::vec2(0.0_f32, 22.0_f32));
+                            let activity_noun = if is_social {
+                                "Evening Tea conversation"
+                            } else {
+                                "opening brief"
+                            };
+                            let tip = if selected {
+                                format!("Remove {display_name} from the {activity_noun}")
+                            } else {
+                                format!("Invite {display_name} to the {activity_noun}")
+                            };
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                toggle_invitee = Some((slug_id.clone(), selected));
+                            }
+                        }
+                    });
+
+                    if let Some(target_count) = clicked_scope {
+                        if target_count == 0 {
+                            self.initial_invitees.clear();
+                            self.invitees_unassigned = true;
+                        } else {
+                            self.initial_invitees =
+                                persona_ids.iter().take(target_count).cloned().collect();
+                            self.invitees_unassigned = false;
+                        }
+                        self.invitees_customized = true;
+                    } else if let Some((slug_id, was_selected)) = toggle_invitee {
+                        if was_selected {
+                            self.initial_invitees.remove(&slug_id);
+                            self.invitees_unassigned = self.initial_invitees.is_empty();
+                        } else {
+                            self.initial_invitees.insert(slug_id);
+                            self.invitees_unassigned = false;
+                        }
+                        self.invitees_customized = true;
+                    }
+
+                    let (invited_names, hallway_names) =
+                        self.invited_and_hallway_names(&persona_ids);
+                    ui.add_space(5.0_f32);
+                    let mut room_job = egui::text::LayoutJob::default();
+                    let room_fmt = egui::TextFormat {
+                        font_id: egui::FontId::new(12.0_f32, theme::font_semibold()),
+                        color: if invited_names.is_empty() {
+                            p.muted
+                        } else {
+                            p.text
+                        },
+                        ..Default::default()
+                    };
+                    let hallway_fmt = egui::TextFormat {
+                        font_id: egui::FontId::proportional(12.0_f32),
+                        color: p.muted,
+                        ..Default::default()
+                    };
+                    if invited_names.is_empty() {
+                        room_job.append("In room (0)", 0.0_f32, room_fmt);
                     } else {
-                        format!(
-                            "Invites all {count} {noun} and opens the studio paused so you can review before starting."
-                        )
+                        room_job.append(
+                            &format!(
+                                "In room ({}): {}",
+                                invited_names.len(),
+                                invited_names.join(", ")
+                            ),
+                            0.0_f32,
+                            room_fmt,
+                        );
+                    }
+                    if hallway_names.is_empty() {
+                        room_job.append(" · Quiet hallway (0)", 0.0_f32, hallway_fmt);
+                    } else {
+                        room_job.append(
+                            &format!(
+                                " · Quiet hallway ({}): {}",
+                                hallway_names.len(),
+                                hallway_names.join(", ")
+                            ),
+                            0.0_f32,
+                            hallway_fmt,
+                        );
+                    }
+                    ui.add(egui::Label::new(room_job).wrap());
+
+                    if is_social && invited_names.len() == 1 {
+                        ui.add_space(3.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "1 colleague selected — Evening Tea works best with 2+ colleagues so peers can talk with each other.",
+                                )
+                                .size(11.5_f32)
+                                .color(p.ink(p.amber)),
+                            )
+                            .wrap(),
+                        );
+                    }
+
+                    ui.add_space(3.0_f32);
+                    let note = if invited_names.is_empty() {
+                        "Open studio: no colleagues enter automatically; everyone stays undisturbed in the quiet hallway until you invite them or a colleague invites them voluntarily (peer.invite)."
+                    } else if is_social {
+                        "Only colleagues in the room join this Evening Tea; quiet neighbors stay undisturbed until you invite them or a colleague invites them voluntarily (peer.invite)."
+                    } else {
+                        "Only colleagues in the room start on this brief; quiet neighbors stay undisturbed until you invite them mid-task or a colleague invites them voluntarily (peer.invite)."
                     };
                     ui.add(
-                        egui::Label::new(RichText::new(note).size(12.0_f32).color(p.muted)).wrap(),
+                        egui::Label::new(RichText::new(note).size(11.5_f32).color(p.muted)).wrap(),
                     );
                 }
 
@@ -4648,6 +5133,7 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.llm_tracker.bind_repaint_ctx(ctx);
         if self.llm_tracker.poll(false, self.show_global_tracker) {
             ctx.request_repaint();
         }

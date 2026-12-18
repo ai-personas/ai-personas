@@ -241,7 +241,7 @@ impl<'a> Source<'a> {
                         .as_deref()
                         .is_some_and(is_formula_error_literal)
                     || expression.contains("#REF!");
-                let (references, functions) = scan_formula(&expression);
+                let (references, refs_capped, functions, funcs_capped) = scan_formula(&expression);
                 cells.push(Cell {
                     pos,
                     address: super::cell_name(pos),
@@ -252,7 +252,9 @@ impl<'a> Source<'a> {
                     value_kind,
                     is_error,
                     references,
+                    refs_capped,
                     functions,
+                    funcs_capped,
                 });
             }
         }
@@ -374,16 +376,22 @@ fn scan_cell_or_range(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// Passively extract unique cell/range references and function names from a literal
 /// spreadsheet formula expression without evaluating anything.
-fn scan_formula(expr: &str) -> (Vec<String>, Vec<String>) {
+fn scan_formula(expr: &str) -> (Vec<String>, bool, Vec<String>, bool) {
     let mut refs: Vec<String> = Vec::new();
     let mut funcs: Vec<String> = Vec::new();
+    let mut refs_capped = false;
+    let mut funcs_capped = false;
     let bytes = expr.as_bytes();
     let len = bytes.len();
     let mut i = 0_usize;
 
     let mut push_ref = |s: &str| {
-        if refs.len() < MAX_REFS_PER_CELL && !refs.iter().any(|r| r.eq_ignore_ascii_case(s)) {
-            refs.push(s.to_owned());
+        if !refs.iter().any(|r| r.eq_ignore_ascii_case(s)) {
+            if refs.len() < MAX_REFS_PER_CELL {
+                refs.push(s.to_owned());
+            } else {
+                refs_capped = true;
+            }
         }
     };
     let mut push_func = |raw: &str| {
@@ -392,11 +400,12 @@ fn scan_formula(expr: &str) -> (Vec<String>, Vec<String>) {
             .or_else(|| raw.strip_prefix("_XLFN."))
             .unwrap_or(raw)
             .to_ascii_uppercase();
-        if !clean.is_empty()
-            && funcs.len() < MAX_FUNCS_PER_CELL
-            && !funcs.iter().any(|f| f == &clean)
-        {
-            funcs.push(clean);
+        if !clean.is_empty() && !funcs.iter().any(|f| f == &clean) {
+            if funcs.len() < MAX_FUNCS_PER_CELL {
+                funcs.push(clean);
+            } else {
+                funcs_capped = true;
+            }
         }
     };
 
@@ -515,7 +524,7 @@ fn scan_formula(expr: &str) -> (Vec<String>, Vec<String>) {
         i += 1;
     }
 
-    (refs, funcs)
+    (refs, refs_capped, funcs, funcs_capped)
 }
 
 pub(super) struct Cell {
@@ -528,5 +537,7 @@ pub(super) struct Cell {
     pub value_kind: &'static str,
     pub is_error: bool,
     pub references: Vec<String>,
+    pub refs_capped: bool,
     pub functions: Vec<String>,
+    pub funcs_capped: bool,
 }

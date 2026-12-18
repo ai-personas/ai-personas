@@ -1,8 +1,139 @@
 use super::super::*;
-use super::{disposition_color, scroll_or_inline};
+use super::{disposition_color, paint_identity_triptych, scroll_or_inline, tip_badge};
 
-/// Interactive 4-stage Causal Evolution Arc — the sole crisp selector for Lens 3
-/// (`Evolution & Maturation`), displaying active rings + live count badges per stage.
+#[derive(Clone)]
+pub(in crate::desktop::neural) struct RungStatus {
+    pub(in crate::desktop::neural) number: u8,
+    pub(in crate::desktop::neural) title: &'static str,
+    pub(in crate::desktop::neural) evidenced: bool,
+    pub(in crate::desktop::neural) detail: String,
+}
+
+#[derive(Clone)]
+pub(in crate::desktop::neural) struct SixRungProof {
+    pub(in crate::desktop::neural) rungs: [RungStatus; 6],
+}
+
+impl SixRungProof {
+    pub(in crate::desktop::neural) fn highest_evidenced_index(&self) -> Option<usize> {
+        self.rungs.iter().rposition(|r| r.evidenced)
+    }
+
+    pub(in crate::desktop::neural) fn lens_tab_label(&self, epoch: u64) -> String {
+        match self.highest_evidenced_index() {
+            Some(5) => "Revisions · Frontier Carried".to_owned(),
+            Some(4) => "Revisions · Craft Evidenced".to_owned(),
+            Some(3) => "Revisions · Blind Diverged".to_owned(),
+            Some(2) => "Revisions · Live Desk".to_owned(),
+            Some(1) => "Revisions · Needle Shifted".to_owned(),
+            Some(0) => "Revisions · Weights Moved".to_owned(),
+            None | Some(_) if epoch > 1 => format!("Revisions · E{epoch} Unproven"),
+            None | Some(_) => "Revisions & Proof".to_owned(),
+        }
+    }
+
+    pub(in crate::desktop::neural) fn stage_summary(&self, epoch: u64) -> String {
+        match self.highest_evidenced_index() {
+            Some(i) => format!("Gate {} · {}", self.rungs[i].number, self.rungs[i].title),
+            None if epoch > 1 => format!("E{epoch} · unproven gates"),
+            None if epoch == 1 => "E1 · no weight change yet".to_owned(),
+            None => "Unactivated".to_owned(),
+        }
+    }
+}
+
+pub(in crate::desktop::neural) fn paint_six_rung_staircase(
+    ui: &mut Ui,
+    proof: &SixRungProof,
+    p: theme::Palette,
+) {
+    let dark = p.dark;
+    egui::Frame::new()
+        .fill(if dark { p.plinth } else { p.field })
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                eyebrow(ui, "Six-rung proof staircase");
+                ui.label(
+                    RichText::new("Each rung is an independent gate — never a scalar maturity score")
+                        .size(10.5_f32)
+                        .color(p.muted),
+                );
+            });
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                for (idx, rung) in proof.rungs.iter().enumerate() {
+                    if idx > 0 {
+                        ui.label(
+                            RichText::new("≠")
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        );
+                    }
+                    let (marker, tone) = if rung.evidenced {
+                        ("●", TEAL)
+                    } else {
+                        ("○", p.muted)
+                    };
+                    let state_text = if rung.evidenced {
+                        "Evidenced"
+                    } else {
+                        "Not yet evidenced / unrun"
+                    };
+                    let chip = format!("{marker} {} · {}", rung.number, rung.title);
+                    let tip = format!(
+                        "Rung {} · {}\nStatus: {state_text}\n{}\n\nProving an earlier rung never implies a later rung.",
+                        rung.number, rung.title, rung.detail
+                    );
+                    tip_badge(ui, &chip, tone, Some(&tip));
+                }
+            });
+        });
+}
+
+fn is_weather_refresh(d: &Value) -> bool {
+    d["next_appraisal"]["kind"] == "refresh"
+        || d["next_context"]["appraisal"]["kind"] == "refresh"
+}
+
+fn archive_maintenance_of(d: &Value) -> Option<&Value> {
+    let candidates = [
+        d.get("archive_maintenance"),
+        d["maintenance"].get("archive"),
+        d["maintenance"]["detailed"].get("archive"),
+        d.get("asset_maintenance"),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if cand.is_object() && cand["kind"].as_str().is_some_and(|k| k != "no_change") {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn has_archive_maintenance(d: &Value) -> bool {
+    if archive_maintenance_of(d).is_some() {
+        return true;
+    }
+    d["operations"].as_array().is_some_and(|ops| {
+        ops.iter().any(|op| {
+            op["tool"].as_str().is_some_and(|tool| {
+                tool.starts_with("archive.")
+                    || tool.starts_with("asset.")
+                    || tool.starts_with("memory.")
+            })
+        })
+    })
+}
+
+/// Interactive 4-stage Revision & Proof Arc for Lens 3, displaying active rings + live count
+/// badges per stage with neutral rung-gated evidence state (zero conflated maturity scores).
 /// Returns an optional sub-tab target (`3`, `4`, `7`, or `10`) when a stage node is clicked.
 #[allow(clippy::too_many_arguments)]
 fn paint_causal_evolution_arc(
@@ -11,6 +142,7 @@ fn paint_causal_evolution_arc(
     development_count: usize,
     comparisons: usize,
     revisions: usize,
+    proof: &SixRungProof,
     active_tab: usize,
     hue: Color32,
     p: theme::Palette,
@@ -42,7 +174,7 @@ fn paint_causal_evolution_arc(
         (
             "03",
             "Trials",
-            "Matched Trials",
+            "Blind Twin Trials",
             counted(comparisons as u64, "comparison", "comparisons"),
             (comparisons > 0).then_some(comparisons),
             7,
@@ -50,18 +182,16 @@ fn paint_causal_evolution_arc(
         ),
         (
             "04",
-            "Overview",
-            "Causal Overview",
-            if epoch > 1 {
-                format!("Adopted E{epoch} · active")
-            } else if epoch == 1 {
-                "Epoch 1 active".into()
-            } else {
-                "Unactivated".into()
-            },
+            "Proof",
+            "Proof & Overview",
+            proof.stage_summary(epoch),
             (epoch > 0).then_some(epoch as usize),
             10,
-            if epoch > 1 { TEAL } else { hue },
+            if proof.highest_evidenced_index().is_some() {
+                TEAL
+            } else {
+                hue
+            },
         ),
     ];
 
@@ -343,8 +473,471 @@ fn format_action_summary(action: &Value) -> String {
 }
 
 impl App {
-    /// Lens 3: `Evolution & Maturation` — Unified causal arc (Origin Seed -> Investigation
-    /// Questions -> Matched Behavioral Comparisons -> Adopted Epoch) + Revisions & Development.
+    pub(in crate::desktop::neural) fn six_rung_proof_summary(
+        &self,
+        character: &data::Character,
+        epoch: u64,
+    ) -> SixRungProof {
+        let contract = super::fast_contract();
+
+        // Inspect first-class adoption records for this persona so rolled-back epochs
+        // never light up Rungs 3, 5, or 6.
+        let mut rolled_back_epochs: BTreeSet<u64> = BTreeSet::new();
+        let mut rolled_back_refs: BTreeSet<String> = BTreeSet::new();
+        let mut current_epoch_rolled_back = false;
+        let mut current_epoch_is_rollback = false;
+        let mut current_epoch_restored_from: Option<u64> = None;
+        for rec in self.records("adoptions") {
+            let body = super::adoption_body(rec);
+            if body["owner"].as_str() != Some(self.persona.as_str()) {
+                continue;
+            }
+            let Some(ep) = body["epoch"].as_u64() else {
+                continue;
+            };
+            let is_rolled_back = body["status"].as_str() == Some("rolled_back")
+                || body["superseded_by_adoption"]
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty());
+            if is_rolled_back {
+                rolled_back_epochs.insert(ep);
+                if let Some(dec) = body["decision"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    rolled_back_refs.insert(dec.to_owned());
+                    if let Some(bare) = dec
+                        .strip_prefix("experience:")
+                        .and_then(|rest| rest.strip_suffix("@1"))
+                    {
+                        rolled_back_refs.insert(bare.to_owned());
+                    }
+                }
+                if let Some(ev_ref) = body["model_changed_event"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    rolled_back_refs.insert(ev_ref.to_owned());
+                }
+                if let Some(handle) = super::adoption_handle(rec) {
+                    rolled_back_refs.insert(handle);
+                }
+                if ep == epoch {
+                    current_epoch_rolled_back = true;
+                }
+            }
+            if ep == epoch && body["transition"].as_str() == Some("rollback") {
+                current_epoch_is_rollback = true;
+                current_epoch_restored_from = body["restored_from_epoch"].as_u64();
+            }
+        }
+
+        // Rung 1: Weights Moved (numerical weight digest actually changed across epochs)
+        let mut weights_moved = false;
+        let mut metadata_rewrap_only = false;
+        let mut latest_switch_created: Option<i64> = None;
+        let mut latest_switch_invocation: Option<String> = None;
+        for ev in self.events.iter().rev() {
+            if ev["kind"] == "model_changed" && ev["actor"] == self.persona {
+                let b = &ev["body"];
+                let ev_ep = b["epoch"].as_u64();
+                if b["choice"]["kind"] == "rollback" {
+                    if let Some(ep) = ev_ep {
+                        if ep > 1 {
+                            rolled_back_epochs.insert(ep - 1);
+                            if ep - 1 == epoch {
+                                current_epoch_rolled_back = true;
+                            }
+                        }
+                        if ep == epoch {
+                            current_epoch_is_rollback = true;
+                        }
+                    }
+                }
+                if latest_switch_created.is_none() && ev_ep == Some(epoch) {
+                    latest_switch_created = ev["created"].as_i64();
+                    latest_switch_invocation = ev["invocation"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                }
+                if ev_ep.is_some_and(|ep| ep > 1) {
+                    if b["numerical_change"] == true {
+                        weights_moved = true;
+                    } else if let (Some(cur_n), Some(prev_n)) =
+                        (b["numerical"].as_str(), b["prior_numerical"].as_str())
+                    {
+                        if cur_n != prev_n {
+                            weights_moved = true;
+                        } else {
+                            metadata_rewrap_only = true;
+                        }
+                    } else if b["numerical_change"] == false {
+                        metadata_rewrap_only = true;
+                    }
+                }
+            }
+        }
+        if !weights_moved {
+            if let Some(prev) = &character.previous {
+                if let Ok(prev_num) = prev.numerical_digest(contract) {
+                    if prev_num != character.numerical {
+                        weights_moved = true;
+                    } else if epoch > 1 {
+                        metadata_rewrap_only = true;
+                    }
+                }
+            }
+        }
+        if !weights_moved {
+            if let Some(e1) = &character.epoch1 {
+                if let Ok(e1_num) = e1.numerical_digest(contract) {
+                    if e1_num != character.numerical {
+                        weights_moved = true;
+                    } else if epoch > 1 {
+                        metadata_rewrap_only = true;
+                    }
+                }
+            }
+        }
+        let rung1 = RungStatus {
+            number: 1,
+            title: "Weights Moved",
+            evidenced: weights_moved,
+            detail: if weights_moved {
+                "Canonical sparse weights (U, c, b, W, V) changed relative to a prior epoch."
+                    .to_owned()
+            } else if metadata_rewrap_only {
+                "Not yet evidenced — wrapper hash changed across epochs, but canonical numerical weights remained identical."
+                    .to_owned()
+            } else {
+                "Not yet evidenced / unrun — no distinct weight digest recorded beyond initial activation."
+                    .to_owned()
+            },
+        };
+
+        // Rung 2: Needle Shifted (forward inclination outputs moved on a recorded or compared input)
+        let mut needle_shifted = false;
+        if let Some(e1_base) = &character.epoch1_baseline {
+            if weights_moved
+                && contract.outputs.iter().any(|ax| {
+                    let a = e1_base.outputs.get(&ax.id).map(|o| o.value);
+                    let b = character.baseline.outputs.get(&ax.id).map(|o| o.value);
+                    matches!((a, b), (Some(va), Some(vb)) if (vb - va).abs() >= 1e-4_f64)
+                })
+            {
+                needle_shifted = true;
+            }
+        }
+        // Only real weight-revision comparisons (`candidate` vs `active`) may evidence Rung 2
+        // or Rung 4; exclude Passing Weather (`contextual_response`) and bare-engine controls
+        // (`current_character`) that run on unchanged weights.
+        let own_assessments: Vec<&Value> = self
+            .snapshot
+            .assessments
+            .iter()
+            .filter(|r| {
+                r["owner"] == self.persona
+                    && match r["kind"].as_str() {
+                        Some("contextual_response" | "current_character") => false,
+                        None | Some("candidate_revision") => true,
+                        Some(_) => false,
+                    }
+            })
+            .collect();
+        if !needle_shifted && weights_moved {
+            'assess_needle: for rec in &own_assessments {
+                for case in rec["cases"].as_array().into_iter().flatten() {
+                    let arms = case["arms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let active_arm = arms.iter().find(|a| a["arm"].as_str() == Some("active"));
+                    let candidate_arm =
+                        arms.iter().find(|a| a["arm"].as_str() == Some("candidate"));
+                    if let (Some(a0), Some(a1)) = (active_arm, candidate_arm) {
+                        if let (Some(o0), Some(o1)) =
+                            (a0["outputs"].as_object(), a1["outputs"].as_object())
+                        {
+                            if o0.iter().any(|(k, v0)| {
+                                v0.as_f64()
+                                    .zip(o1.get(k).and_then(Value::as_f64))
+                                    .is_some_and(|(x, y)| (x - y).abs() > 1e-9_f64)
+                            }) {
+                                needle_shifted = true;
+                                break 'assess_needle;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rung2 = RungStatus {
+            number: 2,
+            title: "Needle Shifted",
+            evidenced: needle_shifted,
+            detail: if needle_shifted {
+                "Forward inclination outputs shifted measurably between compared models on a shared input."
+                    .to_owned()
+            } else if weights_moved {
+                "Not yet evidenced on baseline (0.00, known=0) — weights changed, but contextual inputs are needed to verify input-driven needle shifts."
+                    .to_owned()
+            } else {
+                "Not yet evidenced / unrun — no forward inclination delta observed."
+                    .to_owned()
+            },
+        };
+
+        // Rung 3: Reached Live Desk (adopted revised package actually supplied to an accepted live decision)
+        let current_matches_epoch1 = character
+            .epoch1
+            .as_ref()
+            .and_then(|e1| e1.numerical_digest(contract).ok())
+            .is_some_and(|e1_num| e1_num == character.numerical);
+        let current_epoch_restored_epoch1 = current_epoch_is_rollback
+            && (current_epoch_restored_from == Some(1) || current_matches_epoch1);
+        let active_epoch_eligible = epoch > 1
+            && weights_moved
+            && !current_epoch_rolled_back
+            && !current_epoch_restored_epoch1
+            && !current_matches_epoch1;
+        let mut live_desk_count = 0usize;
+        if active_epoch_eligible {
+            for d in &self.character_decisions {
+                if d["actor"] != self.persona || !d["character_use"].is_string() {
+                    continue;
+                }
+                if latest_switch_invocation
+                    .as_deref()
+                    .is_some_and(|inv| d["invocation"].as_str() == Some(inv))
+                {
+                    continue;
+                }
+                let accepted_ts = d["accepted"].as_i64().unwrap_or(0);
+                if latest_switch_created.is_none_or(|sw| accepted_ts >= sw) {
+                    live_desk_count += 1;
+                }
+            }
+        }
+        let reached_live_desk = epoch > 1
+            && weights_moved
+            && !current_epoch_rolled_back
+            && !current_epoch_restored_epoch1
+            && !current_matches_epoch1
+            && live_desk_count > 0;
+        let rung3 = RungStatus {
+            number: 3,
+            title: "Reached Live Desk",
+            evidenced: reached_live_desk,
+            detail: if reached_live_desk {
+                format!(
+                    "Epoch {epoch} package was supplied to {} accepted live {}.",
+                    live_desk_count,
+                    if live_desk_count == 1 { "decision" } else { "decisions" }
+                )
+            } else if epoch <= 1 {
+                "Not yet evidenced — persona is at Epoch 1; no post-revision package has reached the live desk."
+                    .to_owned()
+            } else if current_epoch_rolled_back {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} adoption was rolled back and cannot satisfy live-desk proof."
+                )
+            } else if current_epoch_restored_epoch1 {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} rolled back to Epoch 1 weights; no revised post-Epoch-1 package is active on the live desk."
+                )
+            } else if !weights_moved || current_matches_epoch1 {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 3)."
+                )
+            } else {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} is active, but no accepted live decision with character_use is recorded after adoption."
+                )
+            },
+        };
+
+        // Rung 4: Diverged Blind (completed matched blind twin trial where candidate vs active
+        // responses diverged under a real weight revision)
+        let mut diverged_blind = false;
+        if weights_moved {
+            'assess_blind: for rec in &own_assessments {
+                if rec["completed"] != true || rec["interruption"].is_string() {
+                    continue;
+                }
+                for case in rec["cases"].as_array().into_iter().flatten() {
+                    let arms = case["arms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let active_arm = arms.iter().find(|a| a["arm"].as_str() == Some("active"));
+                    let candidate_arm =
+                        arms.iter().find(|a| a["arm"].as_str() == Some("candidate"));
+                    if let (Some(a0), Some(a1)) = (active_arm, candidate_arm) {
+                        let r0 = &a0["response"];
+                        let r1 = &a1["response"];
+                        if r0.is_object()
+                            && r1.is_object()
+                            && (s(r0, "judgment").trim() != s(r1, "judgment").trim()
+                                || s(r0, "proposed_action").trim() != s(r1, "proposed_action").trim()
+                                || s(r0, "communication").trim() != s(r1, "communication").trim())
+                        {
+                            diverged_blind = true;
+                            break 'assess_blind;
+                        }
+                    }
+                }
+            }
+        }
+        let rung4 = RungStatus {
+            number: 4,
+            title: "Diverged Blind",
+            evidenced: diverged_blind,
+            detail: if diverged_blind {
+                "Completed matched blind twin arms diverged on a shared frozen scenario (divergence alone does not prove craft improvement)."
+                    .to_owned()
+            } else {
+                "Not yet evidenced / unrun — no completed matched blind trial shows arm divergence."
+                    .to_owned()
+            },
+        };
+
+        // Rung 5: Craft Improved & Rung 6: Carried to New Frontier
+        let mut craft_improved = false;
+        let mut carried_new_frontier = false;
+        let mut skipped_rolled_back_follow_ups = 0usize;
+        let mut supported_works: BTreeSet<String> = BTreeSet::new();
+        for q in self
+            .records("development")
+            .iter()
+            .filter(|q| q["body"]["owner"] == self.persona)
+        {
+            let body = &q["body"];
+            let origin_work = {
+                let ow = s(body, "origin_work");
+                if ow.is_empty() {
+                    s(body, "work")
+                } else {
+                    ow
+                }
+            };
+            for fu in body["follow_ups"].as_array().into_iter().flatten() {
+                let disp = fu["disposition"].as_str().unwrap_or("");
+                let transfer = fu["transfer_classification"]
+                    .as_str()
+                    .or_else(|| fu["interpretation"]["transfer_outcome"].as_str())
+                    .unwrap_or("");
+                let has_outcome = fu["observation"]["outcome"]
+                    .as_str()
+                    .is_some_and(|o| !o.trim().is_empty());
+                let is_positive = matches!(
+                    disp,
+                    "supported" | "confirmed" | "consistent" | "helpful_transfer"
+                ) || transfer == "helpful_transfer";
+                if !has_outcome || !is_positive {
+                    continue;
+                }
+                let fu_adoption_dec = fu["observation"]["adoption"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("");
+                let fu_transition = fu["observation"]["numerical_comparison"]["transition"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("");
+                let fu_epoch = fu["observation"]["numerical_comparison"]["epoch"]
+                    .as_u64()
+                    .or_else(|| fu["observation"]["epoch"].as_u64())
+                    .or_else(|| fu["epoch"].as_u64())
+                    .or_else(|| {
+                        if fu_adoption_dec.is_empty() {
+                            return None;
+                        }
+                        body["adoptions"]
+                            .as_array()?
+                            .iter()
+                            .find(|a| a["decision"].as_str() == Some(fu_adoption_dec))
+                            .and_then(|a| a["epoch"].as_u64())
+                    });
+                let fu_rolled_back = fu_epoch.is_some_and(|ep| rolled_back_epochs.contains(&ep))
+                    || (!fu_adoption_dec.is_empty()
+                        && rolled_back_refs.contains(fu_adoption_dec))
+                    || (!fu_transition.is_empty() && rolled_back_refs.contains(fu_transition))
+                    || (fu_epoch.is_none()
+                        && fu_adoption_dec.is_empty()
+                        && fu_transition.is_empty()
+                        && (current_epoch_rolled_back || current_epoch_restored_epoch1));
+                if fu_rolled_back {
+                    skipped_rolled_back_follow_ups += 1;
+                    continue;
+                }
+                if !active_epoch_eligible
+                    || !fu_epoch.is_some_and(|ep| ep > 1)
+                    || fu["observation"]["numerical_comparison"]["numerical_change"] == false
+                {
+                    continue;
+                }
+                craft_improved = true;
+                let dec_work = s(&fu["observation"], "decision_work");
+                let fu_work = s(fu, "work");
+                if !dec_work.is_empty() {
+                    supported_works.insert(dec_work.to_owned());
+                    if !origin_work.is_empty() {
+                        if dec_work != origin_work {
+                            carried_new_frontier = true;
+                        }
+                    } else if !fu_work.is_empty() && dec_work != fu_work {
+                        carried_new_frontier = true;
+                    }
+                }
+            }
+        }
+        if supported_works.len() >= 2 {
+            carried_new_frontier = true;
+        }
+        let rung5 = RungStatus {
+            number: 5,
+            title: "Craft Improved",
+            evidenced: craft_improved,
+            detail: if craft_improved {
+                "Post-adoption follow-up recorded an independent outcome with a supported / helpful-transfer judgment."
+                    .to_owned()
+            } else if skipped_rolled_back_follow_ups > 0 {
+                "Not yet evidenced — prior follow-up evidence belonged to a rolled-back epoch and is excluded."
+                    .to_owned()
+            } else if epoch > 1 && (!weights_moved || current_matches_epoch1) {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 5)."
+                )
+            } else {
+                "Not yet evidenced / unrun — requires an independent post-adoption outcome and craft judgment."
+                    .to_owned()
+            },
+        };
+        let rung6 = RungStatus {
+            number: 6,
+            title: "Carried to New Frontier",
+            evidenced: carried_new_frontier,
+            detail: if carried_new_frontier {
+                "Post-adoption improvement transferred across a distinct activity / frontier beyond the originating task."
+                    .to_owned()
+            } else if skipped_rolled_back_follow_ups > 0 {
+                "Not yet evidenced — prior transfer evidence belonged to a rolled-back epoch and is excluded."
+                    .to_owned()
+            } else if epoch > 1 && (!weights_moved || current_matches_epoch1) {
+                format!(
+                    "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 6)."
+                )
+            } else {
+                "Not yet evidenced / unrun — requires evidenced post-adoption transfer on a distinct task or frontier."
+                    .to_owned()
+            },
+        };
+
+        SixRungProof {
+            rungs: [rung1, rung2, rung3, rung4, rung5, rung6],
+        }
+    }
+
+    /// Lens 3: `Revisions & Proof` — Unified 4-stage Revision & Proof arc + Six-Rung Proof
+    /// Staircase + Revisions, Development choices, and Blind Twin Trials.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn character_evolution_lens(
         &mut self,
@@ -361,6 +954,7 @@ impl App {
     ) {
         let p = theme::palette(ui);
         let hue = self.color(&self.persona);
+        let proof = self.six_rung_proof_summary(character, epoch);
 
         let _ = dev_questions;
         if let Some(target) = paint_causal_evolution_arc(
@@ -369,12 +963,15 @@ impl App {
             development_count,
             comparison_count,
             revision_count,
+            &proof,
             self.character_tab,
             hue,
             p,
         ) {
             self.character_tab = target;
         }
+        ui.add_space(5.0_f32);
+        paint_six_rung_staircase(ui, &proof, p);
         ui.add_space(6.0_f32);
         design::divider_h(ui);
         ui.add_space(6.0_f32);
@@ -512,6 +1109,12 @@ impl App {
                                 };
                                 let b = &ev["body"];
                                 let reference = format!("experience:event-{}@1", ev["event"]);
+                                let ev_epoch = b["epoch"].as_u64().unwrap_or(0);
+                                let adoption = super::find_adoption(
+                                    self.records("adoptions"),
+                                    &self.persona,
+                                    ev_epoch,
+                                );
                                 let kind_lbl = if b["choice"]["kind"] == "rollback" {
                                     "Rollback"
                                 } else if b["epoch"] == 1 {
@@ -532,12 +1135,55 @@ impl App {
                                             ui.label(
                                                 design::semibold(kind_lbl, 14.0_f32).color(p.text),
                                             );
+                                            if let Some(adoption) = adoption {
+                                                super::paint_adoption_status_badge(
+                                                    ui, adoption, p,
+                                                );
+                                            }
                                             ui.small(time_label(
                                                 ev["created"].as_i64().unwrap_or(0),
                                             ));
                                         });
                                         if let Some(reason) = b["choice"]["reason"].as_str() {
                                             document::message_markdown(ui, reason);
+                                        }
+                                        let wrapper_hash = s(b, "model");
+                                        let weight_digest = b["numerical"].as_str();
+                                        let (diff_lbl, diff_tone) =
+                                            match b["numerical_change"].as_bool() {
+                                                Some(true) => ("Weights moved", TEAL),
+                                                Some(false) => {
+                                                    ("Metadata rewrap · weights unchanged", p.amber)
+                                                }
+                                                None => ("Output diff input-dependent", p.muted),
+                                            };
+                                        ui.add_space(3.0_f32);
+                                        paint_identity_triptych(
+                                            ui,
+                                            wrapper_hash,
+                                            weight_digest,
+                                            diff_lbl,
+                                            diff_tone,
+                                            None,
+                                            p,
+                                        );
+                                        if kind_lbl == "Rollback" {
+                                            ui.add_space(2.0_f32);
+                                            ui.label(
+                                                RichText::new(
+                                                    "Rollback preserved memories, commitments, and sleeping stops intact.",
+                                                )
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                            );
+                                        }
+                                        if let Some(adoption) = adoption {
+                                            super::paint_adoption_details(
+                                                ui,
+                                                adoption,
+                                                p,
+                                                &mut open_ref,
+                                            );
                                         }
                                         ui.add_space(3.0_f32);
                                         ui.horizontal_wrapped(|ui| {
@@ -619,7 +1265,10 @@ impl App {
                 .flat_map(|a| a["linked_responses_now"].as_array().into_iter().flatten())
                 .filter(|r| r["interpretations"].as_array().is_some_and(Vec::is_empty))
                 .count();
-            let closed = detail["disposition"] == "closed";
+            let closed = matches!(
+                detail["disposition"].as_str(),
+                Some("closed_no_change" | "closed" | "no_change")
+            );
             let follow_ups = body["follow_ups"].as_array().map_or(0, Vec::len);
             let practice = body["disposition_subject"]["kind"] == "practice_application";
             let disp_raw = detail["disposition"].as_str().unwrap_or("");
@@ -636,7 +1285,12 @@ impl App {
                         if let Some(status) = &disposition {
                             theme::badge(ui, status, disp_hue);
                         }
-                        if closed && disposition.as_deref() != Some("Closed") {
+                        if closed
+                            && !matches!(
+                                disposition.as_deref(),
+                                Some("Closed" | "Closed no change")
+                            )
+                        {
                             theme::badge(ui, "Closed", theme::ACCENT);
                         }
                         if follow_ups > 0 {
@@ -973,11 +1627,20 @@ impl App {
             .iter()
             .filter(|d| d["maintenance"]["kind"] == "no_change")
             .count();
-        let trials = decisions
+        let weather_refreshes = decisions.iter().filter(|d| is_weather_refresh(d)).count();
+        let archive_maint = decisions
+            .iter()
+            .filter(|d| has_archive_maintenance(d))
+            .count();
+        let legacy_trials = decisions
             .iter()
             .filter(|d| d["maintenance"]["kind"] == "trial")
             .count();
-        let edits = trials
+        let legacy_behavior = decisions.iter().any(|d| d["behavior"].is_object());
+        let legacy_before_action = decisions
+            .iter()
+            .any(|d| d["next_appraisal"]["kind"] == "before_action" || d["pre_action"].is_object());
+        let edits = legacy_trials
             + decisions
                 .iter()
                 .flat_map(|d| d["operations"].as_array().into_iter().flatten())
@@ -1013,8 +1676,24 @@ impl App {
                     ),
                     TEAL,
                 ),
+                (
+                    counted(
+                        weather_refreshes as u64,
+                        "weather refresh",
+                        "weather refreshes",
+                    ),
+                    TEAL,
+                ),
+                (
+                    counted(
+                        archive_maint as u64,
+                        "archive update",
+                        "archive updates",
+                    ),
+                    p.amber,
+                ),
             ];
-            let columns = if ui.available_width() >= 820.0_f32 { 4 } else { 2 };
+            let columns = if ui.available_width() >= 820.0_f32 { 3 } else { 2 };
             ui.columns(columns, |columns| {
                 let count = columns.len();
                 for (index, (label, tint)) in items.iter().enumerate() {
@@ -1023,24 +1702,36 @@ impl App {
                 }
             });
             ui.add_space(6.0_f32);
-            ui.weak("Includes initialization. Model switches are accepted activation or rollback choices. Counts describe decisions, not useful learning; appraisals, parameter proposals and comparisons remain distinct.");
+            ui.weak("Includes initialization. Model switches are accepted activation or rollback choices. Counts describe decisions, not proven craft improvement; appraisals, parameter proposals, blind comparisons, and live outcomes remain distinct gates.");
         });
         ui.add_space(12.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            for (index, label) in [
-                "All choices",
-                "No change",
-                "Declared change",
-                "Deferred",
-                "Personal trials",
-                "Behavior after a result",
-                "Before acting",
-            ]
+        let mut filter_options: Vec<(usize, &'static str)> = vec![
+            (0, "All choices"),
+            (1, "No change"),
+            (2, "Declared change"),
+            (3, "Deferred"),
+            (7, "Weather refresh"),
+            (8, "Archive maintenance"),
+        ];
+        if legacy_trials > 0 {
+            filter_options.push((4, "Personal trials (legacy)"));
+        }
+        if legacy_behavior {
+            filter_options.push((5, "Behavior after a result (legacy)"));
+        }
+        if legacy_before_action {
+            filter_options.push((6, "Before acting (legacy)"));
+        }
+        if !filter_options
             .iter()
-            .enumerate()
-            {
+            .any(|(idx, _)| *idx == self.development_filter)
+        {
+            self.development_filter = 0;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for &(index, label) in &filter_options {
                 if ui
-                    .selectable_value(&mut self.development_filter, index, *label)
+                    .selectable_value(&mut self.development_filter, index, label)
                     .changed()
                 {
                     self.development_anchor.clear();
@@ -1056,6 +1747,8 @@ impl App {
                 4 => d["maintenance"]["kind"] == "trial",
                 5 => d["behavior"].is_object(),
                 6 => d["next_appraisal"]["kind"] == "before_action" || d["pre_action"].is_object(),
+                7 => is_weather_refresh(d),
+                8 => has_archive_maintenance(d),
                 _ => true,
             })
             .collect();
@@ -1325,9 +2018,50 @@ impl App {
                         } else if let Some(error) = decision["pre_action"]["error"].as_str() {
                             ui.label(format!("Pre-action link not verified: {error}"));
                         }
-                        if decision["next_appraisal"]["kind"] == "before_action" {
+                        if let Some(arch) = archive_maintenance_of(decision) {
+                            let arch_kind = s(arch, "kind");
+                            ui.add_space(4.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                theme::badge(
+                                    ui,
+                                    &format!("Archive maintenance · {}", title(arch_kind)),
+                                    disposition_color(arch_kind, p),
+                                );
+                            });
+                            if let Some(reason) = arch["reason"]
+                                .as_str()
+                                .filter(|r| !r.trim().is_empty())
+                            {
+                                document::message_markdown(ui, reason);
+                            }
+                        }
+                        if is_weather_refresh(decision) {
+                            let appraisal_node = if decision["next_appraisal"]["kind"] == "refresh"
+                            {
+                                &decision["next_appraisal"]
+                            } else {
+                                &decision["next_context"]["appraisal"]
+                            };
+                            ui.add_space(4.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                theme::badge(ui, "Weather refresh", TEAL);
+                                ui.small(
+                                    RichText::new(
+                                        "Two-turn breaking-news weather refresh (operation-free, reply-free pass before acting)",
+                                    )
+                                    .color(p.muted),
+                                );
+                            });
+                            if let Some(reason) = appraisal_node["reason"]
+                                .as_str()
+                                .filter(|r| !r.trim().is_empty())
+                            {
+                                document::message_markdown(ui, reason);
+                            }
+                        } else if decision["next_appraisal"]["kind"] == "before_action" {
                             ui.label(
-                                design::semibold("Paused before choosing", 14.0_f32).color(p.text),
+                                design::semibold("Paused before choosing (legacy)", 14.0_f32)
+                                    .color(p.text),
                             );
                             for (index, option) in decision["next_appraisal"]["alternatives"]
                                 .as_array()
@@ -1360,7 +2094,10 @@ impl App {
                                 ui.weak("These are the person's options, not actions performed by the pause.");
                             }
                         }
-                        if let Some(choice) = decision["next_appraisal"]["kind"].as_str() {
+                        if let Some(choice) = decision["next_appraisal"]["kind"]
+                            .as_str()
+                            .filter(|k| *k != "refresh")
+                        {
                             ui.small(format!("Next appraisal · {}", title(choice)));
                             if let Some(reason) = decision["next_appraisal"]["reason"]
                                 .as_str()

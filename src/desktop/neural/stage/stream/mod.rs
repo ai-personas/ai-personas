@@ -60,34 +60,26 @@ const WINDOW_SECS: f64 = WINDOW_BUCKETS as f64 * SAMPLE_BUCKET_SECS;
 /// dropping back to strict `0.0 Hz` idle.
 const DECAY_WINDOW_SECS: f64 = 2.0_f64;
 
-/// Discrete real-time execution phase for an active persona turn.
+/// Discrete real-time execution phase for an active DecisionV4 persona turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MindPhase {
-    Appraising,
-    Reasoning,
-    Tool,
+    Deciding,
     Composing,
+    Acting,
 }
 
 impl MindPhase {
-    const ALL: [Self; 4] = [
-        Self::Appraising,
-        Self::Reasoning,
-        Self::Tool,
-        Self::Composing,
-    ];
+    const ALL: [Self; 3] = [Self::Deciding, Self::Composing, Self::Acting];
 
     /// Derive the active phase strictly from real runtime fields on `PersonaNow`.
     pub(crate) fn from_persona(person: &PersonaNow) -> Option<Self> {
         if person.state == NowState::Acting
-            || person.call_stage == "tool"
-            || person.tool.is_some()
+            || (person.state.is_live()
+                && (person.call_stage == "tool" || person.tool.is_some()))
         {
-            Some(Self::Tool)
+            Some(Self::Acting)
         } else if person.state == NowState::Thinking {
-            if person.call_stage == "appraisal" {
-                Some(Self::Appraising)
-            } else if person.live_draft.is_some()
+            if person.live_draft.is_some()
                 && person
                     .active_phase_detail
                     .as_deref()
@@ -95,7 +87,7 @@ impl MindPhase {
             {
                 Some(Self::Composing)
             } else {
-                Some(Self::Reasoning)
+                Some(Self::Deciding)
             }
         } else {
             None
@@ -104,37 +96,33 @@ impl MindPhase {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Appraising => "Appraising",
-            Self::Reasoning => "Reasoning",
-            Self::Tool => "Tool",
+            Self::Deciding => "Deciding",
             Self::Composing => "Composing",
+            Self::Acting => "Acting",
         }
     }
 
     fn short_label(self) -> &'static str {
         match self {
-            Self::Appraising => "Appraise",
-            Self::Reasoning => "Reason",
-            Self::Tool => "Tool",
+            Self::Deciding => "Decide",
             Self::Composing => "Compose",
+            Self::Acting => "Act",
         }
     }
 
     fn index(self) -> usize {
         match self {
-            Self::Appraising => 0,
-            Self::Reasoning => 1,
-            Self::Tool => 2,
-            Self::Composing => 3,
+            Self::Deciding => 0,
+            Self::Composing => 1,
+            Self::Acting => 2,
         }
     }
 
-    fn tone(self, persona_hue: Color32, p: theme::Palette) -> Color32 {
+    fn tone(self, persona_hue: Color32, _p: theme::Palette) -> Color32 {
         match self {
-            Self::Appraising => p.amber,
-            Self::Reasoning => persona_hue,
-            Self::Tool => TEAL,
+            Self::Deciding => persona_hue,
             Self::Composing => theme::GREEN,
+            Self::Acting => TEAL,
         }
     }
 }
@@ -1204,6 +1192,7 @@ fn scoped_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
                         || member_ids.contains(person.id.as_str())
                         || delivery_owners.contains(person.id.as_str())
                 })
+                .map(|person| model.persona_for_scope(&person.id, Some(wid)).unwrap_or(person))
                 .collect()
         }
         None => model.personas.iter().collect(),
@@ -1310,16 +1299,25 @@ pub(super) fn humanize_work_status(raw: &str) -> &str {
 }
 
 /// Resolve the display label & tone for a persona's `work_status` badge.
-/// When a persona is currently paused (`NowState::Paused`), never show a misleading
-/// teal `"Ongoing"` badge from its last pre-pause turn — surface an amber `"Paused"` badge instead.
+/// When a persona is currently paused, canceled, uncertain, stopped, declined,
+/// departed, or retired, never show a stale teal `"Ongoing"` badge from an earlier turn.
 pub(super) fn resolve_work_status_chip(
     raw: &str,
-    persona_paused: bool,
+    persona_state: Option<NowState>,
     p: theme::Palette,
 ) -> Option<(&str, Color32)> {
     let st = raw.trim();
-    if persona_paused && (st.is_empty() || st.eq_ignore_ascii_case("ongoing")) {
-        return Some(("Paused", p.amber));
+    if st.is_empty() || st.eq_ignore_ascii_case("ongoing") {
+        match persona_state {
+            Some(NowState::Paused) => return Some(("Paused", p.amber)),
+            Some(NowState::Canceled) => return Some(("Canceled", CORAL)),
+            Some(NowState::Uncertain) => return Some(("Uncertain", CORAL)),
+            Some(NowState::Stopped) => return Some(("Stopped", p.muted)),
+            Some(NowState::Declined) => return Some(("Declined", p.muted)),
+            Some(NowState::Departed) => return Some(("Departed", p.muted)),
+            Some(NowState::Retired) => return Some(("Retired", p.muted)),
+            _ => {}
+        }
     }
     if st.is_empty() {
         return None;

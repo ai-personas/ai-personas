@@ -79,7 +79,7 @@ pub fn prior_checks(db: &Connection, actor: Option<&str>, query: &PriorChecks) -
                 let (linked, staged) = receiving::check(db, &e, &body, query.file.as_deref())?;
                 let prior = store::exact(db, &linked.edition)?;
                 let mut item = json!({"observation":e.metadata()["reference"], "earlier_edition":linked.edition,
-                    "title":prior.body["title"], "issuer":e.target, "checker":e.actor,
+                    "title":prior.body["title"], "issuer":linked.issuer, "checker":e.actor,
                     "checking_choice":format!("experience:{}@1", e.invocation.unwrap_or_default()),
                     "issued_by_choice":format!("experience:{}@1",linked.call), "purpose":body["purpose"],
                     "receipt":body["receipt"], "process_started":body["process_started"],

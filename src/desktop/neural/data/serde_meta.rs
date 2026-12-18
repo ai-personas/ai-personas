@@ -240,6 +240,60 @@ impl<'de> serde::Deserialize<'de> for IsObj {
     }
 }
 
+struct Tray4ReceiptMeta(bool);
+
+impl<'de> serde::Deserialize<'de> for Tray4ReceiptMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Tray4ReceiptMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.as_ref() == "context_recovery" {
+                        found |= map.next_value::<IsObj>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(Tray4ReceiptMeta(found))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Tray4ReceiptMeta(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Tray4ReceiptMeta(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Tray4ReceiptMeta(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Tray4ReceiptMeta(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(Tray4ReceiptMeta(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Tray4ReceiptMeta(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Tray4ReceiptMeta(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(Tray4ReceiptMeta(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 struct DataMeta(bool);
 
 impl<'de> serde::Deserialize<'de> for DataMeta {
@@ -257,7 +311,9 @@ impl<'de> serde::Deserialize<'de> for DataMeta {
                 let mut found = false;
                 while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
                     if key.as_ref() == "context_recovery" {
-                        found = map.next_value::<IsObj>()?.0;
+                        found |= map.next_value::<IsObj>()?.0;
+                    } else if key.as_ref() == "tray_4_receipt" {
+                        found |= map.next_value::<Tray4ReceiptMeta>()?.0;
                     } else {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }
@@ -571,6 +627,8 @@ impl<'de> serde::Deserialize<'de> for ProvenanceMethodMeta {
 #[derive(Default)]
 struct ContextualMeta {
     is_object: bool,
+    has_outputs: bool,
+    outputs_supplied_false: bool,
     is_before_action: bool,
 }
 
@@ -587,15 +645,28 @@ impl<'de> serde::Deserialize<'de> for ContextualMeta {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut is_before_action = false;
+                let mut has_outputs = false;
+                let mut outputs_supplied_false = false;
                 while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
-                    if key.as_ref() == "provenance" {
-                        is_before_action = map.next_value::<ProvenanceMethodMeta>()?.0;
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    match key.as_ref() {
+                        "provenance" => {
+                            is_before_action = map.next_value::<ProvenanceMethodMeta>()?.0;
+                        }
+                        "outputs" => {
+                            has_outputs = map.next_value::<IsObj>()?.0;
+                        }
+                        "outputs_supplied" => {
+                            outputs_supplied_false = map.next_value::<IsBoolFalse>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
                     }
                 }
                 Ok(ContextualMeta {
                     is_object: true,
+                    has_outputs,
+                    outputs_supplied_false,
                     is_before_action,
                 })
             }
@@ -636,7 +707,7 @@ impl<'de> serde::Deserialize<'de> for ContextualMeta {
 /// `character_state` / `baseline` / `route_responses` blobs via `IgnoredAny`.
 #[derive(Default)]
 pub(super) struct CharacterUseMeta {
-    pub(super) contextual_is_object: bool,
+    pub(super) contextual_has_outputs: bool,
     pub(super) is_before_action: bool,
     pub(super) has_image_inputs: bool,
 }
@@ -658,7 +729,8 @@ impl<'de> serde::Deserialize<'de> for CharacterUseMeta {
                     match key.as_ref() {
                         "contextual" => {
                             let ctx = map.next_value::<ContextualMeta>()?;
-                            meta.contextual_is_object = ctx.is_object;
+                            meta.contextual_has_outputs =
+                                ctx.is_object && ctx.has_outputs && !ctx.outputs_supplied_false;
                             meta.is_before_action = ctx.is_before_action;
                         }
                         "image_inputs" => {

@@ -131,10 +131,23 @@ impl Capture {
             if self.private_input {
                 message = "[Provider explanation withheld for a request containing private continuation items]".into();
                 result.message_redacted = true;
-            }
-            for secret in &self.secrets {
-                if !secret.expose().is_empty() && message.contains(secret.expose()) {
-                    message = message.replace(secret.expose(), "[REDACTED]");
+            } else {
+                for secret in &self.secrets {
+                    if !secret.expose().is_empty() && message.contains(secret.expose()) {
+                        message = message.replace(secret.expose(), "[REDACTED]");
+                        result.message_redacted = true;
+                    }
+                }
+                let extra: Vec<&str> = self
+                    .secrets
+                    .iter()
+                    .map(Secret::expose)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let live = crate::secret_hygiene::collect_live_secrets(&extra);
+                let scrubbed = crate::secret_hygiene::redact_text(&message, &live);
+                if scrubbed.redacted_count > 0 || scrubbed.text != message {
+                    message = scrubbed.text;
                     result.message_redacted = true;
                 }
             }

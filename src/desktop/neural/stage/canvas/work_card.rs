@@ -2,8 +2,8 @@
 //! outcome rows, and readiness telemetry.
 use super::super::super::{widgets, TEAL};
 use super::super::{
-    model::{clip, outcome_is_withdrawn, Node, OutcomeNode, WorkNode},
-    Action, Actions, Focus, Tool, View,
+    model::{clip, outcome_is_withdrawn, Node, OutcomeNode, StageModel, WorkNode},
+    stream, Action, Actions, Focus, Tool, View,
 };
 use super::{lit_opacity, tooltips_allowed, LitSet, COL_INSET_X, CORAL_ISSUE};
 use crate::desktop::{design, theme};
@@ -11,7 +11,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 const INDIGO_CONSENSUS: Color32 = Color32::from_rgb(142, 152, 232);
 const MAX_OUTCOME_ROWS: usize = 6;
@@ -56,9 +56,15 @@ pub(super) fn paint_works_column<'a>(
                                 .color(p.muted),
                         );
                         ui.add_space(8.0_f32);
-                        if theme::primary_btn(ui, "+ Brief").clicked() {
-                            actions.push(Action::NewBrief);
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            if theme::primary_btn(ui, "+ Brief").clicked() {
+                                actions.push(Action::NewBrief);
+                            }
+                            if theme::tinted_btn(ui, "+ Evening Tea", p.amber).clicked() {
+                                actions.push(Action::NewConversation);
+                            }
+                        });
                     });
             });
         return;
@@ -176,14 +182,22 @@ fn paint_work_card<'a>(
     let is_lit = active_lit.has_work(&work.id);
     let alpha = lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus);
     let work_live = work.is_open()
-        && work
-            .members
-            .iter()
-            .any(|m| model.persona(m).is_some_and(|person| person.state.is_live()));
+        && work.members.iter().any(|m| {
+            model
+                .persona_in_work(m, &work.id)
+                .is_some_and(|person| person.state.is_live())
+        });
 
-    let work_unassigned =
-        work.is_open() && work.members.is_empty() && work.deliveries.is_empty();
-    let base_fill = if work.is_open() && !work_unassigned {
+    let work_pending_invites =
+        work.is_open() && work.members.is_empty() && !work.invited_members.is_empty();
+    let work_unassigned = work.is_open()
+        && work.members.is_empty()
+        && work.invited_members.is_empty()
+        && work.deliveries.is_empty();
+    let base_fill = if work_pending_invites {
+        p.panel
+            .lerp_to_gamma(p.amber, if dark { 0.035_f32 } else { 0.025_f32 })
+    } else if work.is_open() && !work_unassigned {
         p.panel.lerp_to_gamma(p.accent, if dark { 0.04_f32 } else { 0.03_f32 })
     } else {
         p.panel
@@ -254,35 +268,79 @@ fn paint_work_card<'a>(
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 5.0_f32;
 
-                        let (phase_label, phase_tone) = if work_live {
-                            ("LIVE", TEAL)
+                        let (phase_label, phase_tone): (Cow<'static, str>, Color32) = if work_live {
+                            (Cow::Borrowed("LIVE"), TEAL)
+                        } else if work_pending_invites {
+                            (
+                                Cow::Owned(format!("{} INVITED", work.invited_members.len())),
+                                p.amber,
+                            )
                         } else if work_unassigned {
-                            ("UNASSIGNED", p.muted)
+                            (Cow::Borrowed("UNASSIGNED"), p.muted)
                         } else if work.is_open() {
-                            ("OPEN", theme::GREEN)
+                            (Cow::Borrowed("OPEN"), theme::GREEN)
                         } else {
-                            ("DISSOLVED", p.muted)
+                            (Cow::Borrowed("DISSOLVED"), p.muted)
                         };
                         let members_n = work.members.len();
                         let deliveries_n = work.deliveries.len();
+                        let social_counts = work.is_social().then(|| {
+                            let exchanges = if work.social_exchange_count == 1 {
+                                "1 exchange".to_owned()
+                            } else if work.social_exchange_count > 1 {
+                                format!("{} exchanges", work.social_exchange_count)
+                            } else {
+                                "Quiet room".to_owned()
+                            };
+                            format!("{members_n} in room · {exchanges}")
+                        });
                         let wide_threshold = if work.agreements.is_empty() {
-                            265.0_f32
+                            if work.is_social() {
+                                304.0_f32
+                            } else {
+                                265.0_f32
+                            }
                         } else {
                             360.0_f32
                         };
-                        let counts_text = (inner_w >= wide_threshold
-                            && (members_n > 0 || deliveries_n > 0))
-                        .then(|| {
-                            let p_word = if members_n == 1 { "persona" } else { "personas" };
-                            let d_word = if deliveries_n == 1 { "delivery" } else { "deliveries" };
-                            format!("{members_n} {p_word} · {deliveries_n} {d_word}")
-                        });
+                        let counts_text = if work.is_social() {
+                            (inner_w >= wide_threshold
+                                && (members_n > 0
+                                    || work.social_exchange_count > 0
+                                    || !work.invited_members.is_empty()))
+                            .then(|| social_counts.clone())
+                            .flatten()
+                        } else {
+                            (inner_w >= wide_threshold && (members_n > 0 || deliveries_n > 0)).then(
+                                || {
+                                    let p_word =
+                                        if members_n == 1 { "persona" } else { "personas" };
+                                    let d_word = if deliveries_n == 1 {
+                                        "delivery"
+                                    } else {
+                                        "deliveries"
+                                    };
+                                    format!("{members_n} {p_word} · {deliveries_n} {d_word}")
+                                },
+                            )
+                        };
 
-                        // Row 1: LIVE / OPEN / UNASSIGNED / DISSOLVED mono pill + optional full counts when wide
+                        // Row 1: LIVE / INVITED / OPEN / UNASSIGNED / DISSOLVED mono pill + optional TEA pill + agreements + counts
                         let wrap_agreements = !work.agreements.is_empty() && card_w < 210.0_f32;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            paint_work_phase_pill(ui, phase_label, phase_tone, work_live, time, p, dark);
+                            paint_work_phase_pill(
+                                ui,
+                                phase_label.as_ref(),
+                                phase_tone,
+                                work_live,
+                                time,
+                                p,
+                                dark,
+                            );
+                            if work.is_social() {
+                                paint_work_tag_pill(ui, "TEA", p.amber, p, dark);
+                            }
 
                             if !work.agreements.is_empty() && !wrap_agreements {
                                 agree_pill_rect = Some(paint_work_agreements_pill(ui, work, p, dark));
@@ -311,7 +369,11 @@ fn paint_work_card<'a>(
 
                         // Row 2: Crisp wrapped Work Title in Inter SemiBold (`14.5pt`)
                         let title_text = if work.title.trim().is_empty() {
-                            "Untitled work"
+                            if work.is_social() {
+                                "Evening Tea"
+                            } else {
+                                "Untitled work"
+                            }
                         } else {
                             work.title.as_str()
                         };
@@ -320,6 +382,50 @@ fn paint_work_card<'a>(
                                 .wrap_mode(TextWrapMode::Wrap)
                                 .selectable(false),
                         );
+
+                        if work.is_social() && counts_text.is_none() {
+                            if let Some(ref social_summary) = social_counts {
+                                if members_n > 0
+                                    || work.social_exchange_count > 0
+                                    || !work.invited_members.is_empty()
+                                {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(social_summary)
+                                                .monospace()
+                                                .size(10.2_f32)
+                                                .color(p.muted),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                }
+                            }
+                        }
+
+                        if !work.members.is_empty() || !work.invited_members.is_empty() {
+                            paint_work_member_chips(ui, view, work, p, dark);
+                        }
+
+                        if work.is_social() {
+                            if let Some((from, to, preview)) = &work.latest_social_exchange {
+                                let preview_trimmed = preview.trim();
+                                if !preview_trimmed.is_empty() {
+                                    paint_social_exchange_preview(
+                                        ui,
+                                        model,
+                                        view.root,
+                                        from,
+                                        to,
+                                        preview_trimmed,
+                                        inner_w,
+                                        view.scope_work == Some(work.id.as_str()),
+                                        p,
+                                        dark,
+                                    );
+                                }
+                            }
+                        }
                     })
                     .response
                     .interact(Sense::click())
@@ -381,29 +487,40 @@ fn paint_work_card<'a>(
                     );
                     ui.add_space(5.0_f32);
 
-                    let outcomes_hdr = ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "OUTCOMES ({}/{})",
-                                    work.outcomes_complete,
-                                    work.outcomes_active
-                                ))
-                                .monospace()
-                                .size(10.0_f32)
-                                .extra_letter_spacing(0.85_f32)
-                                .color(p.muted),
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let outcomes_hdr = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "OUTCOMES ({}/{})",
+                                        work.outcomes_complete,
+                                        work.outcomes_active
+                                    ))
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .extra_letter_spacing(0.85_f32)
+                                    .color(p.muted),
+                                )
+                                .sense(Sense::click())
+                                .selectable(false),
                             )
-                            .sense(Sense::click())
-                            .selectable(false),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if outcomes_hdr.hovered() {
-                        work_hovered = true;
-                    }
-                    if outcomes_hdr.clicked() {
-                        work_clicked = true;
-                    }
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if outcomes_hdr.hovered() {
+                            work_hovered = true;
+                        }
+                        if outcomes_hdr.clicked() {
+                            work_clicked = true;
+                        }
+                        if work.outcomes_unowned > 0 {
+                            let badge_txt = if work.outcomes_unowned == 1 {
+                                "⚠ unowned".to_owned()
+                            } else {
+                                format!("⚠ {} unowned", work.outcomes_unowned)
+                            };
+                            paint_work_tag_pill(ui, &badge_txt, CORAL_ISSUE, p, dark);
+                        }
+                    });
 
                     ui.spacing_mut().item_spacing.y = 2.5_f32;
                     for outcome_ref in work.outcomes.iter().take(MAX_OUTCOME_ROWS) {
@@ -503,6 +620,207 @@ fn paint_work_card<'a>(
     card_rect
 }
 
+fn short_member_name(label: &str) -> String {
+    let trimmed = label.trim();
+    let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    clip(token, 10)
+}
+
+fn paint_member_status_chip(
+    ui: &mut Ui,
+    name: &str,
+    dot_color: Color32,
+    invited: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let fill = if invited {
+        widgets::dual_wash(p, dark, p.amber)
+    } else {
+        p.field
+    };
+    let text_col = if invited {
+        p.ink_on(p.amber, fill)
+    } else {
+        p.text.lerp_to_gamma(p.muted, 0.28_f32)
+    };
+    let border_col = if invited {
+        text_col.gamma_multiply(0.55_f32)
+    } else {
+        p.hairline
+    };
+    let galley = WidgetText::from(RichText::new(name).size(9.6_f32).color(text_col)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let sz = galley.size();
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(sz.x + 17.0_f32, (sz.y + 3.0_f32).max(15.0_f32)),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(0.75_f32, border_col),
+        StrokeKind::Inside,
+    );
+    let dot_c = pos2(rect.left() + 6.5_f32, rect.center().y);
+    if invited {
+        painter.circle_stroke(dot_c, 2.5_f32, Stroke::new(1.15_f32, text_col));
+    } else {
+        let dot_ink = p.ink_on(dot_color, fill);
+        painter.circle_filled(dot_c, 2.6_f32, dot_ink);
+    }
+    painter.galley(
+        pos2(rect.left() + 12.0_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        text_col,
+    );
+}
+
+fn paint_work_member_chips(
+    ui: &mut Ui,
+    view: &View,
+    work: &WorkNode,
+    p: theme::Palette,
+    dark: bool,
+) {
+    const MAX_CHIPS: usize = 6;
+    let total = work.members.len() + work.invited_members.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+        let mut shown = 0usize;
+        for mid in &work.members {
+            if shown >= MAX_CHIPS {
+                break;
+            }
+            let name = short_member_name(view.model.label(mid));
+            paint_member_status_chip(ui, &name, view.color(mid), false, p, dark);
+            shown += 1;
+        }
+        for mid in &work.invited_members {
+            if shown >= MAX_CHIPS {
+                break;
+            }
+            let name = short_member_name(view.model.label(mid));
+            paint_member_status_chip(ui, &name, p.amber, true, p, dark);
+            shown += 1;
+        }
+        if total > shown {
+            let extra = total - shown;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("+{extra}"))
+                        .monospace()
+                        .size(9.5_f32)
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_social_exchange_preview(
+    ui: &mut Ui,
+    model: &StageModel,
+    root: &std::path::Path,
+    from: &str,
+    to: &str,
+    preview: &str,
+    width: f32,
+    scoped: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let cleaned = stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(
+        preview, root,
+    ));
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return;
+    }
+
+    let bg = p
+        .field
+        .lerp_to_gamma(p.amber, if dark { 0.065_f32 } else { 0.04_f32 });
+    let border = p.hairline.lerp_to_gamma(p.ink(p.amber), 0.35_f32);
+    let accent = p.ink_on(p.amber, bg);
+    let body_col = p.text.lerp_to_gamma(p.muted, 0.22_f32);
+    let from_label = clip(model.label(from), 16);
+    let prefix = if !to.trim().is_empty() && to != from {
+        format!("{from_label} → {}: ", clip(model.label(to), 16))
+    } else {
+        format!("{from_label}: ")
+    };
+
+    let pad_left = 11.0_f32;
+    let pad_right = 8.0_f32;
+    let pad_y = 6.0_f32;
+    let text_avail = (width - pad_left - pad_right).max(40.0_f32);
+    let (max_rows, char_cap) = if scoped { (3, 240) } else { (2, 180) };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = text_avail;
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('…');
+    job.append(
+        &prefix,
+        0.0_f32,
+        egui::TextFormat {
+            font_id: FontId::proportional(11.0_f32),
+            color: accent,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &clip(cleaned, char_cap),
+        0.0_f32,
+        egui::TextFormat {
+            font_id: FontId::proportional(11.0_f32),
+            color: body_col,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let h = (galley.size().y + pad_y * 2.0_f32).max(26.0_f32);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let box_clip = ui.clip_rect().intersect(rect);
+    let painter = ui.painter().with_clip_rect(box_clip);
+    painter.rect_filled(rect, CornerRadius::same(6), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(0.75_f32, border),
+        StrokeKind::Inside,
+    );
+    let bar = Rect::from_min_max(
+        pos2(rect.left() + 3.5_f32, rect.top() + 4.5_f32),
+        pos2(rect.left() + 5.5_f32, rect.bottom() - 4.5_f32),
+    );
+    painter.rect_filled(bar, CornerRadius::same(1), accent.gamma_multiply(0.72_f32));
+    // Strictly clip inner text well inside the frame border so long exchange tokens never overflow.
+    let text_clip = box_clip.intersect(Rect::from_min_max(
+        pos2(rect.left() + pad_left - 1.0_f32, rect.top() + 3.0_f32),
+        pos2(
+            (rect.right() - pad_right + 1.0_f32).max(rect.left() + pad_left + 1.0_f32),
+            rect.bottom() - 3.0_f32,
+        ),
+    ));
+    ui.painter().with_clip_rect(text_clip).galley(
+        pos2(rect.left() + pad_left, rect.top() + pad_y),
+        galley,
+        body_col,
+    );
+}
+
 fn paint_work_phase_pill(
     ui: &mut Ui,
     label: &str,
@@ -549,6 +867,39 @@ fn paint_work_phase_pill(
     }
     painter.galley(
         pos2(rect.left() + dot_space + 5.0_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+}
+
+fn paint_work_tag_pill(
+    ui: &mut Ui,
+    label: &str,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let fill = widgets::dual_wash(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let galley = WidgetText::from(
+        design::mono_bold(label, 9.5_f32).extra_letter_spacing(0.5_f32),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let sz = galley.size();
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(sz.x + 11.0_f32, (sz.y + 3.0_f32).max(16.0_f32)),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.45_f32)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
         galley,
         ink,
     );
@@ -714,10 +1065,14 @@ fn paint_outcome_row(
     } else {
         view.color(&outcome.owner)
     };
-    let owner_persona = (!outcome.owner.is_empty()).then(|| view.model.persona(&outcome.owner)).flatten();
+    let owner_persona = (!outcome.owner.is_empty())
+        .then(|| view.model.persona_in_work(&outcome.owner, &outcome.work))
+        .flatten();
     let owner_live = owner_persona.is_some_and(|person| person.state.is_live());
     let (glyph, use_owner_color, fallback_tone, state_tag) = outcome_state_visual(outcome, p);
-    let is_withdrawn = state_tag.is_some();
+    let is_withdrawn = outcome_is_withdrawn(outcome);
+    let is_unowned_gap =
+        !is_withdrawn && (outcome.ownership_state == "unowned" || outcome.owner.is_empty());
     let actively_advancing = !is_withdrawn
         && owner_live
         && owner_persona
@@ -795,9 +1150,16 @@ fn paint_outcome_row(
         ind_col,
     );
 
-    // Optional right-aligned muted state label (e.g. "withdrawn")
+    // Optional right-aligned state label (e.g. "withdrawn", "⚠ unowned", "Claimed complete")
+    let tag_color = if is_unowned_gap {
+        p.ink_on(CORAL_ISSUE, bg_for_contrast)
+    } else if state_tag == Some("Claimed complete") {
+        p.ink_on(TEAL, bg_for_contrast)
+    } else {
+        p.muted
+    };
     let tag_galley = state_tag.map(|tag| {
-        WidgetText::from(RichText::new(tag).monospace().size(9.5_f32).color(p.muted))
+        WidgetText::from(RichText::new(tag).monospace().size(9.5_f32).color(tag_color))
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
     });
     let tag_reserve = tag_galley.as_ref().map_or(0.0_f32, |g| g.size().x + 8.0_f32);
@@ -826,7 +1188,7 @@ fn paint_outcome_row(
             painter.galley(
                 pos2(rect.right() - 5.0_f32 - tsz.x, rect.center().y - tsz.y * 0.5_f32),
                 tg,
-                p.muted,
+                tag_color,
             );
         }
     }
@@ -844,8 +1206,10 @@ fn paint_outcome_row(
             };
             let state_clean = if is_withdrawn {
                 "withdrawn".to_owned()
-            } else if outcome.state == "claimed_complete" {
-                "complete".to_owned()
+            } else if is_unowned_gap {
+                "unowned gap".to_owned()
+            } else if outcome.state == "claimed_complete" || outcome.ownership_state == "claimed_complete" {
+                "Claimed complete".to_owned()
             } else {
                 outcome.state.replace('_', " ")
             };
@@ -889,7 +1253,11 @@ fn outcome_state_visual(
     } else if matches!(st, "complete" | "claimed_complete" | "achieved" | "done")
         || own == "claimed_complete"
     {
-        ("✓", true, theme::GREEN, None)
+        // Reserve green `✓` strictly for State 7 Human Acceptance; persona-claimed
+        // completion is rendered distinctly as `"Claimed complete"`.
+        ("◉", true, TEAL, Some("Claimed complete"))
+    } else if own == "unowned" || outcome.owner.is_empty() {
+        ("⚠", false, CORAL_ISSUE, Some("⚠ unowned"))
     } else if matches!(st, "partial" | "in_progress" | "active" | "working")
         || matches!(own, "ready_owner" | "waiting_owner")
     {
@@ -911,16 +1279,30 @@ fn paint_readiness_bar(ui: &mut Ui, work: &WorkNode, width: f32, p: theme::Palet
         StrokeKind::Inside,
     );
 
-    let verified_f = (work.deliveries_verified as f32 / total).clamp(0.0_f32, 1.0_f32);
-    let issues_f = (work.deliveries_issues as f32 / total).clamp(0.0_f32, 1.0_f32 - verified_f);
+    // Separate State 7 Human Acceptance (green) from automated checks (teal) and issues (coral).
+    let accepted_f = (work.deliveries_accepted as f32 / total).clamp(0.0_f32, 1.0_f32);
+    let checked_only = work.deliveries_verified.saturating_sub(work.deliveries_accepted);
+    let checked_f = (checked_only as f32 / total).clamp(0.0_f32, 1.0_f32 - accepted_f);
+    let issues_f =
+        (work.deliveries_issues as f32 / total).clamp(0.0_f32, 1.0_f32 - accepted_f - checked_f);
     let mut x = rect.left();
-    if verified_f > 0.0_f32 {
-        let w = (rect.width() * verified_f).max(3.0_f32).min(rect.right() - x);
+    if accepted_f > 0.0_f32 {
+        let w = (rect.width() * accepted_f).max(3.0_f32).min(rect.right() - x);
         let seg = Rect::from_min_max(pos2(x, rect.top()), pos2(x + w, rect.bottom()));
         painter.rect_filled(
             seg,
             CornerRadius::same(2),
             p.ink(theme::GREEN).gamma_multiply(if dark { 0.92_f32 } else { 0.88_f32 }),
+        );
+        x += w + 1.0_f32;
+    }
+    if checked_f > 0.0_f32 && x < rect.right() {
+        let w = (rect.width() * checked_f).max(3.0_f32).min(rect.right() - x);
+        let seg = Rect::from_min_max(pos2(x, rect.top()), pos2(x + w, rect.bottom()));
+        painter.rect_filled(
+            seg,
+            CornerRadius::same(2),
+            p.ink(TEAL).gamma_multiply(if dark { 0.90_f32 } else { 0.84_f32 }),
         );
         x += w + 1.0_f32;
     }
@@ -939,51 +1321,85 @@ fn paint_readiness_footer(ui: &mut Ui, work: &WorkNode, card_fill: Color32, p: t
     let total_del = work.deliveries.len();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0_f32;
-        if work.deliveries_verified > 0 || work.deliveries_issues > 0 {
-            if work.deliveries_verified > 0 {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("✓ {}/{total_del} checked", work.deliveries_verified))
-                            .monospace()
-                            .size(10.0_f32)
-                            .color(p.ink_on(theme::GREEN, card_fill)),
-                    )
-                    .selectable(false),
-                );
-            }
-            if work.deliveries_verified > 0 && work.deliveries_issues > 0 {
+        let mut emitted = false;
+        // Automated checks (never shown with green ✓ — green ✓ is reserved for human acceptance).
+        if work.deliveries_verified > 0 {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}/{total_del} checked", work.deliveries_verified))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.ink_on(TEAL, card_fill)),
+                )
+                .selectable(false),
+            );
+            emitted = true;
+        }
+        if work.deliveries_issues > 0 {
+            if emitted {
                 ui.add(
                     egui::Label::new(RichText::new("·").monospace().size(10.0_f32).color(p.muted))
                         .selectable(false),
                 );
             }
-            if work.deliveries_issues > 0 {
-                let issue_label = if work.deliveries_issues == 1 {
-                    "! 1 issue".to_owned()
-                } else {
-                    format!("! {} issues", work.deliveries_issues)
-                };
+            let issue_label = if work.deliveries_issues == 1 {
+                "! 1 issue".to_owned()
+            } else {
+                format!("! {} issues", work.deliveries_issues)
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(issue_label)
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.ink_on(CORAL_ISSUE, card_fill)),
+                )
+                .selectable(false),
+            );
+            emitted = true;
+        }
+        // State 7 Human Acceptance — ALWAYS shown separately from automated checks.
+        if emitted {
+            ui.add(
+                egui::Label::new(RichText::new("·").monospace().size(10.0_f32).color(p.muted))
+                    .selectable(false),
+            );
+        }
+        if work.deliveries_accepted > 0 {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("✓ {}/{total_del} accepted", work.deliveries_accepted))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.ink_on(theme::GREEN, card_fill)),
+                )
+                .selectable(false),
+            );
+            let awaiting = total_del.saturating_sub(work.deliveries_accepted);
+            if awaiting > 0 {
+                ui.add(
+                    egui::Label::new(RichText::new("·").monospace().size(10.0_f32).color(p.muted))
+                        .selectable(false),
+                );
                 ui.add(
                     egui::Label::new(
-                        RichText::new(issue_label)
+                        RichText::new(format!("{awaiting} awaiting review"))
                             .monospace()
                             .size(10.0_f32)
-                            .color(p.ink_on(CORAL_ISSUE, card_fill)),
+                            .color(p.ink_on(p.amber, card_fill)),
                     )
                     .selectable(false),
                 );
             }
         } else {
-            let del_n = work.deliveries.len();
-            let del_word = if del_n == 1 { "delivery" } else { "deliveries" };
-            let summary = if work.deliveries_accepted > 0 {
-                format!("{del_n} {del_word} · {} accepted", work.deliveries_accepted)
-            } else {
-                format!("{del_n} {del_word} · 0 reviewed")
-            };
             ui.add(
-                egui::Label::new(RichText::new(summary).monospace().size(10.0_f32).color(p.muted))
-                    .selectable(false),
+                egui::Label::new(
+                    RichText::new(format!("{total_del} awaiting review"))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.ink_on(p.amber, card_fill)),
+                )
+                .selectable(false),
             );
         }
     });

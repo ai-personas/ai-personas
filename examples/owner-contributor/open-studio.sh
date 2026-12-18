@@ -40,4 +40,4 @@ export TMPDIR="$station/shop/scratch" AI_PERSONAS_LOCAL_LAUNCHER="$station/contr
 export AI_PERSONAS_RECEIVING_LAUNCHER="$station/control/receiving"
 tools=$(CDPATH= cd -P "$station/Toolchain" && pwd -P)
 export PATH="$tools/bin:/usr/local/bin:/usr/bin:/bin"
-exec "$station/Bundle/Personas" --progress "$station/Studio" --operator "$label"
+exec "$station/Bundle/Personas" --state-root "$station/Studio" --operator "$label"

@@ -1,6 +1,6 @@
 mod archive;
 use super::{Moment, Page};
-use crate::neural::{accepted_choice::Choice, context, store, Result};
+use crate::neural::{accepted_choice::Choice, context, store, tray, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
@@ -231,17 +231,15 @@ pub(super) fn supplied(
     page: &mut Page<'_>,
 ) -> Result<()> {
     let snapshot = time.snapshot;
-    if !snapshot.data["context_recovery"].is_null() {
+    if tray::has_context_recovery(&snapshot.data) {
         return Ok(());
     }
     let mut seen = BTreeSet::new();
-    let mut read_bodies: BTreeSet<_> = snapshot.data["selected_resources"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut read_bodies: BTreeSet<_> = tray::selected_resources(&snapshot.data)
+        .iter()
         .map(std::ptr::from_ref)
         .collect();
-    for event in snapshot.data["new_events"].as_array().into_iter().flatten() {
+    for event in tray::new_events(&snapshot.data) {
         if event["kind"] != "tool_result"
             || event["actor"] != snapshot.actor
             || event["target"] != snapshot.actor

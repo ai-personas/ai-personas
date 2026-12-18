@@ -1,12 +1,13 @@
 //! The only varying data in a matched request. Evaluate each owned package on
 //! the same appraisals unless the owner explicitly chose its historical baseline
-//! as the common-response control. Option appraisals stay fixed even then.
-use super::paused::Route;
+//! as the common-response control. Always projects via `blind_twin_compass` so
+//! `package`, `weight_digest`, `epoch`, `wired_inputs`, and evidence handles
+//! never leak into blind twin arms.
 use crate::neural::{failure, Result};
 use crate::persona_model::{Appraisal, Evaluation, FeatureContract, ModelPackage};
 use serde_json::{json, Value};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::neural) enum Condition {
     Active,
     Candidate,
@@ -43,9 +44,29 @@ impl Condition {
 
 pub(in crate::neural) struct Numerics {
     pub(in crate::neural) evaluation: Option<Evaluation>,
-    pub(in crate::neural) character_state: Option<Value>,
-    pub(in crate::neural) active_character_cue: Option<Value>,
+    pub(in crate::neural) compass: Option<Value>,
     pub(in crate::neural) option_inclinations: Option<Value>,
+}
+
+fn compass_has_leaked_fields(compass: &Value) -> bool {
+    let Some(obj) = compass.as_object() else {
+        return true;
+    };
+    if obj.contains_key("package")
+        || obj.contains_key("weight_digest")
+        || obj.contains_key("epoch")
+        || obj.contains_key("wired_inputs")
+    {
+        return true;
+    }
+    if let Some(features) = compass["weather"]["features"].as_object() {
+        for feat in features.values() {
+            if feat.get("evidence").is_some() || feat.get("interpretation").is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl Numerics {
@@ -54,9 +75,6 @@ impl Numerics {
         contract: &FeatureContract,
         package: Option<&ModelPackage>,
         common: &Appraisal,
-        routes: &[Route],
-        projection: u64,
-        reappraised: bool,
     ) -> Result<Self> {
         if (condition == Condition::Omitted) != package.is_none() {
             return Err(failure("Numerical comparison arm and package differ"));
@@ -64,8 +82,7 @@ impl Numerics {
         let Some(p) = package else {
             return Ok(Self {
                 evaluation: None,
-                character_state: None,
-                active_character_cue: None,
+                compass: None,
                 option_inclinations: None,
             });
         };
@@ -76,90 +93,30 @@ impl Numerics {
         } else {
             common
         };
-        let contextual = effective
-            .features
-            .values()
-            .any(|f| f.value.is_some());
-        let evaluation = if projection >= 12 {
-            if effective == &baseline {
-                baseline_eval.clone()
-            } else {
-                p.evaluate(contract, effective).map_err(failure)?
-            }
-        } else if contextual {
-            p.evaluate(contract, effective).map_err(failure)?
-        } else {
+        let contextual = effective.features.values().any(|f| f.value.is_some());
+        let evaluation = if effective == &baseline {
             baseline_eval.clone()
-        };
-        let (character_state, active_character_cue) = if projection >= 12 {
-            let mut state = if projection >= 15 {
-                crate::persona_model::projection::character_state_with_history(
-                    p,
-                    contract,
-                    &evaluation,
-                    &baseline_eval,
-                    contextual,
-                    None,
-                    None,
-                )
-            } else if projection == 14 {
-                crate::persona_model::projection::character_state_with_history_v14(
-                    p,
-                    contract,
-                    &evaluation,
-                    &baseline_eval,
-                    contextual,
-                    None,
-                    None,
-                )
-            } else {
-                crate::persona_model::projection::character_state_with_history_v13(
-                    p,
-                    contract,
-                    &evaluation,
-                    &baseline_eval,
-                    contextual,
-                    None,
-                    None,
-                )
-            }
-            .map_err(failure)?;
-            // A retrospective reappraisal's prose interpretation belongs to the
-            // authorizing probe, never to the isolated counterfactual arms.
-            if reappraised {
-                if let Some(affect) = state
-                    .get_mut("modeled_affect")
-                    .and_then(Value::as_object_mut)
-                {
-                    for entry in affect.values_mut() {
-                        if let Some(obj) = entry.as_object_mut() {
-                            obj.remove("interpretation");
-                        }
-                    }
-                }
-            }
-            let cue = crate::persona_model::projection::recency_cue(&state);
-            (Some(state), Some(cue))
         } else {
-            (None, None)
+            p.evaluate(contract, effective).map_err(failure)?
         };
-        let mut conditional = Vec::new();
-        for r in routes {
-            let e = p.evaluate(contract, &r.appraisal).map_err(failure)?;
-            conditional.push(json!({"option":r.option,"inclinations":e.inclinations()}));
-        }
+        let weather_status = if contextual { "contextual" } else { "baseline" };
+        let compass = crate::persona_model::projection::blind_twin_compass(
+            contract,
+            &baseline_eval,
+            contextual.then_some(&evaluation),
+            weather_status,
+        );
         Ok(Self {
             evaluation: Some(evaluation),
-            character_state,
-            active_character_cue,
-            option_inclinations: (!conditional.is_empty()).then_some(Value::Array(conditional)),
+            compass: Some(compass),
+            option_inclinations: None,
         })
     }
 
     pub(in crate::neural) fn data(&self, fixed: &Value) -> Value {
         let mut data = fixed.clone();
-        if let Some(state) = &self.character_state {
-            data["character_state"] = state.clone();
+        if let Some(compass) = &self.compass {
+            data["compass"] = compass.clone();
         }
         if let Some(e) = &self.evaluation {
             data["character"] = json!(e.inclinations());
@@ -167,23 +124,34 @@ impl Numerics {
         if let Some(values) = &self.option_inclinations {
             data["option_inclinations"] = values.clone();
         }
-        if let Some(cue) = &self.active_character_cue {
-            data["active_character_cue"] = cue.clone();
-        }
         data
     }
 
     /// Check the retained data and assessment summary, including *absence*,
     /// not merely agreement between the two recorded copies of a wrong vector.
-    pub(super) fn verify(&self, model: &Value, input: &Value, arm: &Value) -> Result<()> {
+    pub(super) fn verify(
+        &self,
+        model: &Value,
+        input: &Value,
+        arm: &Value,
+        projection: u64,
+    ) -> Result<()> {
+        if input.get("unblinding").is_some() || input.get("blind_label").is_some() {
+            return Err(failure(
+                "Blind comparison arm input must not carry unblinding metadata or arm labels",
+            ));
+        }
         if let Some(e) = &self.evaluation {
             if *model != e.model
                 || arm["evaluation"] != json!(e)
                 || input["character"] != json!(e.inclinations())
             {
-                return Err(failure("Recorded behavior comparison differs from the numerical evaluation actually supplied"));
+                return Err(failure(
+                    "Recorded behavior comparison differs from the numerical evaluation actually supplied",
+                ));
             }
         } else if input.get("character").is_some()
+            || input.get("compass").is_some()
             || input.get("character_state").is_some()
             || input.get("active_character_cue").is_some()
             || !arm["evaluation"].is_null()
@@ -192,20 +160,39 @@ impl Numerics {
                 "Omitted-character arm contains a numerical evaluation",
             ));
         }
-        if input.get("character_state") != self.character_state.as_ref() {
-            return Err(failure(
-                "Recorded behavior comparison differs from the projected character state",
-            ));
-        }
-        if input.get("active_character_cue") != self.active_character_cue.as_ref() {
-            return Err(failure(
-                "Recorded behavior comparison differs from the projected active character cue",
-            ));
-        }
-        if input.get("option_inclinations") != self.option_inclinations.as_ref()
-            || arm.get("option_inclinations") != self.option_inclinations.as_ref()
+        if projection >= 18 {
+            if input.get("compass") != self.compass.as_ref() {
+                return Err(failure(
+                    "Recorded behavior comparison differs from the blinded twin compass projection",
+                ));
+            }
+            if let Some(compass) = input.get("compass") {
+                if compass_has_leaked_fields(compass) {
+                    return Err(failure(
+                        "Blind comparison arm compass leaks package, weight_digest, epoch, wired_inputs, or evidence",
+                    ));
+                }
+            }
+        } else if let (Some(expected), Some(actual)) = (self.compass.as_ref(), input.get("compass"))
         {
-            return Err(failure("Conditional inclinations differ from the owned package and frozen option appraisals"));
+            // Historical pre-v18 assessments may have serialized `tray_1_compass`
+            // with matching `basis` and `inclinations`.
+            if actual != expected
+                && (actual["basis"] != expected["basis"]
+                    || actual["inclinations"] != expected["inclinations"])
+            {
+                return Err(failure(
+                    "Recorded behavior comparison differs from the canonical compass projection",
+                ));
+            }
+        }
+        if projection >= 18
+            && (input.get("option_inclinations").is_some()
+                || arm.get("option_inclinations").is_some())
+        {
+            return Err(failure(
+                "Unexpected option_inclinations on blind comparison arm",
+            ));
         }
         Ok(())
     }

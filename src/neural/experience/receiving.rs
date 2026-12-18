@@ -2,13 +2,14 @@
 //! checker owns the command; its exit status is not the issuer's judgment.
 use super::Experience;
 use crate::neural::{accepted_choice::Choice, activity_sources::delivery, commands::local, failure, store, workspace, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 pub(super) struct Link {
     pub call: String,
     pub operation: String,
     pub edition: String,
+    pub issuer: String,
 }
 
 pub(super) fn link(db: &Connection, event: &Experience, body: &Value) -> Result<Link> {
@@ -23,7 +24,14 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
     let check_call = event.invocation.as_deref().ok_or_else(|| failure("Missing checking decision"))?;
     let edition = text("delivery")?;
     let issued = delivery::edition(db, edition)?;
-    issued.issue.check_destination(&event.work, &event.target)?;
+    let issuer = issued.issue.record.body["owner"]
+        .as_str()
+        .ok_or_else(|| failure("Missing delivery owner"))?;
+    if event.target == "*" {
+        issued.issue.check_destination(&event.work, issuer)?;
+    } else {
+        issued.issue.check_destination(&event.work, &event.target)?;
+    }
     let seq: i64 = event.id.strip_prefix("event-").ok_or_else(|| failure("Missing receiving event"))?.parse()?;
     let effect = text("effect")?;
     let checking_work = text("checking_work")?;
@@ -56,15 +64,16 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
         }
         selected["input"]["receiving"]["delivery"] = json!(edition);
     }
+    let (resolved_program, resolved_arguments) = input.resolved_command();
     if seq <= issued.issue.sequence || selected != op || op["tool"] != "command.local"
-        || input.directory != local::Directory::Scratch || !input.files.is_empty() || input.stdin.is_some() || input.stdin_text.is_some()
+        || input.effective_directory() != local::Directory::Scratch || !input.files.is_empty() || input.stdin.is_some() || input.stdin_text.is_some()
         || subject.delivery != edition || run["intent"] != json!(input) || run["receiving"] != json!(subject)
         || receipt.reference.kind != "command_run" || receipt.reference.handle() != text("receipt")?
         || !store::written_by(db, &receipt, check_call)? || receipt.body != *run
         || run["format"] != "local-project-run-v1" || run["host"]["directory_mode"] != "scratch"
         || !run["process_started"].is_boolean() || run["origin"] != "persona" || run["work"] != checking_work || run["actor"] != event.actor
         || run["invocation"] != check_call || run["operation"] != op["id"]
-        || run["argv0"] != input.program || run["arguments"] != json!(input.arguments)
+        || run["argv0"] != resolved_program || run["arguments"] != json!(resolved_arguments)
         || local::receiving_notice(subject, effect, &result, &digest) != *body
     {
         return Err(failure("Receiving notice differs from the issued edition or checking decision"));
@@ -105,16 +114,5 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
     {
         return Err(failure("Checking result or event order is inconsistent"));
     }
-    Ok((Link { call: issued.issue.invocation, operation: issued.operation, edition: edition.into() }, matched))
-}
-
-/// An address for deliberate retrieval, not a replay of another activity's
-/// documents or a verdict about the work. Full provenance is checked on read.
-pub(super) fn elsewhere(db: &Connection, owner: &str, work: &str) -> Result<Option<Value>> {
-    let sql = format!("{} WHERE e.kind='delivery_check' AND e.target=?1 AND e.actor<>?1 AND e.work<>?2
-        AND e.invocation IS NOT NULL ORDER BY e.seq DESC LIMIT 1", super::EVENTS);
-    let Some(e) = db.query_row(&sql, [owner,work], Experience::row).optional()? else { return Ok(None) };
-    let body: Value = store::object(db, &e.digest)?;
-    Ok(Some(json!({"experience":e.metadata()["reference"], "work":e.work,"checked_by":e.actor,
-        "delivery":body["delivery"],"receipt":body["receipt"],"body_supplied":false})))
+    Ok((Link { call: issued.issue.invocation, operation: issued.operation, edition: edition.into(), issuer: issuer.into() }, matched))
 }

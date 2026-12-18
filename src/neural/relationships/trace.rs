@@ -1,5 +1,6 @@
 //! Offline evidence of what reached an observer's accepted decisions for one exact note.
 use super::{read_note, store, Result};
+use crate::neural::tray;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -37,11 +38,9 @@ pub fn trace(db: &Connection, reference: &str) -> Result<Value> {
         let whole = |resource: &Value| {
             resource["reference"] == reference && resource["record"] == note.body
         };
-        if data["context_recovery"].is_null() {
-            if data["your_relationship_notes"]
-                .as_array()
-                .into_iter()
-                .flatten()
+        if !tray::has_context_recovery(data) {
+            if tray::relationship_notes(data)
+                .iter()
                 .any(|r| r["reference"] == reference)
             {
                 cues += 1;
@@ -115,7 +114,7 @@ pub fn trace(db: &Connection, reference: &str) -> Result<Value> {
             row.get(4)?,
         );
         let snapshot: Value = store::object(db, &source)?;
-        if !snapshot["data"]["context_recovery"].is_null() {
+        if tray::has_context_recovery(&snapshot["data"]) {
             continue;
         }
         if let Some(shared) = super::super::context::supplied_resources(&snapshot["data"])

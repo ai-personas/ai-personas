@@ -1,6 +1,6 @@
 //! Select an STL by its original path in a retained ZIP. Nothing is unpacked
 //! onto the filesystem; reported mesh handles identify the member bytes.
-use super::{byte_digest, failure, store, Result};
+use super::{context, failure, store, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -13,13 +13,25 @@ pub(super) struct MeshInput {
 
 impl MeshInput {
     pub fn read(db: &Connection, reference: &str, path: Option<&str>, edition: Option<&str>) -> Result<Self> {
+        Self::read_for(db, None, reference, path, edition)
+    }
+
+    pub fn read_for(
+        db: &Connection,
+        actor: Option<&str>,
+        reference: &str,
+        path: Option<&str>,
+        edition: Option<&str>,
+    ) -> Result<Self> {
         let (digest, bytes) = if let Some(edition) = edition {
             let file = crate::neural::human_requests::Materials::open(db, edition)?.read(reference)?;
+            if actor.is_some() {
+                let _ = context::byte_resource_for(db, actor, &format!("object:{}", file.digest))?;
+            }
             (file.digest, file.bytes)
         } else {
-            let digest = byte_digest(db, reference)?;
-            let bytes = store::bytes(db, &digest)?;
-            (digest, bytes)
+            let resource = context::byte_resource_for(db, actor, reference)?;
+            (resource.digest, resource.bytes)
         };
         let Some(path) = path else {
             return Ok(Self {

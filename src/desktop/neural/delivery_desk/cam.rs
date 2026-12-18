@@ -2324,10 +2324,18 @@ impl App {
             .corner_radius(egui::CornerRadius::same(9))
             .inner_margin(egui::Margin::same(10))
             .shadow(pal.elevated_shadow());
+        let win_id = egui::Id::new(("issued-cam", &w.edition, &w.file));
+        let scrim_id = win_id.with("scrim");
+        let scrim_layer = egui::LayerId::new(egui::Order::Foreground, scrim_id);
+        let win_layer = egui::LayerId::new(egui::Order::Foreground, win_id);
         let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(scrim_layer, win_layer);
         let win_resp = egui::Window::new("CAM layer overlay")
-            .id(egui::Id::new(("issued-cam", &w.edition, &w.file)))
+            .id(win_id)
+            .order(egui::Order::Foreground)
             .title_bar(false)
+            .collapsible(false)
             .frame(modal_frame)
             .default_pos(rect.center() - default_size * 0.5_f32)
             .min_size(egui::vec2(260.0_f32, 220.0_f32).min(bounds))
@@ -2358,16 +2366,35 @@ impl App {
                         feedback = w.content(ui, actions, canvas_h);
                     });
             });
+        let top_fg_allows = win_resp.as_ref().is_some_and(|r| {
+            let layer_id = r.response.layer_id;
+            ctx.memory(|m| {
+                let areas = m.areas();
+                areas
+                    .top_layer_id(egui::Order::Foreground)
+                    .is_none_or(|top| {
+                        top == layer_id
+                            || top == scrim_layer
+                            || !areas.visible_layer_ids().contains(&top)
+                            || matches!(
+                                top.id,
+                                id if id == egui::Id::new("stage-tool-sheet")
+                                    || id == egui::Id::new("stage-tool-sheet-canvas")
+                                    || id == egui::Id::new("stage-tool-sheet-persona")
+                                    || id == egui::Id::new("stage-tool-sheet-usage")
+                            )
+                    })
+            })
+        });
         if !popup_open_before
             && !egui::Popup::is_any_open(ctx)
-            && !ctx.wants_keyboard_input()
-            && win_resp
-                .as_ref()
-                .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id))
             && self.dialog.is_none()
             && !self.workspace_find.open
             && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && (scrim_resp.clicked()
+                || (!ctx.wants_keyboard_input()
+                    && top_fg_allows
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {
             open = false;
         }

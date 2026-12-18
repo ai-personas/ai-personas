@@ -168,6 +168,8 @@ fn is_special_outcome_tool(tool: &str) -> bool {
             | "persona.read"
             | "command.install"
             | "web.fetch"
+            | "web.search"
+            | "web.browse"
             | "workspace.bundle"
             | "workspace.open"
             | "workspace.write"
@@ -187,6 +189,7 @@ fn is_special_outcome_tool(tool: &str) -> bool {
             | "asset.register"
             | "asset.import"
             | "asset.organize"
+            | "asset.feedback"
     )
 }
 
@@ -385,6 +388,19 @@ pub(super) fn tool_outcome(
             Some(false) => (outcome["failure"].as_str().unwrap_or("Computation failed").replace('_', " "), true),
             None => ("Computation outcome unavailable".to_owned(), true),
         }
+    } else if body["tool"] == "asset.feedback" {
+        let kind = result["kind"].as_str().unwrap_or("note");
+        let base = match kind {
+            "warning" => "Published active warning",
+            "resolved" => "Resolved warning",
+            _ => "Published field note",
+        };
+        let label = if let Some(asset) = result["asset"].as_str().filter(|s| !s.is_empty()) {
+            format!("{base} · {asset}")
+        } else {
+            base.to_owned()
+        };
+        (label, false)
     } else if body["tool"] == "host.start" && result["submitted"] == true {
         ("Job submitted".to_owned(), false)
     } else if body["tool"] == "host.cancel" && result["cancellation_requested"] == true {
@@ -484,6 +500,20 @@ pub(super) fn tool_outcome(
         }
         if result["reference"].is_string() {
             projection["retrieved_object"] = result["reference"].clone();
+        }
+    }
+    if body["tool"] == "asset.feedback" {
+        for key in [
+            "reference",
+            "asset",
+            "kind",
+            "recipient",
+            "recipient_kind",
+            "experience",
+        ] {
+            if !result[key].is_null() {
+                projection[key] = result[key].clone();
+            }
         }
     }
     if matches!(body["tool"].as_str(), Some("command.run" | "command.local")) {

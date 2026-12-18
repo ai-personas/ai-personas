@@ -3,7 +3,7 @@
 //! Purpose, Date/Time, and Flow-Ribbon attribution.
 use super::hardware::{format_remote_accelerator, RemoteAcceleratorKind};
 use super::pricing::{
-    colab_preset_for, compute_token_cost, infer_billing_mode_for_call, now_unix,
+    colab_preset_for, compute_token_cost_tiered, infer_billing_mode_for_call, now_unix,
     resolve_market_rate, state_base, utc_billing_month, AccountPlanStore, BillingMode,
     CloudDeployedInstance, CloudHostingConfig, CloudUsageSummary, ColabHostingConfig,
     ColabLiveSnapshot, ColabRuntimeUsage, ColabUsageSummary, CreditBurnAllocation, CreditKind,
@@ -189,17 +189,50 @@ pub fn workspace_stamp(workspace_dir: &Path) -> Option<FileStamp> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallKind {
     Decision,
-    Appraisal,
-    Comparison,
+    BlindTwinRehearsal,
 }
 
 impl CallKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Decision => "Decision",
-            Self::Appraisal => "Appraisal",
-            Self::Comparison => "Probe",
+            Self::BlindTwinRehearsal => "Blind Twin",
         }
+    }
+}
+
+/// Explicit per-call billed cost provenance (never fakes unmeasured/unknown spend as `$0.00`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CostObservation {
+    MeasuredUsd(f64),
+    EstimatedCatalogUsd { usd: f64, source: &'static str },
+    PlanIncluded,
+    ComputeUnits,
+    LocalPowerOnly,
+    Unknown { reason: &'static str },
+}
+
+impl CostObservation {
+    pub fn measured_usd(self) -> f64 {
+        match self {
+            Self::MeasuredUsd(usd) => usd,
+            _ => 0.0,
+        }
+    }
+
+    pub fn estimated_usd(self) -> f64 {
+        match self {
+            Self::EstimatedCatalogUsd { usd, .. } => usd,
+            _ => 0.0,
+        }
+    }
+
+    pub fn is_measured(self) -> bool {
+        matches!(self, Self::MeasuredUsd(_))
+    }
+
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown { .. })
     }
 }
 
@@ -323,9 +356,14 @@ pub struct CallRecord {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub cache_write_tokens: u64,
+    pub cache_write_1h_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
+    pub prompt_bytes: u64,
+    pub request_bytes: u64,
+    pub schema_bytes: u64,
+    pub stream_bytes: u64,
     pub tokens_reported: bool,
     pub cache_reported: bool,
     pub measured_decode_tok_s: Option<f64>,
@@ -338,6 +376,7 @@ pub struct CallRecord {
     pub is_colab_disconnect: bool,
     pub is_live: bool,
     pub is_abandoned: bool,
+    pub is_uncertain: bool,
     pub rate_limit: Option<RateLimitDiagnostic>,
 }
 
@@ -347,9 +386,9 @@ impl CallRecord {
     }
 
     /// True only for dispatched/completed/provider-failed calls that actually executed
-    /// against a provider (excludes live/in-flight rows and all abandoned/canceled/interrupted rows).
+    /// against a provider (excludes live/in-flight rows, abandoned/canceled rows, and Lane C uncertain rows).
     pub fn counts_for_inference_timing(&self) -> bool {
-        !self.is_live && !self.is_abandoned
+        !self.is_live && !self.is_abandoned && !self.is_uncertain
     }
 
     pub fn effective_output_tok_s(&self) -> Option<f64> {
@@ -720,12 +759,12 @@ fn is_mutable_invocation_state(state: &str) -> bool {
 fn is_abandoned_invocation_state(state: &str) -> bool {
     matches!(
         state,
-        "abandoned_preparation"
-            | "probe_canceled"
-            | "canceled_response"
-            | "interrupted"
-            | "uncertain"
+        "abandoned_preparation" | "probe_canceled" | "canceled_response" | "interrupted"
     )
+}
+
+fn is_uncertain_invocation_state(state: &str) -> bool {
+    state == "uncertain"
 }
 
 fn default_colab_account_sha256() -> String {
@@ -898,14 +937,42 @@ fn parse_invocation_row(
     let norm = normalize_receipt_usage(&transport_profile, &rec["usage"]);
     let input_tokens = norm.input_tokens.unwrap_or(0);
     let cached_input_tokens = norm.cached_input_tokens.unwrap_or(0).min(input_tokens);
-    let cache_write_tokens = norm.effective_cache_write_tokens();
+    let cache_write_1h_tokens = rec["usage"]["cache_write_1h_input_tokens"]
+        .as_u64()
+        .or(norm.cache_write_12h_input_tokens)
+        .unwrap_or(0);
+    let cache_write_5m_explicit = rec["usage"]["cache_write_5m_input_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let cache_write_tokens = norm
+        .effective_cache_write_tokens()
+        .max(cache_write_5m_explicit.saturating_add(cache_write_1h_tokens));
     let output_tokens = norm.output_tokens.unwrap_or(0);
     let reasoning_tokens = norm.reasoning_tokens.unwrap_or(0).min(output_tokens);
     let total_tokens = norm
         .total_tokens
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let prompt_bytes = rec["audit"]["prompt_bytes"]
+        .as_u64()
+        .or_else(|| rec["prompt_bytes"].as_u64())
+        .unwrap_or(0);
+    let request_bytes = rec["audit"]["request_bytes"]
+        .as_u64()
+        .or_else(|| rec["request_bytes"].as_u64())
+        .unwrap_or(0);
+    let schema_bytes = rec["audit"]["schema_bytes"]
+        .as_u64()
+        .or_else(|| rec["audit"]["response_schema_bytes"].as_u64())
+        .or_else(|| rec["schema_bytes"].as_u64())
+        .unwrap_or(0);
+    let stream_bytes = rec["stream_bytes_observed"]
+        .as_u64()
+        .or_else(|| rec["stream_progress"]["bytes_received"].as_u64())
+        .unwrap_or(0);
     let tokens_reported = norm.tokens_reported();
-    let cache_reported = norm.cache_reported();
+    let cache_reported = norm.cache_reported()
+        || rec["usage"]["cache_write_5m_input_tokens"].is_u64()
+        || rec["usage"]["cache_write_1h_input_tokens"].is_u64();
     let measured_decode_tok_s = rec["stream_progress"]["measured_decode_tok_s"]
         .as_f64()
         .filter(|v| v.is_finite() && *v > 0.0);
@@ -979,13 +1046,14 @@ fn parse_invocation_row(
 
     let is_live = is_mutable_invocation_state(&state);
     let is_abandoned = is_abandoned_invocation_state(&state);
+    let is_uncertain = is_uncertain_invocation_state(&state);
     let elapsed_ms = if state == "abandoned_preparation" {
         // Never dispatched to any provider: do not treat local preparation/lock wait
         // `(updated - created) * 1000` as inference latency.
         0
     } else {
         rec["elapsed_ms"].as_u64().unwrap_or_else(|| {
-            if is_abandoned {
+            if is_abandoned || is_uncertain {
                 0
             } else {
                 updated
@@ -996,10 +1064,8 @@ fn parse_invocation_row(
         })
     };
 
-    let kind = if inv_id.starts_with("appr-") {
-        CallKind::Appraisal
-    } else if inv_id.starts_with("probe-") || state.starts_with("probe_") {
-        CallKind::Comparison
+    let kind = if inv_id.starts_with("probe-") || state.starts_with("probe_") {
+        CallKind::BlindTwinRehearsal
     } else {
         CallKind::Decision
     };
@@ -1040,9 +1106,14 @@ fn parse_invocation_row(
         input_tokens,
         cached_input_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens,
         output_tokens,
         reasoning_tokens,
         total_tokens,
+        prompt_bytes,
+        request_bytes,
+        schema_bytes,
+        stream_bytes,
         tokens_reported,
         cache_reported,
         measured_decode_tok_s,
@@ -1055,6 +1126,7 @@ fn parse_invocation_row(
         is_colab_disconnect,
         is_live,
         is_abandoned,
+        is_uncertain,
         rate_limit,
     }
 }
@@ -1780,10 +1852,19 @@ impl TimeWindow {
 pub struct MetricBucket {
     pub calls: u64,
     pub accepted: u64,
-    pub appraisals: u64,
+    pub rehearsals: u64,
     pub rejected: u64,
     pub provider_failed: u64,
     pub abandoned: u64,
+    /// Crash-interrupted Lane C invocations (`state == "uncertain"`): dispatched before crash,
+    /// remote provider tokens & cost unknown. Kept strictly separate from `abandoned`.
+    pub uncertain_calls: u64,
+    /// Calls whose cost provenance is `CostObservation::Unknown`.
+    pub unreported_cost_calls: u64,
+    /// Dispatched/completed/failed/uncertain calls whose provider did not report token counts.
+    pub unreported_token_calls: u64,
+    /// Calls with an explicit provider-reported `actual_cost_microusd` (`CostObservation::MeasuredUsd`).
+    pub measured_cost_calls: u64,
     pub rate_limited_429: u64,
     pub colab_disconnects: u64,
     pub quota_hits: u64,
@@ -1796,11 +1877,15 @@ pub struct MetricBucket {
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
-    /// Provider-reported measured API charges (`actual_cost_microusd`).
+    pub prompt_bytes: u64,
+    pub request_bytes: u64,
+    pub schema_bytes: u64,
+    pub stream_bytes: u64,
+    /// Provider-reported measured API charges (`actual_cost_microusd`), kept strictly separate from `estimated_billed_usd`.
     pub measured_billed_usd: f64,
-    /// Estimated pay-per-token API charges where the provider did not report `actual_cost_microusd`.
+    /// Estimated pay-per-token API charges where the provider reported tokens without `actual_cost_microusd`.
     pub estimated_billed_usd: f64,
-    /// Total API spend (`measured_billed_usd + estimated_billed_usd`).
+    /// Total known API spend (`measured_billed_usd + estimated_billed_usd`); excludes `unreported_cost_calls`.
     pub actual_billed_usd: f64,
     pub market_equiv_usd: f64,
     pub uncached_equiv_usd: f64,
@@ -1845,15 +1930,41 @@ impl MetricBucket {
         self.estimated_billed_usd > 1e-9
     }
 
+    pub fn has_unknown_cost(&self) -> bool {
+        self.unreported_cost_calls > 0
+    }
+
+    pub fn has_unknown_tokens(&self) -> bool {
+        self.unreported_token_calls > 0
+    }
+
+    pub fn has_raw_bytes(&self) -> bool {
+        self.prompt_bytes > 0
+            || self.request_bytes > 0
+            || self.schema_bytes > 0
+            || self.stream_bytes > 0
+    }
+
     pub fn billed_provenance_label(&self) -> &'static str {
-        if self.has_measured_spend() && self.has_estimated_spend() {
-            "Measured + Est. API"
-        } else if self.has_measured_spend() {
-            "Measured API billed"
-        } else if self.has_estimated_spend() {
-            "Est. API billed"
-        } else {
-            "Charge unreported"
+        match (
+            self.has_measured_spend(),
+            self.has_estimated_spend(),
+            self.has_unknown_cost(),
+        ) {
+            (true, true, true) => "Measured + Est. (+ unknown)",
+            (true, true, false) => "Measured + Est. API",
+            (true, false, true) => "Measured + unknown",
+            (true, false, false) => "Measured API billed",
+            (false, true, true) => "Est. + unknown",
+            (false, true, false) => "Est. API billed",
+            (false, false, true) => "Cost unknown",
+            (false, false, false) => {
+                if self.measured_cost_calls > 0 {
+                    "Measured $0.00"
+                } else {
+                    "Charge unreported"
+                }
+            }
         }
     }
 
@@ -1864,16 +1975,16 @@ impl MetricBucket {
     fn accumulate(
         &mut self,
         c: &CallRecord,
-        measured_usd: f64,
-        estimated_usd: f64,
+        cost: CostObservation,
         breakdown: TokenCostBreakdown,
     ) {
         self.calls += 1;
         let mut is_in_flight = false;
         let mut is_abandoned = c.is_abandoned;
+        let mut is_uncertain = c.is_uncertain;
         match c.state.as_str() {
             "accepted" | "completed" => self.accepted += 1,
-            "probe_complete" => self.appraisals += 1,
+            "probe_complete" => self.rehearsals += 1,
             "rejected" | "probe_invalid" | "unverified_response" => {
                 self.rejected += 1;
                 self.wasted_rejected_tokens =
@@ -1885,22 +1996,36 @@ impl MetricBucket {
                 self.in_flight += 1;
                 is_in_flight = true;
             }
+            "uncertain" => {
+                self.uncertain_calls += 1;
+                is_uncertain = true;
+            }
             "abandoned_preparation"
             | "probe_canceled"
             | "canceled_response"
-            | "interrupted"
-            | "uncertain" => {
+            | "interrupted" => {
                 self.abandoned += 1;
                 is_abandoned = true;
             }
             _ => {
-                if c.is_abandoned {
+                if c.is_uncertain {
+                    self.uncertain_calls += 1;
+                } else if c.is_abandoned {
                     self.abandoned += 1;
                 } else if c.is_live {
                     self.in_flight += 1;
                     is_in_flight = true;
                 }
             }
+        }
+        if cost.is_measured() {
+            self.measured_cost_calls += 1;
+        }
+        if cost.is_unknown() {
+            self.unreported_cost_calls += 1;
+        }
+        if !c.tokens_reported && c.state != "abandoned_preparation" {
+            self.unreported_token_calls += 1;
         }
         if c.is_colab_disconnect {
             self.colab_disconnects += 1;
@@ -1926,6 +2051,12 @@ impl MetricBucket {
         self.output_tokens = self.output_tokens.saturating_add(c.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(c.reasoning_tokens);
         self.total_tokens = self.total_tokens.saturating_add(c.total_tokens);
+        self.prompt_bytes = self.prompt_bytes.saturating_add(c.prompt_bytes);
+        self.request_bytes = self.request_bytes.saturating_add(c.request_bytes);
+        self.schema_bytes = self.schema_bytes.saturating_add(c.schema_bytes);
+        self.stream_bytes = self.stream_bytes.saturating_add(c.stream_bytes);
+        let measured_usd = cost.measured_usd();
+        let estimated_usd = cost.estimated_usd();
         self.measured_billed_usd += measured_usd;
         self.estimated_billed_usd += estimated_usd;
         self.actual_billed_usd += measured_usd + estimated_usd;
@@ -1935,7 +2066,7 @@ impl MetricBucket {
         self.cache_write_surcharge_usd += breakdown.cache_write_surcharge_usd;
         // Maintain exact aggregate identity: uncached_equiv_usd - market_equiv_usd == net_cache_savings_usd.
         self.net_cache_savings_usd = self.uncached_equiv_usd - self.market_equiv_usd;
-        if !is_in_flight && !is_abandoned && c.elapsed_ms > 0 {
+        if !is_in_flight && !is_abandoned && !is_uncertain && c.elapsed_ms > 0 {
             self.elapsed_ms_total = self.elapsed_ms_total.saturating_add(c.elapsed_ms);
             self.latency_samples += 1;
         }
@@ -1998,6 +2129,8 @@ pub struct DayBucket {
     pub tokens: u64,
     pub cached_tokens: u64,
     pub actual_usd: f64,
+    pub unreported_cost_calls: u64,
+    pub unreported_token_calls: u64,
     pub market_usd: f64,
     pub rate_limited: u64,
     pub colab_disconnects: u64,
@@ -2018,6 +2151,8 @@ pub struct FlowNode {
     pub cached_tokens: u64,
     pub market_usd: f64,
     pub actual_usd: f64,
+    pub unreported_cost_calls: u64,
+    pub unreported_token_calls: u64,
     pub calls: u64,
     pub span_label: String,
     pub quota_blocked: bool,
@@ -2121,6 +2256,8 @@ pub struct SeriesPoint {
     pub output_tokens: u64,
     pub cache_ratio: Option<f32>,
     pub actual_usd: f64,
+    pub unreported_cost_calls: u64,
+    pub unreported_token_calls: u64,
     pub market_usd: f64,
     pub calls: u64,
     pub rate_limited: u64,
@@ -2273,7 +2410,6 @@ pub(crate) struct TopBarColabHint {
     pub colab_only: bool,
     pub colab_configured_empty: bool,
     pub accelerator_label: Option<String>,
-    pub estimated_cu_burned: f64,
     pub live_balance_cu: Option<f64>,
     pub live_consumption_rate_hourly: Option<f64>,
     pub colab_tok_s: Option<f64>,
@@ -2313,8 +2449,8 @@ pub struct EnrichedCall {
     pub raw: Arc<CallRecord>,
     pub account_display: String,
     pub billing_mode: BillingMode,
+    pub cost_observation: CostObservation,
     pub actual_usd: f64,
-    pub actual_is_measured: bool,
     pub market_equiv_usd: f64,
     pub net_cache_savings_usd: f64,
     pub gross_cache_read_savings_usd: f64,
@@ -2674,10 +2810,8 @@ struct PrecomputedCall<'a> {
     billing: BillingMode,
     rate_idx: usize,
     breakdown: TokenCostBreakdown,
-    measured_usd: f64,
-    estimated_usd: f64,
+    cost_observation: CostObservation,
     effective_actual: f64,
-    actual_is_measured: bool,
     acct_idx: usize,
 }
 
@@ -3011,26 +3145,47 @@ fn precompute_scope_calls<'a>(
             rate_list.push(resolve_market_rate(&c.model, ctx.catalog, ctx.config));
             idx
         });
-        let breakdown = compute_token_cost(
+        let cache_write_5m = c.cache_write_tokens.saturating_sub(c.cache_write_1h_tokens);
+        let breakdown = compute_token_cost_tiered(
             c.input_tokens,
             c.cached_input_tokens,
-            c.cache_write_tokens,
+            cache_write_5m,
+            c.cache_write_1h_tokens,
             c.output_tokens,
             &rate_list[rate_idx].rate,
         );
-        let (measured_usd, estimated_usd, actual_is_measured) = match billing {
-            BillingMode::FreeApi
-            | BillingMode::SubscriptionOAuth
-            | BillingMode::LocalSelfHosted
-            | BillingMode::CloudSelfHosted
-            | BillingMode::ColabCompute => (0.0, 0.0, true),
-            BillingMode::PayPerToken => match c.actual_cost_microusd {
-                Some(micro) => (micro as f64 / 1_000_000.0, 0.0, true),
-                None if c.tokens_reported => (0.0, breakdown.market_equiv_usd, false),
-                None => (0.0, 0.0, true),
-            },
+        let cost_observation = if let Some(micro) = c.actual_cost_microusd {
+            CostObservation::MeasuredUsd(micro as f64 / 1_000_000.0)
+        } else if c.is_uncertain {
+            CostObservation::Unknown {
+                reason: "Dispatched before crash — remote provider tokens & cost unknown",
+            }
+        } else if c.is_live {
+            CostObservation::Unknown {
+                reason: "In-flight call — provider cost not yet reported",
+            }
+        } else if c.is_abandoned {
+            CostObservation::Unknown {
+                reason: "Abandoned or canceled — provider charge unreported",
+            }
+        } else if !c.tokens_reported {
+            CostObservation::Unknown {
+                reason: "Provider did not report cost or token usage",
+            }
+        } else {
+            match billing {
+                BillingMode::FreeApi
+                | BillingMode::SubscriptionOAuth
+                | BillingMode::CloudSelfHosted => CostObservation::PlanIncluded,
+                BillingMode::ColabCompute => CostObservation::ComputeUnits,
+                BillingMode::LocalSelfHosted => CostObservation::LocalPowerOnly,
+                BillingMode::PayPerToken => CostObservation::EstimatedCatalogUsd {
+                    usd: breakdown.market_equiv_usd,
+                    source: rate_list[rate_idx].source.label(),
+                },
+            }
         };
-        let effective_actual = measured_usd + estimated_usd;
+        let effective_actual = cost_observation.measured_usd() + cost_observation.estimated_usd();
         let acct_idx = *acct_map
             .entry((
                 c.account_key.as_str(),
@@ -3060,10 +3215,8 @@ fn precompute_scope_calls<'a>(
             billing,
             rate_idx,
             breakdown,
-            measured_usd,
-            estimated_usd,
+            cost_observation,
             effective_actual,
-            actual_is_measured,
             acct_idx,
         });
     }
@@ -3134,7 +3287,7 @@ fn accumulate_account_row(
     acct_entry
         .row
         .metrics
-        .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        .accumulate(c, pc.cost_observation, pc.breakdown);
     acct_entry.models.insert(c.model.clone());
     if let Some(rt) = &c.colab_runtime {
         let preset = colab_preset_for(&rt.accelerator, rt.high_mem);
@@ -3178,7 +3331,7 @@ fn accumulate_account_row(
     ap.first_unix = ap.first_unix.min(c.created_unix);
     ap.last_unix = ap.last_unix.max(c_end);
     ap.metrics
-        .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        .accumulate(c, pc.cost_observation, pc.breakdown);
 }
 
 fn accumulate_flow_links(
@@ -3189,7 +3342,7 @@ fn accumulate_flow_links(
 ) {
     let mkey = (c.model.clone(), c.provider_label.clone());
     let tkey = (c.workspace_dir.clone(), c.work_id.clone());
-    let is_failed = c.state == "provider_failed";
+    let is_failed = matches!(c.state.as_str(), "provider_failed" | "failed");
 
     let am = flow_acct_model
         .entry((c.account_key.clone(), mkey.clone()))
@@ -3243,7 +3396,7 @@ fn accumulate_provider_row(
             last_call_unix: 0,
         });
     prow.metrics
-        .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        .accumulate(c, pc.cost_observation, pc.breakdown);
     if c_end >= prow.last_call_unix {
         prow.last_call_unix = c_end;
         prow.billing_mode = billing;
@@ -3287,7 +3440,7 @@ fn accumulate_model_row(
     mrow.first_unix = mrow.first_unix.min(c.created_unix);
     mrow.last_unix = mrow.last_unix.max(c_end);
     mrow.metrics
-        .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        .accumulate(c, pc.cost_observation, pc.breakdown);
 }
 
 fn accumulate_task_row(
@@ -3319,7 +3472,7 @@ fn accumulate_task_row(
     });
     trow.first_call_unix = trow.first_call_unix.min(c.created_unix);
     trow.metrics
-        .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        .accumulate(c, pc.cost_observation, pc.breakdown);
     if c_end >= trow.last_call_unix {
         trow.last_call_unix = c_end;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
@@ -3364,7 +3517,7 @@ fn accumulate_persona_row(
     acc.row.last_unix = acc.row.last_unix.max(c_end);
     acc.row
         .metrics
-        .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        .accumulate(c, pc.cost_observation, pc.breakdown);
 }
 
 fn accumulate_workspace_row(
@@ -3400,7 +3553,7 @@ fn accumulate_workspace_row(
         wrow.first_call_unix = c.created_unix;
     }
     wrow.metrics
-        .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        .accumulate(c, pc.cost_observation, pc.breakdown);
     if c_end >= wrow.last_call_unix {
         wrow.last_call_unix = c_end;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
@@ -3689,11 +3842,11 @@ fn aggregate_accounts_and_dimensions(
         let (acct_display, safe_key_lbl) = &acct_list[pc.acct_idx];
         let c_end = c.updated_unix.max(c.created_unix);
 
-        total.accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        total.accumulate(c, pc.cost_observation, pc.breakdown);
         by_billing
             .entry(pc.billing)
             .or_default()
-            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+            .accumulate(c, pc.cost_observation, pc.breakdown);
 
         accumulate_account_row(
             &mut account_map,
@@ -3733,8 +3886,8 @@ fn aggregate_accounts_and_dimensions(
             raw: Arc::clone(pc.call),
             account_display: acct_display.clone(),
             billing_mode: pc.billing,
+            cost_observation: pc.cost_observation,
             actual_usd: pc.effective_actual,
-            actual_is_measured: pc.actual_is_measured,
             market_equiv_usd: pc.breakdown.market_equiv_usd,
             net_cache_savings_usd: pc.breakdown.net_cache_savings_usd,
             gross_cache_read_savings_usd: pc.breakdown.gross_cache_read_savings_usd,
@@ -3956,7 +4109,6 @@ fn record_topbar_hints_if_applicable(
                     colab_only,
                     colab_configured_empty,
                     accelerator_label: accel_label,
-                    estimated_cu_burned: colab_summary.estimated_cu_burned,
                     live_balance_cu: colab_summary.live_balance_cu,
                     live_consumption_rate_hourly,
                     colab_tok_s,
@@ -3993,7 +4145,6 @@ fn record_topbar_hints_if_applicable(
                     colab_only,
                     colab_configured_empty,
                     accelerator_label: accel_label,
-                    estimated_cu_burned: colab_summary.estimated_cu_burned,
                     live_balance_cu: colab_summary.live_balance_cu,
                     live_consumption_rate_hourly,
                     colab_tok_s,
@@ -5056,6 +5207,8 @@ fn aggregate_daily_series(
         tokens: u64,
         cached: u64,
         actual_usd: f64,
+        unreported_cost_calls: u64,
+        unreported_token_calls: u64,
         market_usd: f64,
         rl: u64,
         colab_dc: u64,
@@ -5079,6 +5232,8 @@ fn aggregate_daily_series(
             tokens: 0,
             cached: 0,
             actual_usd: 0.0,
+            unreported_cost_calls: 0,
+            unreported_token_calls: 0,
             market_usd: 0.0,
             rl: 0,
             colab_dc: 0,
@@ -5091,6 +5246,12 @@ fn aggregate_daily_series(
         acc.tokens = acc.tokens.saturating_add(c.total_tokens);
         acc.cached = acc.cached.saturating_add(c.cached_input_tokens);
         acc.actual_usd += pc.effective_actual;
+        if pc.cost_observation.is_unknown() {
+            acc.unreported_cost_calls += 1;
+        }
+        if !c.tokens_reported && c.state != "abandoned_preparation" {
+            acc.unreported_token_calls += 1;
+        }
         acc.market_usd += pc.breakdown.market_equiv_usd;
         if c.is_colab_disconnect {
             acc.colab_dc += 1;
@@ -5119,6 +5280,8 @@ fn aggregate_daily_series(
                 tokens: d.tokens,
                 cached_tokens: d.cached,
                 actual_usd: d.actual_usd,
+                unreported_cost_calls: d.unreported_cost_calls,
+                unreported_token_calls: d.unreported_token_calls,
                 market_usd: d.market_usd,
                 rate_limited: d.rl,
                 colab_disconnects: d.colab_dc,
@@ -5174,6 +5337,8 @@ fn build_flow_graph(
                 cached_tokens: a.metrics.cached_input_tokens,
                 market_usd: a.metrics.market_equiv_usd,
                 actual_usd: a.metrics.actual_billed_usd,
+                unreported_cost_calls: a.metrics.unreported_cost_calls,
+                unreported_token_calls: a.metrics.unreported_token_calls,
                 calls: a.metrics.calls,
                 span_label: fmt_span(a.first_used_unix, a.last_used_unix),
                 quota_blocked: a.quota_blocked_now,
@@ -5216,6 +5381,8 @@ fn build_flow_graph(
                 cached_tokens: m.metrics.cached_input_tokens,
                 market_usd: m.metrics.market_equiv_usd,
                 actual_usd: m.metrics.actual_billed_usd,
+                unreported_cost_calls: m.metrics.unreported_cost_calls,
+                unreported_token_calls: m.metrics.unreported_token_calls,
                 calls: m.metrics.calls,
                 span_label: fmt_span(m.first_unix, m.last_unix),
                 quota_blocked: false,
@@ -5273,6 +5440,8 @@ fn build_flow_graph(
                 cached_tokens: t.metrics.cached_input_tokens,
                 market_usd: t.metrics.market_equiv_usd,
                 actual_usd: t.metrics.actual_billed_usd,
+                unreported_cost_calls: t.metrics.unreported_cost_calls,
+                unreported_token_calls: t.metrics.unreported_token_calls,
                 calls: t.metrics.calls,
                 span_label: fmt_span(t.first_call_unix, t.last_call_unix),
                 quota_blocked: t.quota_blocked_now,
@@ -5359,6 +5528,8 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
         let mut inp_cached = 0_u64;
         let mut out_tok = 0_u64;
         let mut actual_usd = 0.0_f64;
+        let mut unreported_cost_calls = 0_u64;
+        let mut unreported_token_calls = 0_u64;
         let mut usd = 0.0_f64;
         let mut rl = 0_u64;
         let mut colab_dc = 0_u64;
@@ -5372,6 +5543,12 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             inp_cached = inp_cached.saturating_add(item.raw.cached_input_tokens);
             out_tok = out_tok.saturating_add(item.raw.output_tokens);
             actual_usd += item.actual_usd;
+            if item.cost_observation.is_unknown() {
+                unreported_cost_calls += 1;
+            }
+            if !item.raw.tokens_reported && item.raw.state != "abandoned_preparation" {
+                unreported_token_calls += 1;
+            }
             usd += item.market_equiv_usd;
             if item.raw.is_colab_disconnect {
                 colab_dc += 1;
@@ -5413,6 +5590,8 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             output_tokens: out_tok,
             cache_ratio,
             actual_usd,
+            unreported_cost_calls,
+            unreported_token_calls,
             market_usd: usd,
             calls: slice.len() as u64,
             rate_limited: rl,

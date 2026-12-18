@@ -91,11 +91,57 @@ fn file_contents(db: &Connection, materials: &Materials<'_>, (path, reference): 
     Ok((entry, bytes))
 }
 
-fn package_files(db: &Connection, materials: &Materials<'_>, refs: &[String], writer: &mut File) -> Result<Vec<SheetFile>> {
+fn finalize_export_border(
+    border: &str,
+    surface: &str,
+    included: Vec<String>,
+    scan: &crate::secret_hygiene::ScanReport,
+    allow_secrets: bool,
+) -> Result<crate::secret_hygiene::ExportBorderReport> {
+    let excluded_local_only = vec![
+        "workspace database (neural.sqlite)".to_owned(),
+        "provider credentials, key files, and host environment".to_owned(),
+        "host working directory".to_owned(),
+        "private persona memory, context snapshots, and unattached files".to_owned(),
+    ];
+    if scan.is_clean() {
+        Ok(crate::secret_hygiene::ExportBorderReport::clean(
+            border,
+            included,
+            excluded_local_only,
+        ))
+    } else if allow_secrets {
+        Ok(crate::secret_hygiene::ExportBorderReport::overridden(
+            border,
+            included,
+            excluded_local_only,
+            scan.findings.len(),
+        ))
+    } else {
+        Err(failure(scan.format_block_error(
+            surface,
+            "Remove secrets from the exported artifacts or sheet, or explicitly override with allow_secrets=true.",
+        )))
+    }
+}
+
+fn package_files(
+    db: &Connection,
+    materials: &Materials<'_>,
+    refs: &[String],
+    writer: &mut File,
+    live_secrets: &crate::secret_hygiene::LiveSecretSet,
+    scan: &mut crate::secret_hygiene::ScanReport,
+) -> Result<Vec<SheetFile>> {
     let mut zip = zip::ZipWriter::new(writer);
     let mut entries = Vec::new();
     for member in files(db, refs)? {
         let (entry, bytes) = file_contents(db, materials, member)?;
+        scan.merge(crate::secret_hygiene::scan_bytes(
+            &entry.path,
+            &bytes,
+            live_secrets,
+        ));
         zip.start_file(&entry.path, zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated).large_file(entry.bytes >= u32::MAX as u64))?;
         zip.write_all(&bytes)?;
@@ -108,15 +154,42 @@ fn package_files(db: &Connection, materials: &Materials<'_>, refs: &[String], wr
 /// One-based slip number from an exact accepted issue. Never infer a recipient,
 /// flatten a directory tree, send to a network destination or change work state.
 pub fn export_dispatch(db: &Connection, reference: &str, number: usize, destination: &Path) -> Result<Value> {
-    save_dispatch(db, reference, number, destination, false)
+    save_dispatch(db, reference, number, destination, false, false)
+}
+
+pub fn export_dispatch_with_options(
+    db: &Connection,
+    reference: &str,
+    number: usize,
+    destination: &Path,
+    allow_secrets: bool,
+) -> Result<Value> {
+    save_dispatch(db, reference, number, destination, false, allow_secrets)
 }
 
 /// A printable single-recipient packet; even a shop ZIP travels as its original file.
 pub fn export_dispatch_packet(db: &Connection, reference: &str, number: usize, destination: &Path) -> Result<Value> {
-    save_dispatch(db, reference, number, destination, true)
+    save_dispatch(db, reference, number, destination, true, false)
 }
 
-fn save_dispatch(db: &Connection, reference: &str, number: usize, destination: &Path, packet: bool) -> Result<Value> {
+pub fn export_dispatch_packet_with_options(
+    db: &Connection,
+    reference: &str,
+    number: usize,
+    destination: &Path,
+    allow_secrets: bool,
+) -> Result<Value> {
+    save_dispatch(db, reference, number, destination, true, allow_secrets)
+}
+
+fn save_dispatch(
+    db: &Connection,
+    reference: &str,
+    number: usize,
+    destination: &Path,
+    packet: bool,
+    allow_secrets: bool,
+) -> Result<Value> {
     let edition = Edition::open(db, reference)?;
     let package = SheetDelivery::deserialize(&edition.verified.issue.record.body)?;
     let issuer = edition.verified.issuer_label.clone();
@@ -125,6 +198,9 @@ fn save_dispatch(db: &Connection, reference: &str, number: usize, destination: &
         edition_notes::Notice::from_entries(&after_issue::at_export(db, &edition.verified, after_issue::Records::All)?)
     } else { edition_notes::Notice::default() };
     let materials = Materials(Selection::Delivery(edition));
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    let mut scan = crate::secret_hygiene::ScanReport::default();
+    let mut included = Vec::new();
     let parent = archive::parent(destination);
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     let (format, entries) = if packet {
@@ -133,12 +209,25 @@ fn save_dispatch(db: &Connection, reference: &str, number: usize, destination: &
         let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for member in files(db, &slip.artifacts)? {
             let (entry, bytes) = file_contents(db, &materials, member)?;
-            zip.start_file(format!("Files/{}", entry.path), options.large_file(entry.bytes >= u32::MAX as u64))?;
+            let member_path = format!("Files/{}", entry.path);
+            scan.merge(crate::secret_hygiene::scan_bytes(
+                &member_path,
+                &bytes,
+                &live_secrets,
+            ));
+            included.push(member_path.clone());
+            zip.start_file(member_path, options.large_file(entry.bytes >= u32::MAX as u64))?;
             zip.write_all(&bytes)?;
             entries.push(entry);
         }
         let html = sheet::recipient(&package, issuer.as_deref().unwrap_or(&package.owner),
             number, slip, reference, &entries, &notice);
+        scan.merge(crate::secret_hygiene::scan_text(
+            "Dispatch.html",
+            &html,
+            &live_secrets,
+        ));
+        included.push("Dispatch.html".to_owned());
         zip.start_file("Dispatch.html", options.large_file(html.len() as u64 >= u32::MAX as u64))?;
         zip.write_all(html.as_bytes())?;
         zip.finish()?;
@@ -146,33 +235,97 @@ fn save_dispatch(db: &Connection, reference: &str, number: usize, destination: &
     } else if slip.artifacts.len() == 1 {
         let member = files(db, &slip.artifacts)?.pop().ok_or_else(|| failure("Missing dispatch file"))?;
         let (entry, bytes) = file_contents(db, &materials, member)?;
+        scan.merge(crate::secret_hygiene::scan_bytes(
+            &entry.path,
+            &bytes,
+            &live_secrets,
+        ));
+        included.push(entry.path.clone());
         temp.write_all(&bytes)?;
         ("original_file", vec![entry])
     } else {
-        ("files_zip", package_files(db, &materials, &slip.artifacts, temp.as_file_mut())?)
+        let entries = package_files(
+            db,
+            &materials,
+            &slip.artifacts,
+            temp.as_file_mut(),
+            &live_secrets,
+            &mut scan,
+        )?;
+        included.extend(entries.iter().map(|e| e.path.clone()));
+        ("files_zip", entries)
     };
+    let export_border = finalize_export_border(
+        if packet { "dispatch_packet" } else { "dispatch" },
+        if packet {
+            "dispatch packet export"
+        } else {
+            "dispatch export"
+        },
+        included,
+        &scan,
+        allow_secrets,
+    )?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(destination)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
-    Ok(json!({"delivery":reference,"dispatch":number,"recipient":slip.recipient,
-        "format":format,"file":destination,"artifacts":entries}))
+    Ok(json!({
+        "delivery": reference,
+        "dispatch": number,
+        "recipient": slip.recipient,
+        "format": format,
+        "file": destination,
+        "artifacts": entries,
+        "export_border": export_border,
+    }))
 }
 
 pub fn export_package(db: &Connection, reference: &str, destination: &Path) -> Result<Value> {
+    export_package_with_options(db, reference, destination, false)
+}
+
+pub fn export_package_with_options(
+    db: &Connection,
+    reference: &str,
+    destination: &Path,
+    allow_secrets: bool,
+) -> Result<Value> {
     let materials = Materials::open(db, reference)?;
     let refs = materials.members()?;
     if refs.is_empty() {
         return Err(failure("This request has no attached files"));
     }
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    let mut scan = crate::secret_hygiene::ScanReport::default();
     let parent = archive::parent(destination);
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    let entries = package_files(db, &materials, &refs, temp.as_file_mut())?;
+    let entries = package_files(
+        db,
+        &materials,
+        &refs,
+        temp.as_file_mut(),
+        &live_secrets,
+        &mut scan,
+    )?;
+    let included = entries.iter().map(|e| e.path.clone()).collect();
+    let export_border = finalize_export_border(
+        "package_zip",
+        "package ZIP export",
+        included,
+        &scan,
+        allow_secrets,
+    )?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(destination)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
-    Ok(json!({"package":reference,"file":destination,"artifacts":entries}))
+    Ok(json!({
+        "package": reference,
+        "file": destination,
+        "artifacts": entries,
+        "export_border": export_border,
+    }))
 }
 
 /// Today's register and the materials of the selected edition are independent
@@ -270,8 +423,21 @@ fn request_sheet(
 /// Publish the same printable sheet and exact attachments in either transport.
 /// In ZIP form the sheet's relative link to Files.zip still works after unpacking.
 pub fn export_handoff(db: &Connection, reference: &str, destination: &Path, format: HandoffFormat) -> Result<Value> {
+    export_handoff_with_options(db, reference, destination, format, false)
+}
+
+pub fn export_handoff_with_options(
+    db: &Connection,
+    reference: &str,
+    destination: &Path,
+    format: HandoffFormat,
+    allow_secrets: bool,
+) -> Result<Value> {
     let selected = Materials::open(db, reference)?;
     let refs = selected.members()?;
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    let mut scan = crate::secret_hygiene::ScanReport::default();
+    let mut included = Vec::new();
     let parent = archive::parent(destination);
     let stage = tempfile::Builder::new()
         .prefix(".personas-handoff-")
@@ -280,7 +446,8 @@ pub fn export_handoff(db: &Connection, reference: &str, destination: &Path, form
     let mut archive = None;
     if !refs.is_empty() {
         let mut zip = File::create_new(stage.path().join("Files.zip"))?;
-        files = package_files(db, &selected, &refs, &mut zip)?;
+        files = package_files(db, &selected, &refs, &mut zip, &live_secrets, &mut scan)?;
+        included.extend(files.iter().map(|e| format!("Files.zip!{}", e.path)));
         zip.sync_all()?;
         archive = Some("Files.zip");
     }
@@ -288,6 +455,18 @@ pub fn export_handoff(db: &Connection, reference: &str, destination: &Path, form
         Selection::Delivery(edition) => ("Delivery.html", delivery_sheet::render(db, &edition.verified, &files)?),
         Selection::Request { record, origin, .. } => ("Request.html", request_sheet(db, record, origin, &files)?),
     };
+    scan.merge(crate::secret_hygiene::scan_text(name, &html, &live_secrets));
+    included.push(name.to_owned());
+    let export_border = finalize_export_border(
+        match format {
+            HandoffFormat::Folder => "handoff_folder",
+            HandoffFormat::Zip => "handoff_zip",
+        },
+        "handoff export",
+        included,
+        &scan,
+        allow_secrets,
+    )?;
     let mut document = File::create_new(stage.path().join(name))?;
     document.write_all(html.as_bytes())?;
     document.sync_all()?;
@@ -325,5 +504,6 @@ pub fn export_handoff(db: &Connection, reference: &str, destination: &Path, form
     receipt["sheet"] = json!(name);
     receipt["archive"] = json!(archive);
     receipt["file_count"] = json!(files.len());
+    receipt["export_border"] = json!(export_border);
     Ok(receipt)
 }

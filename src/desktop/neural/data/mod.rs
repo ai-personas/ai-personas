@@ -139,6 +139,7 @@ struct AssetsSignature {
     heads: Vec<(String, i64, String)>,
     historical_refs: BTreeSet<String>,
     blob_meta: Vec<(Option<i64>, Option<String>)>,
+    feedback_sig: (i64, i64),
 }
 
 impl AssetsSignature {
@@ -330,6 +331,7 @@ pub(super) struct Monitor {
     live_preemptions: u8,
     last_cursor: i64,
     last_active: Vec<Value>,
+    last_uncertain_calls: Vec<Value>,
     last_active_effects: Vec<Value>,
     working_directory: PathBuf,
     last_toolchain_scan: Option<std::time::Instant>,

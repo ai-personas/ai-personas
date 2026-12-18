@@ -1,7 +1,7 @@
 //! Distinguish the action we can trace now from the action card, if any,
 //! supplied alongside a human report in the first verified receiving decision.
 use super::{context::Snapshot, failure, Connection, Event, Result};
-use crate::neural::{character_paths, experience};
+use crate::neural::{character_paths, experience, tray};
 use serde_json::{json, Value};
 
 pub(super) struct Asking {
@@ -21,7 +21,7 @@ impl Asking {
     }
 
     pub(super) fn received(&mut self, input: &Snapshot) {
-        let mut matches = input.data["development"]["action_results"]
+        let mut matches = tray::development_view(&input.data)["action_results"]
             .as_array()
             .into_iter()
             .flatten()

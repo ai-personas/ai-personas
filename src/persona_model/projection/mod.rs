@@ -3,14 +3,12 @@
 //! active feature contract, owned weights, and forward arithmetic—never from seed
 //! prose, hardcoded actions, or host-selected decisions.
 
-
 use super::{
     clean_zero, relu, Evaluation, FeatureContract, ForwardPass, ModelPackage, Output, Parameter,
     Result, Tensor,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 /// Human-readable representation of a persona's own sparse parameters so the
 /// persona can inspect and author named-axis revisions without computing raw
@@ -95,9 +93,157 @@ pub fn character_state(
     character_state_with_history(package, contract, current, baseline, contextual, None, None)
 }
 
+fn build_inclinations(
+    contract: &FeatureContract,
+    baseline: &Evaluation,
+    active_eval: &Evaluation,
+) -> serde_json::Map<String, Value> {
+    let mut inclinations = serde_json::Map::new();
+    for axis in &contract.outputs {
+        let base_val = baseline
+            .outputs
+            .get(&axis.id)
+            .map(|o| clean_zero(o.value))
+            .unwrap_or(0.0);
+        let now_val = active_eval
+            .outputs
+            .get(&axis.id)
+            .map(|o| clean_zero(o.value))
+            .unwrap_or(base_val);
+        let now_r = round3(now_val);
+        let base_r = round3(base_val);
+        let delta_r = round3(now_val - base_val);
+        let mut entry = serde_json::Map::new();
+        entry.insert("value".into(), json!(now_r));
+        entry.insert("baseline".into(), json!(base_r));
+        if delta_r != 0.0 {
+            entry.insert("delta".into(), json!(delta_r));
+        }
+        inclinations.insert(axis.id.clone(), Value::Object(entry));
+    }
+    inclinations
+}
+
+/// Strictly blinded compass projection for matched blind-twin assessment arms.
+/// Emits ONLY `{basis, weather: {status, features (value & known ONLY — zero
+/// evidence handles or interpretation prose)}, inclinations: {axis: {value,
+/// baseline, delta?}}}` — stripping `package`, `weight_digest`, `epoch`, and
+/// `wired_inputs` so blind twin arms never leak which weights were edited.
+pub fn blind_twin_compass(
+    contract: &FeatureContract,
+    base_eval: &Evaluation,
+    contextual_eval: Option<&Evaluation>,
+    weather_status: &str,
+) -> Value {
+    let basis = if contextual_eval.is_some() {
+        "contextual"
+    } else {
+        "baseline_all_unknown"
+    };
+
+    let mut features = serde_json::Map::new();
+    if let Some(eval) = contextual_eval {
+        for (axis_id, feat) in &eval.appraisal.features {
+            if let Some(val) = feat.value {
+                features.insert(
+                    axis_id.clone(),
+                    json!({
+                        "value": round3(val),
+                        "known": true,
+                    }),
+                );
+            }
+        }
+    }
+
+    let active_eval = contextual_eval.unwrap_or(base_eval);
+    let inclinations = build_inclinations(contract, base_eval, active_eval);
+
+    json!({
+        "basis": basis,
+        "weather": {
+            "status": weather_status,
+            "features": Value::Object(features),
+        },
+        "inclinations": Value::Object(inclinations),
+    })
+}
+
+/// Canonical Tray 1 (`compass`) projection emitting one zero-duplication JSON
+/// object combining package identity, active weather inputs, evaluated
+/// inclinations against baseline, and wired input-to-output connections.
+#[allow(clippy::too_many_arguments)]
+pub fn tray_1_compass(
+    package: &ModelPackage,
+    contract: &FeatureContract,
+    epoch: u64,
+    baseline: &Evaluation,
+    contextual: Option<&Evaluation>,
+    weather_status: &str,
+    changed_dependencies: &[Value],
+    evaluation_ref: Option<&str>,
+    recorded_at_unix: Option<i64>,
+) -> Value {
+    let package_digest = package
+        .digest()
+        .unwrap_or_else(|_| baseline.model.clone());
+    let weight_digest = package.numerical_digest(contract).ok();
+    let basis = if contextual.is_some() {
+        "contextual"
+    } else {
+        "baseline_all_unknown"
+    };
+
+    let mut features = serde_json::Map::new();
+    if let Some(eval) = contextual {
+        for (axis_id, feat) in &eval.appraisal.features {
+            if let Some(val) = feat.value {
+                features.insert(
+                    axis_id.clone(),
+                    json!({
+                        "value": round3(val),
+                        "known": true,
+                        "evidence": feat.evidence,
+                    }),
+                );
+            }
+        }
+    }
+
+    let weather = json!({
+        "status": weather_status,
+        "reference": evaluation_ref,
+        "recorded_at_unix": recorded_at_unix,
+        "features": Value::Object(features),
+        "omitted_inputs": "unknown (0.00, known=0)",
+        "changed_dependencies": changed_dependencies,
+    });
+
+    let active_eval = contextual.unwrap_or(baseline);
+    let inclinations = build_inclinations(contract, baseline, active_eval);
+
+    let wired_inputs: BTreeMap<String, Vec<String>> = package
+        .appraisal_connections(contract)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(input, outputs)| (input, outputs.into_iter().collect()))
+        .collect();
+
+    json!({
+        "package": package_digest,
+        "weight_digest": weight_digest,
+        "epoch": epoch,
+        "basis": basis,
+        "weather": weather,
+        "inclinations": Value::Object(inclinations),
+        "wired_inputs": wired_inputs,
+    })
+}
+
 /// Numerical character projection incorporating optional prior evaluation history
 /// (for fresh `recent_shifts`) and `appraisal_age_decisions` (decisions elapsed
 /// since the current contextual appraisal was recorded).
+#[allow(clippy::too_many_arguments)]
 pub fn character_state_with_history(
     package: &ModelPackage,
     contract: &FeatureContract,
@@ -107,78 +253,6 @@ pub fn character_state_with_history(
     previous: Option<&Evaluation>,
     appraisal_age_decisions: Option<u64>,
 ) -> Result<Value> {
-    character_state_with_history_impl(
-        package,
-        contract,
-        current,
-        baseline,
-        contextual,
-        previous,
-        appraisal_age_decisions,
-        Some(15),
-    )
-}
-
-/// Legacy v14 character state projection retained for exact byte-level
-/// verification of historical `REPLAY_PROJECTION == 14` assessments and
-/// v14 decision snapshots.
-pub fn character_state_with_history_v14(
-    package: &ModelPackage,
-    contract: &FeatureContract,
-    current: &Evaluation,
-    baseline: &Evaluation,
-    contextual: bool,
-    previous: Option<&Evaluation>,
-    appraisal_age_decisions: Option<u64>,
-) -> Result<Value> {
-    character_state_with_history_impl(
-        package,
-        contract,
-        current,
-        baseline,
-        contextual,
-        previous,
-        appraisal_age_decisions,
-        Some(14),
-    )
-}
-
-/// Legacy v13 character state projection retained for exact byte-level
-/// verification of historical `REPLAY_PROJECTION` 12..=13 assessments and
-/// v12..=v13 decision snapshots.
-pub fn character_state_with_history_v13(
-    package: &ModelPackage,
-    contract: &FeatureContract,
-    current: &Evaluation,
-    baseline: &Evaluation,
-    contextual: bool,
-    previous: Option<&Evaluation>,
-    appraisal_age_decisions: Option<u64>,
-) -> Result<Value> {
-    character_state_with_history_impl(
-        package,
-        contract,
-        current,
-        baseline,
-        contextual,
-        previous,
-        appraisal_age_decisions,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn character_state_with_history_impl(
-    package: &ModelPackage,
-    contract: &FeatureContract,
-    current: &Evaluation,
-    baseline: &Evaluation,
-    contextual: bool,
-    previous: Option<&Evaluation>,
-    appraisal_age_decisions: Option<u64>,
-    projection_version: Option<u64>,
-) -> Result<Value> {
-    let expanded_poles = projection_version.is_some_and(|v| v >= 14);
     let connections = package.appraisal_connections(contract)?;
 
     let mut strong_positive: Vec<(f64, &str)> = Vec::new();
@@ -220,7 +294,7 @@ fn character_state_with_history_impl(
         all_desc.iter().map(|(v, _)| *v).sum::<f64>() / (all_desc.len() as f64)
     };
 
-    let dominant_poles: Vec<(f64, &str)> = if expanded_poles {
+    let dominant_poles: Vec<(f64, &str)> = {
         let strong: Vec<(f64, &str)> = all_desc
             .iter()
             .copied()
@@ -237,17 +311,10 @@ fn character_state_with_history_impl(
                 .take(4)
                 .collect()
         }
-    } else {
-        all_desc
-            .iter()
-            .copied()
-            .filter(|(v, _)| *v >= 0.45 || (*v >= 0.20 && (*v - mean) >= 0.35))
-            .take(3)
-            .collect()
     };
     let dominant_set: BTreeSet<&str> = dominant_poles.iter().map(|(_, axis)| *axis).collect();
 
-    let restrained_poles: Vec<(f64, &str)> = if expanded_poles {
+    let restrained_poles: Vec<(f64, &str)> = {
         let strong: Vec<(f64, &str)> = all_asc
             .iter()
             .copied()
@@ -266,15 +333,6 @@ fn character_state_with_history_impl(
                 .take(4)
                 .collect()
         }
-    } else {
-        all_asc
-            .iter()
-            .copied()
-            .filter(|(v, axis)| {
-                !dominant_set.contains(*axis) && (*v <= -0.20 || (mean - *v) >= 0.35)
-            })
-            .take(3)
-            .collect()
     };
 
     let mut tensions: Vec<Value> = Vec::new();
@@ -471,10 +529,8 @@ fn character_state_with_history_impl(
             "moderate_restraint": format_band(&moderate_negative),
             "strong_restraint": format_band(&strong_negative),
         },
+        "projection_version": 15,
     });
-    if let Some(version) = projection_version {
-        state["projection_version"] = json!(version);
-    }
     if !shifts.is_empty() {
         state["situational_shifts"] = Value::Array(shifts.into_iter().map(|(_, _, v)| v).collect());
     }
@@ -489,320 +545,6 @@ fn character_state_with_history_impl(
         state["appraisal_age_decisions"] = json!(age);
     }
     Ok(state)
-}
-
-fn standard_output_meanings() -> &'static BTreeMap<String, String> {
-    static MEANINGS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    MEANINGS.get_or_init(|| {
-        FeatureContract::standard()
-            .outputs
-            .into_iter()
-            .map(|a| (a.id, a.meaning))
-            .collect()
-    })
-}
-
-fn format_top_tension(state: &Value) -> Value {
-    state["profile_tensions"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|t| {
-            let top = t["top_axis"].as_str()?;
-            let bottom = t["bottom_axis"].as_str()?;
-            let spread = t["spread"].as_f64().filter(|v| v.is_finite())?;
-            let text = match (
-                t["top_value"].as_f64().filter(|v| v.is_finite()),
-                t["bottom_value"].as_f64().filter(|v| v.is_finite()),
-            ) {
-                (Some(tv), Some(bv)) => format!(
-                    "{top} ({}) vs {bottom} ({}) (spread {spread:.2})",
-                    fmt_signed2(tv),
-                    fmt_signed2(bv)
-                ),
-                _ => format!("{top} vs {bottom} (spread {spread:.2})"),
-            };
-            Some(json!(text))
-        })
-        .unwrap_or(Value::Null)
-}
-
-fn format_modeled_affect_summary(state: &Value) -> Value {
-    state["modeled_affect"]
-        .as_object()
-        .filter(|m| !m.is_empty())
-        .map(|m| {
-            let mut compact = serde_json::Map::new();
-            for key in ["valence", "arousal", "dominance"] {
-                if let Some(entry) = m.get(key) {
-                    if let Some(val) = entry["value"].as_f64().filter(|v| v.is_finite()) {
-                        let formatted = match entry.get("network_coupled").and_then(Value::as_bool)
-                        {
-                            Some(true) => format!("{} (coupled)", fmt_signed2(val)),
-                            Some(false) => format!("{} (uncoupled)", fmt_signed2(val)),
-                            None => fmt_signed2(val),
-                        };
-                        compact.insert(key.into(), json!(formatted));
-                    }
-                }
-            }
-            if compact.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(compact)
-            }
-        })
-        .unwrap_or(Value::Null)
-}
-
-fn build_continuation_pull(state: &Value) -> Value {
-    let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
-        return Value::Null;
-    };
-    let mut values = serde_json::Map::new();
-    let mut positive: Vec<(f64, &str)> = Vec::new();
-    let mut negative: Vec<(f64, &str)> = Vec::new();
-    for (axis, raw_val) in inclinations {
-        let Some(raw) = raw_val.as_f64().filter(|v| v.is_finite()) else {
-            continue;
-        };
-        let v = round3(raw);
-        values.insert(axis.clone(), json!(v));
-        if v >= 0.35 {
-            positive.push((v, axis.as_str()));
-        } else if v <= -0.35 {
-            negative.push((v, axis.as_str()));
-        }
-    }
-    if values.is_empty() {
-        return Value::Null;
-    }
-    positive.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    negative.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    let strongest_positive: Vec<String> = positive
-        .into_iter()
-        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
-        .collect();
-    let strongest_negative: Vec<String> = negative
-        .into_iter()
-        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
-        .collect();
-    json!({
-        "values": Value::Object(values),
-        "strongest_positive": strongest_positive,
-        "strongest_negative": strongest_negative,
-    })
-}
-
-fn build_continuation_pull_v14(state: &Value) -> Value {
-    const FORWARD_AXES: [&str; 5] = [
-        "persistence",
-        "exploration",
-        "initiative",
-        "challenge",
-        "verification",
-    ];
-    let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
-        return Value::Null;
-    };
-    let mut values = serde_json::Map::new();
-    let mut active: Vec<(f64, &str)> = Vec::new();
-    let mut restrained: Vec<(f64, &str)> = Vec::new();
-    for axis in FORWARD_AXES {
-        if let Some(raw) = inclinations
-            .get(axis)
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-        {
-            let v = round3(raw);
-            values.insert(axis.into(), json!(v));
-            if v >= 0.35 {
-                active.push((v, axis));
-            } else if v <= -0.20 {
-                restrained.push((v, axis));
-            }
-        }
-    }
-    if values.is_empty() {
-        return Value::Null;
-    }
-    active.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    restrained.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    let active_forward_drives: Vec<String> = active
-        .into_iter()
-        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
-        .collect();
-    let restrained_forward_drives: Vec<String> = restrained
-        .into_iter()
-        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
-        .collect();
-    json!({
-        "values": Value::Object(values),
-        "active_forward_drives": active_forward_drives,
-        "restrained_forward_drives": restrained_forward_drives,
-    })
-}
-
-/// Compact v15 character recency cue derived from a projected `character_state`
-/// object, intended for placement at the tail of `snapshot.data`.
-pub fn recency_cue(state: &Value) -> Value {
-    recency_cue_with_continuation_pull(state, build_continuation_pull(state))
-}
-
-/// Legacy v14 compact character recency cue retained for exact verification of
-/// historical `REPLAY_PROJECTION == 14` assessments and v14 decision snapshots.
-pub fn recency_cue_v14(state: &Value) -> Value {
-    recency_cue_with_continuation_pull(state, build_continuation_pull_v14(state))
-}
-
-fn recency_cue_with_continuation_pull(state: &Value, continuation_pull: Value) -> Value {
-    let meanings = standard_output_meanings();
-    let format_poles = |key: &str, limit: usize| -> Vec<Value> {
-        state[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(limit)
-            .filter_map(|item| {
-                let axis = item["axis"].as_str()?;
-                let val = item["value"].as_f64().filter(|v| v.is_finite())?;
-                let mut entry = json!({
-                    "axis": axis,
-                    "value": round3(val),
-                });
-                if let Some(meaning) = meanings.get(axis) {
-                    entry["meaning"] = json!(meaning);
-                }
-                Some(entry)
-            })
-            .collect()
-    };
-
-    let dominant_poles = format_poles("dominant_poles", 6);
-    let restrained_poles = format_poles("restrained_poles", 6);
-    let top_tension = format_top_tension(state);
-
-    let mut recent_or_situational_shifts: Vec<String> = Vec::new();
-    let mut shifted_axes: BTreeSet<&str> = BTreeSet::new();
-    let mut push_shifts = |key: &str, rev_key: &str, tag: &str, only_major_baseline_reversal: bool| {
-        if let Some(arr) = state[key].as_array() {
-            for s in arr {
-                if recent_or_situational_shifts.len() >= 4 {
-                    break;
-                }
-                let (Some(axis), Some(cur), Some(delta)) = (
-                    s["axis"].as_str(),
-                    s["current"].as_f64().filter(|v| v.is_finite()),
-                    s["delta"].as_f64().filter(|v| v.is_finite()),
-                ) else {
-                    continue;
-                };
-                if only_major_baseline_reversal {
-                    let Some(base) = s["baseline"].as_f64().filter(|v| v.is_finite()) else {
-                        continue;
-                    };
-                    if !((base * cur) < 0.0 && round3(cur - base).abs() >= 0.25) {
-                        continue;
-                    }
-                }
-                if !shifted_axes.insert(axis) {
-                    continue;
-                }
-                let rev = if s[rev_key] == true { ", reversed" } else { "" };
-                recent_or_situational_shifts.push(format!(
-                    "{axis} {} ({} vs {tag}{rev})",
-                    fmt_signed2(cur),
-                    fmt_signed2(delta)
-                ));
-            }
-        }
-    };
-    push_shifts("situational_shifts", "reversed_from_baseline", "base", true);
-    push_shifts("recent_shifts", "reversed_from_previous", "prev", false);
-    push_shifts("situational_shifts", "reversed_from_baseline", "base", false);
-
-    let modeled_affect_summary = format_modeled_affect_summary(state);
-
-    json!({
-        "basis": state.get("basis").cloned().unwrap_or(Value::Null),
-        "dominant_poles": dominant_poles,
-        "restrained_poles": restrained_poles,
-        "continuation_pull": continuation_pull,
-        "top_tension": top_tension,
-        "recent_or_situational_shifts": recent_or_situational_shifts,
-        "modeled_affect_summary": modeled_affect_summary,
-        "appraisal_age_decisions": state
-            .get("appraisal_age_decisions")
-            .cloned()
-            .unwrap_or(Value::Null),
-    })
-}
-
-/// Legacy v13 compact character recency cue retained for exact verification of
-/// historical `REPLAY_PROJECTION` 12..=13 assessments and v12..=v13 decision
-/// snapshots.
-pub fn recency_cue_v13(state: &Value) -> Value {
-    let format_poles = |key: &str, limit: usize| -> Vec<String> {
-        state[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(limit)
-            .filter_map(|item| {
-                let axis = item["axis"].as_str()?;
-                let val = item["value"].as_f64().filter(|v| v.is_finite())?;
-                Some(format!("{axis} {}", fmt_signed2(val)))
-            })
-            .collect()
-    };
-
-    let dominant_poles = format_poles("dominant_poles", 3);
-    let restrained_poles = format_poles("restrained_poles", 3);
-    let top_tension = format_top_tension(state);
-
-    let mut recent_or_situational_shifts: Vec<String> = Vec::new();
-    let mut shifted_axes: BTreeSet<&str> = BTreeSet::new();
-    let mut push_shifts = |key: &str, rev_key: &str, tag: &str| {
-        if let Some(arr) = state[key].as_array() {
-            for s in arr {
-                if recent_or_situational_shifts.len() >= 3 {
-                    break;
-                }
-                let (Some(axis), Some(cur), Some(delta)) = (
-                    s["axis"].as_str(),
-                    s["current"].as_f64().filter(|v| v.is_finite()),
-                    s["delta"].as_f64().filter(|v| v.is_finite()),
-                ) else {
-                    continue;
-                };
-                if !shifted_axes.insert(axis) {
-                    continue;
-                }
-                let rev = if s[rev_key] == true { ", reversed" } else { "" };
-                recent_or_situational_shifts.push(format!(
-                    "{axis} {} ({} vs {tag}{rev})",
-                    fmt_signed2(cur),
-                    fmt_signed2(delta)
-                ));
-            }
-        }
-    };
-    push_shifts("recent_shifts", "reversed_from_previous", "prev");
-    push_shifts("situational_shifts", "reversed_from_baseline", "base");
-
-    let modeled_affect_summary = format_modeled_affect_summary(state);
-
-    json!({
-        "basis": state.get("basis").cloned().unwrap_or(Value::Null),
-        "dominant_poles": dominant_poles,
-        "restrained_poles": restrained_poles,
-        "top_tension": top_tension,
-        "recent_or_situational_shifts": recent_or_situational_shifts,
-        "modeled_affect_summary": modeled_affect_summary,
-        "appraisal_age_decisions": state
-            .get("appraisal_age_decisions")
-            .cloned()
-            .unwrap_or(Value::Null),
-    })
 }
 
 fn is_sign_reversal(from: f64, current: f64) -> bool {

@@ -25,6 +25,7 @@ struct View {
 fn fetch(
     root: &Path,
     owner: &str,
+    work: Option<&str>,
     chosen: Option<Contact>,
     cached: Option<Arc<Vec<Value>>>,
     encounter_offset: usize,
@@ -35,9 +36,10 @@ fn fetch(
     let contacts = match cached {
         Some(items) => items,
         None => {
-            let index = records::contacts(
+            let index = records::contacts_in_work(
                 &db,
                 owner,
+                work,
                 &Page {
                     offset: 0,
                     page_size: usize::MAX,
@@ -58,9 +60,10 @@ fn fetch(
     let mut history = Value::Null;
     let mut account = Value::Null;
     if let Some(person) = &selected {
-        history = records::history(
+        history = records::history_in_work(
             &db,
             owner,
+            work,
             &History {
                 counterpart: person.clone(),
                 page: Page {
@@ -161,6 +164,8 @@ pub(super) struct Panel {
     names: NameCache,
     seen_cursor: Option<i64>,
     owner: String,
+    work: Option<String>,
+    pub(super) profile_scope_all: bool,
     selected: Option<Contact>,
     contacts: Option<Arc<Vec<Value>>>,
     contacts_cache_key: Option<(Arc<Vec<Value>>, u64)>,
@@ -190,14 +195,15 @@ enum Action {
 }
 
 impl Panel {
-    fn select(&mut self, owner: &str, person: Option<Contact>) {
-        if self.owner != owner {
+    fn select(&mut self, owner: &str, work: Option<String>, person: Option<Contact>) {
+        if self.owner != owner || self.work != work {
             self.map = Default::default();
             self.contacts = None;
             self.contacts_cache_key = None;
             self.parsed_contacts.clear();
         }
         self.owner = owner.into();
+        self.work = work;
         self.selected = person;
         self.encounters = 0;
         self.revisions = 0;
@@ -213,10 +219,11 @@ impl Panel {
         let (sender, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.result = None;
-        let (ctx, root, owner, chosen, cached, start, revision) = (
+        let (ctx, root, owner, work, chosen, cached, start, revision) = (
             ctx.clone(),
             root.to_owned(),
             self.owner.clone(),
+            self.work.clone(),
             self.selected.clone(),
             self.contacts.clone(),
             self.encounters,
@@ -231,6 +238,7 @@ impl Panel {
             let answer = fetch(
                 &root,
                 &owner,
+                work.as_deref(),
                 chosen,
                 cached,
                 start,
@@ -1136,9 +1144,15 @@ impl App {
     }
 
     pub(super) fn show_relationships(&mut self, ui: &mut Ui) {
+        self.show_relationships_in_work(ui, None);
+    }
+
+    pub(super) fn show_relationships_in_work(&mut self, ui: &mut Ui, work: Option<&str>) {
         let ctx = ui.ctx().clone();
-        if self.relationships.owner != self.persona {
-            self.relationships.select(&self.persona, None);
+        let work_scope = work.filter(|w| !w.is_empty()).map(str::to_owned);
+        if self.relationships.owner != self.persona || self.relationships.work != work_scope {
+            self.relationships
+                .select(&self.persona, work_scope.clone(), None);
             self.relationships.seen_cursor = Some(self.cursor);
             self.relationships.load(&ctx, &self.root);
         }
@@ -1164,7 +1178,7 @@ impl App {
         let avail_w = ui.available_width();
         let split_mode = avail_w >= 860.0_f32;
         let on_map = !split_mode && profile && !self.relationships.map.detail;
-        let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
+        let work_filter = work_scope.as_deref();
         self.relationships
             .ensure_name_cache(&self.snapshot.status, self.home_index.generation);
         if split_mode || !on_map {
@@ -1238,7 +1252,14 @@ impl App {
                     .map(|v| (Arc::clone(&v.contacts), v.selected.clone()));
                 if let Some((contacts_arc, active_contact)) = split_ready {
                     if contacts_arc.is_empty() {
-                        ui.weak("No named contacts have been recorded yet.");
+                        if let Some(wid) = panel.work.as_deref() {
+                            ui.weak(format!(
+                                "No contacts or exchanges recorded in “{}” yet. Switch Scope to “All activities” to view workspace-wide correspondence.",
+                                panel.names.work(wid)
+                            ));
+                        } else {
+                            ui.weak("No named contacts have been recorded yet.");
+                        }
                         None
                     } else {
                         let gap = 12.0_f32;
@@ -1257,6 +1278,7 @@ impl App {
                                     ui,
                                     &panel.names,
                                     persona,
+                                    panel.work.as_deref(),
                                     &contacts_arc,
                                     events,
                                     flow_ledger,
@@ -1322,10 +1344,19 @@ impl App {
                 }
             } else if on_map {
                 match &panel.result {
+                    Some(Ok(view)) if view.contacts.is_empty() && panel.work.is_some() => {
+                        let wid = panel.work.as_deref().unwrap_or_default();
+                        ui.weak(format!(
+                            "No contacts or exchanges recorded in “{}” yet. Switch Scope to “All activities” to view workspace-wide correspondence.",
+                            panel.names.work(wid)
+                        ));
+                        None
+                    }
                     Some(Ok(view)) => panel.map.show(
                         ui,
                         &panel.names,
                         persona,
+                        panel.work.as_deref(),
                         &view.contacts,
                         events,
                         flow_ledger,
@@ -1396,7 +1427,8 @@ impl App {
                 self.relationships.contacts = None;
             }
             Some(Action::Select(person)) => {
-                self.relationships.select(&self.persona, Some(person));
+                let work = self.relationships.work.clone();
+                self.relationships.select(&self.persona, work, Some(person));
                 if on_map {
                     self.relationships.map.detail = true;
                     self.relationships.tab = 1;
@@ -1404,8 +1436,9 @@ impl App {
             }
             Some(Action::Reverse(next)) => {
                 let old = Contact::persona(&self.persona);
+                let work = self.relationships.work.clone();
                 self.persona = next;
-                self.relationships.select(&self.persona, Some(old));
+                self.relationships.select(&self.persona, work, Some(old));
                 if profile {
                     self.relationships.map.detail = true;
                     self.relationships.tab = 1;

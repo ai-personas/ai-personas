@@ -1,6 +1,6 @@
 use super::super::*;
 use super::appraisal::Basis;
-use super::stance::{parse_behavioral_stance, LatestStance};
+use super::stance::{parse_behavioral_stance, synthesize_decision_v4_stance, LatestStance};
 use ai_personas::{
     persona_model::{projection, Appraisal, Evaluation},
     store::sha256_bytes,
@@ -113,9 +113,73 @@ fn decode_eval_blob(eval_digest: Option<String>, eval_bytes: Option<Vec<u8>>) ->
 }
 
 fn decode_state_json(state_json: Option<String>) -> Option<Value> {
-    state_json
+    let parsed = state_json
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(|v| v.is_object())
+        .filter(|v| v.is_object())?;
+    if parsed.get("dominant_poles").is_some() || parsed.get("situational_shifts").is_some() {
+        return Some(parsed);
+    }
+    let obj = parsed.as_object()?;
+    let mut axes: Vec<(String, f64, Option<f64>, Option<f64>)> = Vec::new();
+    for (axis, entry) in obj {
+        if let Some(val) = entry.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            let base = entry.get("baseline").and_then(Value::as_f64).filter(|v| v.is_finite());
+            let delta = entry.get("delta").and_then(Value::as_f64).filter(|v| v.is_finite());
+            axes.push((axis.clone(), val, base, delta));
+        }
+    }
+    if axes.is_empty() {
+        return Some(parsed);
+    }
+    let mut dominant: Vec<(&str, f64)> = axes
+        .iter()
+        .filter(|(_, v, _, _)| *v >= 0.20)
+        .map(|(a, v, _, _)| (a.as_str(), *v))
+        .collect();
+    dominant.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut restrained: Vec<(&str, f64)> = axes
+        .iter()
+        .filter(|(_, v, _, _)| *v <= -0.20)
+        .map(|(a, v, _, _)| (a.as_str(), *v))
+        .collect();
+    restrained.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    let mut shifts: Vec<Value> = axes
+        .iter()
+        .filter_map(|(a, cur, base_opt, delta_opt)| {
+            let base = (*base_opt)?;
+            let delta = delta_opt.unwrap_or(*cur - base);
+            (delta.abs() >= 0.01).then(|| {
+                serde_json::json!({
+                    "axis": a,
+                    "baseline": base,
+                    "current": cur,
+                    "delta": delta,
+                    "reversed_from_baseline": (base * *cur) < 0.0,
+                })
+            })
+        })
+        .collect();
+    shifts.sort_by(|a, b| {
+        b["delta"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .abs()
+            .total_cmp(&a["delta"].as_f64().unwrap_or(0.0).abs())
+    });
+    Some(serde_json::json!({
+        "dominant_poles": dominant
+            .into_iter()
+            .take(4)
+            .map(|(axis, value)| serde_json::json!({"axis": axis, "value": value}))
+            .collect::<Vec<_>>(),
+        "restrained_poles": restrained
+            .into_iter()
+            .take(4)
+            .map(|(axis, value)| serde_json::json!({"axis": axis, "value": value}))
+            .collect::<Vec<_>>(),
+        "situational_shifts": shifts,
+        "inclinations": parsed,
+    }))
 }
 
 fn load_decision_eval_and_state(
@@ -175,14 +239,30 @@ fn load_decision_eval_and_state(
             const SNAP_FALLBACK_SQL: &str = "WITH snap AS (
                     SELECT
                         CASE
-                            WHEN ?2 AND json_type(CAST(s.bytes AS TEXT), '$.data.character_state') = 'object'
-                            THEN json_extract(CAST(s.bytes AS TEXT), '$.data.character_state')
+                            WHEN ?2 THEN COALESCE(
+                                CASE
+                                    WHEN json_type(CAST(s.bytes AS TEXT), '$.data.tray_1_compass.inclinations') = 'object'
+                                    THEN json_extract(CAST(s.bytes AS TEXT), '$.data.tray_1_compass.inclinations')
+                                END,
+                                CASE
+                                    WHEN json_type(CAST(s.bytes AS TEXT), '$.data.character_state') = 'object'
+                                    THEN json_extract(CAST(s.bytes AS TEXT), '$.data.character_state')
+                                END
+                            )
                         END AS state_json,
                         CASE
-                            WHEN ?3 AND json_type(CAST(s.bytes AS TEXT), '$.data.last_contextual_evaluation.outputs') = 'object'
-                            THEN json_extract(CAST(s.bytes AS TEXT), '$.data.last_contextual_evaluation.reference')
-                            WHEN ?3
-                            THEN json_extract(CAST(s.bytes AS TEXT), '$.data.baseline_character.reference')
+                            WHEN ?3 THEN COALESCE(
+                                CASE
+                                    WHEN json_type(CAST(s.bytes AS TEXT), '$.data.tray_1_compass.weather.reference') = 'text'
+                                     AND length(json_extract(CAST(s.bytes AS TEXT), '$.data.tray_1_compass.weather.reference')) > 0
+                                    THEN json_extract(CAST(s.bytes AS TEXT), '$.data.tray_1_compass.weather.reference')
+                                END,
+                                CASE
+                                    WHEN json_type(CAST(s.bytes AS TEXT), '$.data.last_contextual_evaluation.outputs') = 'object'
+                                    THEN json_extract(CAST(s.bytes AS TEXT), '$.data.last_contextual_evaluation.reference')
+                                END,
+                                json_extract(CAST(s.bytes AS TEXT), '$.data.baseline_character.reference')
+                            )
                         END AS eval_ref
                     FROM objects s
                     WHERE s.digest = ?1
@@ -350,11 +430,17 @@ impl App {
         }
 
         let mut revision_activations = 0usize;
-        let mut recent_activation_indices = Vec::with_capacity(3);
+        let mut recent_regular = 0usize;
+        let mut recent_activation_indices = Vec::new();
         for (idx, e) in self.events.iter().enumerate().rev() {
             if e["kind"] == "model_changed" && e["actor"] == self.persona {
                 revision_activations += 1;
-                if recent_activation_indices.len() < 3 {
+                let is_rollback = e["body"]["choice"]["kind"] == "rollback";
+                if recent_regular < 3 {
+                    recent_activation_indices.push(idx);
+                    recent_regular += 1;
+                } else if is_rollback {
+                    // Never truncate rollback transitions out of the activation trail.
                     recent_activation_indices.push(idx);
                 }
             }
@@ -407,6 +493,18 @@ impl App {
                             judgment_reason: s(&d["judgment"], "reason").trim().to_owned(),
                             response_ref: s(d, "response").to_owned(),
                             has_character_use: d["character_use"].is_string(),
+                            synthesized: false,
+                            decision: d.clone(),
+                        });
+                    } else if let Some(stance) = synthesize_decision_v4_stance(d) {
+                        latest_stance = Some(LatestStance {
+                            stance,
+                            accepted_utc: s(d, "accepted_utc").to_owned(),
+                            basis: s(d, "basis").to_owned(),
+                            judgment_reason: s(&d["judgment"], "reason").trim().to_owned(),
+                            response_ref: s(d, "response").to_owned(),
+                            has_character_use: d["character_use"].is_string(),
+                            synthesized: true,
                             decision: d.clone(),
                         });
                     }

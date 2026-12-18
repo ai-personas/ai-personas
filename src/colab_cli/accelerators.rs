@@ -295,14 +295,6 @@ impl ColabAccelerator {
         candidates
     }
 
-    pub fn fallback_candidates_for_model(
-        self,
-        high_mem: bool,
-        is_gguf: bool,
-    ) -> Vec<(Self, bool)> {
-        self.fallback_candidates_for_model_with_policy(high_mem, is_gguf, true)
-    }
-
     pub fn display_label(self, high_mem: bool) -> &'static str {
         let hm = high_mem && self.supports_high_mem();
         match (self, hm) {

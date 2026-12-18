@@ -38,6 +38,8 @@ struct SearchCache {
     generation: u64,
     is_running: bool,
     is_globally_paused: bool,
+    is_admission_paused: bool,
+    is_globally_canceled: bool,
     query: String,
     rows: Vec<Row>,
     items: Vec<DisplayItem>,
@@ -69,10 +71,14 @@ impl State {
         let generation = view.model.records_generation;
         let is_running = view.model.pulse.runner;
         let is_globally_paused = is_workspace_globally_paused(view.model);
+        let is_admission_paused = is_scope_held(view.model, "admission");
+        let is_globally_canceled = is_workspace_globally_canceled(view.model);
         if self.cache.as_ref().is_some_and(|c| {
             c.generation == generation
                 && c.is_running == is_running
                 && c.is_globally_paused == is_globally_paused
+                && c.is_admission_paused == is_admission_paused
+                && c.is_globally_canceled == is_globally_canceled
                 && c.query == self.query
         }) {
             return;
@@ -96,6 +102,8 @@ impl State {
             generation,
             is_running,
             is_globally_paused,
+            is_admission_paused,
+            is_globally_canceled,
             query: self.query.clone(),
             rows,
             items,
@@ -175,10 +183,13 @@ enum CommandKind {
     AmendBrief,
     NewConversation,
     NewPersona,
+    InviteToWork,
     Find,
     Run,
     FinishRun,
     Pause,
+    Drain,
+    CancelGlobal,
     ResumeAll,
     DockLiveAndChanges,
     DockFlowAndOutputs,
@@ -206,12 +217,15 @@ enum CommandKind {
 const COMMANDS: &[(&str, &str, &str, CommandKind)] = &[
     ("New brief…", "brief task work create start", "Start a new work brief", CommandKind::NewBrief),
     ("Amend active brief…", "amend edit update brief revise", "Revise the current brief", CommandKind::AmendBrief),
-    ("New conversation…", "social chat talk room", "Open a social room", CommandKind::NewConversation),
+    ("Evening Tea (New conversation)…", "evening tea social chat talk room", "Open a shared social conversation", CommandKind::NewConversation),
     ("New persona…", "add create person character", "Create a new persona", CommandKind::NewPersona),
+    ("Invite persona to work…", "invite colleague peer join add work", "Bring a colleague into active work", CommandKind::InviteToWork),
     ("Search workspace text…", "find grep search text", "Full-text search", CommandKind::Find),
     ("Run workspace", "start follow play go", "Follow live workspace activity", CommandKind::Run),
     ("Finish run", "stop end finish", "Ask active run to settle", CommandKind::FinishRun),
-    ("Pause scheduling", "hold pause stop", "Hold global scheduling", CommandKind::Pause),
+    ("Pause scheduling", "hold pause stop breaker", "Hold global scheduling (in-flight calls settle)", CommandKind::Pause),
+    ("Drain (pause new calls)", "drain admission pause new calls", "Stop admitting new calls while in-flight work settles", CommandKind::Drain),
+    ("Cancel all scheduling", "cancel abort emergency stop breaker", "Cancel global scheduling and abort in-flight work", CommandKind::CancelGlobal),
     ("Wake / Resume personas…", "wake resume stopped continue", "Request fresh decisions", CommandKind::ResumeAll),
     ("Live & Changes dock", "live minds stream changes dock bottom", "Open Live & Changes dock", CommandKind::DockLiveAndChanges),
     ("Flow & Outputs dock", "flow outputs relay terminal command", "Open Flow & Outputs live relay dock", CommandKind::DockFlowAndOutputs),
@@ -277,10 +291,16 @@ fn command_action(kind: CommandKind) -> Action {
         CommandKind::AmendBrief => Action::AmendBrief,
         CommandKind::NewConversation => Action::NewConversation,
         CommandKind::NewPersona => Action::NewPersona,
+        CommandKind::InviteToWork => Action::InviteToWork {
+            work: None,
+            persona: None,
+        },
         CommandKind::Find => Action::Find,
         CommandKind::Run => Action::Run,
         CommandKind::FinishRun => Action::FinishRun,
         CommandKind::Pause => Action::Pause,
+        CommandKind::Drain => Action::Drain,
+        CommandKind::CancelGlobal => Action::CancelGlobal,
         CommandKind::ResumeAll => Action::ResumeAll,
         CommandKind::DockLiveAndChanges => Action::OpenDockMode(DockMode::LiveAndChanges),
         CommandKind::DockFlowAndOutputs => Action::OpenDockMode(DockMode::FlowAndOutputs),
@@ -322,11 +342,21 @@ fn command_shortcut(kind: CommandKind) -> Option<&'static str> {
     }
 }
 
-fn is_workspace_globally_paused(model: &StageModel) -> bool {
+fn is_scope_held(model: &StageModel, scope: &str) -> bool {
     model
         .needs
         .iter()
-        .any(|n| n.kind == NeedKind::Paused && n.reference == "global")
+        .any(|n| n.kind == NeedKind::Paused && n.reference == scope)
+}
+
+fn is_workspace_globally_paused(model: &StageModel) -> bool {
+    is_scope_held(model, "global")
+}
+
+fn is_workspace_globally_canceled(model: &StageModel) -> bool {
+    model.needs.iter().any(|n| {
+        n.kind == NeedKind::Paused && n.reference == "global" && n.title.ends_with("canceled")
+    })
 }
 
 fn is_dock_mode_command(kind: CommandKind) -> bool {
@@ -346,12 +376,16 @@ fn command_available(
     has_open_work: bool,
     is_running: bool,
     is_globally_paused: bool,
+    is_admission_paused: bool,
+    is_globally_canceled: bool,
 ) -> bool {
     match action {
-        Action::AmendBrief | Action::ResumeAll => has_open_work,
+        Action::AmendBrief | Action::ResumeAll | Action::InviteToWork { .. } => has_open_work,
         Action::Run => has_open_work && !is_running,
         Action::FinishRun => is_running,
-        Action::Pause => has_open_work && is_running && !is_globally_paused,
+        Action::Pause => !is_globally_paused,
+        Action::Drain => !is_admission_paused && !is_globally_paused,
+        Action::CancelGlobal => !is_globally_canceled,
         _ => true,
     }
 }
@@ -405,6 +439,13 @@ fn need_title(model: &StageModel, n: &Need) -> String {
                 }
             }
         }
+        NeedKind::UncertainEffect => {
+            if let Some(id) = n.persona.as_deref().filter(|id| !id.is_empty()) {
+                clip(&format!("{} · uncertain · {}", model.label(id), n.title), 54)
+            } else {
+                clip(&format!("Uncertain · {}", n.title), 54)
+            }
+        }
         NeedKind::RejectionLoop { count, .. } => {
             if let Some(id) = n.persona.as_deref().filter(|id| !id.is_empty()) {
                 clip(&format!("{} · {} rejected", model.label(id), count), 54)
@@ -412,6 +453,7 @@ fn need_title(model: &StageModel, n: &Need) -> String {
                 clip(&n.title, 54)
             }
         }
+        NeedKind::UnownedOutcome => clip(&format!("Unowned · {}", n.title), 54),
         NeedKind::Request | NeedKind::Review => clip(&n.title, 54),
     }
 }
@@ -437,6 +479,8 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
     let has_open_work = model.works.iter().any(|w| w.is_open());
     let is_running = model.pulse.runner;
     let is_globally_paused = is_workspace_globally_paused(model);
+    let is_admission_paused = is_scope_held(model, "admission");
+    let is_globally_canceled = is_workspace_globally_canceled(model);
     let available_commands = COMMANDS
         .iter()
         .filter(|&&(_, _, _, kind)| {
@@ -446,6 +490,8 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     has_open_work,
                     is_running,
                     is_globally_paused,
+                    is_admission_paused,
+                    is_globally_canceled,
                 )
         })
         .count();
@@ -485,8 +531,16 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
             let who = persona_id.map(|id| model.label(id));
             let kind_label = match n.kind {
                 NeedKind::Request => "Request",
-                NeedKind::Paused => "Paused",
+                NeedKind::Paused => {
+                    if n.title.ends_with("canceled") {
+                        "Canceled"
+                    } else {
+                        "Paused"
+                    }
+                }
+                NeedKind::UncertainEffect => "Uncertain",
                 NeedKind::RejectionLoop { .. } => "Rejected",
+                NeedKind::UnownedOutcome => "Unowned",
                 NeedKind::Review => "Review",
             };
             let title = need_title(model, n);
@@ -505,11 +559,16 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                 }
                 if rows.len() < MAX_RESULTS {
                     let status_tone = match n.kind {
-                        NeedKind::Request => StatusTone::Amber,
-                        NeedKind::Paused | NeedKind::RejectionLoop { .. } => StatusTone::Coral,
+                        NeedKind::Request | NeedKind::UnownedOutcome => StatusTone::Amber,
+                        NeedKind::Paused
+                        | NeedKind::UncertainEffect
+                        | NeedKind::RejectionLoop { .. } => StatusTone::Coral,
                         NeedKind::Review => StatusTone::Teal,
                     };
-                    let detail = if matches!(n.kind, NeedKind::Paused | NeedKind::RejectionLoop { .. }) {
+                    let detail = if matches!(
+                        n.kind,
+                        NeedKind::Paused | NeedKind::UncertainEffect | NeedKind::RejectionLoop { .. }
+                    ) {
                         if n.detail.is_empty() {
                             String::new()
                         } else {
@@ -529,6 +588,16 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                             listed_need_deliveries.insert(n.reference.as_str());
                             Pick::Focus(Focus::Delivery(n.reference.clone()))
                         }
+                        NeedKind::UncertainEffect => {
+                            if let Some(pid) = persona_id {
+                                Pick::Focus(Focus::Persona(pid.to_owned()))
+                            } else if let Some(wid) = work_id {
+                                Pick::Focus(Focus::Work(wid.to_owned()))
+                            } else {
+                                Pick::Focus(Focus::None)
+                            }
+                        }
+                        NeedKind::UnownedOutcome => Pick::Focus(Focus::Outcome(n.reference.clone())),
                         NeedKind::RejectionLoop { seq, .. } => match (persona_id, seq) {
                             (Some(pid), Some(rej_seq)) => Pick::FocusAndAct(
                                 Focus::Persona(pid.to_owned()),
@@ -818,7 +887,14 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                 continue;
             }
             let action = command_action(kind);
-            if !command_available(&action, has_open_work, is_running, is_globally_paused) {
+            if !command_available(
+                &action,
+                has_open_work,
+                is_running,
+                is_globally_paused,
+                is_admission_paused,
+                is_globally_canceled,
+            ) {
                 continue;
             }
             if empty_query && rows.len() >= MAX_RESULTS {

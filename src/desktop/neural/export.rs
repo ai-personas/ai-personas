@@ -3,7 +3,7 @@
 use super::*;
 use crate::desktop::renderers::probe_path;
 use ai_personas::neural::human_requests::HandoffFormat;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 mod packet;
 use packet::Packet;
 
@@ -79,20 +79,26 @@ impl Member {
         let file = Materials::open(&db, &self.edition)
             .and_then(|edition| edition.read(reference))
             .map_err(|e| e.to_string())?;
+        let live = ai_personas::secret_hygiene::collect_live_secrets_for_db(&db, &[]);
         drop(db);
         if file.path != self.path || file.digest != self.digest {
             return Err("The retained file differs from the selected package member.".into());
         }
         if let Some(entry) = &self.entry {
-            save_new_file_with(destination, |temp| {
-                entry.copy_to(&file.bytes, temp).map_err(|e| e.to_string())
-            })?;
+            let mut bytes = Vec::new();
+            entry
+                .copy_to(&file.bytes, &mut bytes)
+                .map_err(|e| e.to_string())?;
+            let path_label = format!("{}!{}", file.path, entry.path);
+            check_export_bytes("issued ZIP member export", &path_label, &bytes, &live)?;
+            save_new_file(destination, &bytes)?;
             Ok(format!(
                 "Saved {} from the issued ZIP to {}",
                 entry.path,
                 destination.display()
             ))
         } else {
+            check_export_bytes("package member export", &file.path, &file.bytes, &live)?;
             save_new_file(destination, &file.bytes)?;
             Ok(format!(
                 "Saved {} from the selected edition to {}",
@@ -101,6 +107,22 @@ impl Member {
             ))
         }
     }
+}
+
+fn check_export_bytes(
+    surface: &str,
+    path_label: &str,
+    bytes: &[u8],
+    live: &ai_personas::secret_hygiene::LiveSecretSet,
+) -> Result<(), String> {
+    let scan = ai_personas::secret_hygiene::scan_bytes(path_label, bytes, live);
+    if !scan.is_clean() {
+        return Err(scan.format_block_error(
+            surface,
+            "Remove or redact the flagged secret before exporting this file.",
+        ));
+    }
+    Ok(())
 }
 
 fn basename(path: &str) -> &str {
@@ -936,6 +958,7 @@ impl App {
                         digest,
                         metadata_view,
                         entry,
+                        display_path,
                         ..
                     } => {
                         let preview = data::preview_output(&root, &reference, source.as_ref())
@@ -946,17 +969,40 @@ impl App {
                         {
                             return Err("The retained contents differ from the preview. Reopen the file before saving.".into());
                         }
+                        let live = match data::open(&root) {
+                            Ok(db) => {
+                                ai_personas::secret_hygiene::collect_live_secrets_for_db(&db, &[])
+                            }
+                            Err(_) => ai_personas::secret_hygiene::collect_live_secrets(&[]),
+                        };
                         if let Some(entry) = entry {
-                            save_new_file_with(&path, |file| {
-                                entry.copy_from(
-                                    preview.directory,
-                                    preview.path,
-                                    preview.digest,
-                                    file,
-                                )
-                            })?;
+                            let mut staged = tempfile::tempfile().map_err(|e| e.to_string())?;
+                            entry.copy_from(
+                                preview.directory,
+                                preview.path,
+                                preview.digest,
+                                &mut staged,
+                            )?;
+                            staged.rewind().map_err(|e| e.to_string())?;
+                            let mut bytes = Vec::new();
+                            staged.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                            let path_label = format!(
+                                "{}!{}",
+                                entry.original(),
+                                entry.paths().collect::<Vec<_>>().join("!")
+                            );
+                            check_export_bytes("archive member export", &path_label, &bytes, &live)?;
+                            save_new_file(&path, &bytes)?;
                         } else {
                             let bytes = std::fs::read(&preview.path).map_err(|e| e.to_string())?;
+                            let path_label = display_path
+                                .as_deref()
+                                .filter(|p| !p.is_empty())
+                                .or_else(|| {
+                                    preview.path.file_name().and_then(|name| name.to_str())
+                                })
+                                .unwrap_or(&reference);
+                            check_export_bytes("artifact export", path_label, &bytes, &live)?;
                             save_new_file(&path, &bytes)?;
                         }
                     }

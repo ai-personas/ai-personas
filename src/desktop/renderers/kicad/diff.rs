@@ -645,7 +645,9 @@ pub fn compute_pcb_diff(before: Arc<PcbDoc>, after: Arc<PcbDoc>) -> PcbDiff {
     let modified_zones = diff_pcb_zones(&before.zones, &after.zones, &mut changed_bbox, &mut items);
 
     // 5. Add net-grouped track and via summary items (capped cleanly for crisp UI)
-    for (net, (cnt, bb)) in added_track_nets.into_iter().take(24) {
+    const MAX_TRACK_NET_ITEMS: usize = 24;
+    let mut added_iter = added_track_nets.into_iter();
+    for (net, (cnt, bb)) in (&mut added_iter).take(MAX_TRACK_NET_ITEMS) {
         items.push(DiffChangeItem {
             category: "Tracks".to_owned(),
             label: net,
@@ -654,13 +656,61 @@ pub fn compute_pcb_diff(before: Arc<PcbDoc>, after: Arc<PcbDoc>) -> PcbDiff {
             bbox: bb,
         });
     }
-    for (net, (cnt, bb)) in removed_track_nets.into_iter().take(24) {
+    let mut extra_added_nets = 0usize;
+    let mut extra_added_segs = 0usize;
+    let mut extra_added_bb = BBox::empty();
+    for (_, (cnt, bb)) in added_iter {
+        extra_added_nets += 1;
+        extra_added_segs += cnt;
+        extra_added_bb.include_bbox(bb);
+    }
+    if extra_added_nets > 0 {
+        items.push(DiffChangeItem {
+            category: "Tracks".to_owned(),
+            label: format!(
+                "+{extra_added_nets} more {}",
+                plural(extra_added_nets, "net", "nets")
+            ),
+            detail: format!(
+                "+{extra_added_segs} {}",
+                plural(extra_added_segs, "segment", "segments")
+            ),
+            status: DiffStatus::Added,
+            bbox: extra_added_bb,
+        });
+    }
+
+    let mut removed_iter = removed_track_nets.into_iter();
+    for (net, (cnt, bb)) in (&mut removed_iter).take(MAX_TRACK_NET_ITEMS) {
         items.push(DiffChangeItem {
             category: "Tracks".to_owned(),
             label: net,
             detail: format!("-{cnt} {}", plural(cnt, "segment", "segments")),
             status: DiffStatus::Removed,
             bbox: bb,
+        });
+    }
+    let mut extra_removed_nets = 0usize;
+    let mut extra_removed_segs = 0usize;
+    let mut extra_removed_bb = BBox::empty();
+    for (_, (cnt, bb)) in removed_iter {
+        extra_removed_nets += 1;
+        extra_removed_segs += cnt;
+        extra_removed_bb.include_bbox(bb);
+    }
+    if extra_removed_nets > 0 {
+        items.push(DiffChangeItem {
+            category: "Tracks".to_owned(),
+            label: format!(
+                "+{extra_removed_nets} more {}",
+                plural(extra_removed_nets, "net", "nets")
+            ),
+            detail: format!(
+                "-{extra_removed_segs} {}",
+                plural(extra_removed_segs, "segment", "segments")
+            ),
+            status: DiffStatus::Removed,
+            bbox: extra_removed_bb,
         });
     }
     if added_vias > 0 {
@@ -2141,6 +2191,29 @@ pub fn paint_kicad_diff_interactive(
                                     state.pending_focus_bbox = Some(item.bbox.expand(2.5));
                                 }
                             }
+                        }
+                        if items.len() > 18 {
+                            let extra = items.len() - 18;
+                            let more_txt = format!("+{extra} more");
+                            let more_ink = p.ink_on(hud_muted, hud_bg);
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(more_txt)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(more_ink),
+                                )
+                                .fill(hud_bg)
+                                .stroke(Stroke::new(0.85_f32, hud_border))
+                                .corner_radius(CornerRadius::same(11))
+                                .min_size(Vec2::new(0.0, 22.0))
+                                .sense(Sense::hover()),
+                            )
+                            .on_hover_text(format!(
+                                "{extra} additional change {} not shown in quick strip ({} total)",
+                                plural(extra, "item", "items"),
+                                items.len(),
+                            ));
                         }
                     });
                 strip_rect

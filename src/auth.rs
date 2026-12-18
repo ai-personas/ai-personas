@@ -37,7 +37,6 @@ pub use codex_jsonrpc::{CodexEffortChoice, CodexModelChoice};
 pub(crate) mod codex_jsonrpc;
 mod vault;
 pub use vault::{LockedVault, Vault};
-pub(crate) mod native;
 pub mod onboarding;
 
 /// Fixed production issuer; JWKS provisioning is a trusted injection boundary.
@@ -977,11 +976,6 @@ pub struct AccountMetadata {
     pub scopes: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapabilityState {
-    VerificationPending,
-}
-
 impl CredentialRecord {
     fn new(data: StoredCredential, verified_authorization: bool) -> Self {
         Self {
@@ -1019,10 +1013,6 @@ impl CredentialRecord {
         self.data.expires_at_unix
     }
 
-    pub fn earliest_refresh_at_unix(&self) -> Option<u64> {
-        self.data.earliest_refresh_at
-    }
-
     pub fn handoff(&self, clock: &dyn Clock) -> Result<RuntimeHandoff, AuthError> {
         self.data.validate()?;
         if self.data.refresh_uncertain.is_some() {
@@ -1047,22 +1037,6 @@ impl CredentialRecord {
 pub struct RuntimeHandoff {
     access_token: String,
     account_binding: String,
-}
-
-impl RuntimeHandoff {
-    pub fn capability_state(&self) -> CapabilityState {
-        CapabilityState::VerificationPending
-    }
-
-    /// Sets exactly two child environment overrides; never spawns, changes args,
-    /// or modifies global environment. Apply near process launch after checking
-    /// expiry. WARNING: formatting the Command afterwards may reveal credentials;
-    /// callers must never surface its Debug representation.
-    pub fn apply_to(&self, command: &mut std::process::Command) {
-        command
-            .env(ACCESS_TOKEN_ENV, &self.access_token)
-            .env(ACCOUNT_BINDING_ENV, &self.account_binding);
-    }
 }
 
 opaque_debug!(

@@ -41,14 +41,7 @@ cat > "$appdir/AppRun" <<'APPRUN'
 #!/bin/sh
 set -eu
 HERE=$(CDPATH= cd -P "${0%/*}" && pwd -P)
-case "${1-}" in
-    --neural)
-        exec "$HERE/usr/bin/personas" "$@"
-        ;;
-    *)
-        exec "$HERE/usr/bin/personas-desktop" "$@"
-        ;;
-esac
+exec "$HERE/usr/bin/personas" "$@"
 APPRUN
 chmod 755 "$appdir/AppRun"
 

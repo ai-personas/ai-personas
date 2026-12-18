@@ -141,7 +141,7 @@ impl Dialog {
         match self {
             Self::ActivityState { reopen: true, .. } => "Reopen activity",
             Self::ActivityState { .. } => "End activity",
-            Self::Activity { social: true, .. } => "New conversation",
+            Self::Activity { social: true, .. } => "New Evening Tea",
             Self::Activity {
                 edition: Some(_), ..
             } => "New brief from edition",
@@ -169,7 +169,7 @@ impl Dialog {
             },
             Self::Activity { social: true, .. } => ModalChrome {
                 window_id: "studio-invitation",
-                category: "CONVERSATION",
+                category: "EVENING TEA",
                 accent: TEAL,
                 default_w: 560.0_f32,
                 default_h: 580.0_f32,
@@ -207,8 +207,8 @@ impl Dialog {
                 window_id: "studio-invite",
                 category: "INVITATION",
                 accent: theme::ACCENT,
-                default_w: 510.0_f32,
-                default_h: 420.0_f32,
+                default_w: 540.0_f32,
+                default_h: 540.0_f32,
             },
             Self::Resume(_) => ModalChrome {
                 window_id: "studio-participation-choice",
@@ -452,11 +452,13 @@ fn dialog_contents(
     show: impl FnOnce(&mut Ui),
 ) {
     if scroll {
+        let clamped_max_h = max_height.max(72.0_f32);
         let mut area = egui::ScrollArea::vertical().id_salt(identity);
         if fresh {
             area = area.vertical_scroll_offset(0.0_f32);
         }
-        area.max_height(max_height.max(80.0_f32))
+        area.max_height(clamped_max_h)
+            .min_scrolled_height(clamped_max_h.min(64.0_f32))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 show(ui);
@@ -530,6 +532,15 @@ impl App {
     }
 
     fn can_address(&self, work: &str, action: Action, id: &str) -> bool {
+        if action == Action::Invite
+            && self.records("personas").iter().any(|r| {
+                let body = &r["body"];
+                s(body, "id") == id
+                    && (s(body, "lifecycle") == "retired" || body["retired"] == true)
+            })
+        {
+            return false;
+        }
         let member = self
             .records("participation")
             .iter()
@@ -539,9 +550,15 @@ impl App {
             Action::Invite => member.is_none_or(|p| {
                 p["declined"] == true
                     || p["departure"].is_string()
+                    || p["departure"].is_object()
                     || p["closed_by_activity"].is_string()
             }),
-            Action::Message => member.is_some(),
+            Action::Message => member.is_some_and(|p| {
+                p["declined"] != true
+                    && !p["departure"].is_string()
+                    && !p["departure"].is_object()
+                    && !p["closed_by_activity"].is_string()
+            }),
         }
     }
 
@@ -611,8 +628,8 @@ impl App {
             self.dialog_scroll_identity = None;
             return;
         };
-        if let Dialog::Activity { roster, .. } = &mut draft {
-            roster.ensure_initialized(self);
+        if let Dialog::Activity { social, roster, .. } = &mut draft {
+            roster.ensure_initialized(self, *social);
         }
         if !self.submitting_dialog {
             ctx.data_mut(|d| {
@@ -625,6 +642,7 @@ impl App {
         let mut open = true;
         let mut close_clicked = false;
         let mut command = None;
+        let mut resume_batch: Vec<Command> = Vec::new();
         let mut start_workspace = false;
 
         let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
@@ -633,29 +651,41 @@ impl App {
         let frame_pad = f32::from(MODAL_FRAME_MARGIN) * 2.0_f32 + 2.0_f32;
         let bounds = ctx.content_rect();
         let invitation = matches!(draft, Dialog::Activity { .. });
+        let invite_participation = matches!(
+            draft,
+            Dialog::Participation {
+                action: Action::Invite,
+                ..
+            }
+        );
         let is_settings = matches!(draft, Dialog::Settings(_));
-        let show_invitation_address_bar = invitation && self.records("personas").len() > 8;
+        let show_invitation_address_bar = match &draft {
+            Dialog::Activity { roster, .. } => {
+                !roster.selected.is_empty() || self.records("personas").len() > 8
+            }
+            _ => false,
+        };
         let max_w = (bounds.width() - 28.0_f32).max(1.0_f32);
         let max_outer_h = (bounds.height() - 48.0_f32)
-            .max((bounds.height() - 16.0_f32).min(160.0_f32))
-            .max(120.0_f32);
+            .max(360.0_f32)
+            .min((bounds.height() - 16.0_f32).max(160.0_f32));
         let max_content_h = (max_outer_h - frame_pad).max(96.0_f32);
         let settings_colab_action = matches!(
             &draft,
             Dialog::Settings(form) if form.has_colab_action_required()
         );
-        let footer_reserve = 58.0_f32
+        let footer_reserve = 64.0_f32
             + if show_invitation_address_bar {
-                56.0_f32
-            } else if invitation {
-                26.0_f32
+                64.0_f32
+            } else if invitation || invite_participation {
+                32.0_f32
             } else {
                 0.0_f32
             }
-            + if self.submitting_dialog { 28.0_f32 } else { 0.0_f32 }
-            + if self.error.is_some() { 52.0_f32 } else { 0.0_f32 }
-            + if settings_colab_action { 42.0_f32 } else { 0.0_f32 };
-        let header_reserve = if is_settings { 96.0_f32 } else { 62.0_f32 };
+            + if self.submitting_dialog { 32.0_f32 } else { 0.0_f32 }
+            + if self.error.is_some() { 64.0_f32 } else { 0.0_f32 }
+            + if settings_colab_action { 58.0_f32 } else { 0.0_f32 };
+        let header_reserve = if is_settings { 104.0_f32 } else { 66.0_f32 };
         let scroll_max_h = (max_content_h - header_reserve - footer_reserve).max(72.0_f32);
 
         let title: String = if max_w < 360.0_f32 {
@@ -665,7 +695,7 @@ impl App {
                 Dialog::ResumeAll(_) => "Resume all",
                 Dialog::Review(_) => "Review",
                 Dialog::Agreement(_) => "Agreement",
-                Dialog::Activity { social: true, .. } => "Conversation",
+                Dialog::Activity { social: true, .. } => "Evening Tea",
                 Dialog::Participation {
                     action: Action::Message,
                     ..
@@ -717,9 +747,18 @@ impl App {
             cancel_label: "Cancel",
         };
 
-        let allow_scrim = draft.is_clean_for_scrim_dismiss() && !self.workspace_find.open;
-        let allow_escape = !self.workspace_find.open;
-        let spec = design::ModalSheetSpec::new(chrome.window_id, title.as_str())
+        let operator_desk_open = ctx.memory(|m| {
+            let desk_layer =
+                egui::LayerId::new(egui::Order::Foreground, egui::Id::new("operator-desk"));
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .any(|layer| layer == desk_layer)
+        });
+        let allow_scrim =
+            draft.is_clean_for_scrim_dismiss() && !self.workspace_find.open && !operator_desk_open;
+        let allow_escape = !self.workspace_find.open && !operator_desk_open;
+        let mut spec = design::ModalSheetSpec::new(chrome.window_id, title.as_str())
             .subtitle(chrome.category)
             .surface(design::ModalSurface::Panel)
             .accent(chrome.accent)
@@ -731,6 +770,7 @@ impl App {
             .close_on_scrim(allow_scrim)
             .close_on_escape(allow_escape)
             .escape_while_typing(true);
+        spec.order = egui::Order::Foreground;
 
         let mut active_scroll_identity = scroll_identity;
         design::modal_sheet(ctx, &mut open, spec, |ui| {
@@ -746,7 +786,10 @@ impl App {
                 }
                 let body_fresh = fresh || tab_changed;
 
-                let body_max_h = (ui.available_height() - footer_reserve)
+                let body_max_h = (ui.available_height()
+                    - footer_reserve
+                    - ui.spacing().item_spacing.y
+                    - 4.0_f32)
                     .min(scroll_max_h)
                     .max(72.0_f32);
                 dialog_contents(ui, true, active_scroll_identity, body_fresh, body_max_h, |ui| {
@@ -757,7 +800,13 @@ impl App {
                             start_workspace = outcome.start_workspace;
                         }
                         if let Some(archive) = outcome.backup_path {
-                            self.command(ctx, Command::Backup { archive });
+                            self.command(
+                                ctx,
+                                Command::Backup {
+                                    archive,
+                                    allow_secrets: false,
+                                },
+                            );
                         }
                         let settings_shortcut = consume_submit_shortcut(
                             ui,
@@ -787,7 +836,7 @@ impl App {
                             let inv = invitation::show_body(
                                 self,
                                 ui,
-                                *social,
+                                social,
                                 text,
                                 roster,
                                 sources,
@@ -796,6 +845,8 @@ impl App {
                             );
                             footer.primary_label = Some(inv.action.to_owned());
                             footer.primary_enabled = inv.eligible;
+                            footer.primary_disabled_hover =
+                                inv.disabled_hover.map(str::to_owned);
                             footer.secondary_label =
                                 inv.can_start.then_some("Save without starting");
                             footer.secondary_enabled = inv.eligible;
@@ -888,7 +939,7 @@ impl App {
                                     };
                                     ui.add(egui::Label::new(display_name).truncate());
                                     let trait_line = if let Some(preset) = matched_preset {
-                                        format!("{} · {}", preset.archetype, preset.traits)
+                                        format!("{} · {}", preset.temperament, preset.traits)
                                     } else {
                                         "Deterministic seed crystal · reshapes with name and character epochs"
                                             .to_owned()
@@ -908,16 +959,16 @@ impl App {
                             design::divider_h(ui);
                             ui.add_space(10.0_f32);
 
-                            // Editorial name field with quiet "Start from archetype ▾" menu
+                            // Editorial name field with quiet "Start from temperament ▾" menu
                             let mut name_label_id = None;
                             ui.horizontal(|ui| {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let menu_label = if let Some(preset) = matched_preset {
-                                            format!("Archetype: {} ▾", preset.name)
+                                            format!("Temperament: {} ▾", preset.name)
                                         } else {
-                                            "Start from archetype ▾".to_owned()
+                                            "Start from temperament ▾".to_owned()
                                         };
                                         ui.menu_button(
                                             design::medium(menu_label, 12.5_f32)
@@ -929,11 +980,11 @@ impl App {
                                                         ui.set_min_width(270.0_f32);
                                                         design::quiet_section_label(
                                                             ui,
-                                                            "Built-in archetypes",
+                                                            "Built-in temperaments",
                                                         );
                                                         ui.add_space(4.0_f32);
                                                         for preset in
-                                                            crate::desktop::start::ARCHETYPE_PRESETS
+                                                            crate::desktop::start::TEMPERAMENT_PRESETS
                                                         {
                                                             let selected = matched_preset
                                                                 .is_some_and(|m| {
@@ -964,13 +1015,13 @@ impl App {
                                                                     format!(
                                                                         "✓ {} · {}",
                                                                         preset.name,
-                                                                        preset.archetype
+                                                                        preset.temperament
                                                                     )
                                                                 } else {
                                                                     format!(
                                                                         "{} · {}",
                                                                         preset.name,
-                                                                        preset.archetype
+                                                                        preset.temperament
                                                                     )
                                                                 };
                                                                 let resp = ui
@@ -1203,111 +1254,244 @@ impl App {
                             ui.add_space(8.0_f32);
                             design::divider_h(ui);
                             ui.add_space(8.0_f32);
-                            let mut address_valid = true;
-                            if let Some((_, quote)) = reply_to.as_ref() {
-                                let p = theme::palette(ui);
-                                let recipient_label = self.label(person);
-                                let is_ai = self.is_persona(person);
-                                let quote_accent = if is_ai {
-                                    persona_color(person)
-                                } else {
-                                    TEAL
-                                };
-                                let recipient_color = if is_ai {
-                                    p.ink_on(quote_accent, p.panel)
-                                } else {
-                                    p.text
-                                };
-                                editorial_quote(ui, quote_accent, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                                        if is_ai {
-                                            let (sig_rect, _) = ui.allocate_exact_size(
-                                                egui::Vec2::splat(22.0_f32),
-                                                egui::Sense::hover(),
-                                            );
-                                            self.paint_persona_sigil(
-                                                ui,
-                                                sig_rect,
-                                                person,
-                                                Some(work.as_str()),
-                                            );
-                                        } else {
-                                            human_crest(ui, 22.0_f32);
+                            if *action == Action::Invite {
+                                let mut in_room: Vec<(&str, bool)> = Vec::new();
+                                for row in self.records("participation") {
+                                    let body = &row["body"];
+                                    if body["work"] == *work
+                                        && body["declined"] != true
+                                        && !body["departure"].is_string()
+                                        && !body["departure"].is_object()
+                                        && !body["closed_by_activity"].is_string()
+                                    {
+                                        let pid = s(body, "persona");
+                                        if !pid.is_empty()
+                                            && !in_room.iter().any(|(existing, _)| *existing == pid)
+                                        {
+                                            in_room.push((pid, body["accepted"] == true));
                                         }
+                                    }
+                                }
+                                if !in_room.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                                         ui.label(
-                                            RichText::new("Replying to")
-                                                .size(theme::SMALL_TEXT)
+                                            RichText::new("Already in room:")
+                                                .size(12.0_f32)
                                                 .color(p.muted_subtle()),
                                         );
-                                        ui.label(
-                                            design::semibold(recipient_label, 13.5_f32)
-                                                .color(recipient_color),
-                                        );
+                                        for (i, (mid, accepted)) in in_room.iter().enumerate() {
+                                            let sep = if i + 1 < in_room.len() { "," } else { "" };
+                                            let name = self.label(mid);
+                                            let text = if *accepted {
+                                                format!("{name}{sep}")
+                                            } else {
+                                                format!("{name} (invited){sep}")
+                                            };
+                                            ui.label(
+                                                design::medium(text, 12.0_f32)
+                                                    .color(p.ink_on(persona_color(mid), p.panel)),
+                                            );
+                                        }
                                     });
-                                    if !quote.trim().is_empty() {
-                                        ui.add_space(4.0_f32);
-                                        ui.add(
-                                            egui::Label::new(
-                                                design::italic(
-                                                    document::excerpt(quote.as_str(), 220),
-                                                    theme::SMALL_TEXT,
-                                                )
-                                                .color(p.muted),
-                                            )
-                                            .wrap(),
-                                        );
+                                    ui.add_space(6.0_f32);
+                                }
+                                form_label(ui, "Persona to invite");
+                                ui.add_space(5.0_f32);
+                                let address_valid =
+                                    self.choose_invite_person_chips(ui, person, work);
+                                ui.add_space(10.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(8.0_f32);
+
+                                let note_label = form_label(ui, "Proposed scope / invitation note");
+                                ui.add_space(2.0_f32);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Tell them what to examine or contribute. They will inspect the brief and choose freely whether to accept or decline.",
+                                        )
+                                        .size(12.0_f32)
+                                        .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(5.0_f32);
+
+                                let can_submit_shortcut =
+                                    !text.trim().is_empty() && address_valid && !person.is_empty();
+                                let shortcut_submit =
+                                    consume_submit_shortcut(ui, self, can_submit_shortcut);
+                                let msg_resp = multiline(
+                                    ui,
+                                    text,
+                                    "What would you like to invite them to consider?",
+                                )
+                                .labelled_by(note_label.id);
+                                if fresh {
+                                    msg_resp.request_focus();
+                                }
+
+                                ui.add_space(6.0_f32);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
+                                    const STARTERS: [(&str, &str); 3] = [
+                                        (
+                                            "Review & verify current work",
+                                            "Please inspect the current work and share an independent review or verification if this fits your perspective.",
+                                        ),
+                                        (
+                                            "Explore an independent angle",
+                                            "Please examine the brief and explore an independent angle or alternative approach if it interests you.",
+                                        ),
+                                        (
+                                            "Join the Evening Tea conversation",
+                                            "Would you like to join the Evening Tea conversation and share your perspective?",
+                                        ),
+                                    ];
+                                    for (chip_label, starter_note) in STARTERS {
+                                        let active = text.trim() == starter_note;
+                                        let fill =
+                                            if active { p.wash(theme::ACCENT) } else { p.field };
+                                        let ink = if active {
+                                            p.ink_on(theme::ACCENT, fill)
+                                        } else {
+                                            p.muted
+                                        };
+                                        let stroke = if active {
+                                            Stroke::new(1.0_f32, p.border_for(theme::ACCENT))
+                                        } else {
+                                            Stroke::new(0.8_f32, p.hairline)
+                                        };
+                                        let btn = egui::Button::new(
+                                            design::medium(chip_label, 12.0_f32).color(ink),
+                                        )
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(12);
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(starter_note)
+                                            .clicked()
+                                        {
+                                            *text = starter_note.to_owned();
+                                        }
                                     }
                                 });
+
+                                let inv_status = invitation::single_invite_status(self, work, person);
+                                let enabled =
+                                    !text.trim().is_empty() && address_valid && !person.is_empty();
+                                footer.primary_label = Some(inv_status.action.to_owned());
+                                footer.primary_enabled = enabled;
+                                footer.primary_disabled_hover =
+                                    if !address_valid || person.is_empty() {
+                                        Some("Select an eligible persona to invite.".to_owned())
+                                    } else if text.trim().is_empty() {
+                                        Some(
+                                            "Write a brief scoping note describing what you'd like them to consider."
+                                                .to_owned(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                footer.secondary_label =
+                                    inv_status.can_start.then_some("Invite without starting");
+                                footer.secondary_enabled = enabled;
+                                footer.shortcut_hint = Some("to send");
+                                footer.shortcut_submit = shortcut_submit;
+                                footer.invitation_detail = Some(inv_status.detail);
+                                footer.invitation_can_start = inv_status.can_start;
                             } else {
-                                design::quiet_section_label(
-                                    ui,
-                                    match action {
-                                        Action::Message => "Recipient persona",
-                                        Action::Invite => "Persona to invite",
-                                    },
-                                );
-                                ui.add_space(3.0_f32);
-                                address_valid = self.choose_person(
-                                    ui,
-                                    person,
-                                    Some(work.as_str()),
-                                    |id| self.can_address(work, *action, id),
-                                );
-                            }
-                            ui.add_space(8.0_f32);
-                            let (hint, label) = match action {
-                                Action::Message => {
-                                    ("Write a message or attach a file…", "Send message")
+                                let mut address_valid = true;
+                                if let Some((_, quote)) = reply_to.as_ref() {
+                                    let p = theme::palette(ui);
+                                    let recipient_label = self.label(person);
+                                    let is_ai = self.is_persona(person);
+                                    let quote_accent = if is_ai {
+                                        persona_color(person)
+                                    } else {
+                                        TEAL
+                                    };
+                                    let recipient_color = if is_ai {
+                                        p.ink_on(quote_accent, p.panel)
+                                    } else {
+                                        p.text
+                                    };
+                                    editorial_quote(ui, quote_accent, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                            if is_ai {
+                                                let (sig_rect, _) = ui.allocate_exact_size(
+                                                    egui::Vec2::splat(22.0_f32),
+                                                    egui::Sense::hover(),
+                                                );
+                                                self.paint_persona_sigil(
+                                                    ui,
+                                                    sig_rect,
+                                                    person,
+                                                    Some(work.as_str()),
+                                                );
+                                            } else {
+                                                human_crest(ui, 22.0_f32);
+                                            }
+                                            ui.label(
+                                                RichText::new("Replying to")
+                                                    .size(theme::SMALL_TEXT)
+                                                    .color(p.muted_subtle()),
+                                            );
+                                            ui.label(
+                                                design::semibold(recipient_label, 13.5_f32)
+                                                    .color(recipient_color),
+                                            );
+                                        });
+                                        if !quote.trim().is_empty() {
+                                            ui.add_space(4.0_f32);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    design::italic(
+                                                        document::excerpt(quote.as_str(), 220),
+                                                        theme::SMALL_TEXT,
+                                                    )
+                                                    .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    design::quiet_section_label(ui, "Recipient persona");
+                                    ui.add_space(3.0_f32);
+                                    address_valid = self.choose_person(
+                                        ui,
+                                        person,
+                                        Some(work.as_str()),
+                                        |id| self.can_address(work, *action, id),
+                                    );
                                 }
-                                Action::Invite => (
-                                    "What would you like to invite them to consider?",
-                                    "Send invitation",
-                                ),
-                            };
-                            let can_submit_shortcut = !sources.picker.busy()
-                                && (!text.trim().is_empty()
-                                    || (*action == Action::Message && !sources.files.is_empty()))
-                                && address_valid
-                                && !person.is_empty();
-                            let shortcut_submit =
-                                consume_submit_shortcut(ui, self, can_submit_shortcut);
-                            let msg_resp = multiline(ui, text, hint);
-                            if fresh {
-                                msg_resp.request_focus();
-                            }
-                            if *action == Action::Message {
+                                ui.add_space(8.0_f32);
+                                let can_submit_shortcut = !sources.picker.busy()
+                                    && (!text.trim().is_empty() || !sources.files.is_empty())
+                                    && address_valid
+                                    && !person.is_empty();
+                                let shortcut_submit =
+                                    consume_submit_shortcut(ui, self, can_submit_shortcut);
+                                let msg_resp =
+                                    multiline(ui, text, "Write a message or attach a file…");
+                                if fresh {
+                                    msg_resp.request_focus();
+                                }
                                 sources.picker.show(ui, &mut sources.files);
+                                let enabled = !sources.picker.busy()
+                                    && (!text.trim().is_empty() || !sources.files.is_empty())
+                                    && address_valid
+                                    && !person.is_empty();
+                                footer.primary_label = Some("Send message".to_owned());
+                                footer.primary_enabled = enabled;
+                                footer.shortcut_hint = Some("to send");
+                                footer.shortcut_submit = shortcut_submit;
                             }
-                            let enabled = !sources.picker.busy()
-                                && (!text.trim().is_empty()
-                                    || (*action == Action::Message && !sources.files.is_empty()))
-                                && address_valid
-                                && !person.is_empty();
-                            footer.primary_label = Some(label.to_owned());
-                            footer.primary_enabled = enabled;
-                            footer.shortcut_hint = Some("to send");
-                            footer.shortcut_submit = shortcut_submit;
                         }
                         Dialog::Review(form) => command = form.show(ui, self),
                         Dialog::Amendment(form) => {
@@ -1351,43 +1535,49 @@ impl App {
                 design::divider_h(ui);
                 ui.add_space(6.0_f32);
                 if let Dialog::Activity { roster, .. } = &mut draft {
-                    if show_invitation_address_bar {
+                    let has_many_personas = self.records("personas").len() > 8;
+                    if !roster.selected.is_empty() || has_many_personas {
                         ui.add_enabled_ui(!self.busy, |ui| {
-                            roster.address_line(ui, self);
+                            roster.address_line(ui, self, has_many_personas);
                         });
                     }
-                    if let Some(detail) = footer.invitation_detail {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(detail)
-                                    .size(12.0_f32)
-                                    .color(p.muted_subtle()),
-                            )
-                            .wrap(),
-                        );
-                    }
+                }
+                if let Some(detail) = footer.invitation_detail {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail)
+                                .size(12.0_f32)
+                                .color(p.muted_subtle()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(5.0_f32);
+                } else if matches!(draft, Dialog::Activity { .. }) {
                     ui.add_space(5.0_f32);
                 }
                 if self.submitting_dialog {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        design::inline_calm_spinner(ui, 13.0_f32, p.accent);
-                        let submitting_text = match &draft {
-                            Dialog::Render(_) => "Running compiler…",
-                            Dialog::Settings(_) => ctx
-                                .data(|d| {
-                                    d.get_temp::<&'static str>(egui::Id::new(
-                                        SETTINGS_SUBMITTING_LABEL_ID,
-                                    ))
-                                })
-                                .unwrap_or("Applying connection…"),
-                            _ => "Saving…",
-                        };
-                        ui.label(
-                            RichText::new(submitting_text)
-                                .size(theme::SMALL_TEXT)
-                                .color(p.muted),
-                        );
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 18.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0_f32;
+                            design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                            let submitting_text = match &draft {
+                                Dialog::Render(_) => "Running compiler…",
+                                Dialog::Settings(_) => ctx
+                                    .data(|d| {
+                                        d.get_temp::<&'static str>(egui::Id::new(
+                                            SETTINGS_SUBMITTING_LABEL_ID,
+                                        ))
+                                    })
+                                    .unwrap_or("Applying connection…"),
+                                _ => "Saving…",
+                            };
+                            ui.label(
+                                RichText::new(submitting_text)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.muted),
+                            );
+                        });
                     });
                     ui.add_space(5.0_f32);
                 }
@@ -1568,6 +1758,13 @@ impl App {
                             sources,
                             ..
                         } => {
+                            if *action == Action::Invite {
+                                start_workspace = if secondary_clicked {
+                                    false
+                                } else {
+                                    footer.invitation_can_start
+                                };
+                            }
                             command = Some(match action {
                                 Action::Message => Command::Message {
                                     work: work.clone(),
@@ -1593,7 +1790,12 @@ impl App {
                         }
                         Dialog::ResumeAll(form) => {
                             start_workspace = form.start_runner_now;
-                            command = form.build_command();
+                            let mut cmds = form.build_commands();
+                            if cmds.len() == 1 {
+                                command = cmds.pop();
+                            } else if cmds.len() > 1 {
+                                resume_batch = cmds;
+                            }
                         }
                         Dialog::Settings(form) => {
                             command = form.submit_primary(ctx, self);
@@ -1661,13 +1863,79 @@ impl App {
             if let Some(command) = command {
                 self.submitting_dialog = true;
                 self.dispatch(ctx, command, request, start_workspace);
+            } else if !resume_batch.is_empty() {
+                self.submitting_dialog = true;
+                self.dispatch_resume_batch(ctx, resume_batch, start_workspace);
             }
         } else {
             self.dialog_scroll_identity = None;
             if matches!(draft, Dialog::Settings(_)) {
                 self.save_layout();
             }
+            ctx.request_repaint();
         }
+    }
+
+    fn choose_invite_person_chips(&self, ui: &mut Ui, person: &mut String, work: &str) -> bool {
+        let p = theme::palette(ui);
+        let choices: Vec<&Value> = self
+            .records("personas")
+            .iter()
+            .map(|r| &r["body"])
+            .filter(|body| {
+                let id = s(body, "id");
+                !id.is_empty() && self.can_address(work, Action::Invite, id)
+            })
+            .collect();
+        if choices.is_empty() {
+            ui.label(
+                RichText::new("All active studio personas are already participating in this room.")
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted_subtle()),
+            );
+            if !person.is_empty() {
+                ui.add_space(4.0_f32);
+                modal_notice(
+                    ui,
+                    ui.visuals().warn_fg_color,
+                    "This persona is no longer eligible. The draft has not been redirected.",
+                );
+            }
+            return false;
+        }
+
+        let mut tag_buf = String::new();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 7.0_f32);
+            let max_chip_w = ui.available_width().max(120.0_f32);
+            for choice in &choices {
+                let id = s(choice, "id");
+                let chosen = *person == id;
+                let resp = invitation::persona_select_chip(
+                    ui,
+                    self,
+                    choice,
+                    chosen,
+                    true,
+                    max_chip_w,
+                    &mut tag_buf,
+                );
+                if resp.clicked() {
+                    *person = id.to_owned();
+                }
+            }
+        });
+
+        let eligible = !person.is_empty() && choices.iter().any(|c| s(c, "id") == person.as_str());
+        if !eligible && !person.is_empty() {
+            ui.add_space(4.0_f32);
+            modal_notice(
+                ui,
+                ui.visuals().warn_fg_color,
+                "This persona is no longer eligible. The draft has not been redirected.",
+            );
+        }
+        eligible
     }
 
     fn choose_person(

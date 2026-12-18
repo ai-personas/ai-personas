@@ -1,6 +1,6 @@
 //! Commit a derived document or page image in the same transaction as its receipt.
 use super::{control_observation, failure, Operation, Result, ReturnedFile, Store};
-use crate::neural::{html_print, provider_evidence, tools::RenderPdf, workspace};
+use crate::neural::{context, html_print, tools::RenderPdf};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -20,10 +20,16 @@ pub(super) async fn execute(
         match op.tool.as_str() {
             "document.print_html" => {
                 let input = serde_json::from_value(op.input)?;
-                let (result, pdf) = html_print::print_retained(&store.db, &input, stopped);
+                let (mut result, pdf) = html_print::print_retained(&store.db, &input, stopped);
+                if let Some(err) = result["error"].as_str() {
+                    result["error"] =
+                        json!(super::sanitize_user_facing_error_for_db(&store.db, err));
+                }
                 Ok((result, pdf.map(ReturnedFile::Pdf)))
             }
-            "document.render_pdf" => render(&store.db, serde_json::from_value(op.input)?, stopped),
+            "document.render_pdf" => {
+                render(&store.db, &actor, serde_json::from_value(op.input)?, stopped)
+            }
             _ => Err(failure("Unknown document effect")),
         }
     })
@@ -32,6 +38,7 @@ pub(super) async fn execute(
 
 fn render(
     db: &Connection,
+    actor: &str,
     input: RenderPdf,
     stopped: impl FnMut() -> bool,
 ) -> Result<(Value, Option<ReturnedFile>)> {
@@ -41,14 +48,15 @@ fn render(
         "page": input.page,
         "automatic_retry": false
     });
-    let source = workspace::byte_digest(db, &input.reference).and_then(|digest| {
-        let bytes = provider_evidence::resource_bytes(db, &digest)?;
-        Ok((digest, bytes))
-    });
+    let source = context::byte_resource_for(db, Some(actor), &input.reference)
+        .map(|res| (res.digest, res.bytes));
     let (digest, bytes) = match source {
         Ok(source) => source,
         Err(error) => {
-            result["error"] = json!(error.to_string());
+            result["error"] = json!(super::sanitize_user_facing_error_for_db(
+                db,
+                &error.to_string(),
+            ));
             return Ok((result, None));
         }
     };
@@ -73,7 +81,10 @@ fn render(
             Ok((receipt, Some(ReturnedFile::PageImage(page.png))))
         }
         Err(error) => {
-            result["error"] = json!(error.to_string());
+            result["error"] = json!(super::sanitize_user_facing_error_for_db(
+                db,
+                &error.to_string(),
+            ));
             if let Some(count) = error.page_count {
                 result["page_count"] = json!(count);
             }

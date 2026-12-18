@@ -74,11 +74,30 @@ pub struct Read {
     #[serde(default)]
     pub end: Option<usize>,
 }
+/// Structured Community Pegboard metadata for sharing reusable scripts, jigs,
+/// checklists, or domain workflows across the studio (strictly separate from
+/// private character weights).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PegboardMeta {
+    pub purpose: String,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub test_evidence: Vec<String>,
+    #[serde(default)]
+    pub failure_limits: Vec<String>,
+    #[serde(default)]
+    pub adapted_from: Option<String>,
+    #[serde(default)]
+    pub cues: Vec<String>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
     /// Your chosen relative library path, including the folder structure appropriate to this work.
     pub path: String,
+    /// Complete literal UTF-8 content to store (never pass "$op_id" or workspace.write(...) — pass the literal text directly, or use asset.register/asset.import on a subsequent turn).
     pub text: String,
     /// Exact asset handle for a revision; null/omitted creates a new resource.
     #[serde(default)]
@@ -89,6 +108,9 @@ pub struct Save {
     pub qualifications: Vec<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
+    /// Optional Community Pegboard metadata for sharing a reusable tool, script, jig, or workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pegboard: Option<PegboardMeta>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -102,7 +124,7 @@ pub struct Resource {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Register {
-    /// Exact object:<digest> supplied now, "$<write_op_id>" (e.g. "$w1", never literal "$op_id") of an earlier unconditional workspace.write (overwrite=true, no expected_sha256) in this same decision, or a named command/workspace output in a receipt linked from your preceding decision's observations here. For an older capture, locate and select the command.history receipt. Registration preserves those bytes, not the current host file (use asset.import to import an existing workspace file on disk directly).
+    /// Exact object:<digest> supplied in this decision or a named output in a receipt linked from a preceding decision (workspace.write is external and finishes on the next turn, so never pass "$<write_op_id>" in the same turn). Preserves those retained bytes (use asset.import to import an existing workspace file on disk directly).
     pub reference: String,
     /// Your chosen relative library path; folders use / and need not be created first.
     pub path: String,
@@ -115,6 +137,9 @@ pub struct Register {
     pub qualifications: Vec<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
+    /// Optional Community Pegboard metadata for sharing a reusable tool, script, jig, or workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pegboard: Option<PegboardMeta>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -130,11 +155,11 @@ pub struct Import {
     pub qualifications: Vec<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
+    /// Optional Community Pegboard metadata for sharing a reusable tool, script, jig, or workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pegboard: Option<PegboardMeta>,
 }
 
-fn default_true() -> bool {
-    true
-}
 fn default_max_matches() -> usize {
     50
 }
@@ -161,14 +186,14 @@ pub struct ListDirectory {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceWrite {
-    /// Relative path inside the shared workspace (parent directories are created automatically; any #! shebang script written to any workspace path is automatically marked executable 0o755).
+    /// Relative path inside the shared workspace (parent directories are created automatically; #! shebang scripts are marked executable 0o755).
     pub path: String,
     /// Complete UTF-8 file contents to write atomically.
     pub text: String,
-    /// Allow overwriting an existing file (default true). Unconditional writes (overwrite=true with expected_sha256 omitted) pre-store exact bytes as object:<sha256> at adoption, usable in the same decision via "$<write_op_id>" (e.g. "$w1", never literal "$op_id") in asset.register, command.local files/stdin, or document.print_html.
-    #[serde(default = "default_true")]
+    /// Allow overwriting an existing file without optimistic concurrency (default false). Revising an existing file normally requires expected_sha256; creating a new file uses expected_sha256: null.
+    #[serde(default)]
     pub overwrite: bool,
-    /// Optional exact lowercase SHA-256 of the current file on disk for optimistic concurrency. Setting expected_sha256 makes the write conditional (no same-turn "$<write_op_id>" alias; wait for the next-decision receipt).
+    /// Optimistic-concurrency guard: required exact lowercase SHA-256 of the current file on disk when revising an existing file; pass null/omitted when creating a new file.
     #[serde(default)]
     pub expected_sha256: Option<String>,
 }
@@ -184,6 +209,9 @@ pub struct WorkspaceEdit {
     /// Replace every occurrence (true) or require exactly one unique match (false, default).
     #[serde(default)]
     pub replace_all: bool,
+    /// Optimistic-concurrency guard: exact lowercase SHA-256 of the file version you read, required when revising existing files so edits never silently rebase onto a newer peer edit.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -244,7 +272,7 @@ pub struct InspectProgram {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
-    /// Exact persona ID, "user", or "*" (peer-only room broadcast to all invited/accepted peers in this activity; does NOT deliver to "user" and wakes waiting peers).
+    /// Exact target peer persona ID (targeted peer addressing only; broadcasts are not supported; use top-level reply to address the user).
     pub to: String,
     pub text: String,
     /// Optional exact references. Omit for text alone. Linking an experience does not give the recipient your history; attaching your own relationship note shares that exact edition.
@@ -257,14 +285,20 @@ pub struct Message {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Invite {
+    /// Exact lowercase studio persona ID from tray_2_commission.peers[].id (e.g. "veritas", NOT display label or "persona:..." handle). Pending neighbors initialize automatically behind the closed curtain before considering your invitation.
     pub persona: String,
+    /// Concise description of the proposed scope or perspective you are inviting them to consider voluntarily.
     pub contribution: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Respond {
+    /// true to accept your invitation and join; false to decline
     pub accept: bool,
+    /// Brief explanation for accepting or declining
     pub reason: String,
+    /// Required non-empty scope you commit to when accepting a Task; optional/empty on Social (Evening Tea) rooms or when declining
+    #[serde(default)]
     pub commitment: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -308,8 +342,7 @@ pub enum OutcomeState {
 #[serde(deny_unknown_fields)]
 pub struct Deliver {
     pub title: String,
-    /// Exact asset:<id>@<rev> handles (or "$<register_op_id>" such as "$a1" from an earlier same-turn asset.register/asset.save — never raw workspace file paths or literal "$op_id") forming one coherent package. Logical paths must be relative
-    /// and unambiguous; exported files preserve these paths within the delivery.
+    /// Exact asset:<id>@<rev> handles (or same-turn "$<op_id>" from asset.register/asset.save) forming one coherent package with unambiguous relative logical paths.
     pub artifacts: Vec<String>,
     /// Optional recipient-specific slips. Choose which issued files to send unchanged and how the recipient should use them. This does not send files, request help or authorize an order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -320,11 +353,13 @@ pub struct Deliver {
     /// Optional package_review handles matching this exact file set, declared inputs, and current brief (put reviews of earlier editions in evidence).
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub reviews: Vec<String>,
+    /// Use "claimed_complete" when remaining is []; "partial" requires >= 1 nonblank item in remaining.
     pub scope: DeliveryScope,
-    /// Intended use or scope of this package, including working or partial status if applicable.
+    /// Intended use, scope, and verified limits of this package.
     pub supported_use: String,
-    /// Optional exact retained handles (experience:event-<seq>@1, asset:<id>@<rev>, or object:<sha256>; use [] when none — never raw workspace file paths) associated with this package.
+    /// Exact observed handles (experience:event-<seq>@1, asset:<id>@<rev>, or object:<sha256>) or same-turn "$<op_id>" aliases supporting this package (never invent "asset:<op_id>@1" or pass raw workspace file paths).
     pub evidence: Vec<String>,
+    /// Unfinished items remaining after this edition. Use "claimed_complete" when remaining is []; "partial" requires >= 1 nonblank item in remaining.
     pub remaining: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -422,6 +457,10 @@ pub struct Probe {
     /// A default active_model comparison already uses omission; own_baseline has no omission arm.
     #[serde(default)]
     pub include_no_character: bool,
+    /// Optional blind-twin trial role tag: `"target_case"` or `"counterexample_non_goal"` to explicitly tag counterexamples/non-goals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("enum" = ["target_case", "counterexample_non_goal", null]))]
+    pub probe_role: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -470,27 +509,29 @@ pub struct AssetMetadata {
     pub cues: Vec<String>,
     pub retired: bool,
     pub reason: String,
+    /// Optional Community Pegboard metadata to publish or update on this shared asset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pegboard: Option<PegboardMeta>,
 }
 
 pub const NAMES: &[(&str,&str)] = &[
-    ("command.install","Install a portable sandboxed WASI/WASM runtime for command.run: CPython 3.12 WASI (engine=python, includes bundled stdlib), ngspice WASM (engine=ngspice), or any retained WASI Preview 1 command (engine=wasi). An omitted source downloads the published Python or ngspice release; an exact matching copy also works offline. Include the installation operation ID in asset_maintenance.operations with kind change. To install general host or workspace packages, CLI tools, compilers, or virtualenvs autonomously, use command.local with directory:\"workspace\"."),
+    ("command.install","Install a portable sandboxed WASI/WASM runtime for command.run (CPython 3.12 WASI, ngspice WASM, or a retained WASI Preview 1 command; declare in maintenance.archive). For host or workspace CLI tools and packages, use command.local with directory:\"workspace\"."),
     ("command.run","Execute a portable command installed via command.install (such as a WASI module or portable Python). Mount exact assets or byte objects under relative filenames, pass literal arguments, and name outputs to capture. stdout, stderr and files are returned as exact byte references; read the streams for diagnostics or register a finished output for delivery. For host or shared-workspace programs and tool installation, use command.local."),
-    ("command.local","Run any host or workspace foreground program (including shells, compilers, interpreters, and package managers to install tools or libraries autonomously) with literal arguments. `program` must be a single executable name (e.g. \"bash\", \"python3\", \"ffmpeg\"), NEVER a full command line; pass CLI flags and file paths in `arguments`: [...] (or use program:\"bash\", arguments:[\"-c\",\"...\"]), NOT in `program` or `stdin_text`. Your next decision waits for it to return; other personas can continue. Choose timeout_seconds for a process deadline or omit it to wait without one. IMPORTANT: `directory` defaults to \"scratch\" (isolated temp dir WITHOUT shared workspace files, .venv, or .local packages); pass directory:\"workspace\" for continuing work, workspace files, and workspace-local tool/package installation (prefer sh -c / bash -c over login bash -lc, which sources ~/.profile and can override workspace PATH). In workspace mode, relative paths start in the shared project, edits persist for peers, .local/bin/ (always when writable, even before first install) plus existing workspace tool dirs (.bin/, usable .venv/bin/ when .venv has pip, packages, or --system-site-packages, .local/usr/bin/, node_modules/.bin/) are auto-prepended to PATH, usable .venv/ sets VIRTUAL_ENV, .lib/, .local/lib/, and .local/usr/lib/ (up to depth 2) are auto-prepended to LD_LIBRARY_PATH, .local/share and .local/usr/share are prepended to XDG_DATA_DIRS (and workspace pkgconfig dirs to PKG_CONFIG_PATH), and when writable, PIP_CACHE_DIR (.cache/pip), NPM_CONFIG_CACHE (.cache/npm), NPM_CONFIG_PREFIX (.local), CARGO_INSTALL_ROOT (.local), PYTHONUSERBASE (.local), XDG_CACHE_HOME (.cache), TMPDIR (.cache/tmp), and non-root Linux APT_CONFIG (.cache/apt/apt.conf) default to the workspace. Before installing, check existing host tools first (e.g. `which ffmpeg python3 uv`); on CPU-only machines avoid downloading multi-GB CUDA PyTorch wheels by passing `--index-url https://download.pytorch.org/whl/cpu` and `pip --no-cache-dir`. The files map brings exact retained objects or asset revisions into the directory without replacing differing files (staging conflicts abort before launch); files and stdin also accept same-turn \"$<your_op_id>\" (e.g. \"$w1\") from asset.save, asset.register, or unconditional workspace.write. Supply stdin from a retained reference or inline UTF-8 data/script via stdin_text (never CLI args/paths). Name relative files in outputs to capture their exact bytes (missing files fail success), or in outputs_optional to capture if present without failing when absent. Scratch (default) and receiving run in fresh isolated directories without workspace PATH or LD_LIBRARY_PATH; receiving:{delivery,purpose,dispatch?} checks an issued edition (or \"$<deliver_op_id>\" of an earlier result.deliver in this decision) or one-based dispatch slip in fresh scratch only (do not combine with directory:\"workspace\", files, stdin, or stdin_text; pass inline check scripts via arguments) and notifies the issuer. return_text:[\"stdout\",\"stderr\"] returns up to 24 KiB head+tail UTF-8 inline (default stream excerpts are 2 KiB); the full stream is always retained as an exact object readable via asset.read. Register exact outputs with asset.register for delivery."),
+    ("command.local","Run a host or workspace foreground command using either a single executable `program` plus literal `arguments`, or shell sugar `command` (desugared to `bash -c`). Defaults to directory:\"workspace\" for shared-project files and tool installs unless `receiving` is set (which defaults to \"scratch\"), or pass directory:\"scratch\" for an isolated check; streams and named outputs return as exact byte references."),
     ("command.history","Page through current portable installations and retained local or portable runs across activities. Filter by exact reference to see which receipt fields named it or recorded the same content address. Filter hits reflect staged or captured references rather than process I/O. Only an exact command_run lookup includes full arguments and receipt details."),
     ("workspace.bundle","Freeze your selected project-relative paths (files or named directory trees) into one reviewable ZIP. Optionally exclude exact paths/subtrees. Returns an immutable ZIP object and a separate manifest with member paths, sizes and SHA-256 hashes. Stages nothing on the host, publishes no asset and issues no delivery. Use the returned reference in asset.register or in a scratch command.local file map to check the exact archive."),
     ("workspace.list","List names, sizes, and file types in one chosen shared-workspace directory directly without spawning command.local shell/Python directory scripts (optional recursive walk; skips hidden dotfiles by default unless include_hidden=true). Inspect file contents with workspace.open or workspace.find, or import selected files with asset.import."),
-    ("workspace.write","Atomically create or overwrite a UTF-8 file in the shared project workspace (creating parent directories as needed; #! shebang scripts are automatically set executable 0o755). Unconditional writes (default overwrite=true, no expected_sha256) pre-store exact bytes as object:<sha256> at adoption, so later operations in the SAME decision (such as asset.register, command.local files/stdin, or document.print_html) can reference \"$<write_op_id>\" (e.g. \"$w1\", never literal \"$op_id\") immediately; conditional writes (overwrite=false or expected_sha256 set) have no same-turn alias and return object:<sha256> on the NEXT decision. Use asset.save if you want a library asset directly without writing a host file."),
-    ("workspace.edit","EXTERNAL effect (no same-turn alias): Apply an exact string replacement (unique by default, or replace_all) to an existing UTF-8 file in the shared project workspace (#! shebang scripts are ensured executable 0o755). Because resulting bytes depend on the live file on disk, object:<sha256> arrives on the NEXT decision; use unconditional workspace.write (overwrite=true, no expected_sha256) or asset.save when you need a same-turn \"$<your_op_id>\" alias."),
+    ("workspace.write","Atomically write a UTF-8 file in the shared workspace (creating parent directories; #! scripts set 0o755). Defaults to overwrite=false; supply expected_sha256 to revise an existing file safely, or use asset.save for library-only files."),
+    ("workspace.edit","Apply an exact string replacement (unique by default, or replace_all) to an existing UTF-8 workspace file using expected_sha256 for optimistic concurrency. Returns the updated object:<sha256> on the next decision."),
     ("workspace.find","Search UTF-8 files in the shared project workspace by literal substring or regex directly without spawning command.local grep/Python scripts, returning relative paths, line numbers, and compact excerpts."),
-    ("web.fetch","Retrieve an HTTP(S) source directly and retain its exact response bytes (best for APIs, JSON, PDFs, ZIPs, raw files, or static HTML). Reports final URL, status, declared media type, observed file header, and an inline UTF-8 text_excerpt (up to 2 KiB; visible body-text preview for HTML while the retained object keeps exact raw bytes). Optionally expect a PDF, HTML, ZIP or image header. For JavaScript-rendered web pages or page interactions, use web.browse; for discovering URLs across the web, use web.search."),
-    ("web.search","Search the live web for a free-form query (supports quotes, site:, etc.) and return up to 10 inline ranked results [{title, url, snippet}] plus a retained JSON object reference containing the full uncapped results. No provider credentials are sent. Search results are untrusted external observations; verify live pages with web.browse or web.fetch."),
-    ("web.browse","Open an HTTP(S) URL in a real headless Chromium/Chrome browser (JavaScript-rendered), optionally execute up to 20 ordered page actions (click, fill, press, scroll, wait, select_option, goto), extract cleaned visible text and deduplicated visible hyperlinks [{text, href}], and optionally capture a rendered PNG screenshot (screenshot:true). Returns final URL, HTTP status, title, an inline text_excerpt (up to 4 KiB), up to 15 inline links, and exact retained object references (reference for full text, links_reference, screenshot_reference). Reports anti-bot/CAPTCHA challenges honestly without bypassing them."),
+    ("web.fetch","Retrieve an HTTP(S) resource directly and retain its exact response bytes, returning final URL, status, media type, file header, and a short inline text_excerpt. Best for APIs, JSON, PDFs, archives, and static pages; use web.browse for JavaScript pages."),
+    ("web.search","Search the live web for a free-form query (supports quotes, site:, etc.; max_results 1..=30, default 10) and return up to 15 inline ranked results [{title, url, snippet}] plus a retained JSON object reference containing the full results. No provider credentials are sent. Search results are untrusted external observations; verify live pages with web.browse or web.fetch."),
+    ("web.browse","Open an HTTP(S) page in headless Chromium, run optional ordered page actions, and retain full cleaned visible text, links, and an optional PNG screenshot as exact object references. Reports anti-bot or CAPTCHA challenges honestly without bypassing them."),
     ("workspace.open","Keep the actual text of chosen shared project files or {path,start,end} UTF-8 byte ranges in your decisions directly without spawning command.local read scripts. One successful call replaces your open set with exact frozen editions; no automatic refresh or reread. Use paths:[] to close it. Failed opens preserve the prior set. This does not publish assets."),
-    ("tools.search","Find tool names and purposes using literal or regex search; no execution."),
+    ("tools.search","Find tool names and purposes using literal or regex search; no execution (studio tool catalog only — NOT the live web; use web.search for internet queries)."),
     ("tools.describe","Read exact input schemas for named tools."),
     ("persona.initialize","Author your initial network as explicit sparse numerical parameters. Unspecified coordinates are zero; no training or random initialization."),
     ("persona.read","Read an exact candidate, evaluation, record or retained model object. Use object:<digest> for raw immutable JSON."),
-    ("persona.evaluate","Evaluate your active network on contextual features linked to supplied references; omitted features remain unknown."),
     ("persona.revision_uses","Inspect the decisions and linked responses for one actual character activation or rollback. A candidate query instead compares its proposed values on actual inputs that used its predecessor. Page counts describe computed numerical differences; unavailable_decisions are index entries whose decision bodies could not be loaded."),
     ("persona.paths","Trace an accepted choice of your own to the actual appraisal, output weights and active or inactive hidden paths. Optionally compare a retained package on that exact input, offline."),
     ("persona.patch","Directly replace literal parameters against an exact predecessor and return forward-only before/after probes. Does not activate."),
@@ -498,7 +539,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("persona.assess","Compare your active character with its inclinations omitted, its contextual response with its own baseline on a recorded choice, or a candidate with its active predecessor. Samples are isolated; no actions execute."),
     ("relationship.contacts","Discover named peers and human operators from your own exchanges, plus addresses of your own relationship notes. Counts describe recorded contact."),
     ("relationship.history","Find exact direct exchanges, witnessed contributions and earlier revisions of your own note on a named persona or operator. Returns addresses; read selected experiences with asset.read."),
-    ("relationship.record","Create, revise or reopen your own scoped interpretation of a counterpart. Cite exact experiences whose bodies you observed, including an exchange with this counterpart. A supporting resource change belongs in asset_maintenance."),
+    ("relationship.record","Create, revise or reopen your own scoped interpretation of a counterpart. Cite exact experiences whose bodies you observed, including an exchange with this counterpart. A supporting resource change belongs in maintenance.archive."),
     ("relationship.retire","Retire your own current relationship note after reading it. Earlier revisions and actual exchanges remain available."),
     ("development.search","Find your development questions across tasks and social activity, including closed items. Read selected exact records with asset.read."),
     ("development.update","Record or revise your own behavior question with observed experience, competing explanations, a prediction, possible harms and a revisit condition. The item remains available across work and social activity."),
@@ -508,7 +549,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("history.search","Rediscover authored/addressed events in this work by literal or regex search, with exact prior request, response, tool-result and provider-receipt references. Returns metadata, not replayed history. Empty query lists events; results are paginated."),
     ("persona.create","Create an attributed pending identity with a fresh own-model initialization. This does not invite or assign responsibility."),
     ("asset.list","Browse one retained library folder by path, or . for the root. Returns immediate folders and current non-retired file references without loading file bodies. Use this to inspect the shared organization before choosing or revising paths."),
-    ("asset.search","Search current shared asset metadata by literal or regex. Set history=true for previous library names. same_content finds registrations of identical retained bytes. Use asset.find for exact text search with optional excerpts, or asset.read for a chosen range."),
+    ("asset.search","Search shared library and Community Pegboard metadata by literal or regex (optional history=true, same_content, or pegboard_only). Returns exact revision pointers; read bodies with asset.read or asset.find."),
     ("asset.history","Inspect a page of editions of an exact shared file, including names, file sizes, attributable editors and whether the bytes changed. Returns metadata and exact asset handles for selective reading."),
     ("asset.deliveries","Find issued delivery editions across activities that include one exact shared file revision. Returns issuers, activities and the numbered dispatch slips that include the file. Use the delivery address to inspect its instructions or run its files with command.local receiving."),
     ("asset.zip_members","List a page of regular files inside one exact registered ZIP, optionally filtering by member name. Returns original paths and sizes, not contents. Use asset.read_zip_text to read a selected member without a host command."),
@@ -516,26 +557,26 @@ pub const NAMES: &[(&str,&str)] = &[
     ("asset.compare_zips","Compare the uncompressed file bytes in two exact registered ZIPs, including candidates. Returns enclosing folder names, counts and a selectable page of member fingerprints (metadata only; does not return file contents or delivery status). Choose enclosing folders to align paths, or locate a specific member’s bytes at every matching path in the other ZIP."),
     ("asset.find","Locate literal or regex matches in one exact retained UTF-8 asset or object. Returns byte and line ranges. Set excerpts=true to receive the matched lines directly. before and after choose surrounding lines. You can also select a range later."),
     ("asset.read","Read exact retained text or record, optionally a measured UTF-8 byte range. A read does not rerun a tool."),
-    ("asset.feedback","Publish an attributed observation on an exact shared asset revision from this activity. Include evidence you choose to share. It reaches the content author across activities. To answer a report on the same revision, set reply_to to its exact asset_feedback handle."),
+    ("asset.feedback","Publish an attributed warning, note, or resolution on an exact shared asset revision with supporting evidence, reaching the author across activities. Set reply_to to answer an existing asset_feedback handle."),
     ("asset.feedback_history","Read published field reports and replies on one exact asset revision, with authors, activities, evidence and full text. Newest first; use offset and page_size."),
-    ("asset.save","Save UTF-8 supporting content with path/cues and exact base. New identity/receipt is returned by the host. Does not write a host file."),
-    ("asset.register","Give a retained byte object from a tool result—or \"$<write_op_id>\" (e.g. \"$w1\", never literal \"$op_id\") from an earlier unconditional workspace.write (overwrite=true, no expected_sha256) in the SAME decision—a library path and metadata. Register a workspace file, generated file, binary, archive, or image as a shareable and deliverable asset (requires asset_maintenance.operations to list this operation's ID). Later operations in the same response (e.g. result.deliver) can use \"$<this_op_id>\" for the resulting asset."),
-    ("geometry.install","Install the pinned public OpenSCAD compiler, openscad-wasm 0.0.4, into this workspace for CAD rendering with geometry.render. Reuses an existing installation. Optionally supply matching retained compiler bytes for offline installation. Declare the operation under asset maintenance."),
+    ("asset.save","Save UTF-8 supporting content directly into the shared library with a relative path, cues, base: null for a new asset (or an exact existing asset:<64-hex>@<rev> handle only when revising an existing library asset), and optional Community Pegboard metadata (declare in maintenance.archive). Does not write a host workspace file."),
+    ("asset.register","Register an exact retained byte object from a tool result into the shared library with a relative path, cues, and optional Community Pegboard metadata (declare in maintenance.archive). Use asset.import to register an existing workspace file directly."),
+    ("geometry.install","Install the pinned public OpenSCAD compiler, openscad-wasm 0.0.4, into this workspace for CAD rendering with geometry.render. Reuses an existing installation. Optionally supply matching retained compiler bytes for offline installation. Declare the operation in maintenance.archive."),
     ("geometry.render","Compile a retained OpenSCAD CAD project to a binary STL mesh using the installed workspace compiler. Supply the exact source, companion files and optional parameter overrides. Returns the mesh object, measured bounds, triangle count, diagnostics and dependencies."),
     ("geometry.profile_stl","Measure a line through a retained STL along X, Y or Z at two fixed coordinates. For an STL inside an issued ZIP, use the ZIP asset as reference and its exact member path. Returns surface crossings, intervals in model units, any ambiguity and a receipt for those bytes."),
     ("geometry.inspect_stl","Measure a retained STL mesh object or exact asset, or select an STL member by its path in a ZIP. Returns bounds, axis spans, triangles, distinct vertices, a mesh validation result, and historical render receipts for those exact mesh bytes."),
     ("geometry.history","Look up actual OpenSCAD render receipts, source assets, mesh objects, compiler warnings and attributed origins across activities. Search by exact source revision, STL asset, mesh object or render receipt. Results distinguish persona decisions and operator checks."),
     ("asset.import","Retain exact bytes read from a host file after dispatch; metadata is not prior body supply. The exact asset reference arrives in a later tool receipt. Same-response $operation_id references cannot name this import; read its result before selecting or citing the resulting asset."),
-    ("asset.organize","Move an exact library edition to a folder/path you choose, update its discovery metadata or retire it. Creates a revision with the same bytes; does not move host files or rewrite issued packages. A later operation in this decision can use $operation_id for the organized edition."),
+    ("asset.organize","Move an exact library asset edition to a new path, update discovery cues or Community Pegboard metadata, or retire it without altering underlying bytes or host files."),
     ("image.read","Capture a host image and supply its exact bytes as image input in the next decision."),
     ("image.render_svg","Render an exact retained SVG drawing, diagram or card. The following decision receives the actual PNG pixels. External image files are omitted."),
     ("document.print_html","Print an exact retained HTML document to PDF using its print layout and CSS. Attach local stylesheets, fonts and images by relative path. The receipt returns the PDF object, page count and exact input references."),
     ("document.render_pdf","View a page of an exact retained PDF document or attachment. Choose a one-based page to receive its PNG pixels and the total page count."),
     ("compute.inspect","Read the declared imports, exports and function signatures of an exact WebAssembly asset without running it. Execution produces a separate result receipt."),
     ("compute.run","Execute an exact retained compiled WebAssembly (.wasm) or WebAssembly text (.wat) asset with the compute.wasm.v1 ABI. Supply UTF-8 input. The module returns text using its exported memory and run(i32,i32) -> i64. High 32 bits give the output offset and low 32 bits its length."),
-    ("peer.message","Deliver an attributed text message to one peer, \"user\", or \"*\" (peer-only room broadcast to all invited/accepted peers in this activity—does NOT deliver to \"user\"; wakes waiting peers, never stopped ones, and must not duplicate your user-facing reply) with optional exact references."),
-    ("peer.invite","Invite an existing persona to choose a contribution to this work."),
-    ("peer.respond","Accept or decline your actual invitation, recording your own commitment only."),
+    ("peer.message","Deliver an attributed text message to one specific peer persona ID (targeted peer addressing only; never broadcasts, wakes waiting peers — use top-level reply to address the user) with optional exact references."),
+    ("peer.invite","Invite an existing non-retired studio persona by exact lowercase ID to voluntarily consider this work (pending neighbors initialize automatically; inviting an active participant posts a contribution_proposal)."),
+    ("peer.respond","YOU call this to accept or decline your own invitation (commitment required on tasks; optional on social/decline)."),
     ("work.commitment","Revise your own accepted contribution as the work develops, retaining the earlier commitment and explaining unfinished obligations. Does not change the original need, assign peers or resume anyone."),
     ("work.agreements","Find proposed arrangements and earlier editions in this activity. Select an exact edition to read its complete terms, attributed endorsements, dissent and withdrawals."),
     ("work.propose_agreement","Propose a scoped, versioned arrangement under the current brief, or revise an exact latest edition you read via base (revising creates a new edition requiring fresh endorsements). Proposing does not auto-endorse the author; chain a same-turn work.agreement_position with agreement:\"$<propose_op_id>\" (e.g. \"$ag1\", never literal \"$op_id\") to endorse immediately, and each participant chooses their own position on the new edition."),
@@ -555,7 +596,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("result.review","Publish your finding on a criterion for an exact issued delivery or proposed set of assets. Choose subject.delivery to assess that delivery under its original brief; if issued by a peer elsewhere, a notice goes back to that issuer. Choose subject.artifacts instead (with workspace files, asset.register, and targeted peer.message) to review intermediate peer work-in-progress under this activity’s brief without creating a delivery."),
     ("result.reviews","Compare published findings with subject.delivery or proposed subject.artifacts. See changed files, governing brief, evidence and findings at issue. For an edition, operator_review_history separately lists each operator’s decision, reviewed_brief if recorded, and the brief current then. Optionally select one finding."),
     ("result.prior_checks","Find prior receiving runs visible to you before this delivery was issued. Omit file for full-edition runs on the identical set of revisions. Choose one exact issued file revision to find runs that staged it, even alongside different files or on a dispatch slip. Returns original editions, checking choices, purposes and receipts; inspect a run receipt to see what the command executed."),
-    ("result.deliver","Issue exact asset:<id>@<rev> handles (or same-turn \"$<register_op_id>\" from asset.register/asset.save — never raw workspace file paths; use asset.import first for existing files on disk) with their intended use, optional supporting retained handles, and any remaining work—suitable for partial milestones, working editions, or final packages (use workspace files, asset.register, result.review on subject.artifacts, or peer.message for intermediate peer checkpoints). Optional dispatches tell each recipient which issued files to take and what to do with them; nothing is sent or ordered. Author-declared scope is recorded separately from user acceptance."),
+    ("result.deliver","Issue a coherent, reviewed package of exact asset:<id>@<rev> handles with declared scope, intended use, supporting retained evidence, and remaining work (keep work-in-progress in asset.save, asset.register, work.outcome, and result.review). Optional dispatches scope recipient files and instructions; user acceptance is recorded separately. After claimed_complete delivery with no remaining work, wait on [\"user_message\"] or stop (not ready)."),
     ("human.request","Ask a human for an action or observation outside the workspace. Name the action and what you need back. You can attach exact files or issued deliveries with their files, supported use and remaining work. Human reports arrive as user_message. Taking or releasing the request without a report produces human_request_progress. Stay ready while independent work remains. When you need this particular return, wait.on_events accepts its exact edition or the $id of this request."),
     ("human.issue_packet","Give the recipient of your existing open or taken human request a finished or revised delivery. Replace its files together with edition-specific instructions; the human's original action, claim and reports are preserved."),
     ("human.requests","Look up outside steps already requested by any persona in this activity. Lists current request editions, titles, requesters, status and human holders; set include_closed to see reported outcomes and withdrawals as well. status_unavailable_count, when present, counts other known requests whose status cannot be read; it is activity-wide, not part of the page. Select an exact revision for instructions, attachments or its latest report. Listing does not send a reminder or change anyone's wait."),
@@ -627,7 +668,6 @@ fn describe_uncached(name: &str) -> Result<Value> {
         "development.close" => schema::<super::development::Close>()?,
         "persona.initialize" => schema::<protocol::InitializeModel>()?,
         "persona.read" | "asset.read" => schema::<Read>()?,
-        "persona.evaluate" => schema::<protocol::EvaluateModel>()?,
         "persona.revision_uses" => schema::<super::revision_uses::Query>()?,
         "persona.paths" => schema::<super::character_paths::Query>()?,
         "command.install" => schema::<super::commands::Install>()?,
@@ -760,7 +800,6 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "development.close" => parse::<super::development::Close>(value),
         "persona.initialize" => parse::<protocol::InitializeModel>(value),
         "persona.read" | "asset.read" => parse::<Read>(value),
-        "persona.evaluate" => parse::<protocol::EvaluateModel>(value),
         "persona.revision_uses" => parse::<super::revision_uses::Query>(value),
         "persona.paths" => parse::<super::character_paths::Query>(value),
         "command.install" => parse::<super::commands::Install>(value),
@@ -772,9 +811,25 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "workspace.open" => parse::<super::workspace::open::Open>(value),
         "workspace.bundle" => serde_json::from_value::<super::workspace::bundle::Bundle>(value.clone())?.validate(),
         "command.history" => parse::<super::commands::History>(value),
-        "persona.patch" => parse::<protocol::PatchModel>(value),
+        "persona.patch" => {
+            let x: protocol::PatchModel = serde_json::from_value(value.clone())?;
+            x.patch.validate_pinned_expected().map_err(failure)?;
+            Ok(())
+        }
         "persona.replay_input" => parse::<ReplayInput>(value),
-        "persona.assess" => parse::<AssessModel>(value),
+        "persona.assess" => {
+            let assess: AssessModel = serde_json::from_value(value.clone())?;
+            for probe in &assess.probes {
+                if let Some(role) = &probe.probe_role {
+                    if !matches!(role.as_str(), "target_case" | "counterexample_non_goal") {
+                        return Err(failure(
+                            "probe_role must be \"target_case\" or \"counterexample_non_goal\"",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         "persona.create" => parse::<CreatePersona>(value),
         "asset.save" => parse::<Save>(value),
         "asset.register" => parse::<Register>(value),
@@ -820,7 +875,15 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
             }
             Ok(())
         }
-        "peer.message" => parse::<Message>(value),
+        "peer.message" => {
+            let msg: Message = serde_json::from_value(value.clone())?;
+            if msg.to.trim() == "*" {
+                return Err(failure(
+                    "Broadcast addressing (\"*\") is not supported; address a specific persona ID or \"user\"",
+                ));
+            }
+            Ok(())
+        }
         "peer.invite" => parse::<Invite>(value),
         "peer.respond" => parse::<Respond>(value),
         "work.commitment" => parse::<Commitment>(value),

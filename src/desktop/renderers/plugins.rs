@@ -387,7 +387,7 @@ pub(crate) fn choose_audio_decode_params(info: &MediaProbeInfo) -> (u32, u16, u6
 pub(crate) struct CappedPcmReader<R> {
     inner: R,
     remaining: u64,
-    capped: bool,
+    capped: Arc<AtomicBool>,
 }
 
 impl<R> CappedPcmReader<R> {
@@ -395,19 +395,39 @@ impl<R> CappedPcmReader<R> {
         Self {
             inner,
             remaining: max_bytes,
-            capped: false,
+            capped: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    pub(crate) fn capped_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.capped)
+    }
+
     pub(crate) fn was_capped(&self) -> bool {
-        self.capped
+        self.capped.load(Ordering::Acquire)
     }
 }
 
 impl<R: Read> Read for CappedPcmReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.remaining == 0 {
-            self.capped = true;
+            if !self.capped.load(Ordering::Acquire) {
+                let mut probe = [0u8; 1];
+                loop {
+                    match self.inner.read(&mut probe) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            self.capped.store(true, Ordering::Release);
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            self.capped.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
             return Ok(0);
         }
         let max_take = (buf.len() as u64).min(self.remaining) as usize;
@@ -469,6 +489,7 @@ pub(crate) type WaveFromPcmReaderFn = fn(
     renderer_id: &'static str,
     renderer_label: &'static str,
     is_cancelled: &dyn Fn() -> bool,
+    was_capped: &dyn Fn() -> bool,
 ) -> Result<Box<dyn RenderedView>, String>;
 
 static PCM_WAVE_VIEW_BUILDER: OnceLock<WaveFromPcmReaderFn> = OnceLock::new();
@@ -1359,29 +1380,62 @@ fn resolve_executable(program: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn expected_audit_arch() -> Option<u32> {
+const fn expected_audit_arch() -> Option<u32> {
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
-    return Some(0xC000_003E); // AUDIT_ARCH_X86_64
+    {
+        Some(0xC000_003E) // AUDIT_ARCH_X86_64
+    }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    return Some(0xC000_00B7); // AUDIT_ARCH_AARCH64
+    {
+        Some(0xC000_00B7) // AUDIT_ARCH_AARCH64
+    }
     #[cfg(all(target_arch = "x86", target_endian = "little"))]
-    return Some(0x4000_0003); // AUDIT_ARCH_I386
+    {
+        Some(0x4000_0003) // AUDIT_ARCH_I386
+    }
     #[cfg(all(target_arch = "arm", target_endian = "little"))]
-    return Some(0x4000_0028); // AUDIT_ARCH_ARM
+    {
+        Some(0x4000_0028) // AUDIT_ARCH_ARM
+    }
     #[cfg(all(target_arch = "riscv64", target_endian = "little"))]
-    return Some(0xC000_00F3); // AUDIT_ARCH_RISCV64
+    {
+        Some(0xC000_00F3) // AUDIT_ARCH_RISCV64
+    }
     #[cfg(all(target_arch = "riscv32", target_endian = "little"))]
-    return Some(0x4000_00F3); // AUDIT_ARCH_RISCV32
+    {
+        Some(0x4000_00F3) // AUDIT_ARCH_RISCV32
+    }
     #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
-    return Some(0xC000_0015); // AUDIT_ARCH_PPC64LE
+    {
+        Some(0xC000_0015) // AUDIT_ARCH_PPC64LE
+    }
     #[cfg(all(target_arch = "powerpc64", target_endian = "big"))]
-    return Some(0x8000_0015); // AUDIT_ARCH_PPC64
+    {
+        Some(0x8000_0015) // AUDIT_ARCH_PPC64
+    }
     #[cfg(all(target_arch = "s390x", target_endian = "big"))]
-    return Some(0x8000_0016); // AUDIT_ARCH_S390X
+    {
+        Some(0x8000_0016) // AUDIT_ARCH_S390X
+    }
     #[cfg(all(target_arch = "loongarch64", target_endian = "little"))]
-    return Some(0xC000_0102); // AUDIT_ARCH_LOONGARCH64
-    #[allow(unreachable_code)]
-    None
+    {
+        Some(0xC000_0102) // AUDIT_ARCH_LOONGARCH64
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_endian = "little"),
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "x86", target_endian = "little"),
+        all(target_arch = "arm", target_endian = "little"),
+        all(target_arch = "riscv64", target_endian = "little"),
+        all(target_arch = "riscv32", target_endian = "little"),
+        all(target_arch = "powerpc64", target_endian = "little"),
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "s390x", target_endian = "big"),
+        all(target_arch = "loongarch64", target_endian = "little"),
+    )))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1778,6 +1832,14 @@ impl RenderedView for PluginDelegatingView {
 
     fn find_status(&self) -> Option<(usize, usize)> {
         self.inner.find_status()
+    }
+
+    fn find_matches_capped(&self) -> bool {
+        self.inner.find_matches_capped()
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        self.inner.truncation_notice()
     }
 
     fn set_hosted_chrome(&mut self, hosted: bool) {
@@ -2742,6 +2804,8 @@ fn stream_ffmpeg_audio_wave(
     let frame_bytes = u64::from(decode_channels).saturating_mul(2);
     let max_pcm_bytes = MAX_DECODED_PCM_FRAMES.saturating_mul(frame_bytes);
     let mut capped_stdout = CappedPcmReader::new(stdout, max_pcm_bytes);
+    let capped_flag = capped_stdout.capped_flag();
+    let check_capped = || capped_flag.load(Ordering::Acquire);
 
     let (wave_res, err_bytes) = std::thread::scope(|threads| {
         let err_handle = threads.spawn(move || drain_tail(stderr, MAX_PLUGIN_DIAGNOSTIC_BYTES));
@@ -2789,6 +2853,7 @@ fn stream_ffmpeg_audio_wave(
             "builtin.ffmpeg_audio_wave",
             "Waveform",
             &check_cancelled,
+            &check_capped,
         );
         let hit_cap = capped_stdout.was_capped();
         drop(capped_stdout);

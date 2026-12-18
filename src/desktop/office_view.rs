@@ -184,6 +184,9 @@ pub(super) struct Book {
     pub kind: &'static str,
     format_badge: &'static str,
     is_deck: bool,
+    truncated: bool,
+    truncation_reason: Option<String>,
+    skipped_chapters: usize,
 }
 
 pub(super) struct Page {
@@ -432,6 +435,7 @@ fn bounded_range_values(
     range: &calamine::Range<calamine::Data>,
     remaining_cells: &mut usize,
     remaining_text: &mut usize,
+    truncated_out: &mut bool,
 ) -> Result<values::Table, String> {
     let total_rows = range.height();
     let total_cols = range.width();
@@ -493,6 +497,7 @@ fn bounded_range_values(
     *remaining_text = text_left;
     let mut caption = values::caption(rows.len(), take_cols, range.start().unwrap_or((0, 0)));
     if truncated {
+        *truncated_out = true;
         caption = format!("{caption} (truncated from {total_rows} × {total_cols})");
     }
     Ok((rows, caption))
@@ -510,6 +515,8 @@ impl Book {
             Sheets::Ods(_) => "ODS",
         };
         let mut pages = Vec::new();
+        let mut truncated = false;
+        let mut truncated_sheets: Vec<String> = Vec::new();
         if let Sheets::Xlsx(book) = &mut workbook {
             let mut source = formulas::Source::open(bytes);
             let mut budget = values::Budget::default();
@@ -535,12 +542,22 @@ impl Book {
             let mut remaining_cells = MAX_NON_XLSX_CELLS;
             let mut remaining_text = MAX_NON_XLSX_TEXT_BYTES;
             for name in workbook.sheet_names() {
+                let mut sheet_truncated = false;
                 let values = workbook
                     .worksheet_range(&name)
                     .map_err(|e| e.to_string())
                     .and_then(|range| {
-                        bounded_range_values(&range, &mut remaining_cells, &mut remaining_text)
+                        bounded_range_values(
+                            &range,
+                            &mut remaining_cells,
+                            &mut remaining_text,
+                            &mut sheet_truncated,
+                        )
                     });
+                if sheet_truncated {
+                    truncated = true;
+                    truncated_sheets.push(name.clone());
+                }
                 pages.push(Page {
                     name,
                     subtitle: None,
@@ -552,11 +569,29 @@ impl Book {
                 });
             }
         }
+        let truncation_reason = if truncated {
+            Some(if truncated_sheets.len() == 1 {
+                format!(
+                    "{format_badge} sheet \"{}\" truncated at the 50k-row / 256-col / 16 MiB preview limit — trailing cells are omitted",
+                    truncated_sheets[0]
+                )
+            } else {
+                format!(
+                    "{format_badge} workbook truncated ({} sheets) at the 50k-row / 256-col / 16 MiB preview limit — trailing cells are omitted",
+                    truncated_sheets.len()
+                )
+            })
+        } else {
+            None
+        };
         Ok(Self {
             pages,
             kind: "Spreadsheet",
             format_badge,
             is_deck: false,
+            truncated,
+            truncation_reason,
+            skipped_chapters: 0,
         })
     }
 
@@ -672,11 +707,50 @@ impl Book {
             kind: if is_deck { "Slide deck" } else { "Document" },
             format_badge,
             is_deck,
+            truncated: false,
+            truncation_reason: None,
+            skipped_chapters: 0,
         })
     }
 
     pub(super) fn format_badge(&self) -> &'static str {
         self.format_badge
+    }
+
+    pub(super) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(super) fn skipped_chapters(&self) -> usize {
+        self.skipped_chapters
+    }
+
+    pub(super) fn truncation_notice(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(reason) = &self.truncation_reason {
+            parts.push(reason.clone());
+        } else if self.truncated {
+            parts.push(format!(
+                "{} preview truncated at the reading-view limit — trailing content is omitted",
+                self.format_badge
+            ));
+        }
+        if self.skipped_chapters > 0 {
+            let noun = if self.skipped_chapters == 1 {
+                "chapter"
+            } else {
+                "chapters"
+            };
+            parts.push(format!(
+                "{} unreadable or missing spine {noun} skipped",
+                self.skipped_chapters
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
     }
 
     pub(super) fn page_count(&self) -> usize {
@@ -828,6 +902,11 @@ impl Book {
     }
 
     pub fn ui(&self, ui: &mut Ui, view: &mut View, table: &mut data_view::TableView) {
+        if let Some(notice) = self.truncation_notice() {
+            if !super::renderers::shell::shell_truncation_banner_active(ui.ctx()) {
+                super::renderers::chrome_kit::amber_notice_banner(ui, &notice);
+            }
+        }
         if self.pages.is_empty() {
             render_status_plate(
                 ui,
@@ -2736,8 +2815,9 @@ fn formula_explorer_ui(
                         }
 
                         if !c.references.is_empty() {
+                            let ref_cap = if c.refs_capped { "+" } else { "" };
                             ui.label(design::caption(
-                                &format!("REFERENCES ({})", c.references.len()),
+                                &format!("REFERENCES ({}{ref_cap})", c.references.len()),
                                 p.muted,
                             ));
                             ui.add_space(4.0_f32);
@@ -2782,13 +2862,22 @@ fn formula_explorer_ui(
                                         });
                                     }
                                 }
+                                if c.refs_capped {
+                                    tinted_pill(
+                                        ui,
+                                        &format!("Capped at {}", c.references.len()),
+                                        p.amber,
+                                        p,
+                                    );
+                                }
                             });
                             ui.add_space(8.0_f32);
                         }
 
                         if !c.functions.is_empty() {
+                            let fn_cap = if c.funcs_capped { "+" } else { "" };
                             ui.label(design::caption(
-                                &format!("FUNCTIONS ({})", c.functions.len()),
+                                &format!("FUNCTIONS ({}{fn_cap})", c.functions.len()),
                                 p.muted,
                             ));
                             ui.add_space(4.0_f32);
@@ -2796,6 +2885,14 @@ fn formula_explorer_ui(
                                 ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                                 for func in &c.functions {
                                     tinted_pill(ui, func, p.accent, p);
+                                }
+                                if c.funcs_capped {
+                                    tinted_pill(
+                                        ui,
+                                        &format!("Capped at {}", c.functions.len()),
+                                        p.amber,
+                                        p,
+                                    );
                                 }
                             });
                             ui.add_space(8.0_f32);
@@ -5079,6 +5176,7 @@ struct EpubChapterParsed {
     title: Option<String>,
     blocks: Vec<DocBlock>,
     text_bytes: usize,
+    truncated: bool,
 }
 
 impl Book {
@@ -5091,6 +5189,7 @@ impl Book {
         let mut pages: Vec<Page> = Vec::new();
         let mut total_text_bytes = 0_usize;
         let mut truncated = false;
+        let mut skipped_chapters = 0_usize;
         let mut skipped_nav_paths: Vec<String> = Vec::new();
 
         for (chapter_path, is_nav) in &pkg.spine_items {
@@ -5099,10 +5198,12 @@ impl Book {
                 break;
             }
             let Ok(html) = epub_read_member(zip, chapter_path, &mut xml_budget) else {
+                skipped_chapters = skipped_chapters.saturating_add(1);
                 continue;
             };
             let remaining = MAX_EPUB_TEXT_BYTES.saturating_sub(total_text_bytes);
             let parsed = parse_epub_chapter_html(&html, *is_nav, remaining);
+            truncated |= parsed.truncated;
             if parsed.blocks.is_empty() {
                 if *is_nav {
                     skipped_nav_paths.push(chapter_path.clone());
@@ -5121,15 +5222,21 @@ impl Book {
 
         // If every non-nav chapter was empty, render skipped nav documents so the book is still readable.
         if pages.is_empty() {
+            if skipped_nav_paths.len() > MAX_EPUB_CHAPTERS {
+                truncated = true;
+            }
             for chapter_path in skipped_nav_paths.into_iter().take(MAX_EPUB_CHAPTERS) {
                 let remaining = MAX_EPUB_TEXT_BYTES.saturating_sub(total_text_bytes);
                 if remaining == 0 {
+                    truncated = true;
                     break;
                 }
                 let Ok(html) = epub_read_member(zip, &chapter_path, &mut xml_budget) else {
+                    skipped_chapters = skipped_chapters.saturating_add(1);
                     continue;
                 };
                 let parsed = parse_epub_chapter_html(&html, false, remaining);
+                truncated |= parsed.truncated;
                 if parsed.blocks.is_empty() {
                     continue;
                 }
@@ -5291,6 +5398,12 @@ impl Book {
             kind: "Book",
             format_badge: "EPUB",
             is_deck: false,
+            truncated,
+            truncation_reason: truncated.then(|| {
+                "EPUB truncated at the 64-chapter / 8 MiB reading-view limit — trailing chapters or text are omitted"
+                    .to_owned()
+            }),
+            skipped_chapters,
         })
     }
 }
@@ -6267,5 +6380,6 @@ fn parse_epub_chapter_html(html: &str, is_nav_doc: bool, max_text_bytes: usize) 
         title: head_title,
         blocks: walker.blocks,
         text_bytes: walker.text_bytes,
+        truncated: walker.truncated,
     }
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::RendererRegistry;
 
-pub use view::GerberCanvasRenderer;
+use view::GerberCanvasRenderer;
 
 /// Register `GerberCanvasRenderer` into the given `RendererRegistry`.
 pub fn register(registry: &mut RendererRegistry) {

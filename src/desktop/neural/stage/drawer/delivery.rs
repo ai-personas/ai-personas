@@ -1,10 +1,10 @@
 //! `Focus::Delivery` delivery inspection, inline review controls, and artifact
 //! rows for the right Focus drawer.
 use super::{
-    compact_action_button, count_label, delivery_verdict, drawer_message_markdown,
-    drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
-    non_empty, persona_chip, quick_peek::paint_quick_peek_card, secondary_link, section,
-    section_with_meta, status_pill, timeline_section_if_any, work_chip, State, CORAL, TEAL,
+    compact_action_button, count_label, delivery_verdict, drawer_message_markdown, editorial_card,
+    hairline_divider, heading, humanize_token, mono_badge, non_empty, persona_chip,
+    quick_peek::paint_quick_peek_card, secondary_link, section, section_with_meta, status_pill,
+    timeline_section_if_any, work_chip, State, CORAL, TEAL,
 };
 use super::super::{
     canvas::StageDeltaView,
@@ -20,6 +20,250 @@ use crate::desktop::{
     theme,
 };
 use eframe::egui::{self, pos2, vec2, Color32, FontId, RichText, Sense, Stroke, Ui};
+
+// ---------------------------------------------------------------------------
+// Shared Non-Overlapping Drawer Scroll Body (with reserved `▾ More` footer)
+// ---------------------------------------------------------------------------
+
+/// Strictly bounded vertical scroll body with a dedicated, non-overlapping
+/// bottom `▾ More` footer row whenever additional content exists below the fold.
+/// Reserving a separate footer strip below the clipped `ScrollArea` guarantees
+/// `▾ More` never paints over text inside Timeline, Persona, or Work drawers,
+/// and clamping to `avail.height()` prevents overflowing bottom-pinned composers.
+pub(super) fn scroll_body_with_footer(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    top_margin: i8,
+    bottom_margin: i8,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let avail = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    if avail.height() <= 1.0_f32 || avail.width() <= 1.0_f32 {
+        return;
+    }
+    let body_w = avail.width();
+    let body_h = avail.height();
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let nudge_id = ui.id().with(("drawer-scroll-nudge", &id_salt));
+    let has_more_id = ui.id().with(("drawer-scroll-has-more", &id_salt));
+
+    const FOOTER_H: f32 = 28.0_f32;
+    let can_show_footer = body_w >= 72.0_f32 && body_h >= 96.0_f32;
+    let footer_reserved = can_show_footer
+        && ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(has_more_id))
+            .unwrap_or(false);
+    let scroll_h = if footer_reserved {
+        (body_h - FOOTER_H).max(40.0_f32)
+    } else {
+        body_h
+    };
+
+    let outer_spacing = ui.spacing().item_spacing;
+    ui.allocate_ui_with_layout(
+        vec2(body_w, body_h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(body_w);
+            ui.set_max_width(body_w);
+            ui.set_max_height(body_h);
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            ui.visuals_mut().clip_rect_margin = 0.0_f32;
+            let outer_clip = ui.max_rect().intersect(ui.clip_rect());
+            ui.set_clip_rect(outer_clip);
+
+            // Strictly clipped ScrollArea occupies ONLY `scroll_h` above any footer.
+            let mut real_content_h = 0.0_f32;
+            let mut scroll_clip = outer_clip;
+            let scroll_out = ui
+                .allocate_ui_with_layout(
+                    vec2(body_w, scroll_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(body_w);
+                        ui.set_max_width(body_w);
+                        ui.set_max_height(scroll_h);
+                        ui.spacing_mut().item_spacing = outer_spacing;
+                        ui.visuals_mut().clip_rect_margin = 0.0_f32;
+                        scroll_clip = ui.max_rect().intersect(outer_clip);
+                        ui.set_clip_rect(scroll_clip);
+
+                        let mut scroll = egui::ScrollArea::vertical()
+                            .id_salt(id_salt)
+                            .max_width(body_w)
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false]);
+                        if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
+                            scroll = scroll.vertical_scroll_offset(off);
+                        }
+                        scroll.show(ui, |ui| {
+                            let content_top = ui.cursor().top();
+                            let inner_w = (body_w - 14.0_f32)
+                                .max(120.0_f32)
+                                .min((body_w - 10.0_f32).max(40.0_f32));
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin {
+                                    left: 0,
+                                    right: 10,
+                                    top: top_margin,
+                                    bottom: 0,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    add_contents(ui);
+                                    let real_content_bottom = ui.min_rect().bottom();
+                                    real_content_h =
+                                        (real_content_bottom - content_top).max(0.0_f32);
+                                    let trailing = f32::from(bottom_margin.max(0)) + 8.0_f32;
+                                    if trailing > 0.0_f32 {
+                                        ui.add_space(trailing);
+                                    }
+                                });
+                        })
+                    },
+                )
+                .inner;
+
+            let real_max_offset =
+                (real_content_h - scroll_out.inner_rect.height()).max(0.0_f32);
+            let scroll_max_offset =
+                (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
+            let overflows_full = real_content_h > body_h + 4.0_f32;
+            let next_has_more = can_show_footer
+                && overflows_full
+                && real_max_offset > 4.0_f32
+                && scroll_out.state.offset.y < real_max_offset - 4.0_f32;
+
+            if next_has_more != footer_reserved {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(has_more_id, next_has_more));
+                ui.ctx().request_repaint();
+            }
+
+            let panel_bg = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
+
+            // Subtle 8px internal fade inside `scroll_clip` right above the footer divider
+            if footer_reserved && next_has_more {
+                let fade_h = 8.0_f32.min(scroll_clip.height());
+                if fade_h > 0.5_f32 && scroll_clip.width() > 0.5_f32 {
+                    let fade_rect = egui::Rect::from_min_max(
+                        pos2(scroll_clip.left(), scroll_clip.bottom() - fade_h),
+                        scroll_clip.max,
+                    );
+                    let top_col = Color32::TRANSPARENT;
+                    let bot_col = Color32::from_rgba_unmultiplied(
+                        panel_bg.r(),
+                        panel_bg.g(),
+                        panel_bg.b(),
+                        if dark { 184 } else { 196 },
+                    );
+                    let mut mesh = egui::Mesh::default();
+                    mesh.colored_vertex(fade_rect.left_top(), top_col);
+                    mesh.colored_vertex(fade_rect.right_top(), top_col);
+                    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+                    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter()
+                        .with_clip_rect(scroll_clip)
+                        .add(egui::Shape::mesh(mesh));
+                }
+            }
+
+            // Dedicated non-overlapping solid 28px footer bar strictly below the ScrollArea.
+            if footer_reserved {
+                let (_, footer_rect) = ui.allocate_space(vec2(body_w, FOOTER_H));
+                let footer_clip = footer_rect.intersect(outer_clip);
+                if footer_clip.height() >= 1.0_f32 {
+                    let painter = ui.painter().with_clip_rect(footer_clip);
+                    painter.rect_filled(footer_rect, egui::CornerRadius::ZERO, panel_bg);
+                    if next_has_more && footer_clip.height() >= 18.0_f32 {
+                        painter.line_segment(
+                            [
+                                pos2(footer_rect.left(), footer_rect.top() + 0.5_f32),
+                                pos2(footer_rect.right(), footer_rect.top() + 0.5_f32),
+                            ],
+                            Stroke::new(1.0_f32, p.border),
+                        );
+
+                        let galley = egui::WidgetText::from(design::mono_bold("▾ More", 9.5_f32))
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Small,
+                            );
+                        let gsz = galley.size();
+                        let pill_w = (gsz.x + 14.0_f32)
+                            .ceil()
+                            .min((footer_rect.width() - 8.0_f32).max(24.0_f32));
+                        let pill_h = 18.0_f32;
+                        let pill_rect = egui::Rect::from_center_size(
+                            pos2(footer_rect.center().x, footer_rect.center().y + 0.5_f32),
+                            vec2(pill_w, pill_h),
+                        );
+                        let hit_h = 24.0_f32.min((footer_rect.height() - 2.0_f32).max(22.0_f32));
+                        let hit_rect = egui::Rect::from_center_size(
+                            pill_rect.center(),
+                            vec2((pill_w + 10.0_f32).min(footer_rect.width()), hit_h),
+                        )
+                        .intersect(footer_clip);
+                        let resp = ui
+                            .interact(hit_rect, nudge_id.with("more-btn"), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Scroll down to see more");
+                        let hovered = resp.hovered() || resp.has_focus();
+                        let fill = if hovered {
+                            dual_wash(p, dark, p.accent)
+                        } else {
+                            p.field
+                        };
+                        let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
+                        let ink = if hovered {
+                            p.ink_on(p.accent, fill)
+                        } else {
+                            p.ink_on(p.muted, fill)
+                        };
+                        let border = if hovered {
+                            dual_border(p, dark, p.accent)
+                        } else {
+                            p.border
+                        };
+                        painter.rect(
+                            pill_rect,
+                            egui::CornerRadius::same(9),
+                            fill,
+                            Stroke::new(0.8_f32, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(
+                                pill_rect.center().x - gsz.x * 0.5_f32,
+                                pill_rect.center().y - gsz.y * 0.5_f32,
+                            ),
+                            galley,
+                            ink,
+                        );
+                        if resp.clicked() {
+                            let step = (scroll_h * 0.65_f32).max(110.0_f32);
+                            let raw = scroll_out.state.offset.y + step;
+                            let next = if real_max_offset - raw < 24.0_f32 {
+                                scroll_max_offset
+                            } else {
+                                raw.min(scroll_max_offset)
+                            };
+                            ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
 
 // ---------------------------------------------------------------------------
 // 5. Focus::Delivery(ref) — Delivery Inspection & Direct Review
@@ -54,7 +298,6 @@ pub(super) fn delivery(
         return;
     };
     let p = theme::palette(ui);
-    let dark = palette_is_dark(p);
 
     // Reset transient inline return state & auto-peek primary artifact when switching deliveries
     if state.return_delivery != reference {
@@ -76,19 +319,28 @@ pub(super) fn delivery(
     } else {
         format!("Delivery · {scope_label}")
     };
-    heading(
-        ui,
-        &eyebrow,
-        None,
-        ts_crumb.as_deref(),
-        &d.title,
-        focus,
-        actions,
-        true,
+    let header_w = ui.available_width().max(80.0_f32);
+    ui.allocate_ui_with_layout(
+        vec2(header_w, 0.0_f32),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(header_w);
+            ui.set_max_width(header_w);
+            heading(
+                ui,
+                &eyebrow,
+                None,
+                ts_crumb.as_deref(),
+                &d.title,
+                focus,
+                actions,
+                true,
+            );
+            hairline_divider(ui);
+        },
     );
-    hairline_divider(ui);
 
-    drawer_scroll_body(ui, ("stage-drawer-delivery", reference), 4, 24, |ui| {
+    scroll_body_with_footer(ui, ("stage-drawer-delivery", reference), 4, 16, |ui| {
     // Owner + Work chips + compact verdict stamp
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
@@ -174,16 +426,6 @@ pub(super) fn delivery(
                     ui.add_space(2.0_f32);
                 }
             }
-            hairline_divider(ui);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0_f32, 4.0_f32);
-                if secondary_link(ui, "Delivery desk & export ↗")
-                    .on_hover_text("Open full Delivery desk to inspect all files and export package")
-                    .clicked()
-                {
-                    actions.push(Action::OpenTool(Tool::Delivery));
-                }
-            });
         });
     }
 
@@ -273,6 +515,75 @@ pub(super) fn delivery(
                     );
                 }
             });
+        }
+
+        // Individual peer review findings (reviewer + verdict + criterion + finding preview)
+        if !d.peer_review_items.is_empty() {
+            ui.add_space(6.0_f32);
+            if d.peer_supported == 0 && d.peer_concern == 0 && d.peer_inconclusive == 0 {
+                ui.label(design::caption("Peer reviews", p.muted));
+                ui.add_space(4.0_f32);
+            }
+            for (idx, (reviewer_id, verdict, criterion, finding)) in
+                d.peer_review_items.iter().enumerate()
+            {
+                if idx > 0 {
+                    hairline_divider(ui);
+                }
+                let verdict_trimmed = verdict.trim();
+                let (verdict_label, verdict_col): (std::borrow::Cow<'static, str>, Color32) =
+                    if verdict_trimmed.eq_ignore_ascii_case("supported") {
+                        ("Supported".into(), theme::GREEN)
+                    } else if verdict_trimmed.eq_ignore_ascii_case("concern") {
+                        ("Concern".into(), CORAL)
+                    } else if verdict_trimmed.eq_ignore_ascii_case("inconclusive") {
+                        ("Inconclusive".into(), p.amber)
+                    } else if verdict_trimmed.is_empty() {
+                        ("Reviewed".into(), p.muted)
+                    } else {
+                        (humanize_token(verdict_trimmed).into(), p.muted)
+                    };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
+                    status_pill(ui, &verdict_label, verdict_col, false);
+                    if !reviewer_id.trim().is_empty() {
+                        if model.persona(reviewer_id).is_some() {
+                            persona_chip(ui, view, reviewer_id, focus);
+                        } else {
+                            ui.label(
+                                design::semibold(model.label(reviewer_id), 11.5_f32)
+                                    .color(p.ink(view.color(reviewer_id))),
+                            );
+                        }
+                    }
+                    if let Some(crit) = non_empty(criterion) {
+                        let crit_excerpt = document::excerpt(crit, 96);
+                        if !crit_excerpt.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    design::semibold(crit_excerpt, 11.5_f32).color(p.text),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                });
+                if let Some(find) = non_empty(finding) {
+                    let preview = document::excerpt(find, 220);
+                    if !preview.is_empty() {
+                        ui.add_space(2.0_f32);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&preview).size(11.5_f32).color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                        if preview != find {
+                            resp.on_hover_text(find);
+                        }
+                    }
+                }
+            }
         }
 
         // Expandable individual checks_list
@@ -371,42 +682,17 @@ pub(super) fn delivery(
                 state.return_note.clear();
             }
 
-            let action_h = accept_resp.rect.height().max(26.0_f32);
             let can_return_toggle = !view.busy && inline_review_allowed;
             let return_label = if state.return_open && inline_review_allowed {
                 "Return ▾"
             } else {
                 "Return…"
             };
-            let is_return_enabled = can_return_toggle && ui.is_enabled();
-            let (ret_fill, ret_border, ret_ink) = if !is_return_enabled {
-                (
-                    if dark { p.field } else { p.header },
-                    p.border,
-                    p.muted_subtle(),
-                )
-            } else {
-                let f = dual_wash(p, dark, CORAL);
-                (f, dual_border(p, dark, CORAL), p.ink_on(CORAL, f))
-            };
-            let return_btn = egui::Button::new(design::semibold(return_label, 12.5_f32).color(ret_ink))
-                .fill(ret_fill)
-                .stroke(Stroke::new(0.85_f32, ret_border))
-                .corner_radius(6)
-                .min_size(vec2(0.0_f32, action_h))
-                .wrap_mode(egui::TextWrapMode::Extend);
-            let return_resp = if !is_return_enabled {
-                ui.add_enabled_ui(false, |ui| {
-                    if ui.is_visible() {
-                        ui.set_opacity(1.0_f32);
-                    }
-                    ui.add(return_btn)
+            let return_resp = ui
+                .add_enabled_ui(can_return_toggle, |ui| {
+                    theme::tinted_btn(ui, return_label, CORAL)
                 })
-                .inner
-            } else {
-                ui.add(return_btn)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-            };
+                .inner;
             let return_resp = if let Some(msg) = inline_guard {
                 return_resp.on_disabled_hover_text(msg)
             } else {
@@ -482,7 +768,11 @@ pub(super) fn delivery(
         }
 
         hairline_divider(ui);
-        if secondary_link(ui, "Delivery desk & export ↗").clicked() {
+        ui.add_space(2.0_f32);
+        if compact_action_button(ui, "Delivery desk & export ↗", p.accent, true)
+            .on_hover_text("Open full Delivery desk to inspect all files and export package")
+            .clicked()
+        {
             actions.push(Action::OpenTool(Tool::Delivery));
         }
     });

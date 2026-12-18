@@ -539,7 +539,29 @@ impl RenderedView for GerberCanvasView {
                 )));
             }
         }
+        if self.doc.capped {
+            chips.push(MetadataChip::tinted(
+                "Capped",
+                super::super::chrome_kit::AMBER_TONE,
+            ));
+        }
         chips
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        if !self.doc.capped {
+            return None;
+        }
+        Some(match self.doc.kind {
+            CamKind::Gerber => format!(
+                "Gerber layer capped at preview limit ({} draws, {} flashes, {} regions shown; trailing geometry omitted)",
+                self.doc.draw_count, self.doc.flash_count, self.doc.region_count
+            ),
+            CamKind::Excellon => format!(
+                "Excellon drill file capped at preview limit ({} hits, {} slots shown; trailing geometry omitted)",
+                self.doc.hit_count, self.doc.slot_count
+            ),
+        })
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {

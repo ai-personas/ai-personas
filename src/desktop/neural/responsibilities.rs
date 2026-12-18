@@ -69,6 +69,8 @@ struct PreparedOutcome {
     dependencies_tip: Option<String>,
     remaining_count: usize,
     remaining_tip: Option<String>,
+    assumptions_count: usize,
+    assumptions_tip: Option<String>,
     linked_buttons: Vec<PreparedLinkedButton>,
     linked_extra_count: usize,
     linked_extra_tip: Option<String>,
@@ -508,7 +510,7 @@ fn prepare_board(
                 "follow_through_gap" => ("Owner unavailable", Some(theme::ACCENT)),
                 "waiting_owner" => ("Waiting", Some(TEAL)),
                 "ready_owner" => ("Ready", Some(theme::GREEN)),
-                "claimed_complete" => ("Complete", Some(PURPLE)),
+                "claimed_complete" => ("Claimed complete", Some(PURPLE)),
                 _ => ("Status unavailable", None),
             }
         };
@@ -519,6 +521,7 @@ fn prepare_board(
         let artifacts = items(body, "artifacts");
         let dependencies = items(body, "dependencies");
         let remaining = items(body, "remaining");
+        let assumptions = items(body, "assumptions");
 
         let in_complete_lane = own_state == "claimed_complete";
         let claimed_complete = in_complete_lane || body_state == "claimed_complete";
@@ -659,6 +662,17 @@ fn prepare_board(
                 .join("\n");
             (!tip.is_empty()).then_some(tip)
         };
+        let assumptions_tip = if assumptions.is_empty() {
+            None
+        } else {
+            let tip = assumptions
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|a| format!("• [unverified] {}", excerpt(a, 100)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!tip.is_empty()).then_some(tip)
+        };
 
         let linked_buttons = linked
             .iter()
@@ -670,7 +684,7 @@ fn prepare_board(
                     format!("Package: {}", excerpt(&deliv.title, 34))
                 };
                 let scope_text = match deliv.scope.as_str() {
-                    "claimed_complete" => "Complete",
+                    "claimed_complete" => "Claimed complete",
                     "partial" => "Partial delivery",
                     other if !other.is_empty() => other,
                     _ => "Delivery",
@@ -713,11 +727,19 @@ fn prepare_board(
             .or_else(|| ownership["accepted_handoff"].as_str())
             .map(str::to_owned);
 
-        let scope_label = match remaining.len() {
-            0 => "Full scope".to_owned(),
-            1 => "Scope · 1 duty left".to_owned(),
-            n => format!("Scope · {n} duties left"),
-        };
+        let mut scope_parts: Vec<String> = Vec::new();
+        match remaining.len() {
+            0 => scope_parts.push("Full scope".to_owned()),
+            1 => scope_parts.push("Scope · 1 duty left".to_owned()),
+            n => scope_parts.push(format!("Scope · {n} duties left")),
+        }
+        if !assumptions.is_empty() {
+            scope_parts.push(format!(
+                "{} [unverified]",
+                counted(assumptions.len() as u64, "assumption", "assumptions")
+            ));
+        }
+        let scope_label = scope_parts.join(" · ");
 
         let prepared_idx = outcomes.len();
         outcomes.push(PreparedOutcome {
@@ -744,6 +766,8 @@ fn prepare_board(
             dependencies_tip,
             remaining_count: remaining.len(),
             remaining_tip,
+            assumptions_count: assumptions.len(),
+            assumptions_tip,
             linked_buttons,
             linked_extra_count,
             linked_extra_tip,
@@ -1015,15 +1039,15 @@ fn paint_outcome_emblem(
 
     match emblem {
         OutcomeEmblem::Complete => {
+            // Persona-declared claimed_complete: hollow double ring (NEVER solid verified green ✓;
+            // reserve solid green ✓ strictly for human-accepted deliveries).
             let ink = p.ink(accent);
-            painter.circle_filled(center, radius, p.wash(accent));
-            painter.circle_stroke(center, ring_r, Stroke::new(2.0_f32, ink));
-            let check = vec![
-                center + egui::vec2(-3.5_f32, 0.2_f32),
-                center + egui::vec2(-0.9_f32, 2.8_f32),
-                center + egui::vec2(3.8_f32, -2.6_f32),
-            ];
-            painter.add(egui::Shape::line(check, Stroke::new(1.75_f32, ink)));
+            painter.circle_stroke(center, ring_r, Stroke::new(1.8_f32, ink));
+            painter.circle_stroke(
+                center,
+                (ring_r * 0.48_f32).max(2.0_f32),
+                Stroke::new(1.5_f32, ink.gamma_multiply(0.85_f32)),
+            );
         }
         OutcomeEmblem::ClaimedWithFollowThrough => {
             // Amber split warning ring + `!` (NEVER a full 360° circle or ✓ checkmark).
@@ -1525,7 +1549,7 @@ impl Board {
                 let headers = [
                     ("Needs follow-through", theme::ACCENT),
                     ("Active with participant", TEAL),
-                    ("Complete", PURPLE),
+                    ("Claimed complete", PURPLE),
                 ];
                 let lanes = &prepared.lanes;
                 let withdrawn = &prepared.withdrawn;
@@ -1558,7 +1582,7 @@ impl Board {
                         for (count, label, col) in [
                             (lanes[0].len(), "follow-through", p.ink(theme::ACCENT)),
                             (lanes[1].len(), "active", p.ink(TEAL)),
-                            (lanes[2].len(), "complete", p.ink(PURPLE)),
+                            (lanes[2].len(), "claimed complete", p.ink(PURPLE)),
                         ] {
                             if count == 0 {
                                 continue;
@@ -1790,7 +1814,8 @@ impl Board {
                             if resp.clicked() {
                                 action = Some(Action::Inspect(OPEN_INBOX_SENTINEL.to_owned()));
                             }
-                        } else if self.unreviewed_deliveries > 0 {
+                        }
+                        if self.unreviewed_deliveries > 0 {
                             let resp = clickable_pill_tag(
                                 ui,
                                 &counted(
@@ -2702,10 +2727,11 @@ fn outcome_card(
                     });
                 }
 
-                // Telemetry chips (artifacts, blockers/deps, remaining, linked deliveries)
+                // Telemetry chips (artifacts, blockers/deps, remaining, unverified assumptions, linked deliveries)
                 if prep.artifacts_count > 0
                     || prep.dependencies_count > 0
                     || prep.remaining_count > 0
+                    || prep.assumptions_count > 0
                     || !linked_deliveries.is_empty()
                 {
                     ui.horizontal_wrapped(|ui| {
@@ -2746,9 +2772,21 @@ fn outcome_card(
                                 prep.remaining_tip.as_deref(),
                             );
                         }
+                        if prep.assumptions_count > 0 && !prep.is_withdrawn {
+                            let assumption_label = format!(
+                                "{} [unverified]",
+                                counted(prep.assumptions_count as u64, "assumption", "assumptions")
+                            );
+                            meta_chip(
+                                ui,
+                                &assumption_label,
+                                palette.amber,
+                                prep.assumptions_tip.as_deref(),
+                            );
+                        }
                         for deliv in &prep.linked_buttons {
                             let deliv_col = if deliv.claimed_complete {
-                                theme::GREEN
+                                PURPLE
                             } else {
                                 TEAL
                             };
@@ -3023,7 +3061,7 @@ fn outcome_card(
                         }
                         if !assumptions.is_empty() {
                             ui.add_space(4.0_f32);
-                            eyebrow(ui, "Working premises");
+                            eyebrow(ui, "Working assumptions [unverified]");
                             for item in assumptions.iter().filter_map(Value::as_str) {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0_f32;

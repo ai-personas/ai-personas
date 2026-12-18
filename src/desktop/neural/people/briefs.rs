@@ -106,7 +106,6 @@ fn search_cached_editions(
 fn resolve_binding(
     db: &Connection,
     call: &str,
-    dev_ver: u64,
     receipt_digest: Option<&str>,
     has_provider_outputs: bool,
 ) -> &'static str {
@@ -141,9 +140,6 @@ fn resolve_binding(
                 return "provider_output";
             }
         }
-    }
-    if dev_ver >= 3 {
-        return "provider_completion";
     }
     let has_completion = db
         .prepare_cached(
@@ -248,8 +244,7 @@ fn load_brief_editions(db: &Connection, owner: &str) -> Result<Vec<BriefEdition>
                         '$.data.work.reference',
                         '$.model',
                         '$.data.identity.id',
-                        '$.data.identity.active_model',
-                        '$.development_version'
+                        '$.data.identity.active_model'
                     )
              FROM objects WHERE digest = ?1",
         )
@@ -286,7 +281,7 @@ fn load_brief_editions(db: &Connection, owner: &str) -> Result<Vec<BriefEdition>
 
         // Resolve the first accepted active-character invocation per (work, revision),
         // stopping immediately once every revision of this work has a witness.
-        let mut witnesses: BTreeMap<String, (String, u64, Option<String>)> = BTreeMap::new();
+        let mut witnesses: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
         {
             let mut inv_rows = inv_stmt
                 .query(params![work.as_str(), owner])
@@ -319,8 +314,7 @@ fn load_brief_editions(db: &Connection, owner: &str) -> Result<Vec<BriefEdition>
                     continue;
                 }
                 if remaining.remove(work_ref) {
-                    let dev_ver = meta[4].as_u64().unwrap_or(0);
-                    witnesses.insert(work_ref.to_owned(), (call, dev_ver, receipt_digest));
+                    witnesses.insert(work_ref.to_owned(), (call, receipt_digest));
                     if remaining.is_empty() {
                         break;
                     }
@@ -329,7 +323,7 @@ fn load_brief_editions(db: &Connection, owner: &str) -> Result<Vec<BriefEdition>
         }
 
         for (revision, rowid, reference, record) in versions {
-            let Some((call, dev_ver, receipt_digest)) = witnesses.remove(&reference) else {
+            let Some((call, receipt_digest)) = witnesses.remove(&reference) else {
                 continue;
             };
             let Some(amendments_arr) = record["amendments"].as_array() else {
@@ -357,7 +351,6 @@ fn load_brief_editions(db: &Connection, owner: &str) -> Result<Vec<BriefEdition>
             let binding = resolve_binding(
                 db,
                 &call,
-                dev_ver,
                 receipt_digest.as_deref(),
                 has_provider_outputs,
             );

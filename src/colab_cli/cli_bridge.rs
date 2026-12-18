@@ -2561,22 +2561,14 @@ pub fn exec_python_streaming(
     ensure_safe_config_path(config_path)?;
     let _cfg_perms = ConfigPermsGuard(config_path);
 
-    let script_dir = super::state_dir()
-        .or_else(|| {
-            config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-        })
-        .ok_or_else(|| {
-            "Unable to determine private Colab state directory for temporary script.".to_owned()
-        })?;
-    let temp_script = TempPrivateFile::create(
-        &script_dir,
-        ".colab-exec",
-        ".py",
-        python_code.as_bytes(),
-    )?;
+    if let Some(script_dir) = super::state_dir().or_else(|| {
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }) {
+        sweep_stale_temp_scripts_once(&script_dir);
+    }
 
     let effective_timeout = if timeout_secs == 0 {
         Duration::from_secs(600)
@@ -2589,13 +2581,11 @@ pub fn exec_python_streaming(
     cmd.args(["--auth", auth_mode.cli_value()])
         .arg("--config")
         .arg(config_path)
-        .args(["exec", "-s", clean_name, "-f"])
-        .arg(temp_script.path())
-        .args(["--timeout", "0"]);
+        .args(["exec", "-s", clean_name, "--timeout", "0"]);
 
     let output = run_colab_command_or_err_streaming(
         &mut cmd,
-        None,
+        Some(python_code.as_bytes()),
         effective_timeout,
         EXEC_OUTPUT_CAP,
         &format!("execute Python in Colab session '{clean_name}'"),
@@ -2881,6 +2871,7 @@ fn login_interactive_impl(
 ) -> Result<ColabAuthStatus, String> {
     let colab_bin = require_colab_binary(colab_bin_override)?;
     let mut cmd = Command::new(&colab_bin);
+    strip_unrelated_host_secret_env(&mut cmd);
     apply_headless_linux_keyring_env(&mut cmd);
     cmd.args(["--auth", auth_mode.cli_value(), "whoami"])
         .stdin(Stdio::inherit())
@@ -3539,7 +3530,43 @@ pub(super) fn proxy_command_env_prefix() -> String {
     }
 }
 
+fn is_colab_allowed_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    upper.starts_with("COLAB_CLI_")
+        || upper.starts_with("CLOUDSDK_")
+        || matches!(
+            upper.as_str(),
+            "AI_PERSONAS_COLAB_BIN"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "GOOGLE_APPLICATION_CREDENTIALS_JSON"
+                | "GOOGLE_CREDENTIALS"
+                | "GOOGLE_AUTH_CREDENTIALS"
+                | "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT"
+                | "GOOGLE_API_CERTIFICATE_CONFIG"
+                | "GOOGLE_CLOUD_QUOTA_PROJECT"
+                | "GOOGLE_CLOUD_PROJECT"
+                | "GCLOUD_PROJECT"
+                | "PYTHON_KEYRING_BACKEND"
+                | "COLAB_RELEASE_TAG"
+        )
+}
+
+fn strip_unrelated_host_secret_env(cmd: &mut Command) {
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        if is_colab_allowed_env_key(&key) {
+            continue;
+        }
+        if crate::secret_hygiene::is_secret_env_key(&key)
+            || crate::secret_hygiene::env_value_contains_secret(&key, &v.to_string_lossy())
+        {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 fn apply_noninteractive_env(cmd: &mut Command) {
+    strip_unrelated_host_secret_env(cmd);
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
@@ -5193,7 +5220,7 @@ fn redact_secrets(text: &str) -> String {
         .ok()
     });
 
-    match regex {
+    let pass1 = match regex {
         Some(re) => re
             .replace_all(text, |caps: &regex::Captures| {
                 let prefix = (1..caps.len())
@@ -5204,7 +5231,9 @@ fn redact_secrets(text: &str) -> String {
             })
             .into_owned(),
         None => text.to_owned(),
-    }
+    };
+    let live = crate::secret_hygiene::collect_live_secrets(&[]);
+    crate::secret_hygiene::redact_text(&pass1, &live).text
 }
 
 /// Validate a Google Colab session name:
@@ -5296,6 +5325,77 @@ impl Drop for ConfigPermsGuard<'_> {
     }
 }
 
+fn is_temp_script_pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn truncate_and_remove_private_file(path: &Path) {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(file) = opts.open(path) {
+        if file.metadata().is_ok_and(|m| m.is_file()) {
+            let _ = file.set_len(0);
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn sweep_stale_temp_scripts_once(dir: &Path) {
+    static SWEEP_ONCE: std::sync::Once = std::sync::Once::new();
+    SWEEP_ONCE.call_once(|| {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name
+                .strip_prefix(".colab-exec-")
+                .or_else(|| name.strip_prefix(".colab-adopt-"))
+            else {
+                continue;
+            };
+            if !rest.ends_with(".py") {
+                continue;
+            }
+            let Some(pid) = rest.split('-').next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if is_temp_script_pid_alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !crate::platform::is_reparse_or_symlink(&meta) && meta.is_file() {
+                    truncate_and_remove_private_file(&path);
+                }
+            }
+        }
+    });
+}
+
 struct TempPrivateFile {
     path: PathBuf,
 }
@@ -5304,6 +5404,7 @@ impl TempPrivateFile {
     fn create(dir: &Path, prefix: &str, suffix: &str, contents: &[u8]) -> Result<Self, String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         ensure_private_directory(dir)?;
+        sweep_stale_temp_scripts_once(dir);
         let pid = std::process::id();
         for _ in 0..16 {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -5349,7 +5450,7 @@ impl TempPrivateFile {
 
 impl Drop for TempPrivateFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        truncate_and_remove_private_file(&self.path);
     }
 }
 

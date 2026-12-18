@@ -32,6 +32,7 @@ const PUBLIC_FIELDS: &[&str] = &[
     "origin_operation",
     "owner",
     "path",
+    "pegboard",
     "previous_revision",
     "qualifications",
     "resource",
@@ -247,14 +248,16 @@ impl<'a> PageResolver<'a> {
             self.snapshots.insert(call.to_owned(), snap);
         }
         let snapshot = self.snapshots.get(call)?.as_ref()?;
-        if snapshot["model"].is_null() || !snapshot["data"]["context_recovery"].is_null() {
+        if snapshot["model"].is_null()
+            || !snapshot["data"]["tray_4_receipt"]["context_recovery"].is_null()
+            || !snapshot["data"]["context_recovery"].is_null()
+        {
             return None;
         }
-        for e in snapshot["data"]["new_events"]
+        let new_events = snapshot["data"]["tray_2_commission"]["new_events"]
             .as_array()
-            .into_iter()
-            .flatten()
-        {
+            .or_else(|| snapshot["data"]["new_events"].as_array());
+        for e in new_events.into_iter().flatten() {
             let body = &e["body"];
             let tool = body["tool"].as_str();
             if e["kind"] != "tool_result"
@@ -717,6 +720,11 @@ fn read_history_page(
         last_blob = blob.clone();
         last_origin = origin.clone();
 
+        let pegboard = file_body
+            .get("pegboard")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(Value::Null);
         let bytes_delta: Option<i64> = match (size, prior_size) {
             (Some(cur), Some(prev)) => i64::try_from(i128::from(cur) - i128::from(prev)).ok(),
             _ => None,
@@ -731,6 +739,7 @@ fn read_history_page(
             "created_utc": created_utc,
             "path": path,
             "retired": retired,
+            "pegboard": pegboard,
             "record_verified": body_is_object,
             "bytes_verified": size.is_some(),
             "bytes": size,
@@ -751,6 +760,9 @@ fn read_history_page(
     }
     out_rows.reverse();
 
+    let active_warnings = ai_personas::neural::asset_feedback::active_warnings(db, id)
+        .unwrap_or_default();
+
     Ok(json!({
         "reference": focus,
         "current_reference": head,
@@ -758,6 +770,7 @@ fn read_history_page(
         "total": total,
         "offset": page_offset,
         "page_size": page_size,
+        "active_warnings": active_warnings,
         "rows": out_rows,
     }))
 }
@@ -1574,6 +1587,8 @@ impl App {
         );
         let mut action = None;
         let id = egui::Id::new("retained-file-history");
+        let scrim_id = id.with("scrim");
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         let viewport = ctx.content_rect();
         let tight = viewport.width() < 420.0_f32 || viewport.height() < 360.0_f32;
         let margin: i8 = if tight { 8 } else { 16 };
@@ -1584,7 +1599,11 @@ impl App {
         let inner_w = (sheet_w - 2.0_f32 * f32::from(margin)).max(180.0_f32);
         let inner_h = (sheet_h - 2.0_f32 * f32::from(margin)).max(180.0_f32);
 
-        let scrim = design::backdrop_scrim(ctx, id.with("scrim"), egui::Order::Middle);
+        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, id),
+        );
         let p = theme::Palette::new(self.layout.dark);
         let dark = self.layout.dark;
         let mut closed = false;
@@ -1620,11 +1639,23 @@ impl App {
                 );
             });
 
+        let operator_desk_open = ctx.memory(|m| {
+            let desk_layer =
+                egui::LayerId::new(egui::Order::Foreground, egui::Id::new("operator-desk"));
+            m.areas().visible_layer_ids().contains(&desk_layer)
+        });
         // Escape check runs after ViewerShell so its Find bar consumes Escape first.
         if !closed
+            && !popup_open_before
             && !egui::Popup::is_any_open(ctx)
+            && !self.workspace_find.open
+            && self.dialog.is_none()
+            && !self.command_bench.open
+            && !operator_desk_open
+            && ctx.memory(|m| m.top_modal_layer().is_none())
             && (scrim.clicked()
-                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {
             closed = true;
         }

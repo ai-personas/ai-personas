@@ -504,7 +504,7 @@ impl App {
         if list {
             self.revision_list(ui, &page, action);
         } else if let Some(row) = rows(&page).iter().find(|r| r["reference"] == history.selected) {
-            self.revision_detail(ui, row, action);
+            self.revision_detail(ui, row, &page["active_warnings"], action);
         } else if history.page.pending.is_some() {
             ui.horizontal(|ui| {
                 let (rect, _) =
@@ -624,6 +624,9 @@ impl App {
                             }
                             if row["retired"] == true {
                                 status_pill(ui, "Retired", p.muted, highlight, dark);
+                            }
+                            if row["pegboard"].is_object() {
+                                status_pill(ui, "Pegboard", TEAL, highlight, dark);
                             }
                             if let Some((delta_lbl, delta_col)) = &delta_pill {
                                 status_pill(ui, delta_lbl, *delta_col, highlight, dark);
@@ -803,13 +806,23 @@ impl App {
         }
     }
 
-    fn revision_detail(&mut self, ui: &mut Ui, row: &Value, action: &mut Option<Action>) {
+    fn revision_detail(
+        &mut self,
+        ui: &mut Ui,
+        row: &Value,
+        active_warnings_val: &Value,
+        action: &mut Option<Action>,
+    ) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let reference = s(row, "reference");
         let path = s(row, "path");
         let media = s(row, "media");
         let probed = probe_path(path, (!media.is_empty()).then_some(media));
+        let active_warnings = active_warnings_val
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
@@ -818,6 +831,18 @@ impl App {
                     .color(p.text),
             );
             design::pill_tag(ui, probed.tag, probed.color, true, false);
+            if row["pegboard"].is_object() {
+                status_pill(ui, "Pegboard", TEAL, p.canvas, dark);
+            }
+            if !active_warnings.is_empty() {
+                status_pill(
+                    ui,
+                    &format!("Active warnings ({})", active_warnings.len()),
+                    theme::CORAL,
+                    p.canvas,
+                    dark,
+                );
+            }
             if row["current"] == true {
                 status_pill(ui, "Current", theme::GREEN, p.canvas, dark);
             }
@@ -867,6 +892,163 @@ impl App {
                     .size(12.0_f32)
                     .color(p.ink(theme::ACCENT)),
             );
+        }
+        if !active_warnings.is_empty() {
+            ui.add_space(5.0_f32);
+            let wash = p.wash(theme::CORAL);
+            let ink = p.ink_on(theme::CORAL, wash);
+            egui::Frame::new()
+                .fill(wash)
+                .stroke(Stroke::new(1.0_f32, p.border_for(theme::CORAL)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        design::pill_tag(
+                            ui,
+                            &format!("Enduring Active Warnings ({})", active_warnings.len()),
+                            theme::CORAL,
+                            false,
+                            true,
+                        );
+                        ui.label(
+                            RichText::new("Persists across all revisions until resolved")
+                                .size(11.5_f32)
+                                .color(ink),
+                        );
+                    });
+                    for w in active_warnings {
+                        let w_ref = s(w, "reference");
+                        let w_author = s(w, "author");
+                        let w_asset = s(w, "asset");
+                        let w_text = s(w, "text");
+                        ui.add_space(3.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                design::semibold(self.label(w_author), 12.0_f32).color(ink),
+                            );
+                            if !w_asset.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("on {w_asset}"))
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                            if !w_ref.is_empty() {
+                                link(ui, "Inspect warning ↗", Some(w_ref), action);
+                            }
+                        });
+                        if !w_text.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(w_text)
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                });
+        }
+        if let Some(peg) = row["pegboard"].as_object() {
+            ui.add_space(5.0_f32);
+            let wash = p.wash(TEAL);
+            let ink = p.ink_on(TEAL, wash);
+            egui::Frame::new()
+                .fill(wash)
+                .stroke(Stroke::new(0.9_f32, p.border_for(TEAL)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        design::pill_tag(ui, "Community Pegboard", TEAL, false, true);
+                        if let Some(ancestor) = peg
+                            .get("adapted_from")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                        {
+                            link(
+                                ui,
+                                &format!("Adapted from {ancestor}"),
+                                Some(ancestor),
+                                action,
+                            );
+                        }
+                    });
+                    let join_list = |key: &str| -> Option<String> {
+                        let vals: Vec<&str> = peg
+                            .get(key)
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .collect();
+                        (!vals.is_empty()).then(|| vals.join(", "))
+                    };
+                    if let Some(purpose) = peg
+                        .get("purpose")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        ui.add_space(2.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Purpose: {purpose}"))
+                                    .size(theme::SMALL_TEXT)
+                                    .color(ink),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(deps) = join_list("dependencies") {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Dependencies: {deps}"))
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(limits) = join_list("failure_limits") {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Failure limits: {limits}"))
+                                    .size(11.5_f32)
+                                    .color(p.ink(p.amber)),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(tests) = join_list("test_evidence") {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Test evidence: {tests}"))
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(cues) = join_list("cues") {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Cues: {cues}"))
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
         }
         ui.add_space(5.0_f32);
 

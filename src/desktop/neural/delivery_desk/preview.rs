@@ -1144,7 +1144,7 @@ impl Inline {
         !matches!(self.view, View::Note(_))
     }
 
-    /// Compact clickable `[✓ Verified]` provenance + qualifications popover button
+    /// Compact clickable `[Bytes intact]` provenance + qualifications popover button
     /// for the unified 32px file header bar.
     pub fn verified_popover_pill(
         &self,
@@ -1162,20 +1162,20 @@ impl Inline {
             && self.studio.as_ref().is_some_and(|v| v.inside_archive());
         let (label, tone) = match (&self.identity, has_quals) {
             (Some(_), true) => (
-                format!("✓ Verified · !{}", file.qualifications.len()),
-                theme::GREEN,
+                format!("Bytes intact · !{}", file.qualifications.len()),
+                p.amber,
             ),
             (Some(_), false) => (
                 if inner_open {
-                    "✓ Archive".to_owned()
+                    "Archive intact".to_owned()
                 } else {
-                    "✓ Verified".to_owned()
+                    "Bytes intact".to_owned()
                 },
-                theme::GREEN,
+                p.teal,
             ),
             (None, true) => (
                 format!("! {} qual", file.qualifications.len()),
-                theme::ACCENT,
+                p.amber,
             ),
             (None, false) => return,
         };
@@ -1183,7 +1183,7 @@ impl Inline {
         let ink = p.ink_on(tone, wash);
         let border = widgets::dual_border(p, dark, tone);
         let mut hover = if self.identity.is_some() {
-            "Checked against the issuing decision, original write, and retained bytes.\nClick for verified provenance, metadata, and SHA-256.".to_owned()
+            "SHA-256 digest checked against the issuing decision, original write, and retained bytes.\nClick for file digest, provenance, metadata, and SHA-256.".to_owned()
         } else {
             "Click for recorded file qualifications and metadata.".to_owned()
         };
@@ -1215,9 +1215,9 @@ impl Inline {
                         design::semibold(
                             if self.identity.is_some() {
                                 if inner_open {
-                                    "Verified enclosing archive"
+                                    "Archive digest & provenance"
                                 } else {
-                                    "Verified file provenance"
+                                    "File digest & provenance"
                                 }
                             } else {
                                 "File metadata & qualifications"
@@ -1309,7 +1309,7 @@ impl Inline {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Digest matched against the issuing decision, original file write, and retained bytes.",
+                                    "SHA-256 digest matched against the issuing decision, original file write, and retained bytes (confirms byte integrity, not content review).",
                                 )
                                 .small()
                                 .color(p.muted),

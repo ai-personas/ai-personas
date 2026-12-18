@@ -8,7 +8,7 @@ use eframe::egui;
 use std::collections::BTreeMap;
 
 /// Measure real `E1 -> En` divergence across adopted models in an Atlas snapshot
-/// using strict distinct-package gating (zero fabrication).
+/// using strict distinct-weight-digest gating (metadata-only rewraps never count as weight shifts).
 pub(super) fn atlas_evolution_signal(report: &Atlas) -> (bool, usize, f64) {
     let mut has_evolved_distinct = false;
     let mut reversals = 0usize;
@@ -27,7 +27,7 @@ pub(super) fn atlas_evolution_signal(report: &Atlas) -> (bool, usize, f64) {
             continue;
         };
         if last.epoch <= first.epoch
-            || first.package == last.package
+            || first.numerical == last.numerical
             || first.inclinations.is_empty()
         {
             continue;
@@ -97,8 +97,9 @@ pub(super) fn collect_evolved<'a>(
             if epochs.len() <= 1 || chosen.epoch <= first.epoch {
                 return None;
             }
-            let distinct_pkg = first.package != chosen.package && !first.inclinations.is_empty();
-            let mut shifts: Vec<RadarShift<'a>> = if distinct_pkg {
+            let distinct_weights =
+                first.numerical != chosen.numerical && !first.inclinations.is_empty();
+            let mut shifts: Vec<RadarShift<'a>> = if distinct_weights {
                 contract
                     .outputs
                     .iter()

@@ -847,11 +847,6 @@ impl LocalHardwareProfile {
         }
     }
 
-    /// Optimal CPU thread count for llama.cpp GEMV generation (physical cores outperform SMT).
-    pub fn recommended_cpu_threads(&self) -> usize {
-        self.physical_cores.clamp(1, 32)
-    }
-
     /// Optimal CPU thread count for llama.cpp GEMM prompt prefill (all available logical threads).
     pub fn recommended_cpu_batch_threads(&self) -> usize {
         self.logical_cores.max(self.physical_cores).clamp(1, 64)
@@ -920,36 +915,6 @@ impl LocalHardwareProfile {
             spec.quality_tier,
             spec.supports_thinking,
             spec.supports_tools,
-        )
-    }
-
-    /// Estimate decode/prefill throughput, exact KV-cache memory fit, and recommendation score
-    /// for a GGUF model on this exact machine using the internet-sourced community benchmark DB.
-    #[allow(clippy::too_many_arguments)]
-    pub fn estimate_model(
-        &self,
-        size_bytes: u64,
-        total_params_b: f64,
-        active_params_b: f64,
-        max_context: u32,
-        kv_bytes_per_token_f16: Option<u32>,
-        quant: &str,
-        quality_tier: u8,
-        supports_thinking: bool,
-        supports_tools: bool,
-    ) -> ModelHardwareEstimate {
-        let profiles = cached_community_benchmarks();
-        self.estimate_model_with_profiles(
-            &profiles,
-            size_bytes,
-            total_params_b,
-            active_params_b,
-            max_context,
-            kv_bytes_per_token_f16,
-            quant,
-            quality_tier,
-            supports_thinking,
-            supports_tools,
         )
     }
 

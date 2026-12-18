@@ -171,12 +171,16 @@ impl Discipline {
 struct ParsedFilter {
     disc: Option<Discipline>,
     tag: Option<String>,
+    pegboard_only: bool,
     text: String,
 }
 
 impl ParsedFilter {
     fn has_any(&self) -> bool {
-        self.disc.is_some() || self.tag.is_some() || !self.text.trim().is_empty()
+        self.disc.is_some()
+            || self.tag.is_some()
+            || self.pegboard_only
+            || !self.text.trim().is_empty()
     }
 }
 
@@ -184,7 +188,25 @@ fn parse_filter(raw: &str) -> ParsedFilter {
     let mut rest = raw;
     let mut disc = None;
     let mut tag = None;
+    let mut pegboard_only = false;
     loop {
+        if let Some(after) = rest
+            .strip_prefix("pegboard:")
+            .or_else(|| rest.strip_prefix("PEGBOARD:"))
+        {
+            let (tok, tail) = match after.find(' ') {
+                Some(idx) => (&after[..idx], &after[idx + 1..]),
+                None => (after, ""),
+            };
+            if tok.eq_ignore_ascii_case("only")
+                || tok.eq_ignore_ascii_case("jigs")
+                || tok.eq_ignore_ascii_case("true")
+            {
+                pegboard_only = true;
+                rest = tail;
+                continue;
+            }
+        }
         if let Some(after) = rest
             .strip_prefix("disc:")
             .or_else(|| rest.strip_prefix("DISC:"))
@@ -231,12 +253,21 @@ fn parse_filter(raw: &str) -> ParsedFilter {
     ParsedFilter {
         disc,
         tag,
+        pegboard_only,
         text: rest.to_owned(),
     }
 }
 
-fn compose_filter(disc: Option<Discipline>, tag: Option<&str>, text: &str) -> String {
+fn compose_filter(
+    disc: Option<Discipline>,
+    tag: Option<&str>,
+    pegboard_only: bool,
+    text: &str,
+) -> String {
     let mut prefix_parts: Vec<String> = Vec::new();
+    if pegboard_only {
+        prefix_parts.push("pegboard:only".to_owned());
+    }
     if let Some(d) = disc {
         prefix_parts.push(format!("disc:{}", d.key()));
     }
@@ -257,6 +288,7 @@ pub(super) struct FilterDisplay {
     pub disc_color: Option<Color32>,
     pub tag_label: Option<String>,
     pub tag_color: Option<Color32>,
+    pub pegboard_only: bool,
     pub text: String,
 }
 
@@ -289,6 +321,7 @@ pub(super) fn describe_filter(raw: &str) -> FilterDisplay {
         disc_color: disc.map(Discipline::color),
         tag_label,
         tag_color,
+        pegboard_only: parsed.pegboard_only,
         text,
     }
 }
@@ -296,6 +329,7 @@ pub(super) fn describe_filter(raw: &str) -> FilterDisplay {
 pub(super) struct BreakdownFilter {
     disc: Option<Discipline>,
     tag: Option<String>,
+    pegboard_only: bool,
     free_lower: String,
 }
 
@@ -319,6 +353,7 @@ impl BreakdownFilter {
         Self {
             disc,
             tag,
+            pegboard_only: parsed.pegboard_only,
             free_lower,
         }
     }
@@ -331,7 +366,11 @@ impl BreakdownFilter {
         ext_discipline: &str,
         ext_display_name: &str,
         cues: Option<&[Value]>,
+        pegboard: Option<&Value>,
     ) -> bool {
+        if self.pegboard_only && !pegboard.is_some_and(Value::is_object) {
+            return false;
+        }
         let ext = std::path::Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
@@ -364,13 +403,20 @@ impl BreakdownFilter {
                         .filter_map(Value::as_str)
                         .any(|c| c.to_ascii_lowercase().contains(needle))
                 });
-            let media_hit = !path_hit && !cue_hit && media.to_ascii_lowercase().contains(needle);
+            let peg_hit = !path_hit
+                && !cue_hit
+                && pegboard
+                    .filter(|v| v.is_object())
+                    .is_some_and(|v| v.to_string().to_ascii_lowercase().contains(needle));
+            let media_hit =
+                !path_hit && !cue_hit && !peg_hit && media.to_ascii_lowercase().contains(needle);
             let tag_hit = !path_hit
                 && !cue_hit
+                && !peg_hit
                 && !media_hit
                 && (ext_tag.eq_ignore_ascii_case(needle)
                     || ext_display_name.to_ascii_lowercase().contains(needle));
-            if !path_hit && !cue_hit && !media_hit && !tag_hit {
+            if !path_hit && !cue_hit && !peg_hit && !media_hit && !tag_hit {
                 return false;
             }
         }
@@ -416,6 +462,14 @@ struct IndexedAsset {
     index: usize,
     is_retired: bool,
     is_current: bool,
+    has_pegboard: bool,
+    pegboard_lower: String,
+    pegboard_purpose: String,
+    pegboard_deps: String,
+    pegboard_tests: String,
+    pegboard_limits: String,
+    adapted_from: Option<String>,
+    active_warnings: Vec<Value>,
     owner: String,
     work: String,
     path: String,
@@ -503,6 +557,7 @@ impl CachedLibraryView {
 struct ScopeSummary {
     current_count: usize,
     retired_count: usize,
+    pegboard_count: usize,
     total_in_scope: usize,
     has_3d_cad: bool,
     has_pcb_cam: bool,
@@ -511,12 +566,74 @@ struct ScopeSummary {
     discipline_formats: BTreeMap<Discipline, Vec<(&'static str, usize, Color32)>>,
 }
 
+fn asset_id_from_ref(reference: &str) -> &str {
+    let stripped = reference.strip_prefix("asset:").unwrap_or(reference);
+    stripped.rsplit_once('@').map_or(stripped, |(id, _)| id)
+}
+
+fn join_pegboard_list(peg: &Value, key: &str) -> String {
+    peg[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn build_assets_index(app: &App) -> AssetsIndexCache {
     let mut items = Vec::with_capacity(app.snapshot.assets.len());
+    let needs_live_warnings = app
+        .snapshot
+        .assets
+        .iter()
+        .any(|a| !a["active_warnings"].is_array());
+    let live_db = needs_live_warnings
+        .then(|| data::open(&app.root).ok())
+        .flatten();
+    let mut live_warnings_cache: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+
     for (index, asset) in app.snapshot.assets.iter().enumerate() {
         let b = &asset["body"];
         let is_retired = b["retired"] == true;
         let is_current = !is_retired && asset["current"] != false;
+        let peg = &b["pegboard"];
+        let has_pegboard = peg.is_object();
+        let pegboard_lower = if has_pegboard {
+            peg.to_string().to_lowercase()
+        } else {
+            String::new()
+        };
+        let pegboard_purpose = peg["purpose"].as_str().unwrap_or("").trim().to_owned();
+        let pegboard_deps = join_pegboard_list(peg, "dependencies");
+        let pegboard_tests = join_pegboard_list(peg, "test_evidence");
+        let pegboard_limits = join_pegboard_list(peg, "failure_limits");
+        let adapted_from = peg["adapted_from"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let active_warnings = if let Some(arr) = asset["active_warnings"].as_array() {
+            arr.clone()
+        } else if let Some(db) = live_db.as_ref() {
+            let reference = s(asset, "reference");
+            let aid = asset_id_from_ref(reference);
+            if aid.is_empty() {
+                Vec::new()
+            } else {
+                live_warnings_cache
+                    .entry(aid.to_owned())
+                    .or_insert_with(|| {
+                        ai_personas::neural::asset_feedback::active_warnings(db, aid)
+                            .unwrap_or_default()
+                    })
+                    .clone()
+            }
+        } else {
+            Vec::new()
+        };
         let path = s(b, "path");
         let media = s(asset, "media");
         let ext = path_ext_lower(path);
@@ -564,6 +681,14 @@ fn build_assets_index(app: &App) -> AssetsIndexCache {
             index,
             is_retired,
             is_current,
+            has_pegboard,
+            pegboard_lower,
+            pegboard_purpose,
+            pegboard_deps,
+            pegboard_tests,
+            pegboard_limits,
+            adapted_from,
+            active_warnings,
             owner: s(b, "owner").to_owned(),
             work: s(b, "work").to_owned(),
             path: path.to_owned(),
@@ -596,6 +721,7 @@ fn build_scope_summary(
 ) -> CachedScopeSummary {
     let mut current_count = 0usize;
     let mut retired_count = 0usize;
+    let mut pegboard_count = 0usize;
     let mut total_in_scope = 0usize;
     let mut has_3d_cad = false;
     let mut has_pcb_cam = false;
@@ -625,6 +751,9 @@ fn build_scope_summary(
             continue;
         }
         total_in_scope += 1;
+        if item.has_pegboard {
+            pegboard_count += 1;
+        }
         if item.is_3d_cad {
             has_3d_cad = true;
         }
@@ -703,6 +832,7 @@ fn build_scope_summary(
     let summary = ScopeSummary {
         current_count,
         retired_count,
+        pegboard_count,
         total_in_scope,
         has_3d_cad,
         has_pcb_cam,
@@ -743,7 +873,10 @@ fn build_library_view(
     } else {
         text_query.as_str()
     };
-    let search = inline_disc.is_some() || inline_tag.is_some() || !free_text.is_empty();
+    let search = parsed.pegboard_only
+        || inline_disc.is_some()
+        || inline_tag.is_some()
+        || !free_text.is_empty();
 
     let mut disc_label_match = [false; 8];
     if !free_text.is_empty() {
@@ -777,6 +910,9 @@ fn build_library_view(
         {
             continue;
         }
+        if parsed.pegboard_only && !item.has_pegboard {
+            continue;
+        }
         if let Some(disc) = inline_disc {
             if item.discipline != disc {
                 continue;
@@ -790,6 +926,7 @@ fn build_library_view(
         if !free_text.is_empty() {
             let hit = item.path_lower.contains(free_text)
                 || item.cues_lower.contains(free_text)
+                || item.pegboard_lower.contains(free_text)
                 || item.display_name_lower.contains(free_text)
                 || item.matches_format_tag(free_text)
                 || disc_label_match[item.discipline.rank()];
@@ -1189,20 +1326,23 @@ impl App {
         summary: &ScopeSummary,
         active_disc: Option<Discipline>,
         active_tag: Option<&str>,
-    ) -> (bool, Option<Discipline>) {
-        if summary.disciplines.is_empty() {
-            return (false, None);
+        active_pegboard: bool,
+    ) -> (bool, Option<Discipline>, bool) {
+        if summary.disciplines.is_empty() && !active_pegboard {
+            return (false, None, false);
         }
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let has_chip = active_disc.is_some() || active_tag.is_some();
+        let has_chip = active_disc.is_some() || active_tag.is_some() || active_pegboard;
 
         let mut clicked_all = false;
         let mut toggled_disc: Option<Discipline> = None;
+        let mut toggled_pegboard = false;
 
         let draw_chips = |ui: &mut Ui,
                           clicked_all: &mut bool,
-                          toggled_disc: &mut Option<Discipline>| {
+                          toggled_disc: &mut Option<Discipline>,
+                          toggled_pegboard: &mut bool| {
             // ALL chip
             let all_active = !has_chip;
             let all_fill = if all_active {
@@ -1276,12 +1416,89 @@ impl App {
                             counted(summary.total_in_scope as u64, "file", "files")
                         ));
                     } else {
-                        ui.label("Clear discipline and format filters");
+                        ui.label("Clear Pegboard, discipline, and format filters");
                     }
                 })
                 .clicked()
             {
                 *clicked_all = true;
+            }
+
+            // Pegboard Jigs filter chip
+            {
+                let peg_fill = if active_pegboard {
+                    palette
+                        .panel
+                        .lerp_to_gamma(TEAL, if dark { 0.22_f32 } else { 0.14_f32 })
+                } else {
+                    palette.field
+                };
+                let peg_ink = palette.ink_on(TEAL, peg_fill);
+                let peg_lbl_col = if active_pegboard {
+                    palette.ink_on(palette.text, peg_fill)
+                } else {
+                    peg_ink
+                };
+                let peg_cnt_col = if active_pegboard {
+                    peg_ink
+                } else {
+                    palette.ink_on(palette.muted, peg_fill)
+                };
+                let mut peg_job = egui::text::LayoutJob::default();
+                peg_job.append(
+                    "Pegboard Jigs",
+                    0.0_f32,
+                    egui::TextFormat::simple(
+                        FontId::new(
+                            11.0_f32,
+                            if active_pegboard {
+                                theme::font_semibold()
+                            } else {
+                                theme::font_medium()
+                            },
+                        ),
+                        peg_lbl_col,
+                    ),
+                );
+                peg_job.append(
+                    &format!(" {}", summary.pegboard_count),
+                    0.0_f32,
+                    egui::TextFormat::simple(
+                        if active_pegboard {
+                            FontId::new(10.0_f32, theme::font_mono_bold())
+                        } else {
+                            FontId::monospace(10.0_f32)
+                        },
+                        peg_cnt_col,
+                    ),
+                );
+                let peg_stroke = Stroke::new(
+                    if active_pegboard { 1.15_f32 } else { 0.75_f32 },
+                    if active_pegboard {
+                        peg_ink
+                    } else {
+                        peg_ink.gamma_multiply(0.36_f32)
+                    },
+                );
+                let peg_chip = egui::Button::new(peg_job)
+                    .fill(peg_fill)
+                    .stroke(peg_stroke)
+                    .corner_radius(4)
+                    .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .small();
+                if ui
+                    .add(peg_chip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if active_pegboard {
+                        "Click to clear Community Pegboard Jigs filter"
+                    } else {
+                        "Filter shared craft tools, scripts, jigs, and notes tagged on the Community Pegboard"
+                    })
+                    .clicked()
+                {
+                    *toggled_pegboard = true;
+                }
             }
 
             // Dynamic discipline chips (WCAG AA via palette.ink_on against exact chip fill)
@@ -1374,10 +1591,17 @@ impl App {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 3.0_f32);
             ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.5_f32);
-            ui.horizontal_wrapped(|ui| draw_chips(ui, &mut clicked_all, &mut toggled_disc));
+            ui.horizontal_wrapped(|ui| {
+                draw_chips(
+                    ui,
+                    &mut clicked_all,
+                    &mut toggled_disc,
+                    &mut toggled_pegboard,
+                )
+            });
         });
 
-        (clicked_all, toggled_disc)
+        (clicked_all, toggled_disc, toggled_pegboard)
     }
 
     fn folder_row(
@@ -1575,7 +1799,7 @@ impl App {
         });
         let size_bytes = asset["size"].as_u64();
         let size_str = asset_size(asset);
-        let credit_hover = if author.is_empty() {
+        let mut credit_hover = if author.is_empty() {
             format!("{path}\n{ext_desc}\n{reference}")
         } else if owner.is_empty() || author == owner {
             format!("{path}\n{ext_desc} · By {author_name}\n{reference}")
@@ -1585,6 +1809,35 @@ impl App {
                 self.label(owner)
             )
         };
+        if indexed.has_pegboard {
+            credit_hover.push_str("\nCommunity Pegboard Jig");
+            if !indexed.pegboard_purpose.is_empty() {
+                credit_hover.push_str(&format!("\nPurpose: {}", indexed.pegboard_purpose));
+            }
+            if let Some(ancestor) = &indexed.adapted_from {
+                credit_hover.push_str(&format!("\nAdapted from: {ancestor}"));
+            }
+            if !indexed.pegboard_deps.is_empty() {
+                credit_hover.push_str(&format!("\nDependencies: {}", indexed.pegboard_deps));
+            }
+            if !indexed.pegboard_limits.is_empty() {
+                credit_hover.push_str(&format!("\nFailure limits: {}", indexed.pegboard_limits));
+            }
+            if !indexed.pegboard_tests.is_empty() {
+                credit_hover.push_str(&format!("\nTest evidence: {}", indexed.pegboard_tests));
+            }
+        }
+        if !indexed.active_warnings.is_empty() {
+            credit_hover.push_str(&format!(
+                "\nActive warnings ({}): {}",
+                indexed.active_warnings.len(),
+                indexed
+                    .active_warnings
+                    .first()
+                    .and_then(|w| w["text"].as_str())
+                    .unwrap_or("")
+            ));
+        }
 
         let width = ui.available_width().max(40.0_f32);
         let (rect, response) =
@@ -1671,7 +1924,7 @@ impl App {
                     .text_style_height(&egui::TextStyle::Small)
                     .max(15.0_f32);
 
-                // Line 1: Unified probe_path format micro-badge + truncated filename
+                // Line 1: Unified probe_path format micro-badge + Pegboard / Active warning pills + truncated filename
                 ui.horizontal(|ui| {
                     ui.set_height(title_h);
                     let pill_bg =
@@ -1684,6 +1937,32 @@ impl App {
                         pill_bg,
                         badge_fg.gamma_multiply(0.40_f32),
                     );
+                    if indexed.has_pegboard {
+                        let peg_bg =
+                            fill.lerp_to_gamma(TEAL, if dark { 0.22_f32 } else { 0.14_f32 });
+                        let peg_fg = palette.ink_on(TEAL, peg_bg);
+                        paint_micro_pill(
+                            ui,
+                            "Pegboard",
+                            peg_fg,
+                            peg_bg,
+                            peg_fg.gamma_multiply(0.42_f32),
+                        );
+                    }
+                    if !indexed.active_warnings.is_empty() {
+                        let warn_bg = fill.lerp_to_gamma(
+                            theme::CORAL,
+                            if dark { 0.24_f32 } else { 0.15_f32 },
+                        );
+                        let warn_fg = palette.ink_on(theme::CORAL, warn_bg);
+                        paint_micro_pill(
+                            ui,
+                            &format!("Warn {}", indexed.active_warnings.len()),
+                            warn_fg,
+                            warn_bg,
+                            warn_fg.gamma_multiply(0.48_f32),
+                        );
+                    }
                     let name_cap = ui.available_width();
                     theme::filename_label(ui, filename, name_cap, |s| {
                         design::semibold(s, 13.0_f32).color(text_ink)
@@ -1865,11 +2144,25 @@ impl App {
         let active_scope_count = usize::from(self.retired_assets)
             + usize::from(!self.asset_owner.is_empty())
             + usize::from(!self.asset_work.is_empty())
+            + usize::from(parsed.pegboard_only)
             + usize::from(parsed.tag.is_some());
+
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Studio Archive & Community Pegboard · shared craft tools/notes (separate from private Character Weights)",
+                )
+                .size(10.5_f32)
+                .color(palette.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(3.0_f32);
 
         // Row 1: Studio search_field + compact folded Scope / Format popover button
         let mut toggled_disc_from_menu: Option<Discipline> = None;
         let mut clicked_all_from_menu = false;
+        let mut toggled_pegboard_from_menu = false;
         let mut toggled_tag_from_menu: Option<&'static str> = None;
 
         let search_edited = ui
@@ -1933,13 +2226,15 @@ impl App {
                                 design::divider_h(ui);
                                 ui.add_space(4.0_f32);
                                 ui.label(design::caption("Discipline", palette.muted));
-                                let (all_c, d_c) = self.discipline_strip(
+                                let (all_c, d_c, p_c) = self.discipline_strip(
                                     ui,
                                     &menu_cached.summary,
                                     parsed.disc,
                                     parsed.tag.as_deref(),
+                                    parsed.pegboard_only,
                                 );
                                 clicked_all_from_menu |= all_c;
+                                toggled_pegboard_from_menu |= p_c;
                                 if d_c.is_some() {
                                     toggled_disc_from_menu = d_c;
                                 }
@@ -2000,6 +2295,14 @@ impl App {
         if clicked_all_from_menu {
             parsed.disc = None;
             parsed.tag = None;
+            parsed.pegboard_only = false;
+            filter_mutated = true;
+        }
+        if toggled_pegboard_from_menu {
+            parsed.pegboard_only = !parsed.pegboard_only;
+            if parsed.pegboard_only {
+                self.artifact_folders.directory.clear();
+            }
             filter_mutated = true;
         }
         if let Some(disc) = toggled_disc_from_menu {
@@ -2023,8 +2326,12 @@ impl App {
             filter_mutated = true;
         }
         if filter_mutated {
-            self.asset_filter =
-                compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+            self.asset_filter = compose_filter(
+                parsed.disc,
+                parsed.tag.as_deref(),
+                parsed.pegboard_only,
+                &parsed.text,
+            );
         }
 
         let scope_changed = before
@@ -2044,20 +2351,39 @@ impl App {
         };
         let summary = &summary_arc.summary;
 
-        // Row 2 (normal height): wrapped discipline filter strip
-        if !short_height && !summary.disciplines.is_empty() {
+        // Row 2 (normal height): wrapped discipline & Pegboard Jigs filter strip
+        if !short_height && (!summary.disciplines.is_empty() || parsed.pegboard_only) {
             ui.add_space(3.0_f32);
-            let (all_clicked, toggled_disc) = self.discipline_strip(
+            let (all_clicked, toggled_disc, toggled_pegboard) = self.discipline_strip(
                 ui,
                 summary,
                 parsed.disc,
                 parsed.tag.as_deref(),
+                parsed.pegboard_only,
             );
-            if all_clicked && (parsed.disc.is_some() || parsed.tag.is_some()) {
+            if all_clicked
+                && (parsed.disc.is_some() || parsed.tag.is_some() || parsed.pegboard_only)
+            {
                 parsed.disc = None;
                 parsed.tag = None;
-                self.asset_filter =
-                    compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+                parsed.pegboard_only = false;
+                self.asset_filter = compose_filter(
+                    parsed.disc,
+                    parsed.tag.as_deref(),
+                    parsed.pegboard_only,
+                    &parsed.text,
+                );
+            } else if toggled_pegboard {
+                parsed.pegboard_only = !parsed.pegboard_only;
+                if parsed.pegboard_only {
+                    self.artifact_folders.directory.clear();
+                }
+                self.asset_filter = compose_filter(
+                    parsed.disc,
+                    parsed.tag.as_deref(),
+                    parsed.pegboard_only,
+                    &parsed.text,
+                );
             } else if let Some(disc) = toggled_disc {
                 if parsed.disc == Some(disc) {
                     parsed.disc = None;
@@ -2067,8 +2393,12 @@ impl App {
                     parsed.tag = None;
                     self.artifact_folders.directory.clear();
                 }
-                self.asset_filter =
-                    compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+                self.asset_filter = compose_filter(
+                    parsed.disc,
+                    parsed.tag.as_deref(),
+                    parsed.pegboard_only,
+                    &parsed.text,
+                );
             }
         }
 
@@ -2077,15 +2407,22 @@ impl App {
         let mut clear_owner = false;
         let mut clear_work = false;
         let mut clear_tag = false;
+        let mut clear_pegboard = false;
         if self.retired_assets
             || !self.asset_owner.is_empty()
             || !self.asset_work.is_empty()
+            || parsed.pegboard_only
             || parsed.tag.is_some()
         {
             ui.add_space(2.0_f32);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 2.0_f32);
                 ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
+                if parsed.pegboard_only
+                    && dismissible_chip(ui, "Pegboard Jigs", TEAL, palette, dark)
+                {
+                    clear_pegboard = true;
+                }
                 if self.retired_assets
                     && dismissible_chip(ui, "Retired", palette.amber, palette, dark)
                 {
@@ -2130,10 +2467,23 @@ impl App {
             self.asset_owner.clear();
             self.artifact_folders.directory.clear();
         }
+        if clear_pegboard {
+            parsed.pegboard_only = false;
+            self.asset_filter = compose_filter(
+                parsed.disc,
+                parsed.tag.as_deref(),
+                parsed.pegboard_only,
+                &parsed.text,
+            );
+        }
         if clear_tag {
             parsed.tag = None;
-            self.asset_filter =
-                compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+            self.asset_filter = compose_filter(
+                parsed.disc,
+                parsed.tag.as_deref(),
+                parsed.pegboard_only,
+                &parsed.text,
+            );
         }
 
         let summary_arc = if clear_retired || clear_work || clear_owner || clear_tag {

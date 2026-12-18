@@ -599,6 +599,35 @@ fn parse_modeled_affect(value: Option<&Value>) -> Vec<(String, f64, bool)> {
 }
 
 fn parse_character_state(raw: &Value) -> CharacterStateData {
+    let mut dominant_poles = parse_poles(raw.get("dominant_poles"));
+    let mut restrained_poles = parse_poles(raw.get("restrained_poles"));
+    if dominant_poles.is_empty() && restrained_poles.is_empty() {
+        if let Some(incl) = raw.get("inclinations").and_then(Value::as_object) {
+            let mut vals: Vec<(String, f64)> = incl
+                .iter()
+                .filter_map(|(axis, v)| {
+                    let num = v
+                        .as_f64()
+                        .or_else(|| v.get("value").and_then(Value::as_f64))?;
+                    Some((axis.clone(), num))
+                })
+                .collect();
+            vals.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            dominant_poles = vals
+                .iter()
+                .filter(|(_, v)| *v >= 0.25)
+                .take(4)
+                .cloned()
+                .collect();
+            restrained_poles = vals
+                .iter()
+                .rev()
+                .filter(|(_, v)| *v <= -0.20)
+                .take(4)
+                .cloned()
+                .collect();
+        }
+    }
     CharacterStateData {
         basis: raw
             .get("basis")
@@ -606,8 +635,8 @@ fn parse_character_state(raw: &Value) -> CharacterStateData {
             .map(str::trim)
             .unwrap_or_default()
             .to_owned(),
-        dominant_poles: parse_poles(raw.get("dominant_poles")),
-        restrained_poles: parse_poles(raw.get("restrained_poles")),
+        dominant_poles,
+        restrained_poles,
         profile_tensions: parse_tensions(raw.get("profile_tensions")),
         recent_shifts: parse_recent_shifts(raw.get("recent_shifts")),
         modeled_affect: parse_modeled_affect(raw.get("modeled_affect")),
@@ -769,7 +798,9 @@ fn load_persona_intel(
                                 | "pre_decision_appraisal"
                                 | "isolated_character_assessment"
                         )
-                    ) || snap["data"]["context_recovery"].is_object()
+                    ) || snap["data"]["tray_4_receipt"]["context_recovery"].is_object()
+                        || snap["tray_4_receipt"]["context_recovery"].is_object()
+                        || snap["data"]["context_recovery"].is_object()
                         || snap["source_invocation"].is_string();
                     if parsed_stance.is_none() && is_auxiliary_snapshot {
                         continue;
@@ -784,6 +815,15 @@ fn load_persona_intel(
                         state_value = snap["data"]
                             .get("character_state")
                             .filter(|v| v.is_object())
+                            .or_else(|| {
+                                snap["data"]
+                                    .get("tray_1_compass")
+                                    .filter(|v| v.is_object())
+                            })
+                            .or_else(|| {
+                                snap.get("tray_1_compass")
+                                    .filter(|v| v.is_object())
+                            })
                             .cloned();
                     }
                 }
@@ -791,6 +831,15 @@ fn load_persona_intel(
 
             let has_active_signal = is_active_decision || parsed_stance.is_some();
             if !captured_latest {
+                if intel.state.is_none() {
+                    if let Some(raw_state) = state_value.as_ref() {
+                        let parsed = parse_character_state(raw_state);
+                        if parsed.has_any_signal() {
+                            intel.state = Some(parsed);
+                        }
+                    }
+                }
+
                 if intel.stance.is_none() {
                     if let Some((leading_drives, restrained_axes, discretionary_effect)) =
                         parsed_stance
@@ -804,14 +853,27 @@ fn load_persona_intel(
                             restrained_axes,
                             discretionary_effect,
                         });
-                    }
-                }
-
-                if intel.state.is_none() {
-                    if let Some(raw_state) = state_value.as_ref() {
-                        let parsed = parse_character_state(raw_state);
-                        if parsed.has_any_signal() {
-                            intel.state = Some(parsed);
+                    } else if let Some(ref st) = intel.state {
+                        let leading_drives: Vec<String> = st
+                            .dominant_poles
+                            .iter()
+                            .map(|(axis, _)| axis.clone())
+                            .collect();
+                        let restrained_axes: Vec<String> = st
+                            .restrained_poles
+                            .iter()
+                            .map(|(axis, _)| axis.clone())
+                            .collect();
+                        if !leading_drives.is_empty() || !restrained_axes.is_empty() {
+                            intel.stance = Some(ActiveStanceData {
+                                invocation: invocation.clone(),
+                                work: work.clone(),
+                                accepted_utc: accepted_label.clone(),
+                                epoch: decision_epoch,
+                                leading_drives,
+                                restrained_axes,
+                                discretionary_effect: String::new(),
+                            });
                         }
                     }
                 }
@@ -1056,6 +1118,10 @@ impl App {
     }
 
     pub(super) fn align_profile_activity(&mut self) {
+        if self.relationships.profile_scope_all && self.work.is_empty() {
+            return;
+        }
+        self.relationships.profile_scope_all = false;
         if self
             .home_index
             .activity(&self.work)
@@ -1375,7 +1441,10 @@ impl App {
                         self.open_choice_or_record(ui.ctx(), reference);
                     }
                 }
-                ProfileView::Connections => self.show_relationships(ui),
+                ProfileView::Connections => {
+                    let work = (!self.work.is_empty()).then(|| self.work.clone());
+                    self.show_relationships_in_work(ui, work.as_deref());
+                }
                 ProfileView::Files => self.profile_authored_files(ui, id, page_scrolls),
                 ProfileView::Requests => {
                     let mut sorted_requests: Vec<_> = self
@@ -1615,7 +1684,7 @@ impl App {
         let seed_text = s(&person, "seed").trim().to_owned();
         let mut show_origin = false;
         let mut message_work: Option<String> = None;
-        let mut chosen_work: Option<String> = None;
+        let mut chosen_work: Option<Option<String>> = None;
 
         // Collect ensemble personas & this persona's activities for the top bar
         let all_people: Vec<(String, String, u64)> = self
@@ -1660,7 +1729,7 @@ impl App {
         .then(|| self.work.clone());
 
         // Top Bar: Horizontally scrollable Ensemble Switcher + Styled Activity Scope Pill Menu
-        if all_people.len() > 1 || person_works.len() > 1 {
+        if all_people.len() > 1 || !person_works.is_empty() {
             let draw_ensemble_strip = |ui: &mut Ui, selected: &mut Option<String>| {
                 if all_people.len() <= 1 {
                     return;
@@ -1776,12 +1845,16 @@ impl App {
                         });
                     });
             };
-            let draw_scope_menu = |ui: &mut Ui, chosen_work: &mut Option<String>| {
-                let current_work_title = person_works
-                    .iter()
-                    .find(|(w, _)| *w == self.work)
-                    .map(|(_, t)| widgets::short_text(t, 30))
-                    .unwrap_or_else(|| "Select activity".to_owned());
+            let draw_scope_menu = |ui: &mut Ui, chosen_work: &mut Option<Option<String>>| {
+                let current_work_title = if self.work.is_empty() {
+                    "All activities".to_owned()
+                } else {
+                    person_works
+                        .iter()
+                        .find(|(w, _)| *w == self.work)
+                        .map(|(_, t)| widgets::short_text(t, 30))
+                        .unwrap_or_else(|| "All activities".to_owned())
+                };
                 let max_text_w = (ui.available_width() - 48.0_f32).clamp(90.0_f32, 200.0_f32);
                 let galley = egui::WidgetText::from(
                     RichText::new(&current_work_title).size(12.5_f32),
@@ -1811,8 +1884,10 @@ impl App {
                     p.border
                 };
                 let text_col = p.ink_on(p.text, fill);
-                let dot_col = if dossier.basis_code == "contextual" {
+                let dot_col = if !self.work.is_empty() && dossier.basis_code == "contextual" {
                     p.ink_on(TEAL, fill)
+                } else if !self.work.is_empty() {
+                    p.ink_on(p.accent, fill)
                 } else {
                     p.muted
                 };
@@ -1854,7 +1929,7 @@ impl App {
                 let btn = resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(
-                        "Scope this Persona Dossier's radar, contextual shifts, and stance to a specific activity",
+                        "Scope this Persona Dossier's radar, contextual shifts, stance, and correspondence to a specific activity or all activities",
                     );
                 let popup_w =
                     260.0_f32.min((ui.ctx().content_rect().width() - 24.0_f32).max(160.0_f32));
@@ -1865,6 +1940,20 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 3.0_f32;
                         ui.label(design::caption("Activity scope", p.muted));
                         design::divider_h(ui);
+                        if ui
+                            .selectable_label(self.work.is_empty(), "All activities")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(
+                                "Show workspace-wide dossier and correspondence across all activities",
+                            )
+                            .clicked()
+                        {
+                            *chosen_work = Some(None);
+                            ui.close();
+                        }
+                        if !person_works.is_empty() {
+                            design::divider_h(ui);
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt(("profile-activity-scope-menu", &pid))
                             .max_height(240.0_f32)
@@ -1879,7 +1968,7 @@ impl App {
                                         .on_hover_text(w_title)
                                         .clicked()
                                     {
-                                        *chosen_work = Some(w_id.clone());
+                                        *chosen_work = Some(Some(w_id.clone()));
                                         ui.close();
                                     }
                                 }
@@ -1887,7 +1976,7 @@ impl App {
                     });
             };
 
-            if all_people.len() > 1 && person_works.len() > 1 && ui.available_width() >= 760.0_f32 {
+            if all_people.len() > 1 && !person_works.is_empty() && ui.available_width() >= 760.0_f32 {
                 egui::Sides::new()
                     .height(28.0_f32)
                     .shrink_left()
@@ -1904,7 +1993,7 @@ impl App {
                 if all_people.len() > 1 {
                     draw_ensemble_strip(ui, &mut selected);
                 }
-                if person_works.len() > 1 {
+                if !person_works.is_empty() {
                     if all_people.len() > 1 {
                         ui.add_space(3.0_f32);
                     }
@@ -2006,10 +2095,13 @@ impl App {
                                     .truncate(),
                                 )
                                 .on_hover_text(&pid);
+                                let persona_epoch = person["epoch"].as_u64().unwrap_or(1);
                                 let bio_prose = if !model_intent.trim().is_empty() {
                                     model_intent.trim()
-                                } else {
+                                } else if persona_epoch <= 1 {
                                     seed_text.as_str()
+                                } else {
+                                    "Character evolved beyond the retired Epoch 1 founding birth seed."
                                 };
                                 if !bio_prose.is_empty() {
                                     let bio_clean = document::excerpt(bio_prose, 320);
@@ -2160,8 +2252,17 @@ impl App {
         if let Some(work_id) = message_work {
             self.open_home_message(&work_id, &pid);
         }
-        if let Some(work_id) = chosen_work {
-            self.work = work_id;
+        if let Some(work_choice) = chosen_work {
+            match work_choice {
+                Some(work_id) => {
+                    self.relationships.profile_scope_all = false;
+                    self.work = work_id;
+                }
+                None => {
+                    self.relationships.profile_scope_all = true;
+                    self.work.clear();
+                }
+            }
         }
         if let Some(id) = selected {
             self.show_person(&id);
@@ -3365,6 +3466,7 @@ impl App {
         let color = self.color(id);
         let credit = starting_profile_credit(person);
         let seed = s(person, "seed").trim();
+        let seed_retired = person["epoch"].as_u64().unwrap_or(1) > 1;
         let baseline_eval = self
             .snapshot
             .characters
@@ -3400,9 +3502,26 @@ impl App {
                 let mut draw_identity = |ui: &mut Ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
-                        design::quiet_section_label(ui, "Origin & starting profile");
+                        design::quiet_section_label(
+                            ui,
+                            if seed_retired {
+                                "Founding birth seed (retired after Epoch 1)"
+                            } else {
+                                "Origin & founding birth seed"
+                            },
+                        );
                         ui.label(RichText::new(&credit).size(11.5_f32).color(p.muted));
                     });
+                    if seed_retired && !seed.is_empty() {
+                        ui.add_space(3.0_f32);
+                        ui.label(
+                            RichText::new(
+                                "Historical founding seed used only to bootstrap Epoch 1; retired once this persona evolved into later epochs.",
+                            )
+                            .size(11.5_f32)
+                            .color(p.muted),
+                        );
+                    }
                     ui.add_space(6.0_f32);
                     if seed.is_empty() {
                         ui.label(

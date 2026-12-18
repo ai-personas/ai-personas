@@ -37,7 +37,8 @@ pub use runtime::{
     ensure_colab_running, has_effective_hf_token, in_flight_colab_boot_status,
     is_llama_cpp_endpoint, live_receipt_metadata, load_colab_state, load_live_colab_state,
     managed_state_matches_request, normalize_colab_endpoint_base, probe_colab_server,
-    probe_colab_server_blocking, resolve_colab_api_key, set_session_hf_token, stop_colab_session,
+    probe_colab_server_blocking, record_live_usage_snapshot, resolve_colab_api_key,
+    set_session_hf_token, stop_colab_session,
     stop_colab_session_detailed, stop_if_owned_by_pid, update_live_auto_stop_on_exit,
     ColabBenchmarkStore, ColabProgress, ColabServerStatus, ColabStartRequest, ColabStopOutcome,
     ManagedColabState, ResolvedColabApiKey,
@@ -48,7 +49,6 @@ pub const DEFAULT_COLAB_REMOTE_PORT: u16 = 18081;
 pub const DEFAULT_COLAB_SESSION_NAME: &str = "ai-personas";
 pub const DEFAULT_FALLBACK_COLAB_API_KEY: &str = "colab-cli";
 pub const COLAB_CLI_API_KEY_ENV: &str = "PERSONAS_COLAB_CLI_API_KEY";
-pub const COLAB_CLI_BINDING_ENV: &str = "PERSONAS_COLAB_CLI_BINDING";
 pub const COLAB_CLI_BIN_ENV: &str = "AI_PERSONAS_COLAB_BIN";
 
 fn default_auto_stop_on_exit() -> bool {
@@ -56,7 +56,7 @@ fn default_auto_stop_on_exit() -> bool {
 }
 
 fn default_allow_low_tier_fallback() -> bool {
-    true
+    false
 }
 
 /// Workspace-level Google Colab CLI configuration stored in `config:runtime`.
@@ -100,7 +100,7 @@ impl Default for WorkspaceColabConfig {
             hf_repo: None,
             hf_file: None,
             auto_stop_on_exit: default_auto_stop_on_exit(),
-            allow_low_tier_fallback: true,
+            allow_low_tier_fallback: false,
         }
     }
 }

@@ -41,4 +41,4 @@ All eight panels were upright. At 1,485 pixels per half-sheet width, every gray 
 
 In Studio, **Save files ZIP…** gives you just the PDFs. **Save handoff…** also gives you a delivery sheet with the instructions and Kit’s separately attributed finding on these exact files. The finding does not change Arden’s `claimed_complete` disposition.
 
-The JPEGs and this guide accompany the unchanged issue; they are not additional delivered files. [How resource maintenance differs from issuing a result](../../docs/experience-and-action.md#when-a-capture-counts-as-maintenance).
+The JPEGs and this guide accompany the unchanged issue; they are not additional delivered files (see [RUNTIME-REFERENCE.md](../../RUNTIME-REFERENCE.md) for how archive maintenance differs from issuing a result).

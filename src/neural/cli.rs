@@ -36,6 +36,17 @@ pub enum ZipInspection {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedOriginArg {
+    #[value(alias = "fresh_seed")]
+    Fresh,
+    #[value(alias = "imported_prose")]
+    ImportedProse,
+    #[value(alias = "imported_compass")]
+    ImportedCompass,
+}
+
 #[derive(Subcommand, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
@@ -107,8 +118,17 @@ pub enum Command {
         /// Keep the Google Colab VM running when this app exits instead of auto-stopping it.
         #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
         colab_no_auto_stop: bool,
-        /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable (default: true; pass `--colab-strict-accelerator=false` to allow fallback).
+        #[arg(
+            long,
+            value_name = "BOOL",
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_value_t = true,
+            default_missing_value = "true",
+            requires = "colab",
+            conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"]
+        )]
         colab_strict_accelerator: bool,
         /// Codex account connection for authentication only.
         #[arg(long, required_unless_present_any = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"], conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
@@ -135,7 +155,8 @@ pub enum Command {
         #[serde(flatten, skip_serializing_if = "InputFiles::is_empty")]
         files: InputFiles,
     },
-    /// Invite personas to an open social conversation without assigning work.
+    /// Invite personas to an open social conversation without assigning work (Evening Tea).
+    #[command(visible_alias = "tea")]
     Social {
         #[arg(long, default_value = "")]
         topic: String,
@@ -155,6 +176,119 @@ pub enum Command {
         seed: String,
         #[arg(long)]
         provider_from: String,
+    },
+    /// Seed a persona with an explicit origin (fresh, imported_prose, or imported_compass).
+    Seed {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        label: String,
+        #[arg(long, default_value = "")]
+        seed: String,
+        /// Attributed author of the seed or imported compass (defaults to --operator).
+        #[arg(long)]
+        seed_author: Option<String>,
+        /// Persona origin: fresh (default), imported_prose, or imported_compass.
+        #[arg(long, value_enum)]
+        origin: Option<SeedOriginArg>,
+        /// Optional provenance source label for imported_prose or imported_compass.
+        #[arg(long)]
+        origin_source: Option<String>,
+        /// Path to an exported canonical ModelPackage JSON file (required for imported_compass).
+        #[arg(long)]
+        compass_package: Option<PathBuf>,
+        /// Copy provider connection settings from an existing persona ID (defaults to first non-retired persona).
+        #[arg(long)]
+        provider_from: Option<String>,
+        /// Optional provider JSON config file (mutually exclusive with --provider-from).
+        #[arg(long, conflicts_with = "provider_from")]
+        provider_config: Option<PathBuf>,
+        /// Optional reasoning model override on the selected provider connection.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional reasoning effort override on the selected provider connection.
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Import a prose profile as a new persona (origin: ImportedProse; bio retires to origin archive at Epoch 1).
+    ImportProse {
+        #[arg(long)]
+        id: Option<String>,
+        /// Display name for the imported persona.
+        #[arg(long)]
+        name: String,
+        /// Inline prose bio/profile text (mutually exclusive with --prose-file).
+        #[arg(long, required_unless_present = "prose_file", conflicts_with = "prose_file")]
+        prose: Option<String>,
+        /// UTF-8 file containing the prose bio/profile (mutually exclusive with --prose).
+        #[arg(long, required_unless_present = "prose", conflicts_with = "prose")]
+        prose_file: Option<PathBuf>,
+        /// Attributed author of the imported prose (defaults to --operator).
+        #[arg(long)]
+        seed_author: Option<String>,
+        /// Provenance label describing where the prose came from (defaults to file path or "inline_prose").
+        #[arg(long)]
+        source: Option<String>,
+        /// Copy provider connection settings from an existing persona ID (defaults to first non-retired persona).
+        #[arg(long)]
+        provider_from: Option<String>,
+        /// Optional provider JSON config file (mutually exclusive with --provider-from).
+        #[arg(long, conflicts_with = "provider_from")]
+        provider_config: Option<PathBuf>,
+        /// Optional reasoning model override on the selected provider connection.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional reasoning effort override on the selected provider connection.
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Import an exported ModelPackage JSON file as an active Epoch 1 persona (origin: ImportedCompass).
+    ImportCompass {
+        /// Optional target persona ID (defaults to the package's `persona` field).
+        #[arg(long)]
+        id: Option<String>,
+        /// Display name for the imported persona (defaults to persona ID if omitted).
+        #[arg(long)]
+        name: Option<String>,
+        /// Path to the exported canonical ModelPackage JSON file.
+        #[arg(long)]
+        package: PathBuf,
+        /// Optional historical provenance summary stored in the retired seed archive field.
+        #[arg(long)]
+        seed: Option<String>,
+        /// Attributed author/custodian of the imported compass (defaults to --operator).
+        #[arg(long)]
+        seed_author: Option<String>,
+        /// Provenance label describing the source workspace or export path (defaults to package path).
+        #[arg(long)]
+        source: Option<String>,
+        /// Copy provider connection settings from an existing persona ID (defaults to first non-retired persona).
+        #[arg(long)]
+        provider_from: Option<String>,
+        /// Optional provider JSON config file (mutually exclusive with --provider-from).
+        #[arg(long, conflicts_with = "provider_from")]
+        provider_config: Option<PathBuf>,
+        /// Optional reasoning model override on the selected provider connection.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional reasoning effort override on the selected provider connection.
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Explicitly reconcile a Lane C uncertain outbox effect or interrupted invocation with verbatim evidence.
+    ReconcileUncertain {
+        /// Exact interrupted invocation ID currently in state='uncertain'.
+        #[arg(long, required_unless_present = "outbox", conflicts_with = "outbox")]
+        invocation: Option<String>,
+        /// Exact outbox effect ID currently in state='uncertain'.
+        #[arg(long, required_unless_present = "invocation", conflicts_with = "invocation")]
+        outbox: Option<String>,
+        /// Verified Lane C outcome: confirmed_completed, confirmed_not_applied, confirmed_failed, or still_uncertain.
+        #[arg(long)]
+        outcome: String,
+        /// Verbatim destination-check evidence or retained receipt supporting this reconciliation.
+        #[arg(long)]
+        evidence: String,
     },
     /// Invite another existing persona to an already open task or conversation.
     Invite {
@@ -195,6 +329,7 @@ pub enum Command {
     },
     /// Use a private OpenRouter API key file for future calls in this saved workspace.
     /// Keeps the personas' models and efforts. Finish the current run first.
+    #[command(visible_alias = "connect-openrouter")]
     ConnectOpenRouter {
         /// Private text key or Studio provider-credentials.json, outside the shared project.
         #[arg(long)]
@@ -259,9 +394,23 @@ pub enum Command {
         /// Automatically stop the remote Colab VM when the app exits (`true` or `false`).
         #[arg(long)]
         auto_stop_on_exit: Option<bool>,
-        /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable.
-        #[arg(long)]
+        /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable (default: true; pass `--strict-accelerator=false` to allow fallback).
+        #[arg(
+            long,
+            value_name = "BOOL",
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_value_t = true,
+            default_missing_value = "true"
+        )]
         strict_accelerator: bool,
+    },
+    /// Apply a saved provider DirectSettings JSON file (e.g. from `personas-provider`) to this workspace.
+    /// Finish the current run first.
+    ConnectProviderConfig {
+        /// Provider DirectSettings JSON file (no secrets).
+        #[arg(long)]
+        provider_config: PathBuf,
     },
     /// Continue eligible decisions and accepted effects. Never resumes an explicit stop.
     Run {
@@ -369,11 +518,22 @@ pub enum Command {
         /// Save only if this is still the current human request at the reviewed digest.
         #[arg(long, value_name = "SHA256")]
         current_request_digest: Option<String>,
+        /// Explicitly allow exporting files even if export-border secret scanning reports potential secrets.
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Save exactly the files on an issuer's numbered dispatch slip (one file unchanged, otherwise ZIP).
-    ExportDispatch { delivery: String, number: usize, destination: PathBuf,
+    ExportDispatch {
+        delivery: String,
+        number: usize,
+        destination: PathBuf,
         /// Save a printable Dispatch.html and this recipient's exact files together in a ZIP.
-        #[arg(long)] packet: bool },
+        #[arg(long)]
+        packet: bool,
+        /// Explicitly allow exporting files even if export-border secret scanning reports potential secrets.
+        #[arg(long)]
+        allow_secrets: bool,
+    },
     /// Save a printable issued delivery or human request and its files together.
     ExportHandoff {
         reference: String,
@@ -384,6 +544,9 @@ pub enum Command {
         /// Save only if this is still the current human request at the reviewed digest.
         #[arg(long, value_name = "SHA256")]
         current_request_digest: Option<String>,
+        /// Explicitly allow exporting files even if export-border secret scanning reports potential secrets.
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Read human feedback and directly addressed replies for one issued delivery.
     DeliveryFeedback {
@@ -475,7 +638,14 @@ pub enum Command {
     /// Publish a criterion and finding on the exact delivery or proposed files.
     PackageReview {work:String,#[command(flatten)] review:super::package_review::Review,#[command(flatten)] #[serde(skip_serializing_if="InputFiles::is_empty")] files:InputFiles},
     /// Save one file supplied by a reviewer, not a member of the issued package.
-    ExportReviewFile {#[command(flatten)] file:super::package_review::EvidenceFile,destination:PathBuf},
+    ExportReviewFile {
+        #[command(flatten)]
+        file: super::package_review::EvidenceFile,
+        destination: PathBuf,
+        /// Explicitly allow exporting even if export-border secret scanning reports potential secrets.
+        #[arg(long)]
+        allow_secrets: bool,
+    },
     /// Find later published findings on this exact edition and later packages that explicitly cite it.
     AfterIssue(super::package_review::after_issue::Query),
     /// Compare retained findings with exact files and their brief.
@@ -540,7 +710,7 @@ pub enum Command {
     QuestionHistory { reference: String },
     /// Inspect the currently selected appraisal and incoming exchanges after its last selection.
     AppraisalContext { work:String, persona:String },
-    /// Controls: global/work:<id>/persona:<id> cancel active calls; admission drains them.
+    /// Controls: global/work:<id>/persona:<id>/job:<id> cancel active calls; admission drains them.
     Control {
         scope: String,
         #[arg(value_parser=["running","paused","canceled"])]
@@ -629,6 +799,24 @@ pub enum Command {
         directory: PathBuf,
         #[arg(long)]
         work: Option<String>,
+        /// Explicitly allow exporting files even if export-border secret scanning reports potential secrets.
+        #[arg(long)]
+        allow_secrets: bool,
+    },
+    /// Emit the canonical Ten Studio Box Labels deployment manifest (inspecting the workspace read-only if present).
+    Manifest,
+    /// List immutable character compass adoption records (optionally filtered by persona).
+    Adoptions {
+        #[arg(long)]
+        persona: Option<String>,
+    },
+    /// Evaluate the deterministic Six-Rung Proof Staircase for an adoption, model switch, or candidate.
+    ProofStaircase {
+        #[arg(long)]
+        persona: Option<String>,
+        #[command(flatten)]
+        #[serde(flatten)]
+        query: super::revision_uses::staircase::Query,
     },
     /// Provider bindings, prompt sizes, use, activation history and dispatch counts.
     Audit,
@@ -683,7 +871,12 @@ pub enum Command {
         archives: Vec<PathBuf>,
     },
     /// Save a consistent private snapshot of all numerical workspace records.
-    Backup { archive: PathBuf },
+    Backup {
+        archive: PathBuf,
+        /// Explicitly allow saving the backup archive even if export-border secret scanning reports potential secrets.
+        #[arg(long)]
+        allow_secrets: bool,
+    },
     /// Restore a numerical archive into a new workspace without starting work.
     Restore {
         archive: PathBuf,
@@ -693,6 +886,22 @@ pub enum Command {
         #[arg(long)]
         working_directory: Option<PathBuf>,
     },
+    /// Irreversibly erase local workspace state files (local-only; never claims remote clawback).
+    EraseWorkspace {
+        /// Explicit confirmation required to delete local workspace database and runtime artifacts.
+        #[arg(long)]
+        confirm: bool,
+        /// Required operator rationale recorded in the returned erasure receipt.
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SeedOriginField {
+    Kind(String),
+    Structured(PersonaOrigin),
 }
 
 #[derive(Deserialize)]
@@ -705,7 +914,16 @@ struct Seeds {
 struct Seed {
     id: String,
     label: String,
+    #[serde(default)]
     seed: String,
+    #[serde(default)]
+    seed_author: Option<String>,
+    #[serde(default)]
+    origin: Option<SeedOriginField>,
+    #[serde(default)]
+    origin_source: Option<String>,
+    #[serde(default)]
+    compass_package: Option<PathBuf>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -827,7 +1045,7 @@ async fn resolve_local_model_spec(
                 });
         }
         return Err(failure(format!(
-            "Unknown Local LLM model '{sel}'. Run `ai-personas local-llm models` to list curated models, pass `auto`, or pass a Hugging Face `owner/repo[:QUANT]` or `--hf-repo` + `--hf-file`."
+            "Unknown Local LLM model '{sel}'. Run `ai-personas local-llm models` to list curated models, pass `auto`, or pass a Hugging Face `owner/repo[:QUANT]` or `--hf-repo`/`--local-llm-hf-repo` + `--hf-file`/`--local-llm-hf-file`."
         )));
     }
     let ranked = crate::local_llm::rank_models_for_hardware(hw, &[], None);
@@ -1126,7 +1344,11 @@ fn validate_and_normalize_colab_cfg(
         ));
     }
     if let Some(repo) = cfg.hf_repo.as_deref() {
-        if cfg.engine == crate::colab_cli::accelerators::ColabServingEngine::Ollama {
+        if cfg.engine == crate::colab_cli::accelerators::ColabServingEngine::Ollama
+            || (cfg.engine == crate::colab_cli::accelerators::ColabServingEngine::Auto
+                && cfg.hf_file.is_none()
+                && crate::colab_cli::looks_like_ollama_tag(repo))
+        {
             validate_ollama_model_tag(repo).map_err(failure)?;
         } else {
             crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
@@ -1177,7 +1399,10 @@ async fn resolve_colab_model_choice(
         return Ok((spec.model_id, Some(spec.hf_repo), Some(spec.hf_file)));
     }
     if let Some(repo) = req_repo {
-        if engine == ColabServingEngine::Ollama {
+        if engine == ColabServingEngine::Ollama
+            || (engine == ColabServingEngine::Auto
+                && crate::colab_cli::looks_like_ollama_tag(repo))
+        {
             validate_ollama_model_tag(repo).map_err(failure)?;
             let id = explicit_model.unwrap_or(repo).to_owned();
             return Ok((id, Some(repo.to_owned()), None));
@@ -1450,7 +1675,7 @@ async fn resolve_colab_model_choice(
             return Ok((sel.to_owned(), None, None));
         }
         return Err(failure(format!(
-            "Unknown Colab model '{sel}'. Run `ai-personas colab models` to list curated models, pass `auto`, or pass a Hugging Face `owner/repo[:QUANT]` or `--colab-hf-repo`."
+            "Unknown Colab model '{sel}'. Run `ai-personas colab models` to list curated models, pass `auto`, or pass a Hugging Face `owner/repo[:QUANT]` or `--hf-repo`/`--colab-hf-repo`."
         )));
     }
     if engine == ColabServingEngine::Ollama {
@@ -1540,20 +1765,725 @@ impl Drop for SignalCancelGuard {
     }
 }
 
-fn validate_seed(seed: &Seed) -> Result<()> {
-    if seed.id.is_empty() || !seed.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
-        return Err(failure("Use letters, digits, hyphens or underscores for the persona ID"));
-    }
-    if seed.label.trim().is_empty() || seed.seed.trim().is_empty() {
-        return Err(failure("Supply a display name and an initial character seed"));
+fn validate_persona_id(persona_id: &str) -> Result<()> {
+    if persona_id.is_empty()
+        || !persona_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(failure(
+            "Use letters, digits, hyphens or underscores for the persona ID",
+        ));
     }
     Ok(())
 }
 
-fn create_seed(db: &rusqlite::Connection, seed: Seed, author: &str, provider: &crate::provider::DirectSettings) -> Result<store::Reference> {
-    let persona = Persona { id: seed.id, label: seed.label, seed: seed.seed, seed_author: author.into(),
-        model: None, epoch: 0, lifecycle: "pending".into(), provider: provider.clone() };
-    store::write(db, "persona", &persona.id, 0, &persona, None)
+fn first_non_retired_persona(db: &rusqlite::Connection) -> Result<Persona> {
+    for rec in store::list(db, "persona")? {
+        let persona: Persona = serde_json::from_value(rec.body)?;
+        if persona.lifecycle != "retired" {
+            return Ok(persona);
+        }
+    }
+    Err(failure("This workspace has no non-retired personas"))
+}
+
+struct LoadedCompass {
+    package: crate::persona_model::ModelPackage,
+    target_id: String,
+    original_owner: String,
+    original_wrapper_digest: String,
+    original_predecessor: Option<String>,
+    numerical_digest: String,
+    owner_rebound: bool,
+}
+
+fn resolve_compass_package_path(raw: &Path, seeds_path: Option<&Path>) -> PathBuf {
+    if raw.is_absolute() {
+        return raw.to_path_buf();
+    }
+    if let Some(candidate) = seeds_path.and_then(Path::parent).map(|dir| dir.join(raw)) {
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    raw.to_path_buf()
+}
+
+fn load_and_validate_compass(path: &Path, target_id: Option<&str>) -> Result<LoadedCompass> {
+    let mut package: crate::persona_model::ModelPackage = read_json(path)?;
+    let contract = crate::persona_model::FeatureContract::standard();
+    package.validate(&contract).map_err(failure)?;
+    package.canonicalize();
+    let original_owner = package.persona.clone();
+    let original_wrapper_digest = package.digest().map_err(failure)?;
+    let original_predecessor = package.predecessor.clone();
+    let numerical_digest = package.numerical_digest(&contract).map_err(failure)?;
+
+    let resolved_id = target_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&original_owner)
+        .to_owned();
+    validate_persona_id(&resolved_id)?;
+    let owner_rebound = package.persona != resolved_id;
+    if owner_rebound {
+        package.persona = resolved_id.clone();
+    }
+    // An imported compass begins its lineage in this workspace at Epoch 1;
+    // any prior external predecessor is recorded on the import provenance event
+    // rather than leaving a dangling hash inside this workspace's object store.
+    package.predecessor = None;
+    package.validate(&contract).map_err(failure)?;
+    package.canonicalize();
+    let verified_numerical = package.numerical_digest(&contract).map_err(failure)?;
+    if verified_numerical != numerical_digest {
+        return Err(failure(
+            "Imported compass numerical weight digest changed unexpectedly during validation",
+        ));
+    }
+    Ok(LoadedCompass {
+        package,
+        target_id: resolved_id,
+        original_owner,
+        original_wrapper_digest,
+        original_predecessor,
+        numerical_digest,
+        owner_rebound,
+    })
+}
+
+enum PreparedOrigin {
+    FreshSeed,
+    ImportedProse {
+        source: String,
+    },
+    ImportedCompass {
+        source: String,
+        loaded: LoadedCompass,
+    },
+}
+
+struct PreparedSeed {
+    id: String,
+    label: String,
+    seed: String,
+    seed_author: String,
+    origin: PreparedOrigin,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+fn prepare_seed(
+    seed: Seed,
+    default_author: &str,
+    seeds_path: Option<&Path>,
+) -> Result<PreparedSeed> {
+    validate_persona_id(&seed.id)?;
+    let label = seed.label.trim().to_owned();
+    if label.is_empty() {
+        return Err(failure("Supply a nonblank persona display name"));
+    }
+    let seed_author = seed
+        .seed_author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_author)
+        .to_owned();
+    let explicit_source = seed
+        .origin_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    enum RequestedOrigin {
+        Fresh,
+        Prose(Option<String>),
+        Compass {
+            source: Option<String>,
+            expected_digest: Option<String>,
+        },
+    }
+
+    let requested = match seed.origin {
+        None => {
+            if seed.compass_package.is_some() {
+                RequestedOrigin::Compass {
+                    source: explicit_source.clone(),
+                    expected_digest: None,
+                }
+            } else {
+                RequestedOrigin::Fresh
+            }
+        }
+        Some(SeedOriginField::Kind(raw)) => {
+            let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+            match norm.as_str() {
+                "" | "fresh" | "fresh_seed" => RequestedOrigin::Fresh,
+                "prose" | "imported_prose" => RequestedOrigin::Prose(explicit_source.clone()),
+                "compass" | "imported_compass" => RequestedOrigin::Compass {
+                    source: explicit_source.clone(),
+                    expected_digest: None,
+                },
+                _ => {
+                    return Err(failure(format!(
+                        "Unknown persona origin '{raw}'. Expected fresh_seed, imported_prose, or imported_compass."
+                    )));
+                }
+            }
+        }
+        Some(SeedOriginField::Structured(PersonaOrigin::FreshSeed)) => RequestedOrigin::Fresh,
+        Some(SeedOriginField::Structured(PersonaOrigin::ImportedProse { source })) => {
+            let src = Some(source)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| explicit_source.clone());
+            RequestedOrigin::Prose(src)
+        }
+        Some(SeedOriginField::Structured(PersonaOrigin::ImportedCompass {
+            package_digest,
+            source,
+        })) => {
+            let src = Some(source)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| explicit_source.clone());
+            let expected = Some(package_digest)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            RequestedOrigin::Compass {
+                source: src,
+                expected_digest: expected,
+            }
+        }
+    };
+
+    match requested {
+        RequestedOrigin::Fresh => {
+            if seed.compass_package.is_some() {
+                return Err(failure(
+                    "Do not supply compass_package when origin is fresh_seed; use imported_compass",
+                ));
+            }
+            if seed.seed.trim().is_empty() {
+                return Err(failure(
+                    "Supply a display name and an initial character seed",
+                ));
+            }
+            Ok(PreparedSeed {
+                id: seed.id,
+                label,
+                seed: seed.seed,
+                seed_author,
+                origin: PreparedOrigin::FreshSeed,
+                model: seed.model,
+                effort: seed.effort,
+            })
+        }
+        RequestedOrigin::Prose(source) => {
+            if seed.compass_package.is_some() {
+                return Err(failure(
+                    "Do not supply compass_package when origin is imported_prose; use imported_compass",
+                ));
+            }
+            if seed.seed.trim().is_empty() {
+                return Err(failure(
+                    "Imported prose persona requires nonblank prose text",
+                ));
+            }
+            Ok(PreparedSeed {
+                id: seed.id,
+                label,
+                seed: seed.seed,
+                seed_author,
+                origin: PreparedOrigin::ImportedProse {
+                    source: source.unwrap_or_else(|| "imported_prose".to_owned()),
+                },
+                model: seed.model,
+                effort: seed.effort,
+            })
+        }
+        RequestedOrigin::Compass {
+            source,
+            expected_digest,
+        } => {
+            let raw_path = seed.compass_package.ok_or_else(|| {
+                failure("imported_compass origin requires compass_package pointing to a canonical ModelPackage JSON file")
+            })?;
+            let resolved_path = resolve_compass_package_path(&raw_path, seeds_path);
+            let loaded = load_and_validate_compass(&resolved_path, Some(&seed.id))?;
+            let target_wrapper_digest = loaded.package.digest().map_err(failure)?;
+            if let Some(expected) = expected_digest.as_deref() {
+                if expected != loaded.original_wrapper_digest && expected != target_wrapper_digest {
+                    return Err(failure(
+                        "Imported compass package digest does not match expected origin.package_digest",
+                    ));
+                }
+            }
+            let src = source.unwrap_or_else(|| resolved_path.display().to_string());
+            let seed_text = if seed.seed.trim().is_empty() {
+                let short: String = loaded.numerical_digest.chars().take(12).collect();
+                format!(
+                    "Imported compass package (weights {short}) from {src} (original owner: {})",
+                    loaded.original_owner
+                )
+            } else {
+                seed.seed
+            };
+            Ok(PreparedSeed {
+                id: seed.id,
+                label,
+                seed: seed_text,
+                seed_author,
+                origin: PreparedOrigin::ImportedCompass {
+                    source: src,
+                    loaded,
+                },
+                model: seed.model,
+                effort: seed.effort,
+            })
+        }
+    }
+}
+
+fn write_prepared_seed(
+    db: &rusqlite::Connection,
+    prepared: PreparedSeed,
+    operator: &str,
+    provider: &crate::provider::DirectSettings,
+) -> Result<Value> {
+    if store::head(db, "persona", &prepared.id)?.is_some() {
+        return Err(failure(format!("Persona '{}' already exists", prepared.id)));
+    }
+    match prepared.origin {
+        PreparedOrigin::FreshSeed => {
+            let persona = Persona {
+                id: prepared.id,
+                label: prepared.label,
+                seed: prepared.seed,
+                seed_author: prepared.seed_author,
+                origin: PersonaOrigin::FreshSeed,
+                model: None,
+                epoch: 0,
+                lifecycle: "pending".into(),
+                provider: provider.clone(),
+            };
+            let reference = store::write(db, "persona", &persona.id, 0, &persona, None)?;
+            Ok(json!({
+                "persona": reference.id,
+                "reference": reference.handle(),
+                "origin": persona.origin,
+                "seed_author": persona.seed_author,
+                "lifecycle": persona.lifecycle,
+                "epoch": persona.epoch,
+                "model": provider.model,
+                "effort": provider.effort,
+                "invited": false,
+                "inference_performed": false,
+            }))
+        }
+        PreparedOrigin::ImportedProse { source } => {
+            let persona = Persona {
+                id: prepared.id,
+                label: prepared.label,
+                seed: prepared.seed,
+                seed_author: prepared.seed_author,
+                origin: PersonaOrigin::ImportedProse {
+                    source: source.clone(),
+                },
+                model: None,
+                epoch: 0,
+                lifecycle: "pending".into(),
+                provider: provider.clone(),
+            };
+            let reference = store::write(db, "persona", &persona.id, 0, &persona, None)?;
+            let import_event = store::event(
+                db,
+                "",
+                operator,
+                &persona.id,
+                "import",
+                &json!({
+                    "imported": true,
+                    "origin": "imported_prose",
+                    "source": source,
+                    "persona": persona.id,
+                    "persona_reference": reference.handle(),
+                    "seed_author": persona.seed_author,
+                    "bio_retires_to_origin_archive_at_epoch_1": true,
+                    "ghost_second_system_prompt": false,
+                    "fresh_live_proof_required": true,
+                    "backfilled_comparisons": false,
+                }),
+                None,
+            )?;
+            Ok(json!({
+                "persona": reference.id,
+                "reference": reference.handle(),
+                "origin": persona.origin,
+                "seed_author": persona.seed_author,
+                "lifecycle": persona.lifecycle,
+                "epoch": persona.epoch,
+                "model": provider.model,
+                "effort": provider.effort,
+                "import_event": format!("experience:event-{import_event}@1"),
+                "bio_retires_to_origin_archive_at_epoch_1": true,
+                "ghost_second_system_prompt": false,
+                "fresh_live_proof_required": true,
+                "invited": false,
+                "inference_performed": false,
+            }))
+        }
+        PreparedOrigin::ImportedCompass { source, loaded } => {
+            let digest = store::put(db, &loaded.package)?;
+            if digest != loaded.package.digest().map_err(failure)? {
+                return Err(failure("canonical model digest mismatch"));
+            }
+            let persona = Persona {
+                id: prepared.id,
+                label: prepared.label,
+                seed: prepared.seed,
+                seed_author: prepared.seed_author,
+                origin: PersonaOrigin::ImportedCompass {
+                    package_digest: digest.clone(),
+                    source: source.clone(),
+                },
+                model: Some(digest.clone()),
+                epoch: 1,
+                lifecycle: "active".into(),
+                provider: provider.clone(),
+            };
+            let reference = store::write(db, "persona", &persona.id, 0, &persona, None)?;
+            let import_event = store::event(
+                db,
+                "",
+                operator,
+                &persona.id,
+                "import",
+                &json!({
+                    "imported": true,
+                    "origin": "imported_compass",
+                    "source": source,
+                    "persona": persona.id,
+                    "persona_reference": reference.handle(),
+                    "seed_author": persona.seed_author,
+                    "original_owner": loaded.original_owner,
+                    "owner_rebound": loaded.owner_rebound,
+                    "original_wrapper_digest": loaded.original_wrapper_digest,
+                    "original_predecessor": loaded.original_predecessor,
+                    "wrapper_digest": digest,
+                    "numerical_digest": loaded.numerical_digest,
+                    "model_object": format!("object:{digest}"),
+                    "epoch": 1,
+                    "fresh_live_proof_required": true,
+                    "backfilled_comparisons": false,
+                }),
+                None,
+            )?;
+            let import_event_handle = format!("experience:event-{import_event}@1");
+            let adoption_record = super::adoption::AdoptionRecord {
+                owner: persona.id.clone(),
+                epoch: 1,
+                transition: super::adoption::AdoptionTransition::InitialActivation,
+                status: super::adoption::AdoptionStatus::ActiveUnderObservation,
+                decision: import_event_handle.clone(),
+                model_changed_event: import_event_handle.clone(),
+                work: String::new(),
+                identity: reference.handle(),
+                wrapper_digest: digest.clone(),
+                numerical_digest: loaded.numerical_digest.clone(),
+                prior_wrapper_digest: None,
+                prior_numerical_digest: None,
+                numerical_change: None,
+                candidate: None,
+                development: None,
+                assessment: None,
+                reason: format!("Imported compass package from {source}"),
+                inspected_evidence: vec![import_event_handle.clone()],
+                follow_up_plan: None,
+                restored_from_epoch: None,
+                invalidated_contextual_evaluations: Vec::new(),
+                status_updated_by: None,
+                status_reason: None,
+                status_evidence: Vec::new(),
+                superseded_by_adoption: None,
+                created_unix: now(),
+            };
+            let adoption_ref = super::adoption::record_switch(
+                db,
+                "",
+                &adoption_record,
+            )?;
+            Ok(json!({
+                "persona": reference.id,
+                "reference": reference.handle(),
+                "origin": persona.origin,
+                "seed_author": persona.seed_author,
+                "lifecycle": persona.lifecycle,
+                "epoch": persona.epoch,
+                "wrapper_digest": digest,
+                "numerical_digest": loaded.numerical_digest,
+                "original_owner": loaded.original_owner,
+                "owner_rebound": loaded.owner_rebound,
+                "original_wrapper_digest": loaded.original_wrapper_digest,
+                "model_object": format!("object:{digest}"),
+                "model": provider.model,
+                "effort": provider.effort,
+                "import_event": import_event_handle,
+                "adoption": adoption_ref.handle(),
+                "fresh_live_proof_required": true,
+                "backfilled_comparisons": false,
+                "invited": false,
+                "inference_performed": false,
+            }))
+        }
+    }
+}
+
+fn resolve_persona_provider(
+    db: &rusqlite::Connection,
+    provider_from: Option<&str>,
+    provider_config: Option<&Path>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<crate::provider::DirectSettings> {
+    let base = if let Some(path) = provider_config {
+        let cfg: crate::provider::DirectSettings = read_json(path)?;
+        cfg.validate()?;
+        cfg
+    } else if let Some(from_id) = provider_from.map(str::trim).filter(|s| !s.is_empty()) {
+        let source: Persona = serde_json::from_value(store::required(db, "persona", from_id)?.body)?;
+        source.provider
+    } else {
+        first_non_retired_persona(db)?.provider
+    };
+    let req_model = model.map(str::trim).filter(|s| !s.is_empty());
+    let req_effort = effort.map(str::trim).filter(|s| !s.is_empty());
+    let selected = match (req_model, req_effort) {
+        (None, None) => base,
+        (m, e) => base.selection(m.unwrap_or(&base.model), e.unwrap_or(&base.effort))?,
+    };
+    selected.validate()?;
+    Ok(selected)
+}
+
+fn reconcile_uncertain(
+    db: &rusqlite::Connection,
+    operator: &str,
+    invocation: Option<String>,
+    outbox: Option<String>,
+    outcome: &str,
+    evidence: &str,
+) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+
+    let evidence = evidence.trim();
+    if evidence.is_empty() {
+        return Err(failure(
+            "Supply verbatim destination-check --evidence supporting this Lane C reconciliation",
+        ));
+    }
+    let normalized_outcome = match outcome.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "confirmed_completed" | "completed" => "confirmed_completed",
+        "confirmed_not_applied" | "not_applied" | "unattempted" => "confirmed_not_applied",
+        "confirmed_failed" | "failed" => "confirmed_failed",
+        "still_uncertain" | "uncertain" => "still_uncertain",
+        other => {
+            return Err(failure(format!(
+                "Unknown Lane C reconciliation outcome '{other}'. Expected confirmed_completed, confirmed_not_applied, confirmed_failed, or still_uncertain."
+            )));
+        }
+    };
+    let inv_id = invocation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let outbox_id = outbox
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (inv_id, outbox_id) {
+        (Some(_), Some(_)) => Err(failure("Specify either --invocation or --outbox, not both")),
+        (None, None) => Err(failure(
+            "Specify either --invocation or --outbox to reconcile a Lane C uncertain entry",
+        )),
+        (None, Some(effect_id)) => {
+            let row: Option<(String, i64, String, String, String, String, Option<String>)> = db
+                .query_row(
+                    "SELECT invocation, ordinal, work, actor, operation, state, result FROM outbox WHERE id=?1",
+                    [effect_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((call_id, ordinal, work, actor, op_digest, state, prior_result)) = row else {
+                return Err(failure(format!("Unknown outbox effect '{effect_id}'")));
+            };
+            if state != "uncertain" {
+                return Err(failure(format!(
+                    "Outbox effect '{effect_id}' is in state '{state}', not 'uncertain'"
+                )));
+            }
+            let op_tool = store::object::<Operation>(db, &op_digest)
+                .ok()
+                .map(|op| op.tool);
+            let new_state = match normalized_outcome {
+                "confirmed_completed" => "reconciled_completed",
+                "confirmed_not_applied" => "reconciled_not_applied",
+                "confirmed_failed" => "reconciled_failed",
+                "still_uncertain" => "uncertain",
+                _ => unreachable!(),
+            };
+            let reconciled_at = now();
+            let record_body = json!({
+                "lane": "lane_c",
+                "target_kind": "outbox",
+                "outbox": effect_id,
+                "invocation": call_id,
+                "ordinal": ordinal,
+                "work": work,
+                "actor": actor,
+                "operation": format!("object:{op_digest}"),
+                "tool": op_tool,
+                "operator": operator,
+                "prior_state": state,
+                "new_state": new_state,
+                "prior_result": prior_result.map(|d| format!("object:{d}")),
+                "outcome": normalized_outcome,
+                "evidence": evidence,
+                "reconciled_at_unix": reconciled_at,
+                "row_deleted": false,
+                "automatic_retry": false,
+                "stopped_participations_resumed": false,
+                "controls_lifted": false,
+            });
+            let record_ref = store::write(
+                db,
+                "lane_c_reconciliation",
+                &id("reconcile")?,
+                0,
+                &record_body,
+                None,
+            )?;
+            if new_state != "uncertain" {
+                let result_digest = store::put(db, &record_body)?;
+                let changed = db.execute(
+                    "UPDATE outbox SET state=?2, result=COALESCE(result, ?3) WHERE id=?1 AND state='uncertain'",
+                    rusqlite::params![effect_id, new_state, result_digest],
+                )?;
+                if changed != 1 {
+                    return Err(failure(format!(
+                        "Outbox effect '{effect_id}' changed concurrently during reconciliation"
+                    )));
+                }
+                store::clear_outbox_claims_for(db, effect_id)?;
+            }
+            let mut event_payload = record_body;
+            event_payload["record"] = json!(record_ref.handle());
+            let event_seq = store::event(
+                db,
+                &work,
+                operator,
+                &actor,
+                "uncertain_reconciled",
+                &event_payload,
+                Some(&call_id),
+            )?;
+            event_payload["event"] = json!(format!("experience:event-{event_seq}@1"));
+            Ok(event_payload)
+        }
+        (Some(call_id), None) => {
+            let row: Option<(String, String, String, Option<String>, Option<String>)> = db
+                .query_row(
+                    "SELECT work, actor, state, response, receipt FROM invocations WHERE id=?1",
+                    [call_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((work, actor, state, response, receipt)) = row else {
+                return Err(failure(format!("Unknown invocation '{call_id}'")));
+            };
+            if state != "uncertain" {
+                return Err(failure(format!(
+                    "Invocation '{call_id}' is in state '{state}', not 'uncertain'"
+                )));
+            }
+            // Transition reconciled uncertain invocations to `interrupted` (compatible with
+            // accounting/receipt verification without fabricating an accepted decision or
+            // deleting the invocation row). Keep `uncertain` when disposition is `still_uncertain`.
+            let new_state = if normalized_outcome == "still_uncertain" {
+                "uncertain"
+            } else {
+                "interrupted"
+            };
+            let reconciled_at = now();
+            let record_body = json!({
+                "lane": "lane_c",
+                "target_kind": "invocation",
+                "invocation": call_id,
+                "work": work,
+                "actor": actor,
+                "operator": operator,
+                "prior_state": state,
+                "new_state": new_state,
+                "prior_response": response.map(|d| format!("object:{d}")),
+                "prior_receipt": receipt.map(|d| format!("object:{d}")),
+                "outcome": normalized_outcome,
+                "evidence": evidence,
+                "reconciled_at_unix": reconciled_at,
+                "row_deleted": false,
+                "decision_fabricated": false,
+                "remote_charges_assumed_zero": false,
+                "automatic_retry": false,
+                "stopped_participations_resumed": false,
+                "controls_lifted": false,
+            });
+            let record_ref = store::write(
+                db,
+                "lane_c_reconciliation",
+                &id("reconcile")?,
+                0,
+                &record_body,
+                None,
+            )?;
+            if new_state != "uncertain" {
+                let changed = db.execute(
+                    "UPDATE invocations SET state=?2, updated=?3 WHERE id=?1 AND state='uncertain'",
+                    rusqlite::params![call_id, new_state, reconciled_at],
+                )?;
+                if changed != 1 {
+                    return Err(failure(format!(
+                        "Invocation '{call_id}' changed concurrently during reconciliation"
+                    )));
+                }
+            }
+            let mut event_payload = record_body;
+            event_payload["record"] = json!(record_ref.handle());
+            let event_seq = store::event(
+                db,
+                &work,
+                operator,
+                &actor,
+                "uncertain_reconciled",
+                &event_payload,
+                Some(call_id),
+            )?;
+            event_payload["event"] = json!(format!("experience:event-{event_seq}@1"));
+            Ok(event_payload)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1582,7 +2512,7 @@ pub async fn execute_connection_with_overrides(
         Command::ConnectCodex(route) => {
             if request_key.is_some() {
                 return Err(failure(
-                    "--request-id applies to operator actions and portable command runs",
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
                 ));
             }
             super::connection::change_with_overrides(
@@ -1596,7 +2526,7 @@ pub async fn execute_connection_with_overrides(
         Command::ConnectPlatform { platform_key_file } => {
             if request_key.is_some() {
                 return Err(failure(
-                    "--request-id applies to operator actions and portable command runs",
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
                 ));
             }
             super::connection::change_with_overrides(
@@ -1612,7 +2542,7 @@ pub async fn execute_connection_with_overrides(
         } => {
             if request_key.is_some() {
                 return Err(failure(
-                    "--request-id applies to operator actions and portable command runs",
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
                 ));
             }
             super::connection::change_with_overrides(
@@ -1632,7 +2562,7 @@ pub async fn execute_connection_with_overrides(
         } => {
             if request_key.is_some() {
                 return Err(failure(
-                    "--request-id applies to operator actions and portable command runs",
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
                 ));
             }
             connect_local_llm(
@@ -1665,7 +2595,7 @@ pub async fn execute_connection_with_overrides(
         } => {
             if request_key.is_some() {
                 return Err(failure(
-                    "--request-id applies to operator actions and portable command runs",
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
                 ));
             }
             connect_colab(
@@ -1685,6 +2615,21 @@ pub async fn execute_connection_with_overrides(
                 auto_start,
                 auto_stop_on_exit,
                 strict_accelerator,
+                overrides,
+            )
+            .await
+        }
+        Command::ConnectProviderConfig { provider_config } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
+                ));
+            }
+            let settings: crate::provider::DirectSettings = read_json(&provider_config)?;
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::ProviderConfig(settings),
                 overrides,
             )
             .await
@@ -1715,13 +2660,7 @@ async fn connect_local_llm(
         runner::recover_orphans(&mut store, &lock)?;
         let existing_cfg: Config =
             serde_json::from_value(store::required(&store.db, "config", "runtime")?.body)?;
-        let first_persona: Persona = serde_json::from_value(
-            store::list(&store.db, "persona")?
-                .into_iter()
-                .next()
-                .ok_or_else(|| failure("This workspace has no personas"))?
-                .body,
-        )?;
+        let first_persona = first_non_retired_persona(&store.db)?;
         (store.root.clone(), lock, existing_cfg, first_persona)
     };
     let prior_local = existing_cfg.local_llm.as_ref();
@@ -1921,13 +2860,7 @@ async fn connect_colab(
         runner::recover_orphans(&mut store, &lock)?;
         let existing_cfg: Config =
             serde_json::from_value(store::required(&store.db, "config", "runtime")?.body)?;
-        let first_persona: Persona = serde_json::from_value(
-            store::list(&store.db, "persona")?
-                .into_iter()
-                .next()
-                .ok_or_else(|| failure("This workspace has no personas"))?
-                .body,
-        )?;
+        let first_persona = first_non_retired_persona(&store.db)?;
         (store.root.clone(), lock, existing_cfg, first_persona)
     };
 
@@ -2073,15 +3006,7 @@ async fn connect_colab(
     let effective_auto_stop_on_exit = auto_stop_on_exit
         .or_else(|| prior_colab.map(|p| p.auto_stop_on_exit))
         .unwrap_or(true);
-    let effective_allow_low_tier_fallback = if strict_accelerator {
-        false
-    } else if !accel_explicit {
-        prior_colab
-            .map(|p| p.allow_low_tier_fallback)
-            .unwrap_or(true)
-    } else {
-        true
-    };
+    let effective_allow_low_tier_fallback = !strict_accelerator;
 
     let req_model = model
         .as_deref()
@@ -2104,7 +3029,11 @@ async fn connect_colab(
         ));
     }
     if let Some(repo) = req_repo.as_deref() {
-        if selected_engine == ColabServingEngine::Ollama && req_file.is_none() {
+        if (selected_engine == ColabServingEngine::Ollama
+            || (selected_engine == ColabServingEngine::Auto
+                && crate::colab_cli::looks_like_ollama_tag(repo)))
+            && req_file.is_none()
+        {
             validate_ollama_model_tag(repo).map_err(failure)?;
         } else {
             crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
@@ -2392,6 +3321,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
         field_report.prepare(note, files)?;
     }
     let mutation = matches!(&command, Command::Request { .. } | Command::Social { .. } | Command::AddPersona { .. }
+        | Command::Seed { .. } | Command::ImportProse { .. } | Command::ImportCompass { .. } | Command::ReconcileUncertain { .. }
         | Command::Invite { .. } | Command::RetirePersona { .. } | Command::Resume { .. } | Command::ResumeAll { .. } | Command::Message { .. } | Command::Amend { .. }
         | Command::PackageReview { .. } | Command::AssetFeedback { .. } | Command::Accept { .. } | Command::Control { .. } | Command::Configure { .. }
         | Command::ProposeAgreement { .. } | Command::AgreementPosition { .. } | Command::TaskRole { .. }
@@ -2401,7 +3331,51 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
         return store.transaction(|db| {
             let Some(key) = request_id else { return operator_action(root, db, operator, command); };
             let id = operator_request_address(operator, key)?;
-            let intent = serde_json::to_value(&command)?;
+            let mut intent = serde_json::to_value(&command)?;
+            if let Some(obj) = intent.as_object_mut() {
+                let mut bind_file_sha256 = |field: &str, path: &Path| -> Result<()> {
+                    let digest = crate::store::sha256_bytes(&std::fs::read(path)?);
+                    obj.insert(field.to_owned(), json!(digest));
+                    Ok(())
+                };
+                match &command {
+                    Command::Seed {
+                        compass_package,
+                        provider_config,
+                        ..
+                    } => {
+                        if let Some(path) = compass_package.as_deref() {
+                            bind_file_sha256("compass_package_sha256", path)?;
+                        }
+                        if let Some(path) = provider_config.as_deref() {
+                            bind_file_sha256("provider_config_sha256", path)?;
+                        }
+                    }
+                    Command::ImportProse {
+                        prose_file,
+                        provider_config,
+                        ..
+                    } => {
+                        if let Some(path) = prose_file.as_deref() {
+                            bind_file_sha256("prose_file_sha256", path)?;
+                        }
+                        if let Some(path) = provider_config.as_deref() {
+                            bind_file_sha256("provider_config_sha256", path)?;
+                        }
+                    }
+                    Command::ImportCompass {
+                        package,
+                        provider_config,
+                        ..
+                    } => {
+                        bind_file_sha256("package_sha256", package.as_path())?;
+                        if let Some(path) = provider_config.as_deref() {
+                            bind_file_sha256("provider_config_sha256", path)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let Some(previous) = store::head(db, "operator_request", &id)? {
                 if previous.body["operator"] != operator || previous.body["request_id"] != key || previous.body["command"] != intent {
                     return Err(failure("This operator request ID already names different content"));
@@ -2414,8 +3388,19 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             Ok(result)
         });
     }
-    if request_id.is_some() && !matches!(&command,Command::RunCommand{..}) { return Err(failure("--request-id applies to operator actions and portable command runs")); }
+    if request_id.is_some()
+        && !matches!(&command, Command::RunCommand { .. } | Command::Init { .. })
+    {
+        return Err(failure(
+            "--request-id applies to operator actions, workspace init, and portable command runs",
+        ));
+    }
     if request_id.is_some_and(|id|id.trim().is_empty()) {return Err(failure("Supply a nonblank operator request ID"));}
+    let init_command_json = if request_id.is_some() && matches!(&command, Command::Init { .. }) {
+        Some(serde_json::to_value(&command)?)
+    } else {
+        None
+    };
     match command {
         Command::ResumePlan { work } => Ok(serde_json::to_value(super::membership::ResumePlan::inspect(root, &work)?)?),
         Command::ConnectCodex(route) =>
@@ -2480,8 +3465,66 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             )
             .await
         }
-        Command::Export{directory,work}=>Ok(serde_json::to_value(super::delivery_export::collection(root,&directory,work.as_deref(),None)?)?),
-        Command::ExportReviewFile{file,destination}=>file.save(&store::open_inspection(root)?,&destination),
+        Command::ConnectProviderConfig { provider_config } => {
+            let settings: crate::provider::DirectSettings = read_json(&provider_config)?;
+            super::connection::change(
+                root,
+                operator,
+                super::connection::Route::ProviderConfig(settings),
+            )
+            .await
+        }
+        Command::Manifest => {
+            if root.join("neural.sqlite").is_file() {
+                let resolved = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                let db = store::open_inspection(&resolved)?;
+                super::manifest::build(Some(&db), Some(&resolved))
+            } else {
+                let resolved = root.canonicalize().ok();
+                super::manifest::build(None, resolved.as_deref().or(Some(root)))
+            }
+        }
+        Command::EraseWorkspace { confirm, reason } => {
+            if reason.trim().is_empty() {
+                return Err(failure(
+                    "Supply a nonblank --reason explaining why this local workspace is being erased",
+                ));
+            }
+            if !confirm {
+                return Err(failure(format!(
+                    "Workspace erasure is irreversible and local-only (it cannot claw back external provider logs, exported copies, or shared working_directory files). Re-run with --confirm --reason \"...\" to erase local workspace state at '{}'.",
+                    root.display()
+                )));
+            }
+            let (root, operator) = (root.to_owned(), operator.to_owned());
+            tokio::task::spawn_blocking(move || {
+                let mut receipt = super::archive::erase_workspace(&root, reason.trim())?;
+                if let Some(obj) = receipt.as_object_mut() {
+                    obj.insert("operator".into(), json!(operator));
+                    obj.insert("erased".into(), json!(true));
+                }
+                Ok(receipt)
+            })
+            .await?
+        }
+        Command::Export {
+            directory,
+            work,
+            allow_secrets,
+        } => Ok(serde_json::to_value(
+            super::delivery_export::collection_with_options(
+                root,
+                &directory,
+                work.as_deref(),
+                None,
+                allow_secrets,
+            )?,
+        )?),
+        Command::ExportReviewFile {
+            file,
+            destination,
+            allow_secrets,
+        } => file.save_with_options(&store::open_inspection(root)?, &destination, allow_secrets),
         Command::AfterIssue(query)=>super::package_review::after_issue::inspect(&store::open_inspection(root)?, &query),
         Command::CompareIssuedZips { baseline_edition, baseline_file, edition, file, baseline_root, selected_root, inspection } => {
             let result = super::issued_zip::compare(&store::open_inspection(root)?, &baseline_edition, &baseline_file, &edition, &file, &baseline_root, &selected_root)?;
@@ -2493,18 +3536,50 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 None => Ok(serde_json::to_value(result)?),
             }
         },
-        Command::ExportPackage { reference, destination, current_request_digest } => {
-            let db = export_snapshot(root, &reference, current_request_digest.as_deref())?;
-            super::human_requests::export_package(&db, &reference, &destination)
-        },
-        Command::ExportDispatch{delivery,number,destination,packet}=>{
-            let export = if packet { super::human_requests::export_dispatch_packet } else { super::human_requests::export_dispatch };
-            export(&store::open_inspection(root)?,&delivery,number,&destination)
+        Command::ExportPackage {
+            reference,
+            destination,
+            current_request_digest,
+            allow_secrets,
+        } => super::human_requests::export_package_with_options(
+            &export_snapshot(root, &reference, current_request_digest.as_deref())?,
+            &reference,
+            &destination,
+            allow_secrets,
+        ),
+        Command::ExportDispatch {
+            delivery,
+            number,
+            destination,
+            packet,
+            allow_secrets,
+        } => {
+            let export = if packet {
+                super::human_requests::export_dispatch_packet_with_options
+            } else {
+                super::human_requests::export_dispatch_with_options
+            };
+            export(
+                &store::open_inspection(root)?,
+                &delivery,
+                number,
+                &destination,
+                allow_secrets,
+            )
         }
-        Command::ExportHandoff { reference, destination, format, current_request_digest } => {
-            let db = export_snapshot(root, &reference, current_request_digest.as_deref())?;
-            super::human_requests::export_handoff(&db, &reference, &destination, format)
-        },
+        Command::ExportHandoff {
+            reference,
+            destination,
+            format,
+            current_request_digest,
+            allow_secrets,
+        } => super::human_requests::export_handoff_with_options(
+            &export_snapshot(root, &reference, current_request_digest.as_deref())?,
+            &reference,
+            &destination,
+            format,
+            allow_secrets,
+        ),
         Command::LibraryFolder(query)=>super::discovery::folder(&store::open_inspection(root)?,&query),
         Command::ZipMembers(query)=>query.inspect(&store::open_inspection(root)?,None),
         Command::ReadZipText(query)=>query.inspect(&store::open_inspection(root)?,None),
@@ -2588,22 +3663,69 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     root.display()
                 )));
             }
+            let seeds_bytes = std::fs::read(&seeds)?;
+            let seeds_sha256 = crate::store::sha256_bytes(&seeds_bytes);
+            let parsed_seeds: Seeds = {
+                let value = crate::files::parse_json_unique(&seeds_bytes)
+                    .map_err(|e| failure(format!("JSON: {e}")))?;
+                serde_json::from_value(value)?
+            };
+            let mut seen = BTreeSet::new();
+            if parsed_seeds.personas.is_empty() {
+                return Err(failure("at least one persona seed is required"));
+            }
+            let mut prepared_seeds = Vec::with_capacity(parsed_seeds.personas.len());
+            let mut compass_digests = std::collections::BTreeMap::<String, String>::new();
+            for seed in parsed_seeds.personas {
+                let prepared = prepare_seed(seed, operator, Some(&seeds))?;
+                if !seen.insert(prepared.id.clone()) {
+                    return Err(failure("Each seed must have a distinct persona ID"));
+                }
+                if let PreparedOrigin::ImportedCompass { ref loaded, .. } = prepared.origin {
+                    compass_digests
+                        .insert(prepared.id.clone(), loaded.original_wrapper_digest.clone());
+                }
+                prepared_seeds.push(prepared);
+            }
+            let provider_config_data = provider_config
+                .as_ref()
+                .map(|path| -> Result<(Vec<u8>, String)> {
+                    let bytes = std::fs::read(path)?;
+                    let digest = crate::store::sha256_bytes(&bytes);
+                    Ok((bytes, digest))
+                })
+                .transpose()?;
+            let init_intent = init_command_json.map(|cmd_json| {
+                let mut intent = json!({
+                    "command": cmd_json,
+                    "seeds_sha256": seeds_sha256,
+                    "compass_packages_sha256": compass_digests,
+                });
+                if let Some((_, ref digest)) = provider_config_data {
+                    intent["provider_config_sha256"] = json!(digest);
+                }
+                intent
+            });
             if root.join("neural.sqlite").exists() {
+                if let (Some(key), Some(intent)) = (request_id, init_intent.as_ref()) {
+                    let address = operator_request_address(operator, key)?;
+                    let db = store::open_inspection(root)?;
+                    if let Some(previous) = store::head(&db, "operator_request", &address)? {
+                        if previous.body["operator"] != operator
+                            || previous.body["request_id"] != key
+                            || previous.body["command"] != *intent
+                        {
+                            return Err(failure(
+                                "This operator request ID already names different content",
+                            ));
+                        }
+                        return Ok(previous.body["result"].clone());
+                    }
+                }
                 return Err(failure(format!(
                     "Workspace already exists at '{}'",
                     root.display()
                 )));
-            }
-            let seeds: Seeds = read_json(&seeds)?;
-            let mut seen = BTreeSet::new();
-            if seeds.personas.is_empty() {
-                return Err(failure("at least one persona seed is required"));
-            }
-            for seed in &seeds.personas {
-                validate_seed(seed)?;
-                if !seen.insert(seed.id.clone()) {
-                    return Err(failure("Each seed must have a distinct persona ID"));
-                }
             }
             let working_directory = working_directory.canonicalize()?;
             if !working_directory.is_dir() {
@@ -2671,7 +3793,11 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     ));
                 }
                 if let Some(repo) = chosen_repo.as_deref() {
-                    if engine == ColabServingEngine::Ollama && chosen_file.is_none() {
+                    if (engine == ColabServingEngine::Ollama
+                        || (engine == ColabServingEngine::Auto
+                            && crate::colab_cli::looks_like_ollama_tag(repo)))
+                        && chosen_file.is_none()
+                    {
                         validate_ollama_model_tag(repo).map_err(failure)?;
                     } else {
                         crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
@@ -2712,7 +3838,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                         &effort_str,
                     )?;
                     trial_provider.validate()?;
-                    for seed in &seeds.personas {
+                    for seed in &prepared_seeds {
                         let _ = match (
                             seed.model
                                 .as_deref()
@@ -2974,7 +4100,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                         &effort_str,
                     )?;
                     trial_provider.validate()?;
-                    for seed in &seeds.personas {
+                    for seed in &prepared_seeds {
                         let _ = match (
                             seed.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                             seed.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -3108,11 +4234,11 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     None,
                 )
             } else {
+                let (bytes, _) = required(provider_config_data, "--provider-config")?;
+                let value = crate::files::parse_json_unique(&bytes)
+                    .map_err(|e| failure(format!("JSON: {e}")))?;
                 (
-                    read_json::<crate::provider::DirectSettings>(&required(
-                        provider_config,
-                        "--provider-config",
-                    )?)?,
+                    serde_json::from_value::<crate::provider::DirectSettings>(value)?,
                     None,
                     None,
                     None,
@@ -3127,16 +4253,19 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 openrouter_key_file,
                 local_llm: local_llm_cfg,
                 colab_cli: colab_cli_cfg,
+                allow_local_proxy_env: false,
             };
             if let Some(sig) = crate::process_control::signal() {
                 return Err(failure(format!(
                     "Cancelled workspace initialization ({sig})."
                 )));
             }
-            let store = Store::create(root, |db| {
+            let persona_count = seen.len();
+            let mut created_result: Option<Value> = None;
+            let create_outcome = Store::create(root, |db| {
                 store::write(db, "config", "runtime", 0, &config, None)?;
                 store::write(db, "project_start", "working-directory", 0, &project_start, None)?;
-                for seed in seeds.personas {
+                for seed in prepared_seeds {
                     let persona_provider = match (
                         seed.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                         seed.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -3147,10 +4276,61 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                             e.unwrap_or(&provider.effort),
                         )?,
                     };
-                    create_seed(db, seed, operator, &persona_provider)?;
+                    write_prepared_seed(db, seed, operator, &persona_provider)?;
                 }
+                let canonical_root = root.canonicalize()?;
+                let result = json!({
+                    "created": canonical_root,
+                    "personas": persona_count,
+                    "model": provider.model,
+                    "effort": provider.effort,
+                    "inference_performed": false,
+                });
+                if let (Some(key), Some(intent)) = (request_id, init_intent.as_ref()) {
+                    let address = operator_request_address(operator, key)?;
+                    store::write(
+                        db,
+                        "operator_request",
+                        &address,
+                        0,
+                        &json!({
+                            "operator": operator,
+                            "request_id": key,
+                            "command": intent,
+                            "result": result,
+                        }),
+                        None,
+                    )?;
+                }
+                created_result = Some(result);
                 Ok(())
-            })?;
+            });
+            let store = match create_outcome {
+                Ok(store) => store,
+                Err(err) => {
+                    if let (Some(key), Some(intent)) = (request_id, init_intent.as_ref()) {
+                        if root.join("neural.sqlite").exists() {
+                            let address = operator_request_address(operator, key)?;
+                            if let Ok(db) = store::open_inspection(root) {
+                                if let Ok(Some(previous)) =
+                                    store::head(&db, "operator_request", &address)
+                                {
+                                    if previous.body["operator"] == operator
+                                        && previous.body["request_id"] == key
+                                        && previous.body["command"] == *intent
+                                    {
+                                        return Ok(previous.body["result"].clone());
+                                    }
+                                    return Err(failure(
+                                        "This operator request ID already names different content",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             if let Some(ref colab_cfg) = config.colab_cli {
                 if crate::colab_cli::runtime::load_live_colab_state().is_some_and(|s| {
                     crate::colab_cli::runtime::endpoint_matches_managed(
@@ -3161,9 +4341,15 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     crate::colab_cli::update_live_auto_stop_on_exit(colab_cfg.auto_stop_on_exit);
                 }
             }
-            Ok(
-                json!({"created":store.root,"personas":seen.len(),"model":provider.model,"effort":provider.effort,"inference_performed":false}),
-            )
+            Ok(created_result.unwrap_or_else(|| {
+                json!({
+                    "created": store.root,
+                    "personas": persona_count,
+                    "model": provider.model,
+                    "effort": provider.effort,
+                    "inference_performed": false,
+                })
+            }))
         }
         Command::InstallOpenscad{source}=>super::geometry::install(root,operator,None,&super::geometry::Install{source},||crate::process_control::signal().is_some()).await,
         Command::RenderScad{reference,companions,parameters}=>{
@@ -3185,7 +4371,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             super::commands::install(root,operator,None,&package,from_file.as_deref(),|| workspace_command_paused(&control)).await
         }
         Command::RunCommand{installation,arguments,files,outputs,stdin}=>{
-            let input=super::commands::Run{installation,arguments:serde_json::from_str(&arguments)?,files:serde_json::from_str(&files)?,outputs,stdin};
+            let input=super::commands::Run{installation,arguments:serde_json::from_str(&arguments)?,files:serde_json::from_str(&files)?,outputs,stdin,timeout_seconds:None};
             let origin=super::commands::Origin{actor:operator,work:None,invocation:None,operation:request_id};
             let control = Store::open(root)?;
             super::commands::run(root,origin,&input,|| workspace_command_paused(&control)).await
@@ -3201,11 +4387,14 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             };
             Ok(serde_json::to_value(report)?)
         }
-        Command::Backup { archive } => {
+        Command::Backup {
+            archive,
+            allow_secrets,
+        } => {
             let root = root.to_owned();
             tokio::task::spawn_blocking(move || {
                 let store = Store::open(&root)?;
-                super::archive::backup(&store, &archive)
+                super::archive::backup_with_options(&store, &archive, allow_secrets)
             })
             .await?
         }
@@ -3252,6 +4441,17 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     super::assessment::inspect(&db,actor,super::tools::ReplayInput{decision,references:resources,own_baseline,
                         reappraisal:reappraisal.as_deref().map(read_json).transpose()?})
                 }
+                Command::Adoptions { persona } => {
+                    let items = super::adoption::list_for(&db, persona.as_deref())?;
+                    Ok(json!({
+                        "persona": persona,
+                        "count": items.len(),
+                        "adoptions": items,
+                    }))
+                }
+                Command::ProofStaircase { persona, query } => Ok(serde_json::to_value(
+                    super::revision_uses::staircase::evaluate(&db, persona.as_deref(), &query)?,
+                )?),
                 Command::Audit=>audit_db(&db),
                 Command::Responsibilities{work}=>super::membership::responsibilities(&db,&work),
                 Command::Usage {work}=>super::accounting::activity(&db,&work),
@@ -3296,13 +4496,30 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 return Ok(json!({"configuration":active.reference.handle(),"selected":selected,"changed":false}));
             }
             let version = store::write(db,"persona",&persona,active.reference.revision,&person,None)?;
-            let record = json!({"operator":operator,"reason":reason,"previous":previous,"selected":selected,
-                "prior_configuration":active.reference.handle(),"configuration":version.handle(),"character_epoch":person.epoch,
-                "character_package":person.model,"inference_started":false});
+            let record = json!({
+                "operator": operator,
+                "persona": persona,
+                "reason": reason,
+                "previous": previous,
+                "selected": selected,
+                "prior_configuration": active.reference.handle(),
+                "configuration": version.handle(),
+                "character_epoch": person.epoch,
+                "character_package": person.model,
+                "inference_started": false,
+                "stopped_participations_resumed": false,
+                "character_weights_unchanged": true,
+                "fresh_live_proof_required": true,
+            });
             store::write(db,"configuration_change",&id("configuration")?,0,&record,None)?;
+            let mut emitted = false;
             for part in store::list(db, "participation")?.into_iter().filter(|p|p.body["persona"]==persona) {
                 store::event(db,part.body["work"].as_str().ok_or_else(||failure("Missing activity"))?,
                     operator,&persona,"configuration_changed",&record,None)?;
+                emitted = true;
+            }
+            if !emitted {
+                store::event(db,"",operator,&persona,"configuration_changed",&record,None)?;
             }
             Ok(record)
         }
@@ -3311,11 +4528,204 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
         Command::Social{topic,invite,files}=>operations::create_activity(db,ActivityKind::Social,topic,&invite,operator,None,files.retain(db)?,None),
         Command::AddPersona{id: requested,label,seed,provider_from}=>{
             let source:Persona=serde_json::from_value(store::required(db,"persona",&provider_from)?.body)?;
-            let seed=Seed{id:match requested{Some(id)=>id,None=>id("persona")?},label,seed,model:None,effort:None};
-            validate_seed(&seed)?;
-            let reference=create_seed(db,seed,operator,&source.provider)?;
-            Ok(json!({"persona":reference.id,"reference":reference.handle(),"provider_from":provider_from,"model":source.provider.model,"invited":false}))
+            let prepared = prepare_seed(
+                Seed {
+                    id: match requested {
+                        Some(id) => id,
+                        None => id("persona")?,
+                    },
+                    label,
+                    seed,
+                    seed_author: None,
+                    origin: None,
+                    origin_source: None,
+                    compass_package: None,
+                    model: None,
+                    effort: None,
+                },
+                operator,
+                None,
+            )?;
+            let mut result = write_prepared_seed(db, prepared, operator, &source.provider)?;
+            result["provider_from"] = json!(provider_from);
+            Ok(result)
         },
+        Command::Seed {
+            id: requested,
+            label,
+            seed,
+            seed_author,
+            origin,
+            origin_source,
+            compass_package,
+            provider_from,
+            provider_config,
+            model,
+            effort,
+        } => {
+            let provider = resolve_persona_provider(
+                db,
+                provider_from.as_deref(),
+                provider_config.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+            )?;
+            let origin_field = origin.map(|o| {
+                SeedOriginField::Kind(match o {
+                    SeedOriginArg::Fresh => "fresh_seed".to_owned(),
+                    SeedOriginArg::ImportedProse => "imported_prose".to_owned(),
+                    SeedOriginArg::ImportedCompass => "imported_compass".to_owned(),
+                })
+            });
+            let persona_id = match requested {
+                Some(id) => id,
+                None => {
+                    if let Some(pkg_path) = compass_package.as_deref() {
+                        let pkg: crate::persona_model::ModelPackage = read_json(pkg_path)?;
+                        pkg.persona
+                    } else {
+                        id("persona")?
+                    }
+                }
+            };
+            let prepared = prepare_seed(
+                Seed {
+                    id: persona_id,
+                    label,
+                    seed,
+                    seed_author,
+                    origin: origin_field,
+                    origin_source,
+                    compass_package,
+                    model: None,
+                    effort: None,
+                },
+                operator,
+                None,
+            )?;
+            write_prepared_seed(db, prepared, operator, &provider)
+        }
+        Command::ImportProse {
+            id: requested,
+            name,
+            prose,
+            prose_file,
+            seed_author,
+            source,
+            provider_from,
+            provider_config,
+            model,
+            effort,
+        } => {
+            let (prose_text, default_source) = match (prose, prose_file) {
+                (Some(text), None) => (text, "inline_prose".to_owned()),
+                (None, Some(path)) => {
+                    let text = std::fs::read_to_string(&path)?;
+                    (text, path.display().to_string())
+                }
+                _ => {
+                    return Err(failure(
+                        "Supply exactly one of --prose or --prose-file for import-prose",
+                    ));
+                }
+            };
+            let provider = resolve_persona_provider(
+                db,
+                provider_from.as_deref(),
+                provider_config.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+            )?;
+            let prepared = prepare_seed(
+                Seed {
+                    id: match requested {
+                        Some(id) => id,
+                        None => id("persona")?,
+                    },
+                    label: name,
+                    seed: prose_text,
+                    seed_author,
+                    origin: Some(SeedOriginField::Kind("imported_prose".to_owned())),
+                    origin_source: source.or(Some(default_source)),
+                    compass_package: None,
+                    model: None,
+                    effort: None,
+                },
+                operator,
+                None,
+            )?;
+            write_prepared_seed(db, prepared, operator, &provider)
+        }
+        Command::ImportCompass {
+            id: requested,
+            name,
+            package,
+            seed,
+            seed_author,
+            source,
+            provider_from,
+            provider_config,
+            model,
+            effort,
+        } => {
+            let provider = resolve_persona_provider(
+                db,
+                provider_from.as_deref(),
+                provider_config.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+            )?;
+            let loaded = load_and_validate_compass(&package, requested.as_deref())?;
+            let label = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&loaded.target_id)
+                .to_owned();
+            let src = source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| package.display().to_string());
+            let author = seed_author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(operator)
+                .to_owned();
+            let seed_text = seed
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    let short: String = loaded.numerical_digest.chars().take(12).collect();
+                    format!(
+                        "Imported compass package (weights {short}) from {src} (original owner: {})",
+                        loaded.original_owner
+                    )
+                });
+            let prepared = PreparedSeed {
+                id: loaded.target_id.clone(),
+                label,
+                seed: seed_text,
+                seed_author: author,
+                origin: PreparedOrigin::ImportedCompass {
+                    source: src,
+                    loaded,
+                },
+                model: None,
+                effort: None,
+            };
+            write_prepared_seed(db, prepared, operator, &provider)
+        }
+        Command::ReconcileUncertain {
+            invocation,
+            outbox,
+            outcome,
+            evidence,
+        } => reconcile_uncertain(db, operator, invocation, outbox, &outcome, &evidence),
         Command::Invite{work,persona,reason}=>{
             if reason.trim().is_empty(){return Err(failure("Describe the invitation"));}
             operations::invite(db,&work,&persona,operator,&reason,None)?;
@@ -3326,8 +4736,8 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
         },
         Command::Control{scope,state,reason}=>{
             if scope!="global"&&scope!="admission" {
-                let (kind,key)=scope.split_once(':').ok_or_else(||failure("scope must be global, admission, work:<id> or persona:<id>"))?;
-                if !["work","persona"].contains(&kind){return Err(failure("unknown control scope"));}store::required(db,kind,key)?;
+                let (kind,key)=scope.split_once(':').ok_or_else(||failure("scope must be global, admission, work:<id>, persona:<id> or job:<id>"))?;
+                if !["work","persona","job"].contains(&kind){return Err(failure("unknown control scope"));}store::required(db,kind,key)?;
             }
             let record=super::controls::change(db,&scope,&state,&reason,super::controls::Origin::Operator(operator),None)?;Ok(json!({"scope":scope,"state":state,"reason":reason,"record":record.handle(),"stopped_participations_resumed":false}))
         },
@@ -3335,7 +4745,12 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
         Command::Resume{work,persona,reason,expected} => super::membership::request_resume(db,&work,&persona,operator,&reason,&expected),
         Command::Message{work,persona,text,reply_to,delivery,files}=>{
             if text.trim().is_empty() && files.is_empty(){return Err(failure("Write a message or attach a file before sending"));}
-            store::required(db,"participation",&format!("{work}/{persona}"))?;
+            let part: Participation = serde_json::from_value(
+                store::required(db, "participation", &format!("{work}/{persona}"))?.body,
+            )?;
+            if part.declined || part.departure.is_some() || part.closed_by_activity.is_some() {
+                return Err(failure("Cannot message a declined, departed, or closed participation; send a fresh invitation first."));
+            }
             let mut body=json!({"text":text});
             if let Some(reference) = &delivery {
                 let issue = super::delivery_feedback::issued(db,reference)?;
@@ -3390,15 +4805,71 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
 
 fn audit_db(db: &rusqlite::Connection) -> Result<Value> {
     let calls = super::accounting::workspace_calls(db)?;
-    let coverage=super::accounting::usage_totals(calls.iter().map(|c|&c["usage"]));
-    let totals=coverage.iter().filter_map(|(key,measure)|measure["sum"].as_u64().map(|n|(*key,n))).collect::<std::collections::BTreeMap<_,_>>();
-    let missing=calls.iter().filter(|c|!c["usage"].as_object().is_some_and(|fields|fields.values().any(Value::is_u64))).count();
-    Ok(json!({"calls":calls,"reported_usage_totals":totals,"usage_coverage":coverage,"calls_without_reported_usage":missing,
-        "cost_meaning":"Only explicitly reported costs are measured charges. Each usage field has its own reporting coverage.",
-        "candidates":store::list(db,"candidate")?,"assessments":store::list(db,"assessment")?,
-        "personas":store::list(db,"persona")?,"acceptances":store::list(db,"acceptance")?}))
-}
-
-pub fn audit(store: &mut Store) -> Result<Value> {
-    store.snapshot(|db| audit_db(db))
+    let coverage = super::accounting::usage_totals(calls.iter().map(|c| &c["usage"]));
+    let mut totals = serde_json::Map::new();
+    for (&key, measure) in &coverage {
+        let reported = measure["reported"].as_u64().unwrap_or(0);
+        let missing = measure["missing"].as_u64().unwrap_or(0);
+        if reported == 0 {
+            if missing > 0 {
+                totals.insert(key.to_owned(), json!("unknown"));
+            }
+        } else if missing == 0 {
+            if let Some(sum) = measure["sum"].as_u64() {
+                totals.insert(key.to_owned(), json!(sum));
+            }
+        } else {
+            // Partial coverage: keep unmeasured/None calls distinct from 0.
+            totals.insert(
+                key.to_owned(),
+                json!({
+                    "reported_sum": measure["sum"],
+                    "reported_calls": reported,
+                    "unknown_calls": missing,
+                    "status": "partial",
+                }),
+            );
+        }
+    }
+    let cost_measure = coverage.get("actual_cost_microusd");
+    let cost_reported_calls = cost_measure
+        .and_then(|m| m["reported"].as_u64())
+        .unwrap_or(0);
+    let cost_unknown_calls = cost_measure
+        .and_then(|m| m["missing"].as_u64())
+        .unwrap_or(0);
+    let cost_status = if calls.is_empty() {
+        "no_calls"
+    } else if cost_reported_calls == 0 {
+        "unknown"
+    } else if cost_unknown_calls == 0 {
+        "complete"
+    } else {
+        "partial"
+    };
+    let missing = calls
+        .iter()
+        .filter(|c| {
+            !c["usage"]
+                .as_object()
+                .is_some_and(|fields| fields.values().any(Value::is_u64))
+        })
+        .count();
+    Ok(json!({
+        "calls": calls,
+        "reported_usage_totals": Value::Object(totals),
+        "usage_coverage": coverage,
+        "calls_without_reported_usage": missing,
+        "cost_reported_calls": cost_reported_calls,
+        "cost_unknown_calls": cost_unknown_calls,
+        "cost_status": cost_status,
+        "cost_meaning": "Only explicitly reported costs are measured charges; unmeasured/None calls remain \"unknown\" rather than 0 micro-USD. Each usage field has its own reporting coverage.",
+        "candidates": store::list(db, "candidate")?,
+        "assessments": store::list(db, "assessment")?,
+        "adoptions": super::adoption::list_for(db, None)?,
+        "lane_c_reconciliations": store::list(db, "lane_c_reconciliation")?,
+        "configuration_changes": store::list(db, "configuration_change")?,
+        "personas": store::list(db, "persona")?,
+        "acceptances": store::list(db, "acceptance")?,
+    }))
 }

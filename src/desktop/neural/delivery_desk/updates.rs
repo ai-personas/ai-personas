@@ -343,11 +343,16 @@ impl App {
             let check_tally = self.cached_active_check_tally(&p.reference);
             let op_review = &self.snapshot.status["delivery_reviews"][&p.reference];
             let op_accepted = op_review["accepted"].as_bool();
-            let findings_n = counts.concerns + counts.supported + counts.inconclusive;
+            let (_, tally_sup, tally_con, tally_inc) =
+                self.peer_review_tally(&p.reference, &p.body);
+            let peer_concerns = tally_con.max(counts.concerns as u64);
+            let peer_supported = tally_sup.max(counts.supported as u64);
+            let peer_inconclusive = tally_inc.max(counts.inconclusive as u64);
+            let brief_drift = self.brief_drift_warning(&p.reference);
             ui.horizontal_wrapped(|ui| {
                 theme::glyph(ui, Icon::Conversation, colors.muted);
                 heading(ui, "After this edition was issued");
-                // Crisp semantic lifecycle summary strip (Issued → Checked → Reviewed)
+                // 3 strictly separate, non-masking stages: Issued → Checks → Peer Review → Human Acceptance
                 let issued_hover = p
                     .issued
                     .as_deref()
@@ -358,27 +363,27 @@ impl App {
                 if check_tally.issues > 0 {
                     lifecycle_pill(
                         ui,
-                        &format!("CHECKED · !{}", check_tally.issues),
+                        &format!("CHECKS · !{}", check_tally.issues),
                         if check_tally.passed > 0 {
                             theme::ACCENT
                         } else {
                             widgets::PEER_CONCERN_COLOR
                         },
                         true,
-                        "One or more receiving checks recorded an issue on this edition",
+                        "One or more automated/receiving checks recorded an issue on this edition",
                     );
                 } else if check_tally.all_passed() {
                     lifecycle_pill(
                         ui,
-                        &format!("CHECKED · ✓{}", check_tally.passed),
+                        &format!("CHECKS · ✓{}", check_tally.passed),
                         theme::GREEN,
                         true,
-                        "All recorded receiving checks passed on this edition",
+                        "All recorded automated/receiving checks passed on this edition (distinct from peer review and human acceptance)",
                     );
                 } else if check_tally.total > 0 {
                     lifecycle_pill(
                         ui,
-                        &format!("CHECKED · {}", check_tally.total),
+                        &format!("CHECKS · {}", check_tally.total),
                         colors.muted,
                         true,
                         "Receiving checks recorded on this edition",
@@ -389,45 +394,75 @@ impl App {
                         "NO CHECKS",
                         colors.muted,
                         false,
-                        "No checks recorded for this edition yet",
+                        "No automated or receiving checks recorded for this edition yet",
+                    );
+                }
+                ui.weak("→");
+                if peer_concerns > 0 {
+                    lifecycle_pill(
+                        ui,
+                        &format!("PEER · !{} CONCERN", peer_concerns),
+                        widgets::PEER_CONCERN_COLOR,
+                        true,
+                        "Open peer review concern(s) recorded on this edition (never hidden by passing checks or acceptance)",
+                    );
+                } else if peer_supported > 0 {
+                    lifecycle_pill(
+                        ui,
+                        &format!("PEER · {} SUPPORTED", peer_supported),
+                        TEAL,
+                        true,
+                        "Independent peer review(s) supported criteria on this edition (distinct from human acceptance)",
+                    );
+                } else if peer_inconclusive > 0 {
+                    lifecycle_pill(
+                        ui,
+                        &format!("PEER · ?{}", peer_inconclusive),
+                        theme::ACCENT,
+                        true,
+                        "Peer review(s) marked inconclusive on this edition",
+                    );
+                } else {
+                    lifecycle_pill(
+                        ui,
+                        "NO PEER REVIEW",
+                        colors.muted,
+                        false,
+                        "No independent peer review recorded on this edition yet",
                     );
                 }
                 ui.weak("→");
                 match op_accepted {
                     Some(true) => lifecycle_pill(
                         ui,
-                        "REVIEWED · ✓",
+                        "HUMAN · ✓ ACCEPTED",
                         theme::GREEN,
                         true,
-                        "Operator accepted this edition",
+                        "Human operator accepted this edition",
                     ),
                     Some(false) => lifecycle_pill(
                         ui,
-                        "REVIEWED · !",
+                        "HUMAN · ! CHANGES REQUESTED",
                         widgets::PEER_CONCERN_COLOR,
                         true,
-                        "Operator requested changes on this edition",
-                    ),
-                    None if findings_n > 0 => lifecycle_pill(
-                        ui,
-                        &format!("REVIEWED · {findings_n}"),
-                        if counts.concerns > 0 {
-                            theme::ACCENT
-                        } else if counts.supported > 0 {
-                            theme::GREEN
-                        } else {
-                            PURPLE
-                        },
-                        true,
-                        "Independent verification findings recorded after issue",
+                        "Human operator requested changes on this edition",
                     ),
                     None => lifecycle_pill(
                         ui,
-                        "PENDING REVIEW",
+                        "PENDING HUMAN ACCEPTANCE",
                         colors.muted,
                         false,
-                        "No operator review or post-issue finding recorded yet",
+                        "No human operator acceptance verdict recorded yet",
                     ),
+                }
+                if let Some(drift_msg) = &brief_drift {
+                    lifecycle_pill(
+                        ui,
+                        &format!("! {drift_msg}"),
+                        theme::ACCENT,
+                        true,
+                        "The activity brief was amended after this edition was issued or reviewed",
+                    );
                 }
             });
             ui.add_space(3.0_f32);

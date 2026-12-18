@@ -243,8 +243,9 @@ fn find_poppler_executable(name: &str) -> Result<PathBuf, String> {
     Err(format!("Poppler utility `{name}` is unavailable on PATH."))
 }
 
-fn drain_capped(mut pipe: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
+fn drain_capped(mut pipe: impl Read, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut buf = [0u8; 4096];
     loop {
         let n = pipe.read(&mut buf)?;
@@ -254,9 +255,14 @@ fn drain_capped(mut pipe: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
         if out.len() < max_bytes {
             let take = (max_bytes - out.len()).min(n);
             out.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 #[cfg(target_os = "linux")]
@@ -358,7 +364,7 @@ fn run_poppler_command(
     max_stdout: usize,
     is_cancelled: &mut impl FnMut() -> bool,
     deadline: Instant,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, bool), String> {
     if is_cancelled() || Instant::now() >= deadline {
         return Err("PDF operation cancelled.".into());
     }
@@ -418,16 +424,16 @@ fn run_poppler_command(
                 }
             }
         }?;
-        let out_bytes = out_handle
+        let (out_bytes, out_truncated) = out_handle
             .join()
             .map_err(|_| "Could not join Poppler stdout reader.".to_owned())?
             .map_err(|e| format!("Could not read {name} output: {e}"))?;
-        let err_bytes = err_handle
+        let (err_bytes, _err_truncated) = err_handle
             .join()
             .map_err(|_| "Could not join Poppler stderr reader.".to_owned())?
             .map_err(|e| format!("Could not read {name} diagnostics: {e}"))?;
         if status.success() {
-            return Ok(out_bytes);
+            return Ok((out_bytes, out_truncated));
         }
         let diag = String::from_utf8_lossy(&err_bytes);
         if diag.to_ascii_lowercase().contains("password") {
@@ -459,7 +465,7 @@ fn extract_page_text_from_path(
         pdf_path.as_os_str(),
         OsStr::new("-"),
     ];
-    let out = run_poppler_command(
+    let (out, truncated) = run_poppler_command(
         "pdftotext",
         &args,
         &cwd,
@@ -470,8 +476,16 @@ fn extract_page_text_from_path(
     .ok()?;
     let decoded = String::from_utf8_lossy(&out);
     let cleaned = decoded.trim_matches(|c: char| c == '\u{000c}' || c == '\r' || c == '\n');
-    if cleaned.trim().is_empty() {
+    if cleaned.trim().is_empty() && !truncated {
         Some(String::new())
+    } else if truncated {
+        if cleaned.trim().is_empty() {
+            Some("[Extracted page text truncated at 512 KiB limit.]".to_owned())
+        } else {
+            Some(format!(
+                "{cleaned}\n\n[Extracted page text truncated at 512 KiB limit.]"
+            ))
+        }
     } else {
         Some(cleaned.to_owned())
     }

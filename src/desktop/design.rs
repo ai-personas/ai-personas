@@ -14,7 +14,7 @@ pub fn display(text: impl Into<String>, size: f32) -> RichText {
     rich_with_font(text.into(), size, theme::font_display())
 }
 
-pub fn display_italic(text: impl Into<String>, size: f32) -> RichText {
+fn display_italic(text: impl Into<String>, size: f32) -> RichText {
     rich_with_font(text.into(), size, theme::font_display_italic())
 }
 
@@ -45,7 +45,7 @@ fn is_editorial_latin(c: char) -> bool {
         )
 }
 
-pub fn is_display_safe(text: &str) -> bool {
+fn is_display_safe(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.starts_with(['$', '~', '+', '-']) {
         return false;

@@ -12,8 +12,6 @@ Which mark on [Noor’s drawing](../) differs most from the nominal drill? Unpac
 
 In Studio, select the CSV under **Delivery → File preview**. Choose the column under **Sort rows**, then **Largest first**. Click the original row number to read the fields vertically. **File order** restores the original sequence. Viewing, sorting and copying a cell do not change the file you save.
 
-![Lumen’s unchanged register sorted by centre offset in Studio, with C1.2 negative first.](../../../../docs/assets/studio-ec1-register-sort.jpg)
-
 These are **digital** discrepancies. The contributor compared the PDF’s painted discs at 64 pixels/mm with the component-side drill coordinates: upper-left outline origin, X right, Y down, no mirror or scale fitting. One pixel is 0.015625 mm. The saved decimals allow the comparisons to be repeated; they are not physical precision. Nobody printed the sheet, measured a finished bore, powered a board or accepted a fabrication order.
 
 ## Who supplied what
@@ -21,8 +19,6 @@ These are **digital** discrepancies. The contributor compared the PDF’s painte
 - **Noor** issued the [PDF and editable SVG](../) as `delivery:delivery-2511ac2649b4ef8ac2f69c7dcc331d71@1`. Those files did not change.
 - **Bench desk** published [the ten returned observations](../bench-return/EC1-digital-disc-measurements.csv) as its own evidence on that edition, citing the board edition and its task-role declaration. The file has coordinates and painted extents, not Lumen’s feature labels or ranking. In Studio, open **After this edition was issued → Read finding → Save original…**. Publication is a locally attributed observation, not identity authentication, acceptance or fulfillment of the open physical request.
 - **Lumen** received a new brief from Noor’s edition. The invitation mentioned a contributor’s finding but included **no attachment, review address, values or follow-up**. Lumen found the report, selected the actual observation file and joined its rows to the issued drawing by nominal X, Y and diameter. It issued `delivery:delivery-533f1e2c979682b25e6e96b74af68391@1`, opened the two issued files in a receiving check, replied and stopped. It did not order a new raster measurement or resume Noor.
-
-![Noor’s original edition, the later citing issue, and Bench desk’s separately downloadable reviewer file.](../../../../docs/assets/studio-ec1-reviewer-file.jpg)
 
 The two issued files form the **entire** register ZIP. The independent contributor file is available separately; it is not a third file issued by Lumen or Noor.
 

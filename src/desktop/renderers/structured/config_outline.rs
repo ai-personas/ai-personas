@@ -9,8 +9,8 @@ use super::common::{
 };
 use super::kicad_report::{parse_kicad_report, KicadReport, KicadReportCache, ViolationSeverity};
 use crate::desktop::renderers::{
-    FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-    RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+    chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
+    RenderedView, RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
 };
 use crate::desktop::{design, theme};
 use eframe::egui::{self, Align, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
@@ -800,6 +800,7 @@ enum OutlineBody {
 
 struct ConfigOutlineView {
     body: OutlineBody,
+    truncated: bool,
     search: String,
     needle_lower: String,
     severity_filter: Option<ViolationSeverity>,
@@ -839,15 +840,31 @@ impl ConfigOutlineView {
                 theme::BLUE,
             ));
         }
-        if report.violations.is_empty() {
-            chips.push(MetadataChip::tinted("Clean · 0 violations", theme::GREEN));
+        let amber_tone = Color32::from_rgb(232, 178, 94);
+        let unverified = truncated || !report.saw_end_of_report || report.parse_mismatch;
+        if report.violations.is_empty() && !unverified {
+            chips.push(MetadataChip::plain("0 violations listed in report"));
+        }
+        if report.parse_mismatch {
+            chips.push(MetadataChip::tinted(
+                format!(
+                    "Declared {} / parsed {}",
+                    format_count(report.declared_total.unwrap_or(0)),
+                    format_count(report.violations.len())
+                ),
+                amber_tone,
+            ));
+        }
+        if !report.saw_end_of_report {
+            chips.push(MetadataChip::tinted("Missing end-of-report marker", amber_tone));
         }
         if truncated {
-            chips.push(MetadataChip::tinted("truncated at 24 MB", theme::ACCENT));
+            chips.push(MetadataChip::tinted("Truncated at 24 MiB", amber_tone));
         }
         let cache = KicadReportCache::new(&report);
         Self {
             body: OutlineBody::KicadReport { report, cache },
+            truncated,
             search: String::new(),
             needle_lower: String::new(),
             severity_filter: None,
@@ -871,11 +888,15 @@ impl ConfigOutlineView {
             MetadataChip::plain(counted(total_entries, "entry", "entries")),
         ];
         if truncated {
-            chips.push(MetadataChip::tinted("truncated at 24 MB", theme::ACCENT));
+            chips.push(MetadataChip::tinted(
+                "Truncated at 24 MiB",
+                Color32::from_rgb(232, 178, 94),
+            ));
         }
         let cache = SectionsCache::new(&sections);
         Self {
             body: OutlineBody::Sections { sections, cache },
+            truncated,
             search: String::new(),
             needle_lower: String::new(),
             severity_filter: None,
@@ -884,6 +905,33 @@ impl ConfigOutlineView {
             active_match: 0,
             pending_scroll_to_match: false,
             cached_chips: chips,
+        }
+    }
+
+    fn kicad_integrity_warning(rep: &KicadReport, truncated: bool) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if truncated {
+            parts.push("report truncated at 24 MiB limit".to_owned());
+        }
+        if rep.parse_mismatch {
+            parts.push(format!(
+                "header declares {} {} but {} parsed",
+                format_count(rep.declared_total.unwrap_or(0)),
+                if rep.declared_total == Some(1) {
+                    "violation"
+                } else {
+                    "violations"
+                },
+                format_count(rep.violations.len()),
+            ));
+        }
+        if !rep.saw_end_of_report {
+            parts.push("no end-of-report marker found".to_owned());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("Incomplete or unverified KiCad report: {}.", parts.join(" · ")))
         }
     }
 
@@ -913,7 +961,10 @@ impl ConfigOutlineView {
         match &self.body {
             OutlineBody::KicadReport { report, cache } => {
                 if report.violations.is_empty() {
-                    return "Clean Report · 0 Violations".to_owned();
+                    if let Some(warning) = Self::kicad_integrity_warning(report, self.truncated) {
+                        return warning;
+                    }
+                    return "0 violations listed in report".to_owned();
                 }
                 for (i, &v_idx) in cache.filtered.iter().enumerate() {
                     let v = &report.violations[v_idx];
@@ -1041,6 +1092,18 @@ impl RenderedView for ConfigOutlineView {
         self.cached_chips.clone()
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        match &self.body {
+            OutlineBody::KicadReport { report, .. } => {
+                Self::kicad_integrity_warning(report, self.truncated)
+            }
+            OutlineBody::Sections { .. } => self.truncated.then(|| {
+                "Outline preview truncated at 24 MiB — entries past the limit are omitted."
+                    .to_owned()
+            }),
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
@@ -1132,39 +1195,93 @@ impl RenderedView for ConfigOutlineView {
                     cache.rebuild_filter(rep, self.severity_filter, needle);
                 }
 
+                let truncated = self.truncated;
+                let unverified = truncated || !rep.saw_end_of_report || rep.parse_mismatch;
+                if !rep.violations.is_empty() && unverified && !shell::shell_truncation_banner_active(ui.ctx()) {
+                    if let Some(msg) = Self::kicad_integrity_warning(rep, truncated) {
+                        chrome_kit::amber_notice_banner(ui, &msg);
+                    }
+                }
+
                 if rep.violations.is_empty() {
-                    let pass = egui::Frame::new()
-                        .fill(p.panel)
-                        .stroke(Stroke::new(1.0_f32, theme::GREEN.gamma_multiply(0.5_f32)))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::same(18))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width().max(1.0_f32));
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    design::semibold(
-                                        "Clean Report · 0 Violations",
-                                        theme::BODY_TEXT,
-                                    )
-                                    .color(p.ink(theme::GREEN)),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "No DRC/ERC errors, warnings, or unconnected items were reported.",
-                                    )
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.muted),
-                                );
+                    if unverified {
+                        let title = if rep.parse_mismatch {
+                            "Report Count Mismatch · 0 Violations Parsed"
+                        } else if truncated {
+                            "Truncated Report · 0 Violations Parsed"
+                        } else {
+                            "Incomplete Report · 0 Violations Parsed"
+                        };
+                        let detail = Self::kicad_integrity_warning(rep, truncated)
+                            .unwrap_or_else(|| {
+                                "Report could not be verified as complete; inspect the raw source to confirm."
+                                    .to_owned()
                             });
-                        });
-                    design::specimen_card_chrome(
-                        ui.painter(),
-                        pass.response.rect,
-                        6.0_f32,
-                        Some(theme::GREEN),
-                        p,
-                        dark,
-                    );
+                        let warn_card = egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.65_f32)))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::same(18))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().max(1.0_f32));
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        design::semibold(title, theme::BODY_TEXT)
+                                            .color(p.ink(p.amber)),
+                                    );
+                                    ui.add_space(4.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(detail)
+                                                .size(theme::SMALL_TEXT)
+                                                .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                        design::specimen_card_chrome(
+                            ui.painter(),
+                            warn_card.response.rect,
+                            6.0_f32,
+                            Some(p.amber),
+                            p,
+                            dark,
+                        );
+                    } else {
+                        let pass = egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::same(18))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().max(1.0_f32));
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        design::semibold(
+                                            "0 violations listed in report",
+                                            theme::BODY_TEXT,
+                                        )
+                                        .color(p.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "All declared report sections completed with 0 listed DRC/ERC items.",
+                                        )
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.muted),
+                                    );
+                                });
+                            });
+                        design::specimen_card_chrome(
+                            ui.painter(),
+                            pass.response.rect,
+                            6.0_f32,
+                            None,
+                            p,
+                            dark,
+                        );
+                    }
                     return;
                 }
 
@@ -1422,6 +1539,12 @@ impl RenderedView for ConfigOutlineView {
                 }
             }
             OutlineBody::Sections { sections, cache } => {
+                if self.truncated && !shell::shell_truncation_banner_active(ui.ctx()) {
+                    chrome_kit::amber_notice_banner(
+                        ui,
+                        "Outline preview truncated at 24 MiB — entries past the limit are omitted.",
+                    );
+                }
                 let mut cmd_open: Option<bool> = None;
                 let needle = self.needle_lower.as_str();
                 let filtering = !needle.is_empty();

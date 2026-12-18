@@ -41,12 +41,17 @@ impl ReadBody {
         if range.start > range.end || range.end > total {
             return None;
         }
+        let redacted = result["redacted"] == true || result["secrets_redacted"] == true;
         let view = match (
             result.get("text"),
             result.get("image_blob"),
             result.get("binary"),
         ) {
-            (Some(text), None, None) if text.as_str()?.len() as u64 == range.end - range.start => {
+            (Some(text), None, None)
+                if text
+                    .as_str()
+                    .is_some_and(|s| redacted || s.len() as u64 == range.end - range.start) =>
+            {
                 ByteView::Text
             }
             (None, Some(image), None)
@@ -114,7 +119,7 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
             sources
                 .entry(view["reference"].as_str().expect("read reference"))
                 .or_default()
-                .push((&view[field], format!("/selected_resources/{i}/{field}")));
+                .push((&view[field], format!("/tray_3_chosen_pages/selected_resources/{i}/{field}")));
         }
     }
     for event in reads {

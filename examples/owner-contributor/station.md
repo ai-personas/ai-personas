@@ -31,7 +31,7 @@ ai-personas neural --state-root "$s/Studio" restore "$archive" \
   --sha256 "$archive_sha256" --working-directory "$s/shop/project"
 ```
 
-Verify the workspace has no listener, eligible earlier activity, unsettled call/effect or pending outside request. `neural runner-status` reports the listener; it does not by itself check those other conditions. The restored BC-17 source has three stopped participations. Its existing Codex OAuth binding must be authorized on this host. If it is not, use Studio's [**Workspace settings → Model connection → Codex login**](../../docs/desktop.md) to select your existing authorized login. Do not copy a token or assume a Platform key is the same connection.
+Verify the workspace has no listener, eligible earlier activity, unsettled call/effect or pending outside request. `neural runner-status` reports the listener; it does not by itself check those other conditions. The restored BC-17 source has three stopped participations. Its existing Codex OAuth binding must be authorized on this host. If it is not, use Studio's **Workspace settings → Model connection → Codex login** (see [RUNTIME-REFERENCE.md](../../RUNTIME-REFERENCE.md)) to select your existing authorized login. Do not copy a token or assume a Platform key is the same connection.
 
 For this Astra station select the following on the **copy**, not the source. Studio's **Change reasoning settings…** also edits a resident's selection on its existing connection. No need to initialize, invite or resume anyone during setup.
 

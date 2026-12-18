@@ -71,7 +71,7 @@ fn request_tracker_repaint(local_ctx: &Arc<Mutex<Option<egui::Context>>>) {
                 .and_then(|guard| guard.clone())
         });
     if let Some(ctx) = ctx {
-        ctx.request_repaint();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -152,6 +152,16 @@ pub struct TopBarSummary {
     pub open_weight_tokens: u64,
     pub cache_hit_pct: Option<f64>,
     pub actual_usd: f64,
+    pub measured_usd: f64,
+    pub estimated_usd: f64,
+    pub unreported_cost_calls: u64,
+    pub unreported_token_calls: u64,
+    pub uncertain_calls: u64,
+    pub measured_cost_calls: u64,
+    pub prompt_bytes: u64,
+    pub request_bytes: u64,
+    pub schema_bytes: u64,
+    pub stream_bytes: u64,
     pub market_equiv_usd: f64,
     pub active_quota_alert: Option<String>,
     pub active_quota_provider: Option<String>,
@@ -175,6 +185,7 @@ impl TopBarSummary {
     pub fn is_open_weight_zero_billed(&self) -> bool {
         self.has_data
             && self.actual_usd <= 0.0005
+            && self.unreported_cost_calls == 0
             && self.open_weight_tokens > 0
             && self.open_weight_tokens.saturating_mul(2) >= self.total_tokens
     }
@@ -293,9 +304,12 @@ fn spawn_local_worker(
                     }
                 }
 
-                // Coalesce bursty duplicate commands (e.g. slider drags or rapid tab clicks).
+                // Coalesce bursty duplicate commands (e.g. slider drags or rapid tab clicks),
+                // and prioritize interactive `ComputeRollup` AHEAD of slow full-library scans
+                // so opening the API Tracker renders the active workspace immediately.
                 if queue.len() > 1 {
                     let mut coalesced: VecDeque<LocalCmd> = VecDeque::with_capacity(queue.len());
+                    let mut latest_full_scan: Option<(bool, Option<PathBuf>)> = None;
                     let mut latest_rollup: Option<LocalCmd> = None;
                     let mut latest_save_cfg: Option<LocalCmd> = None;
                     let mut latest_save_plan: Option<LocalCmd> = None;
@@ -306,6 +320,17 @@ fn spawn_local_worker(
                             LocalCmd::SaveConfig(_) => latest_save_cfg = Some(item),
                             LocalCmd::SavePlanStore(_) => latest_save_plan = Some(item),
                             LocalCmd::SampleVitals { .. } => latest_vitals = Some(item),
+                            LocalCmd::Scan {
+                                full: true,
+                                force_emit,
+                                extra_workspace,
+                            } => {
+                                let prev_force = latest_full_scan
+                                    .as_ref()
+                                    .is_some_and(|(prev, _)| *prev);
+                                latest_full_scan =
+                                    Some((prev_force || force_emit, extra_workspace));
+                            }
                             other => coalesced.push_back(other),
                         }
                     }
@@ -320,6 +345,13 @@ fn spawn_local_worker(
                     }
                     if let Some(c) = latest_vitals {
                         coalesced.push_back(c);
+                    }
+                    if let Some((force_emit, extra_workspace)) = latest_full_scan {
+                        coalesced.push_back(LocalCmd::Scan {
+                            full: true,
+                            force_emit,
+                            extra_workspace,
+                        });
                     }
                     queue = coalesced;
                 }
@@ -353,7 +385,9 @@ fn spawn_local_worker(
                                     }
                                     None => WorkerEvent::ScanUnchanged { full: false },
                                 };
-                                let _ = ev_tx.send(ev);
+                                if ev_tx.send(ev).is_ok() {
+                                    request_tracker_repaint(&repaint_ctx);
+                                }
                                 continue;
                             }
                         }
@@ -364,7 +398,12 @@ fn spawn_local_worker(
                                 }
                             }
                             None => {
-                                let _ = ev_tx.send(WorkerEvent::ScanUnchanged { full: true });
+                                if ev_tx
+                                    .send(WorkerEvent::ScanUnchanged { full: true })
+                                    .is_ok()
+                                {
+                                    request_tracker_repaint(&repaint_ctx);
+                                }
                             }
                         }
                     }
@@ -400,7 +439,12 @@ fn spawn_local_worker(
                                         &openrouter_quotas,
                                         colab_live.as_ref(),
                                     );
-                                    (None, Some(summary_from_rollup(&ws_rollup)), None)
+                                    let summary = summary_from_rollup(&ws_rollup);
+                                    let keep = scope == TrackerScope::Workspace(ws.clone())
+                                        && window == TimeWindow::AllTime
+                                        && filter_account.is_none()
+                                        && filter_day_utc.is_none();
+                                    (keep.then(|| Arc::new(ws_rollup)), Some(summary), None)
                                 } else {
                                     let gl_rollup = compute_rollup_normalized(
                                         &workspaces,
@@ -574,6 +618,11 @@ fn spawn_net_worker(
                 String,
             );
             let mut last_colab_state: Option<ColabProbeState> = None;
+            let mut last_colab_usage: Option<(
+                ai_personas::colab_cli::accelerators::ColabAuthMode,
+                ai_personas::colab_cli::cli_bridge::ColabUsageInfo,
+            )> = None;
+            let mut colab_usage_error_streak: u32 = 0;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     NetCmd::FetchPricing => {
@@ -664,29 +713,63 @@ fn spawn_net_worker(
                         let snap = match &auth {
                             ai_personas::colab_cli::cli_bridge::ColabAuthStatus::CliMissing {
                                 ..
-                            } => Some(ColabLiveSnapshot {
-                                connected: false,
-                                cli_available: false,
-                                auth_mode: parsed_mode.cli_value().to_owned(),
-                                cli_version: None,
-                                email: None,
-                                status_summary: auth.summary(),
-                                balance_compute_units: None,
-                                consumption_rate_hourly: None,
-                                active_assignments: None,
-                                account_hashes,
-                                retrieved_unix: ts,
-                            }),
+                            } => {
+                                last_colab_usage = None;
+                                colab_usage_error_streak = 0;
+                                Some(ColabLiveSnapshot {
+                                    connected: false,
+                                    cli_available: false,
+                                    auth_mode: parsed_mode.cli_value().to_owned(),
+                                    cli_version: None,
+                                    email: None,
+                                    status_summary: auth.summary(),
+                                    balance_compute_units: None,
+                                    consumption_rate_hourly: None,
+                                    active_assignments: None,
+                                    account_hashes,
+                                    retrieved_unix: ts,
+                                })
+                            }
                             ai_personas::colab_cli::cli_bridge::ColabAuthStatus::SignedIn {
                                 cli_version,
                                 email,
                                 ..
                             } => {
-                                let usage = ai_personas::colab_cli::cli_bridge::probe_usage(
-                                    None,
-                                    parsed_mode,
-                                )
-                                .ok();
+                                const FRESH_COLAB_USAGE_TTL_SECS: u64 = 1800;
+                                let usage =
+                                    match ai_personas::colab_cli::cli_bridge::probe_usage(
+                                        None,
+                                        parsed_mode,
+                                    ) {
+                                        Ok(u) => {
+                                            ai_personas::colab_cli::record_live_usage_snapshot(
+                                                Some(u.balance_compute_units),
+                                                Some(u.consumption_rate_hourly),
+                                                Some(u.active_assignments),
+                                            );
+                                            colab_usage_error_streak = 0;
+                                            last_colab_usage = Some((parsed_mode, u.clone()));
+                                            Some(u)
+                                        }
+                                        Err(_) => {
+                                            colab_usage_error_streak =
+                                                colab_usage_error_streak.saturating_add(1);
+                                            if colab_usage_error_streak == 1 {
+                                                last_colab_usage
+                                                    .as_ref()
+                                                    .filter(|(m, u)| {
+                                                        *m == parsed_mode
+                                                            && u.balance_compute_units.is_finite()
+                                                            && u.probed_unix > 0
+                                                            && ts.saturating_sub(u.probed_unix)
+                                                                <= FRESH_COLAB_USAGE_TTL_SECS
+                                                    })
+                                                    .map(|(_, u)| u.clone())
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    };
                                 Some(ColabLiveSnapshot {
                                     connected: true,
                                     cli_available: true,
@@ -717,8 +800,24 @@ fn spawn_net_worker(
                             | ai_personas::colab_cli::cli_bridge::ColabAuthStatus::ScopeIncomplete {
                                 cli_version,
                                 ..
+                            } => {
+                                last_colab_usage = None;
+                                colab_usage_error_streak = 0;
+                                Some(ColabLiveSnapshot {
+                                    connected: false,
+                                    cli_available: true,
+                                    auth_mode: parsed_mode.cli_value().to_owned(),
+                                    cli_version: cli_version.clone(),
+                                    email: auth.email().map(ToOwned::to_owned),
+                                    status_summary: auth.summary(),
+                                    balance_compute_units: None,
+                                    consumption_rate_hourly: None,
+                                    active_assignments: None,
+                                    account_hashes,
+                                    retrieved_unix: ts,
+                                })
                             }
-                            | ai_personas::colab_cli::cli_bridge::ColabAuthStatus::Error {
+                            ai_personas::colab_cli::cli_bridge::ColabAuthStatus::Error {
                                 cli_version,
                                 ..
                             } => Some(ColabLiveSnapshot {
@@ -852,6 +951,7 @@ pub struct TrackerController {
     colab_attempted_once: bool,
     was_console_open: bool,
     was_on_audit: bool,
+    has_active_scan: bool,
     has_full_scan: bool,
     needs_full_scan: bool,
     force_emit_next_scan: bool,
@@ -981,6 +1081,7 @@ impl TrackerController {
             colab_attempted_once: false,
             was_console_open: false,
             was_on_audit: false,
+            has_active_scan: false,
             has_full_scan: false,
             needs_full_scan: false,
             force_emit_next_scan: false,
@@ -1013,6 +1114,7 @@ impl TrackerController {
             if self.current_workspace != canon {
                 self.current_workspace = canon.clone();
                 self.last_scan = None;
+                self.has_active_scan = false;
                 self.has_full_scan = false;
                 self.force_emit_next_scan = true;
                 if let Some(ws) = canon {
@@ -1173,6 +1275,7 @@ impl TrackerController {
                 }
                 WorkerEvent::WorkspacesLoaded(list) => {
                     self.scan_in_flight = false;
+                    self.has_active_scan = true;
                     self.has_full_scan = true;
                     let mut new_or_files = false;
                     let mut new_codex_routes = false;
@@ -1210,6 +1313,7 @@ impl TrackerController {
                 }
                 WorkerEvent::SingleWorkspaceLoaded(ws) => {
                     self.scan_in_flight = false;
+                    self.has_active_scan = true;
                     let mut new_or_files = false;
                     let mut new_codex_routes = false;
                     if let Some(p) = &ws.openrouter_key_file {
@@ -1245,8 +1349,12 @@ impl TrackerController {
                 }
                 WorkerEvent::ScanUnchanged { full } => {
                     self.scan_in_flight = false;
+                    self.has_active_scan = true;
                     if full {
                         self.has_full_scan = true;
+                    }
+                    if self.rollup.is_none() {
+                        self.dirty_rollup = true;
                     }
                 }
                 WorkerEvent::RollupComputed {
@@ -1486,6 +1594,21 @@ impl TrackerController {
                                     });
                                 if prev_balance.is_some() {
                                     snap.balance_compute_units = prev_balance;
+                                    if let Some(prev) = self.colab_live.as_ref().filter(|prev| {
+                                        prev.connected
+                                            && same_account(prev.email.as_deref())
+                                            && prev.retrieved_unix > 0
+                                            && now_unix().saturating_sub(prev.retrieved_unix)
+                                                <= 1800
+                                    }) {
+                                        if snap.consumption_rate_hourly.is_none() {
+                                            snap.consumption_rate_hourly =
+                                                prev.consumption_rate_hourly;
+                                        }
+                                        if snap.active_assignments.is_none() {
+                                            snap.active_assignments = prev.active_assignments;
+                                        }
+                                    }
                                 }
                             }
                             // Store ONLY live-probed Colab CLI metadata here; user-selected plan
@@ -1532,8 +1655,33 @@ impl TrackerController {
             }
         }
 
-        let want_full_scan =
-            active_console || self.current_workspace.is_none() || self.needs_full_scan;
+        // Dispatch interactive rollups BEFORE starting slow full-library scans so
+        // opening the API Tracker renders the active workspace immediately (<100ms)
+        // instead of blocking behind a multi-workspace SQLite `load_all()` scan.
+        let ready_for_rollup = match self.current_workspace.as_ref() {
+            Some(cur) => {
+                self.has_active_scan
+                    || self.has_full_scan
+                    || self.workspaces.iter().any(|w| &w.dir == cur)
+            }
+            None => !self.workspaces.is_empty() || self.has_full_scan,
+        };
+        if ready_for_rollup
+            && (self.dirty_rollup
+                || (active_console && self.rollup.is_none() && !self.rollup_in_flight))
+        {
+            self.dispatch_rollup(active_console);
+        }
+
+        let need_active_first = self.current_workspace.is_some()
+            && !self.has_active_scan
+            && !self.has_full_scan
+            && !self
+                .current_workspace
+                .as_ref()
+                .is_some_and(|cur| self.workspaces.iter().any(|w| &w.dir == cur));
+        let want_full_scan = !need_active_first
+            && (active_console || self.current_workspace.is_none() || self.needs_full_scan);
         let interval = if live_activity && !on_audit_tab {
             POLL_INTERVAL_ACTIVE
         } else if on_audit_tab || self.current_workspace.is_none() {
@@ -1541,13 +1689,21 @@ impl TrackerController {
         } else {
             POLL_INTERVAL_IDLE
         };
-        let scan_due =
-            self.needs_full_scan || self.last_scan.is_none_or(|t| t.elapsed() >= interval);
+        let scan_due = need_active_first
+            || self.needs_full_scan
+            || self.last_scan.is_none_or(|t| t.elapsed() >= interval);
         if scan_due && !self.scan_in_flight {
-            let force_emit = self.force_emit_next_scan;
-            self.needs_full_scan = false;
-            self.force_emit_next_scan = false;
-            self.trigger_scan(want_full_scan, force_emit);
+            if need_active_first {
+                // Fast single-workspace scan first so the active workspace renders
+                // immediately; keep `needs_full_scan` intact so the full library
+                // scan runs in the background right after the active rollup renders.
+                self.trigger_scan(false, true);
+            } else {
+                let force_emit = self.force_emit_next_scan;
+                self.needs_full_scan = false;
+                self.force_emit_next_scan = false;
+                self.trigger_scan(want_full_scan, force_emit);
+            }
         }
 
         let pricing_backoff = pricing_backoff_duration(self.pricing_failure_streak);
@@ -1634,11 +1790,6 @@ impl TrackerController {
             }
         }
 
-        if self.dirty_rollup
-            || (active_console && self.rollup.is_none() && !self.rollup_in_flight)
-        {
-            self.dispatch_rollup(active_console);
-        }
         changed
     }
 
@@ -1767,10 +1918,360 @@ struct ColabVmWallClockAcc {
     high_mem: bool,
 }
 
-/// Compute `compute_rollup` and normalize Colab CU burn using merged non-overlapping
-/// wall-clock intervals per VM/endpoint (so 4 concurrent personas sharing 1 VM consume
-/// 1× VM wall-time rather than 4× or gap-bridged inflation) and contiguous-session
-/// observed balance deltas.
+/// True strictly for completed calls that actually produced a provider response
+/// (never failed, canceled/abandoned, in-flight, or crash-interrupted calls).
+fn call_is_completed_for_usage(c: &store::CallRecord) -> bool {
+    !c.is_live
+        && !c.is_abandoned
+        && !c.is_uncertain
+        && matches!(
+            c.state.as_str(),
+            "accepted"
+                | "completed"
+                | "probe_complete"
+                | "rejected"
+                | "probe_invalid"
+                | "unverified_response"
+        )
+}
+
+/// Only count *completed* calls missing provider usage metadata as unreported tokens.
+/// Failed/canceled/in-flight calls with 0 tokens are already accounted for in call subcounts.
+fn call_has_unreported_tokens(c: &store::CallRecord) -> bool {
+    call_is_completed_for_usage(c) && !c.tokens_reported
+}
+
+/// Only count *completed* pay-per-token calls missing both measured cost and usage metadata
+/// as unreported direct USD cost. Non-per-token modes (Colab CU, Local, Free, OAuth, Cloud
+/// self-hosted) and failed/canceled calls do not carry unknown direct API charges.
+fn call_has_unreported_cost(
+    c: &store::CallRecord,
+    billing: pricing::BillingMode,
+    cost_is_unknown: bool,
+) -> bool {
+    call_is_completed_for_usage(c)
+        && cost_is_unknown
+        && matches!(billing, pricing::BillingMode::PayPerToken)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_unknown_usage_counts(
+    rollup: &mut TrackerRollup,
+    workspaces: &[Arc<WorkspaceTelemetry>],
+    scope: &TrackerScope,
+    window: TimeWindow,
+    filter_account: Option<&str>,
+    filter_day_utc: Option<u64>,
+    catalog: &PricingCatalogCache,
+    config: &EconomicsConfig,
+) {
+    let mut total_unk_tok = 0_u64;
+    let mut total_unk_cost = 0_u64;
+    let mut by_billing: BTreeMap<pricing::BillingMode, (u64, u64)> = BTreeMap::new();
+    let mut by_account: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut by_acct_purpose: BTreeMap<(String, PathBuf, String), (u64, u64)> = BTreeMap::new();
+    let mut by_provider: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut by_model: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+    let mut by_flow_model: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut by_task: BTreeMap<(PathBuf, String), (u64, u64)> = BTreeMap::new();
+    let mut by_persona: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+    let mut by_workspace: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
+
+    for ec in &rollup.recent_calls {
+        let c = ec.raw.as_ref();
+        let unk_tok = u64::from(call_has_unreported_tokens(c));
+        let unk_cost = u64::from(call_has_unreported_cost(
+            c,
+            ec.billing_mode,
+            ec.cost_observation.is_unknown(),
+        ));
+        if unk_tok == 0 && unk_cost == 0 {
+            continue;
+        }
+        total_unk_tok += unk_tok;
+        total_unk_cost += unk_cost;
+        let bump = |entry: &mut (u64, u64)| {
+            entry.0 += unk_tok;
+            entry.1 += unk_cost;
+        };
+        bump(by_billing.entry(ec.billing_mode).or_default());
+        bump(by_account.entry(c.account_key.clone()).or_default());
+        bump(
+            by_acct_purpose
+                .entry((
+                    c.account_key.clone(),
+                    c.workspace_dir.clone(),
+                    c.work_id.clone(),
+                ))
+                .or_default(),
+        );
+        bump(by_provider.entry(c.provider_label.clone()).or_default());
+        bump(
+            by_model
+                .entry((c.model.clone(), c.provider_label.clone()))
+                .or_default(),
+        );
+        bump(
+            by_flow_model
+                .entry(format!("{}::{}", c.provider_label, c.model))
+                .or_default(),
+        );
+        bump(
+            by_task
+                .entry((c.workspace_dir.clone(), c.work_id.clone()))
+                .or_default(),
+        );
+        bump(
+            by_persona
+                .entry((c.workspace_name.clone(), c.actor.clone()))
+                .or_default(),
+        );
+        bump(by_workspace.entry(c.workspace_dir.clone()).or_default());
+    }
+
+    rollup.total.unreported_token_calls = total_unk_tok;
+    rollup.total.unreported_cost_calls = total_unk_cost;
+
+    for (mode, bucket) in &mut rollup.by_billing {
+        let (ut, uc) = by_billing.get(mode).copied().unwrap_or((0, 0));
+        bucket.unreported_token_calls = ut;
+        bucket.unreported_cost_calls = uc;
+    }
+    for acct in &mut rollup.accounts {
+        let (ut, uc) = if by_account.is_empty() {
+            (0, 0)
+        } else {
+            by_account
+                .get(acct.account_key.as_str())
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        acct.metrics.unreported_token_calls = ut;
+        acct.metrics.unreported_cost_calls = uc;
+        for purp in &mut acct.purposes {
+            let (put, puc) = if by_acct_purpose.is_empty() {
+                (0, 0)
+            } else {
+                by_acct_purpose
+                    .get(&(
+                        acct.account_key.clone(),
+                        purp.workspace_dir.clone(),
+                        purp.work_id.clone(),
+                    ))
+                    .copied()
+                    .unwrap_or((0, 0))
+            };
+            purp.metrics.unreported_token_calls = put;
+            purp.metrics.unreported_cost_calls = puc;
+        }
+    }
+    for prov in &mut rollup.providers {
+        let (ut, uc) = if by_provider.is_empty() {
+            (0, 0)
+        } else {
+            by_provider
+                .get(prov.provider_label.as_str())
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        prov.metrics.unreported_token_calls = ut;
+        prov.metrics.unreported_cost_calls = uc;
+    }
+    for m in &mut rollup.models {
+        let (ut, uc) = if by_model.is_empty() {
+            (0, 0)
+        } else {
+            by_model
+                .get(&(m.model.clone(), m.provider_label.clone()))
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        m.metrics.unreported_token_calls = ut;
+        m.metrics.unreported_cost_calls = uc;
+    }
+    for t in &mut rollup.tasks {
+        let (ut, uc) = if by_task.is_empty() {
+            (0, 0)
+        } else {
+            by_task
+                .get(&(t.workspace_dir.clone(), t.work_id.clone()))
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        t.metrics.unreported_token_calls = ut;
+        t.metrics.unreported_cost_calls = uc;
+    }
+    for per in &mut rollup.personas {
+        let (ut, uc) = if by_persona.is_empty() {
+            (0, 0)
+        } else {
+            by_persona
+                .get(&(per.workspace_name.clone(), per.actor.clone()))
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        per.metrics.unreported_token_calls = ut;
+        per.metrics.unreported_cost_calls = uc;
+    }
+    for ws in &mut rollup.workspaces {
+        let (ut, uc) = if by_workspace.is_empty() {
+            (0, 0)
+        } else {
+            by_workspace
+                .get(ws.dir.as_path())
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        ws.metrics.unreported_token_calls = ut;
+        ws.metrics.unreported_cost_calls = uc;
+    }
+
+    // Keep FlowGraph nodes aligned with normalized account / model / task metrics.
+    for node in &mut rollup.flow.accounts {
+        let (ut, uc) = if by_account.is_empty() {
+            (0, 0)
+        } else {
+            by_account
+                .get(node.id.as_str())
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        node.unreported_token_calls = ut;
+        node.unreported_cost_calls = uc;
+    }
+    for node in &mut rollup.flow.models {
+        let (ut, uc) = if by_flow_model.is_empty() {
+            (0, 0)
+        } else {
+            by_flow_model
+                .get(node.id.as_str())
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        node.unreported_token_calls = ut;
+        node.unreported_cost_calls = uc;
+    }
+    for node in &mut rollup.flow.purposes {
+        let (ut, uc) = if by_task.is_empty() {
+            (0, 0)
+        } else {
+            match (&node.workspace_dir, &node.work_id) {
+                (Some(ws), Some(wid)) => by_task
+                    .get(&(ws.clone(), wid.clone()))
+                    .copied()
+                    .unwrap_or((0, 0)),
+                _ => (0, 0),
+            }
+        };
+        node.unreported_token_calls = ut;
+        node.unreported_cost_calls = uc;
+    }
+
+    // Recompute per-series-bin unknown counts matching `store::build_series` slicing.
+    let n_calls = rollup.recent_calls.len();
+    let n_bins = rollup.series.len();
+    if n_calls > 0 && n_bins > 0 {
+        for (b, pt) in rollup.series.iter_mut().enumerate() {
+            let lo = (b * n_calls) / n_bins;
+            let hi = (((b + 1) * n_calls) / n_bins).max(lo + 1).min(n_calls);
+            let rev_lo = n_calls - hi;
+            let rev_hi = n_calls - lo;
+            let mut ut = 0_u64;
+            let mut uc = 0_u64;
+            for ec in &rollup.recent_calls[rev_lo..rev_hi] {
+                let c = ec.raw.as_ref();
+                ut += u64::from(call_has_unreported_tokens(c));
+                uc += u64::from(call_has_unreported_cost(
+                    c,
+                    ec.billing_mode,
+                    ec.cost_observation.is_unknown(),
+                ));
+            }
+            pt.unreported_token_calls = ut;
+            pt.unreported_cost_calls = uc;
+        }
+    }
+
+    // Recompute per-day unknown counts (note `daily` spans all days before `filter_day_utc`).
+    if !rollup.daily.is_empty() {
+        let mut by_day: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        if filter_day_utc.is_none() {
+            for ec in &rollup.recent_calls {
+                let c = ec.raw.as_ref();
+                if c.created_unix == 0 {
+                    continue;
+                }
+                let ut = u64::from(call_has_unreported_tokens(c));
+                let uc = u64::from(call_has_unreported_cost(
+                    c,
+                    ec.billing_mode,
+                    ec.cost_observation.is_unknown(),
+                ));
+                if ut > 0 || uc > 0 {
+                    let day_start = c.created_unix - (c.created_unix % 86_400);
+                    let entry = by_day.entry(day_start).or_default();
+                    entry.0 += ut;
+                    entry.1 += uc;
+                }
+            }
+        } else {
+            let cutoff = window.cutoff_unix(now_unix());
+            for ws in workspaces {
+                let ws_matches = match scope {
+                    TrackerScope::Global => true,
+                    TrackerScope::Workspace(p) => &ws.dir == p,
+                    TrackerScope::Task { workspace, .. } => &ws.dir == workspace,
+                };
+                if !ws_matches {
+                    continue;
+                }
+                for c in &ws.calls {
+                    if c.created_unix == 0 || c.created_unix < cutoff {
+                        continue;
+                    }
+                    if let TrackerScope::Task { work_id, .. } = scope {
+                        if &c.work_id != work_id {
+                            continue;
+                        }
+                    }
+                    if let Some(fa) = filter_account {
+                        if c.account_key != fa {
+                            continue;
+                        }
+                    }
+                    if !call_has_unreported_tokens(c) {
+                        continue;
+                    }
+                    let day_start = c.created_unix - (c.created_unix % 86_400);
+                    let entry = by_day.entry(day_start).or_default();
+                    entry.0 += 1;
+                    if c.actual_cost_microusd.is_none() {
+                        let billing = pricing::infer_billing_mode_for_call(
+                            &c.transport_profile,
+                            &c.provider_label,
+                            &c.model,
+                            c.actual_cost_microusd,
+                            catalog,
+                            config,
+                        );
+                        if matches!(billing, pricing::BillingMode::PayPerToken) {
+                            entry.1 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for d in &mut rollup.daily {
+            let (ut, uc) = by_day.get(&d.day_start_unix).copied().unwrap_or((0, 0));
+            d.unreported_token_calls = ut;
+            d.unreported_cost_calls = uc;
+        }
+    }
+}
+
+/// Compute `compute_rollup` and normalize unknown usage counts (excluding failed/canceled
+/// 0-token calls) plus Colab CU burn using merged non-overlapping wall-clock intervals per
+/// VM/endpoint and contiguous-session observed balance deltas.
 #[allow(clippy::too_many_arguments)]
 fn compute_rollup_normalized(
     workspaces: &[Arc<WorkspaceTelemetry>],
@@ -1795,6 +2296,16 @@ fn compute_rollup_normalized(
         plan_store,
         openrouter_quotas,
         colab_live,
+    );
+    normalize_unknown_usage_counts(
+        &mut rollup,
+        workspaces,
+        scope,
+        window,
+        filter_account,
+        filter_day_utc,
+        catalog,
+        config,
     );
     normalize_colab_rollup(&mut rollup, workspaces, config, colab_live);
     rollup
@@ -1973,19 +2484,27 @@ fn normalize_colab_rollup(
         );
     }
 
-    // Recompute observed CU delta across contiguous sessions (ignores top-ups and multi-hour gaps
-    // where unrelated workspaces may have consumed CU on the same Google account).
+    // Recompute observed CU delta across contiguous sessions (ignores top-ups, multi-hour gaps,
+    // and physically implausible stale-cache balance jumps from unrelated workloads on the same
+    // Google account).
     if balance_points.len() >= 2 {
         balance_points.sort_by_key(|&(ts, _)| ts);
         let first_ts = balance_points.first().map(|p| p.0).unwrap_or(0);
         let last_ts = balance_points.last().map(|p| p.0).unwrap_or(0);
         if last_ts > first_ts {
             const MAX_SESSION_GAP_SECS: u64 = 7200;
+            const MAX_PLAUSIBLE_CU_PER_HOUR: f64 = 25.0;
             let mut drop_sum = 0.0_f64;
             let mut prev = balance_points[0];
             for &cur in &balance_points[1..] {
-                if cur.0.saturating_sub(prev.0) <= MAX_SESSION_GAP_SECS && cur.1 <= prev.1 {
-                    drop_sum += prev.1 - cur.1;
+                let dt_secs = cur.0.saturating_sub(prev.0);
+                if dt_secs <= MAX_SESSION_GAP_SECS && cur.1 <= prev.1 {
+                    let drop = prev.1 - cur.1;
+                    let max_plausible =
+                        (dt_secs as f64 / 3600.0) * MAX_PLAUSIBLE_CU_PER_HOUR + 1.0;
+                    if drop <= max_plausible {
+                        drop_sum += drop;
+                    }
                 }
                 prev = cur;
             }
@@ -2175,6 +2694,18 @@ fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
                     || colab_exhausted_alert)
         });
 
+    let colab_est_cu = if r.colab_summary.estimated_cu_burned.is_finite()
+        && r.colab_summary.estimated_cu_burned > 0.005
+    {
+        r.colab_summary.estimated_cu_burned
+    } else {
+        0.0
+    };
+    // Pin topbar CU reporting to the workspace/scope merged wall-clock estimate so the Stage
+    // topbar pill consistently matches the Observatory's `~X.XX CU used in scope` instead of
+    // flickering to an unrelated account-wide balance drop from stale receipt snapshots.
+    let topbar_colab_cu = (colab_est_cu > 0.005).then_some(colab_est_cu);
+
     let show_openrouter_free = is_global
         || r.accounts
             .iter()
@@ -2185,13 +2716,23 @@ fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
         open_weight_tokens,
         cache_hit_pct: r.total.cache_hit_ratio().map(|v| v * 100.0),
         actual_usd: r.total.actual_billed_usd,
+        measured_usd: r.total.measured_billed_usd,
+        estimated_usd: r.total.estimated_billed_usd,
+        unreported_cost_calls: r.total.unreported_cost_calls,
+        unreported_token_calls: r.total.unreported_token_calls,
+        uncertain_calls: r.total.uncertain_calls,
+        measured_cost_calls: r.total.measured_cost_calls,
+        prompt_bytes: r.total.prompt_bytes,
+        request_bytes: r.total.request_bytes,
+        schema_bytes: r.total.schema_bytes,
+        stream_bytes: r.total.stream_bytes,
         market_equiv_usd: r.total.market_equiv_usd,
         active_quota_alert: active_alert.map(|a| a.message.clone()),
         active_quota_provider: active_alert.map(|a| a.account_display.clone()),
         quota_alert_is_paid_api,
         colab_low_cu_alert,
-        colab_estimated_cu_burned: r.colab_summary.estimated_cu_burned,
-        colab_observed_cu_delta: r.colab_summary.observed_cu_delta,
+        colab_estimated_cu_burned: colab_est_cu,
+        colab_observed_cu_delta: topbar_colab_cu,
         colab_live_balance_cu: r.colab_summary.live_balance_cu,
         free_reqs_today: show_openrouter_free
             .then_some(r.openrouter_free.as_ref())

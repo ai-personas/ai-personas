@@ -196,9 +196,9 @@ fn cue(db: &Connection, owner: &str, row: &Value) -> Result<Value> {
 }
 
 pub(super) fn project(db: &Connection, s: &Snapshot) -> Result<Option<Value>> {
-    let development = &s.data["development"];
+    let development = crate::neural::tray::development_view(&s.data);
     let mut view = fields(development, &["open_count"]);
-    for key in ["personal_reminders", "revisit_cues"] {
+    for key in ["items", "personal_reminders", "revisit_cues"] {
         if let Some(items) = development.get(key) {
             view[key] = rows(items, |r| cue(db, &s.actor, r))?;
         }

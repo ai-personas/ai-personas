@@ -88,6 +88,7 @@ impl Map {
         ui: &mut Ui,
         names: &NameCache,
         owner: &str,
+        work: Option<&str>,
         contacts: &Arc<Vec<Value>>,
         events: &[Value],
         flow: &FlowLedger,
@@ -102,6 +103,7 @@ impl Map {
                 ui,
                 names,
                 owner,
+                work,
                 contacts,
                 events,
                 flow,
@@ -119,6 +121,7 @@ impl Map {
         ui: &mut Ui,
         names: &NameCache,
         owner: &str,
+        work: Option<&str>,
         contacts: &Arc<Vec<Value>>,
         events: &[Value],
         flow: &FlowLedger,
@@ -211,6 +214,7 @@ impl Map {
                 ui,
                 visible,
                 owner,
+                work,
                 names.persona(owner),
                 flow,
                 active_selected,
@@ -798,6 +802,7 @@ fn graph(
     ui: &mut Ui,
     contacts: &[MapContact],
     owner: &str,
+    work: Option<&str>,
     owner_name: &str,
     flow: &FlowLedger,
     active_selected: Option<&Contact>,
@@ -894,9 +899,9 @@ fn graph(
             let pill_rect = egui::Rect::from_center_size(pill_center, egui::vec2(pill_w, 18.0_f32));
             let hit_rect = sigil_rect.expand(6.0_f32).union(pill_rect.expand(2.0_f32));
 
-            let (out_edge, in_edge) = match contact.person.kind {
-                Kind::Persona => flow.pair_summary(owner, &contact.person.id),
-                Kind::Operator => (None, None),
+            let (out_edge, in_edge) = match (contact.person.kind, work) {
+                (Kind::Persona, None) => flow.pair_summary(owner, &contact.person.id),
+                _ => (None, None),
             };
             // Single source of truth: match the Dossier's recorded sent/received counts.
             let out_count = contact.sent;
@@ -1431,7 +1436,26 @@ fn graph(
         let reviews = s.out_edge.map_or(0, |e| e.reviews) + s.in_edge.map_or(0, |e| e.reviews);
         let agreements =
             s.out_edge.map_or(0, |e| e.agreements) + s.in_edge.map_or(0, |e| e.agreements);
-        let latest_headline = match (s.out_edge, s.in_edge) {
+        let latest_headline_owned: Option<String> = if let Some(wid) = work {
+            flow.relays
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.work_id == wid
+                        && ((r.from_actor == owner && r.to.peer_id() == Some(c.person.id.as_str()))
+                            || (r.from_actor == c.person.id && r.to.peer_id() == Some(owner)))
+                })
+                .map(|r| {
+                    if !r.body_preview.trim().is_empty() {
+                        r.body_preview.clone()
+                    } else {
+                        r.headline.clone()
+                    }
+                })
+        } else {
+            None
+        };
+        let latest_headline = latest_headline_owned.as_deref().or_else(|| match (s.out_edge, s.in_edge) {
             (Some(a), Some(b)) => {
                 if a.latest_created >= b.latest_created {
                     a.latest_headline.as_deref().or(b.latest_headline.as_deref())
@@ -1442,7 +1466,7 @@ fn graph(
             (Some(a), None) => a.latest_headline.as_deref(),
             (None, Some(b)) => b.latest_headline.as_deref(),
             (None, None) => None,
-        };
+        });
 
         let mut x = readout_rect.left() + 12.0_f32;
         let cy = if two_row_readout {

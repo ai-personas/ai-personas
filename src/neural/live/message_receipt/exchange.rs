@@ -1,8 +1,8 @@
 //! Publication, receipt and direct response are three separate facts.
 use super::{supplied, Event};
 use crate::neural::{
-    accepted_choice::Choice, context::Snapshot, development::deliberation, experience::recall,
-    failure, operations, peer_timing, provider_evidence, tools, Result,
+    accepted_choice::Choice, context::Snapshot, experience::recall, failure, operations,
+    peer_timing, provider_evidence, tools, tray, Result,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -46,15 +46,10 @@ fn published(db: &Connection, event: &Event) -> Result<(Choice, Value)> {
     }
     let (op, result, seq) = choice.operation(db, "peer.message", "event", &json!(event.seq))?;
     let message: tools::Message = serde_json::from_value(op.input)?;
-    let delivered = if message.to == "*" {
-        result["broadcast"] == true && result["delivered_to_room"] == true
-    } else {
-        result["delivered_to_inbox"] == true
-    };
     if seq <= event.seq
         || message.to != event.target
         || serde_json::to_value(&message)? != event.body
-        || !delivered
+        || result["delivered_to_inbox"] != true
         || result["read_or_accepted"] != false
     {
         return Err(failure(
@@ -93,20 +88,18 @@ fn full_input(
     event: &Event,
     handle: &str,
 ) -> Result<Option<&'static str>> {
-    let recipient_matches = event.target == s.actor
-        || (event.target == "*" && (event.invocation.is_none() || event.actor != s.actor));
+    let recipient_matches =
+        event.target == s.actor || (event.target == "*" && event.invocation.is_none());
     if !recipient_matches
         || s.work != event.work
         || s.model.is_none()
-        || !s.data["context_recovery"].is_null()
+        || tray::has_context_recovery(&s.data)
         || s.observation_through.is_some_and(|n| n < event.seq)
     {
         return Ok(None);
     }
-    if let Some(incoming) = s.data["new_events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    if let Some(incoming) = tray::new_events(&s.data)
+        .iter()
         .find(|e| e["experience"] == handle)
     {
         if !event.incoming_matches(incoming) {
@@ -133,20 +126,12 @@ fn full_input(
     }
     let carried =
         |obs: &Value| event.incoming_matches(&obs["event"]) || event.record_matches(&obs["record"]);
-    if s.data["selected_resources"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|v| {
-            v["considered"] == handle
-                && recall::authentic_selection(s, v)
-                && carried(&v["observation_then"])
-        })
-    {
+    if tray::selected_resources(&s.data).iter().any(|v| {
+        v["considered"] == handle
+            && recall::authentic_selection(s, v)
+            && carried(&v["observation_then"])
+    }) {
         return Ok(Some("recalled_observation"));
-    }
-    if deliberation::observed(s, handle).is_some_and(carried) {
-        return Ok(Some("before_action"));
     }
     Ok(None)
 }
@@ -160,15 +145,21 @@ fn first_receipt(
     // prepared before the sending decision cannot already contain this event.
     // The JSON predicates find candidates, not proof. Avoid re-verifying all
     // later choices just because they retained the same reply address.
-    let mut q = db.prepare("SELECT i.id,i.updated FROM invocations i NOT INDEXED JOIN objects s ON s.digest=i.snapshot
+    let sql = format!(
+        "SELECT i.id,i.updated FROM invocations i NOT INDEXED JOIN objects s ON s.digest=i.snapshot
         WHERE i.rowid>(SELECT rowid FROM invocations WHERE id=?1) AND i.actor=?2 AND i.work=?3 AND i.state='accepted'
         AND instr(s.bytes,CAST(?4 AS BLOB))>0 AND (
-            EXISTS(SELECT 1 FROM json_each(CAST(s.bytes AS TEXT),'$.data.new_events') e WHERE
+            EXISTS(SELECT 1 FROM json_each({}) e WHERE
                 json_extract(e.value,'$.experience')=?4 OR json_extract(e.value,'$.supplied_result.record.reference')=?4)
-            OR EXISTS(SELECT 1 FROM json_each(CAST(s.bytes AS TEXT),'$.data.selected_resources') r WHERE
+            OR EXISTS(SELECT 1 FROM json_each({}) r WHERE
                 json_extract(r.value,'$.record.reference')=?4 OR json_extract(r.value,'$.considered')=?4)
-            OR EXISTS(SELECT 1 FROM json_each(CAST(s.bytes AS TEXT),'$.data.decision_continuity.before_action.evidence_then') v WHERE
-                json_extract(v.value,'$.experience')=?4)) ORDER BY i.rowid")?;
+            OR EXISTS(SELECT 1 FROM json_each({}) v WHERE
+                json_extract(v.value,'$.experience')=?4)) ORDER BY i.rowid",
+        tray::SQL_SNAP_NEW_EVENTS_JSON,
+        tray::SQL_SNAP_SELECTED_RESOURCES_JSON,
+        tray::SQL_SNAP_BEFORE_ACTION_EVIDENCE_JSON,
+    );
+    let mut q = db.prepare(&sql)?;
     let mut rows = q.query(params![event.invocation, event.target, event.work, handle])?;
     let mut gaps = Vec::new();
     while let Some(row) = rows.next()? {
@@ -187,7 +178,7 @@ fn first_receipt(
                     Some(
                         json!({"decision":format!("experience:{call}@1"),"accepted_at":row.get::<_,i64>(1)?,
                     "via":via,"binding":accepted.binding,"cited_in_work":cites(&accepted.response["work"]["evidence"]),
-                    "considered_for_character":cites(&accepted.response["considered_experience"])}),
+                    "considered_for_character":tray::decision_considered_experience(&accepted.response).iter().any(|r| r == handle)}),
                     ),
                     gaps,
                 ));
@@ -208,9 +199,8 @@ pub(super) fn direct(db: &Connection, event: &Event, parent: &Event) -> Result<V
         "message" if parent.invocation.is_some() => parent.actor.as_str(),
         _ => return Err(failure("Not an addressed parent message")),
     };
-    let actor_matches = event.actor == parent.target
-        || (parent.target == "*"
-            && (parent.invocation.is_none() || event.actor != parent.actor));
+    let actor_matches =
+        event.actor == parent.target || (parent.target == "*" && parent.invocation.is_none());
     if event.work != parent.work
         || !actor_matches
         || event.target != to
@@ -229,18 +219,13 @@ pub(super) fn direct(db: &Connection, event: &Event, parent: &Event) -> Result<V
     operations::check_observed_reply(db, s, to, &handle)?;
     let via = if let Some(via) = full_input(db, s, parent, &handle)? {
         via
-    } else if s.data["reply_targets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|r| {
-            r["experience"] == handle
-                && r["author"] == parent.actor
-                && r["kind"] == parent.kind
-                && r["received_at"] == parent.created
-                && r["recipient_for_reply"] == to
-        })
-    {
+    } else if tray::reply_targets(&s.data).iter().any(|r| {
+        r["experience"] == handle
+            && r["author"] == parent.actor
+            && r["kind"] == parent.kind
+            && r["received_at"] == parent.created
+            && r["recipient_for_reply"] == to
+    }) {
         "reply_address"
     } else {
         return Err(failure(

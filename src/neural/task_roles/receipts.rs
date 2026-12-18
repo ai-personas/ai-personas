@@ -1,7 +1,7 @@
 //! Operator inspection only. Receipt of a role in the active-role list does
 //! not imply agreement, performance, or that the person who declared it logged in.
 use super::{entry, failure, key, store, Result, KIND};
-use crate::neural::provider_evidence;
+use crate::neural::{provider_evidence, tray};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
@@ -75,11 +75,15 @@ pub fn received(
     let work = role.body["work"].as_str().expect("checked task");
     // Locate only structured entries. A note or role-change event that quotes
     // this address is not a receipt. An unreadable indexed input is unknown.
-    let mut q = db.prepare_cached("SELECT i.rowid,i.id,i.actor,i.snapshot,i.updated,strftime('%Y-%m-%d %H:%M:%S UTC',i.updated,'unixepoch') FROM invocations i LEFT JOIN objects o ON o.digest=i.snapshot
+    let query_sql = format!(
+        "SELECT i.rowid,i.id,i.actor,i.snapshot,i.updated,strftime('%Y-%m-%d %H:%M:%S UTC',i.updated,'unixepoch') FROM invocations i LEFT JOIN objects s ON s.digest=i.snapshot
         WHERE i.work=?1 AND i.state='accepted' AND (?3 IS NULL OR i.rowid<?3) AND
-        CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN EXISTS (SELECT 1 FROM json_each(CAST(o.bytes AS TEXT),'$.data.human_task_roles') e
+        CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN EXISTS (SELECT 1 FROM json_each({roles_json}) e
             WHERE CASE WHEN e.type='object' THEN json_extract(e.value,'$.reference') END=?2) ELSE 1 END
-        ORDER BY i.rowid DESC LIMIT ?4")?;
+        ORDER BY i.rowid DESC LIMIT ?4",
+        roles_json = tray::SQL_SNAP_HUMAN_TASK_ROLES_JSON,
+    );
+    let mut q = db.prepare_cached(&query_sql)?;
     let limit = i64::try_from(page_size)?.saturating_add(1);
     let mut rows = q.query(params![work, reference, before, limit])?;
     let mut items = Vec::new();
@@ -100,10 +104,8 @@ pub fn received(
                 .as_str()
                 .ok_or_else(|| failure("Missing supplied task edition"))?;
             let task = store::exact(db, brief)?;
-            let mut matches = s.data["human_task_roles"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let mut matches = tray::human_task_roles(&s.data)
+                .iter()
                 .filter(|v| v["operator"] == expected["operator"] || v["reference"] == reference);
             if s.work != work
                 || s.model.is_none()

@@ -33,7 +33,11 @@ use crate::desktop::{
     theme,
 };
 use eframe::egui::{self, pos2, vec2, Color32, FontId, RichText, Sense, Stroke, Ui};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
@@ -71,6 +75,7 @@ struct OverviewDeltasCache {
 
 struct OverviewScopeCache {
     model_gen: u64,
+    timeline_gen: u64,
     scope_work: Option<String>,
     open_work_indices: Vec<usize>,
     dissolved_work_indices: Vec<usize>,
@@ -79,6 +84,7 @@ struct OverviewScopeCache {
     scoped_delivery_indices: Vec<usize>,
     scoped_persona_indices: Vec<usize>,
     active_persona_indices: Vec<usize>,
+    non_active_persona_indices: Vec<usize>,
     scoped_outcomes_count: usize,
     scoped_live: usize,
     scoped_paused: usize,
@@ -87,6 +93,9 @@ struct OverviewScopeCache {
     scoped_rejections: usize,
     scoped_requests: usize,
     scoped_awaiting_review: usize,
+    scoped_social_only: bool,
+    scoped_social_exchanges: usize,
+    peer_dialogue_seqs: Vec<i64>,
     status_title: String,
     now_meta: String,
 }
@@ -111,6 +120,7 @@ struct MindPeersCache {
     model_gen: u64,
     flow_gen: u64,
     persona_id: String,
+    scope_work: Option<String>,
     peers: Vec<DirectionalPeerRow>,
     total_relays: usize,
     sent_relays: usize,
@@ -126,6 +136,7 @@ struct PersonaActivityCache {
     timeline_len: usize,
     flow_gen: u64,
     persona_id: String,
+    scope_work: Option<String>,
     pass_filter: DrawerPassFilter,
     show_all_passes: bool,
     indices: Vec<usize>,
@@ -170,7 +181,7 @@ impl PersonaChapter {
 
 #[derive(Default)]
 pub(crate) struct State {
-    msg_draft: String,
+    msg_drafts: BTreeMap<(String, String), String>,
     msg_target: String,
     msg_work: String,
     return_open: bool,
@@ -208,6 +219,8 @@ pub(crate) struct State {
     persona_chapter: PersonaChapter,
     work_brief_open_id: Option<String>,
     last_focus: Option<Focus>,
+    overview_scroll_key: Option<(PathBuf, Option<String>)>,
+    reset_overview_scroll: bool,
 }
 
 impl State {
@@ -307,6 +320,9 @@ pub(crate) fn show(
         if state.last_focus.is_some() {
             delta_service.bump_viewport_epoch();
         }
+        if *focus == Focus::None {
+            state.reset_overview_scroll = true;
+        }
         state.last_focus = Some(focus.clone());
     }
     let drawer_w = ui.available_width().max(80.0_f32);
@@ -359,6 +375,9 @@ pub(crate) fn show(
     }
     if state.last_focus.as_ref() != Some(&*focus) {
         delta_service.bump_viewport_epoch();
+        if *focus == Focus::None {
+            state.reset_overview_scroll = true;
+        }
         state.last_focus = Some(focus.clone());
     }
 }
@@ -372,12 +391,43 @@ pub(super) fn drawer_scroll_body(
     bottom_margin: i8,
     add_contents: impl FnOnce(&mut Ui),
 ) {
+    drawer_scroll_body_resettable(ui, id_salt, top_margin, bottom_margin, false, add_contents);
+}
+
+/// Variant of `drawer_scroll_body` that can deterministically reset its vertical
+/// scroll position to `0.0` (clearing offset, target animation, and velocity) and
+/// renders any top/bottom scroll-navigation pills inside dedicated non-overlapping
+/// strips strictly outside the scroll viewport so prose is never obscured.
+pub(super) fn drawer_scroll_body_resettable(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    top_margin: i8,
+    bottom_margin: i8,
+    reset_to_top: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    const TOP_STRIP_H: f32 = 24.0_f32;
+    const BOTTOM_STRIP_H: f32 = 28.0_f32;
+
     let avail = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-    let body_w = avail.width().max(80.0_f32);
-    let body_h = avail.height().max(80.0_f32);
+    if avail.height() <= 1.0_f32 || avail.width() <= 1.0_f32 {
+        return;
+    }
+    let body_w = avail.width();
+    let body_h = avail.height();
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
-    let nudge_id = ui.id().with(("drawer-scroll-nudge", &id_salt));
+    let salt_id = egui::Id::new(&id_salt);
+    let nudge_id = ui.id().with(("drawer-scroll-nudge", salt_id));
+    let hints_id = ui.id().with(("drawer-scroll-hints", salt_id));
+    let (prev_top, prev_bottom) = if reset_to_top {
+        (false, false)
+    } else {
+        ui.ctx()
+            .data(|d| d.get_temp::<(bool, bool)>(hints_id))
+            .unwrap_or((false, false))
+    };
+
     ui.allocate_ui_with_layout(
         vec2(body_w, body_h),
         egui::Layout::top_down(egui::Align::Min),
@@ -385,54 +435,165 @@ pub(super) fn drawer_scroll_body(
             ui.set_width(body_w);
             ui.set_max_width(body_w);
             ui.visuals_mut().clip_rect_margin = 0.0_f32;
-            let clip_r = ui.max_rect().intersect(ui.clip_rect());
-            ui.set_clip_rect(clip_r);
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt(id_salt)
-                .max_width(body_w)
-                .max_height(body_h)
-                .auto_shrink([false, false]);
-            if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
-                scroll = scroll.vertical_scroll_offset(off);
-            }
-            let scroll_out = scroll.show(ui, |ui| {
-                let inner_w = (body_w - 10.0_f32).max(40.0_f32);
-                egui::Frame::new()
-                    .inner_margin(egui::Margin {
-                        left: 0,
-                        right: 10,
-                        top: top_margin,
-                        bottom: bottom_margin,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        add_contents(ui);
-                        ui.add_space(12.0_f32);
-                    });
-            });
-            let max_offset =
+            let outer_r = ui.max_rect().intersect(ui.clip_rect());
+            ui.set_clip_rect(outer_r);
+
+            let actual_h = outer_r.height();
+            let allow_strips = outer_r.width() >= 72.0_f32 && actual_h >= 120.0_f32;
+            let show_top = allow_strips && prev_top && !reset_to_top;
+            let show_bottom = allow_strips && prev_bottom;
+            let top_h = if show_top { TOP_STRIP_H } else { 0.0_f32 };
+            let bottom_h = if show_bottom { BOTTOM_STRIP_H } else { 0.0_f32 };
+
+            let scroll_top = (outer_r.top() + top_h).min(outer_r.bottom());
+            let scroll_bottom = (outer_r.bottom() - bottom_h)
+                .max(scroll_top + 40.0_f32)
+                .min(outer_r.bottom());
+            let scroll_rect = egui::Rect::from_min_max(
+                pos2(outer_r.left(), scroll_top),
+                pos2(outer_r.right(), scroll_bottom.max(scroll_top)),
+            );
+            let scroll_w = scroll_rect.width().max(40.0_f32);
+            let scroll_h = scroll_rect.height().max(1.0_f32);
+
+            let mut real_content_h = 0.0_f32;
+            let scroll_out = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("drawer-scroll-vp", salt_id))
+                        .max_rect(scroll_rect),
+                    |ui| {
+                        ui.set_width(scroll_w);
+                        ui.set_max_width(scroll_w);
+                        ui.visuals_mut().clip_rect_margin = 0.0_f32;
+                        ui.set_clip_rect(scroll_rect);
+
+                        let scroll_id = ui.make_persistent_id(salt_id);
+                        let mut scroll = egui::ScrollArea::vertical()
+                            .id_salt(&id_salt)
+                            .max_width(scroll_w)
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
+                            .scroll_source(egui::scroll_area::ScrollSource {
+                                scroll_bar: true,
+                                drag: false,
+                                mouse_wheel: true,
+                            });
+                        if reset_to_top {
+                            ui.ctx().data_mut(|d| {
+                                d.remove_temp::<f32>(nudge_id);
+                            });
+                            egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
+                            scroll = scroll.vertical_scroll_offset(0.0_f32);
+                        } else if let Some(off) =
+                            ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id))
+                        {
+                            if off <= 0.0_f32 {
+                                egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
+                            }
+                            scroll = scroll.vertical_scroll_offset(off.max(0.0_f32));
+                        }
+                        scroll.show(ui, |ui| {
+                            let content_top = ui.cursor().top();
+                            let inner_w = (scroll_w - 14.0_f32)
+                                .max(120.0_f32)
+                                .min((scroll_w - 10.0_f32).max(40.0_f32));
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin {
+                                    left: 0,
+                                    right: 10,
+                                    top: top_margin,
+                                    bottom: 0,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    add_contents(ui);
+                                    let real_content_bottom = ui.min_rect().bottom();
+                                    real_content_h =
+                                        (real_content_bottom - content_top).max(0.0_f32);
+                                    let trailing = f32::from(bottom_margin.max(0)) + 8.0_f32;
+                                    if trailing > 0.0_f32 {
+                                        ui.add_space(trailing);
+                                    }
+                                });
+                        })
+                    },
+                )
+                .inner;
+
+            let overflows_full = real_content_h > actual_h + 4.0_f32;
+            let real_max_offset =
+                (real_content_h - scroll_out.inner_rect.height()).max(0.0_f32);
+            let scroll_max_offset =
                 (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
-            if max_offset > 4.0_f32 && scroll_out.state.offset.y < max_offset - 4.0_f32 {
-                let vp = scroll_out.inner_rect.intersect(clip_r);
-                if vp.width() >= 72.0_f32 && vp.height() >= 64.0_f32 {
-                    let fade_h = 20.0_f32.min(vp.height() * 0.22_f32);
+            let offset_y = scroll_out.state.offset.y;
+            let next_top = if !allow_strips || !overflows_full {
+                false
+            } else if show_top {
+                offset_y > 4.0_f32
+            } else {
+                offset_y > 12.0_f32
+            };
+            let next_bottom = allow_strips
+                && overflows_full
+                && real_max_offset > 4.0_f32
+                && offset_y < real_max_offset - 4.0_f32;
+            if (next_top, next_bottom) != (prev_top, prev_bottom) {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(hints_id, (next_top, next_bottom)));
+                ui.ctx().request_repaint();
+            }
+
+            let panel_bg = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
+
+            // Subtle 8px internal fade inside the scroll viewport right above the bottom divider
+            if show_bottom && next_bottom {
+                let scroll_clip = scroll_rect.intersect(outer_r);
+                let fade_h = 8.0_f32.min(scroll_clip.height());
+                if fade_h > 0.5_f32 && scroll_clip.width() > 0.5_f32 {
                     let fade_rect = egui::Rect::from_min_max(
-                        pos2(vp.left(), (vp.bottom() - fade_h).max(vp.top())),
-                        vp.max,
+                        pos2(scroll_clip.left(), scroll_clip.bottom() - fade_h),
+                        scroll_clip.max,
                     );
-                    let solid = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
+                    let top_col = Color32::TRANSPARENT;
+                    let bot_col = Color32::from_rgba_unmultiplied(
+                        panel_bg.r(),
+                        panel_bg.g(),
+                        panel_bg.b(),
+                        if dark { 184 } else { 196 },
+                    );
                     let mut mesh = egui::Mesh::default();
-                    mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
-                    mesh.colored_vertex(fade_rect.right_top(), Color32::TRANSPARENT);
-                    mesh.colored_vertex(fade_rect.right_bottom(), solid);
-                    mesh.colored_vertex(fade_rect.left_bottom(), solid);
+                    mesh.colored_vertex(fade_rect.left_top(), top_col);
+                    mesh.colored_vertex(fade_rect.right_top(), top_col);
+                    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+                    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(0, 2, 3);
-                    let painter = ui.painter().with_clip_rect(vp);
-                    painter.add(egui::Shape::mesh(mesh));
+                    ui.painter()
+                        .with_clip_rect(scroll_clip)
+                        .add(egui::Shape::mesh(mesh));
+                }
+            }
 
-                    let galley = egui::WidgetText::from(design::mono_bold("▾ More", 9.2_f32))
+            // Dedicated non-overlapping top strip strictly above the scroll viewport
+            if show_top {
+                let top_rect = egui::Rect::from_min_max(
+                    outer_r.min,
+                    pos2(outer_r.right(), scroll_top),
+                );
+                let top_clip = top_rect.intersect(outer_r);
+                if top_clip.height() >= 14.0_f32 {
+                    let painter = ui.painter().with_clip_rect(top_clip);
+                    painter.rect_filled(top_rect, 0.0_f32, panel_bg);
+                    painter.line_segment(
+                        [
+                            pos2(top_rect.left(), top_rect.bottom() - 0.5_f32),
+                            pos2(top_rect.right(), top_rect.bottom() - 0.5_f32),
+                        ],
+                        Stroke::new(1.0_f32, p.border),
+                    );
+                    let galley = egui::WidgetText::from(design::mono_bold("▴ Back to top", 9.5_f32))
                         .into_galley(
                             ui,
                             Some(egui::TextWrapMode::Extend),
@@ -440,22 +601,29 @@ pub(super) fn drawer_scroll_body(
                             egui::TextStyle::Small,
                         );
                     let gsz = galley.size();
-                    let pill_w = (gsz.x + 12.0_f32).ceil();
-                    let pill_h = 17.0_f32;
-                    let pill_rect = egui::Rect::from_min_size(
-                        pos2(vp.center().x - pill_w * 0.5_f32, vp.bottom() - pill_h - 2.0_f32),
-                        vec2(pill_w, pill_h),
+                    let pill_w = (gsz.x + 14.0_f32)
+                        .ceil()
+                        .min((top_rect.width() - 8.0_f32).max(24.0_f32));
+                    let pill_h = 18.0_f32;
+                    let pill_rect = egui::Rect::from_center_size(
+                        pos2(top_rect.center().x, top_rect.center().y - 0.5_f32),
+                        vec2(pill_w.max(24.0_f32), pill_h),
                     );
+                    let hit_rect = egui::Rect::from_center_size(
+                        pill_rect.center(),
+                        vec2(
+                            (pill_w + 10.0_f32).min(top_rect.width()),
+                            22.0_f32.min(top_rect.height()),
+                        ),
+                    )
+                    .intersect(top_clip);
                     let resp = ui
-                        .interact(pill_rect, nudge_id.with("more-btn"), Sense::click())
+                        .interact(hit_rect, nudge_id.with("top-btn"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Scroll down to see more");
-                    let hovered = resp.hovered();
+                        .on_hover_text("Jump back to the top");
+                    let hovered = resp.hovered() || resp.has_focus();
                     let fill = if hovered {
-                        p.panel.lerp_to_gamma(
-                            p.accent,
-                            if dark { 0.22_f32 } else { 0.14_f32 },
-                        )
+                        dual_wash(p, dark, p.accent)
                     } else {
                         p.field
                     };
@@ -466,13 +634,13 @@ pub(super) fn drawer_scroll_body(
                         p.ink_on(p.muted, fill)
                     };
                     let border = if hovered {
-                        p.border_for(p.accent)
+                        dual_border(p, dark, p.accent)
                     } else {
                         p.border
                     };
                     painter.rect(
                         pill_rect,
-                        egui::CornerRadius::same(8),
+                        egui::CornerRadius::same(9),
                         fill,
                         Stroke::new(0.8_f32, border),
                         egui::StrokeKind::Inside,
@@ -486,15 +654,100 @@ pub(super) fn drawer_scroll_body(
                         ink,
                     );
                     if resp.clicked() {
-                        let step = (vp.height() * 0.65_f32).max(110.0_f32);
-                        let raw = scroll_out.state.offset.y + step;
-                        let next = if max_offset - raw < 24.0_f32 {
-                            max_offset
-                        } else {
-                            raw.min(max_offset)
-                        };
-                        ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
+                        ui.ctx().data_mut(|d| d.insert_temp(nudge_id, 0.0_f32));
                         ui.ctx().request_repaint();
+                    }
+                }
+            }
+
+            // Dedicated non-overlapping solid 28px bottom footer strip strictly below the
+            // scroll viewport (matching `scroll_body_with_footer` so prose is never overlapped)
+            if show_bottom {
+                let bottom_rect = egui::Rect::from_min_max(
+                    pos2(outer_r.left(), scroll_bottom),
+                    outer_r.max,
+                );
+                let bottom_clip = bottom_rect.intersect(outer_r);
+                if bottom_clip.height() >= 1.0_f32 {
+                    let painter = ui.painter().with_clip_rect(bottom_clip);
+                    painter.rect_filled(bottom_rect, 0.0_f32, panel_bg);
+                    if next_bottom && bottom_clip.height() >= 18.0_f32 {
+                        painter.line_segment(
+                            [
+                                pos2(bottom_rect.left(), bottom_rect.top() + 0.5_f32),
+                                pos2(bottom_rect.right(), bottom_rect.top() + 0.5_f32),
+                            ],
+                            Stroke::new(1.0_f32, p.border),
+                        );
+                        let galley = egui::WidgetText::from(design::mono_bold("▾ More", 9.5_f32))
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Small,
+                            );
+                        let gsz = galley.size();
+                        let pill_w = (gsz.x + 14.0_f32)
+                            .ceil()
+                            .min((bottom_rect.width() - 8.0_f32).max(24.0_f32));
+                        let pill_h = 18.0_f32;
+                        let pill_rect = egui::Rect::from_center_size(
+                            pos2(bottom_rect.center().x, bottom_rect.center().y + 0.5_f32),
+                            vec2(pill_w.max(24.0_f32), pill_h),
+                        );
+                        let hit_h = 24.0_f32.min((bottom_rect.height() - 2.0_f32).max(22.0_f32));
+                        let hit_rect = egui::Rect::from_center_size(
+                            pill_rect.center(),
+                            vec2((pill_w + 10.0_f32).min(bottom_rect.width()), hit_h),
+                        )
+                        .intersect(bottom_clip);
+                        let resp = ui
+                            .interact(hit_rect, nudge_id.with("more-btn"), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Scroll down to see more");
+                        let hovered = resp.hovered() || resp.has_focus();
+                        let fill = if hovered {
+                            dual_wash(p, dark, p.accent)
+                        } else {
+                            p.field
+                        };
+                        let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
+                        let ink = if hovered {
+                            p.ink_on(p.accent, fill)
+                        } else {
+                            p.ink_on(p.muted, fill)
+                        };
+                        let border = if hovered {
+                            dual_border(p, dark, p.accent)
+                        } else {
+                            p.border
+                        };
+                        painter.rect(
+                            pill_rect,
+                            egui::CornerRadius::same(9),
+                            fill,
+                            Stroke::new(0.8_f32, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(
+                                pill_rect.center().x - gsz.x * 0.5_f32,
+                                pill_rect.center().y - gsz.y * 0.5_f32,
+                            ),
+                            galley,
+                            ink,
+                        );
+                        if resp.clicked() {
+                            let step = (scroll_h * 0.65_f32).max(110.0_f32);
+                            let raw = offset_y + step;
+                            let next = if real_max_offset - raw < 24.0_f32 {
+                                scroll_max_offset
+                            } else {
+                                raw.min(scroll_max_offset)
+                            };
+                            ui.ctx().data_mut(|d| d.insert_temp(nudge_id, next));
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -1154,7 +1407,7 @@ fn heading_with_link(
                             } else {
                                 p.hairline
                             };
-                            let painter = ui.painter().with_clip_rect(pr);
+                            let painter = ui.painter().with_clip_rect(pr.intersect(ui.clip_rect()));
                             painter.rect(
                                 pr,
                                 6.0_f32,
@@ -1575,6 +1828,83 @@ fn micro_source_tag(ui: &mut Ui, label: &str, tone: Color32) {
         galley,
         ink,
     );
+}
+
+fn entry_semantic_micro_tag(entry: &Entry, p: theme::Palette) -> Option<(&'static str, Color32)> {
+    match entry.kind.as_str() {
+        "reply" | "request_reply" => Some(("REPLY", p.accent)),
+        "invitation" => Some(("INVITE", p.amber)),
+        "invitation_response" => {
+            if entry
+                .summary
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("declined")
+            {
+                Some(("DECLINED", CORAL))
+            } else {
+                Some(("JOINED", theme::GREEN))
+            }
+        }
+        "message"
+            if !entry.actor.eq_ignore_ascii_case("user")
+                && !entry.target.is_empty()
+                && !entry.target.eq_ignore_ascii_case("user")
+                && entry.target != entry.actor =>
+        {
+            Some(("PEER", TEAL))
+        }
+        "agreement_proposed" | "contribution_proposal" => Some(("PROPOSE", p.purple)),
+        "agreement_response" => {
+            let lower = entry.summary.trim_start().to_ascii_lowercase();
+            let tone = if lower.starts_with("agreement dissent") || lower.contains("dissent") {
+                CORAL
+            } else if lower.starts_with("agreement withdraw") || lower.contains("withdr") {
+                p.muted
+            } else if lower.starts_with("agreement endorse") || lower.contains("endorse") {
+                theme::GREEN
+            } else {
+                p.purple
+            };
+            Some(("AGREE", tone))
+        }
+        "package_review" => {
+            let lower = entry.summary.trim_start().to_ascii_lowercase();
+            let tone = if lower.starts_with("review concern") {
+                CORAL
+            } else if lower.starts_with("review inconclusive") {
+                p.amber
+            } else if lower.starts_with("review supported") {
+                theme::GREEN
+            } else {
+                TEAL
+            };
+            Some(("REVIEW", tone))
+        }
+        "delivery_check" => {
+            let tone = if entry
+                .summary
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("check failed")
+            {
+                CORAL
+            } else {
+                theme::GREEN
+            };
+            Some(("REVIEW", tone))
+        }
+        "user_acceptance" => {
+            let lower = entry.summary.trim_start().to_ascii_lowercase();
+            let tone = if lower.contains("return") || lower.contains("reject") {
+                CORAL
+            } else {
+                theme::GREEN
+            };
+            Some(("REVIEW", tone))
+        }
+        _ => None,
+    }
 }
 
 fn delta_rev_headline(rev: &FileRevision, delta: Option<&DeltaResult>) -> String {
@@ -2280,8 +2610,8 @@ fn entry_row(
                     );
                 }
             }
-            if matches!(entry.kind.as_str(), "reply" | "request_reply") {
-                micro_source_tag(ui, "REPLY", p.accent);
+            if let Some((tag, tone)) = entry_semantic_micro_tag(entry, p) {
+                micro_source_tag(ui, tag, tone);
             }
         });
         let formatted_summary = format_timeline_entry_summary(entry);
@@ -2469,7 +2799,7 @@ fn event(
             };
             let (to_badge, to_tone) = persona::relay_target_badge(&relay.to, view, p);
             let dir_text = format!("{} {to_badge}", clip(from_label, 14));
-            let (kind_lbl, kind_tone) = persona::relay_kind_badge(relay.kind, relay.problem, p);
+            let (kind_lbl, kind_tone) = persona::relay_kind_badge(relay, p);
 
             ui.add_space(10.0_f32);
             editorial_card(ui, Some(if relay.problem { CORAL } else { to_tone }), |ui| {
@@ -2483,7 +2813,7 @@ fn event(
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
                             persona::mini_mono_pill(ui, &dir_text, to_tone, 17.0_f32);
-                            persona::mini_mono_pill(ui, kind_lbl, kind_tone, 17.0_f32);
+                            persona::mini_mono_pill(ui, &kind_lbl, kind_tone, 17.0_f32);
                             if let Some(verdict) = relay.verdict.as_deref().and_then(non_empty) {
                                 let vt = if relay.problem { CORAL } else { theme::GREEN };
                                 persona::mini_mono_pill(ui, &clip(verdict, 18), vt, 17.0_f32);
@@ -2719,75 +3049,102 @@ fn request(
     );
     hairline_divider(ui);
 
-    drawer_scroll_body(ui, ("stage-drawer-request", reference), 4, 24, |ui| {
-    // Persona & Work chips
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
-        if let Some(pid) = &n.persona {
-            if model.persona(pid).is_some() {
-                persona_chip(ui, view, pid, focus);
-            }
-        }
-        if let Some(wid) = &n.work {
-            work_chip(ui, model, wid, focus);
-        }
-    });
+    // Bottom-pinned inline reply composer BEFORE `drawer_scroll_body` so the reply
+    // editor never jumps or scrolls off-screen when request details change height.
+    let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let composer_panel =
+        egui::TopBottomPanel::bottom(egui::Id::new(("drawer-request-composer", reference)))
+            .resizable(false)
+            .default_height(116.0_f32)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
+                left: 0,
+                right: 0,
+                top: 6,
+                bottom: 2,
+            }))
+            .show_inside(ui, |ui| {
+                hairline_divider(ui);
+                section(ui, "Your reply");
+                editorial_card(ui, None, |ui| {
+                    let edit_id = ui.make_persistent_id(("request-reply", reference));
+                    let has_focus = ui.memory(|m| m.has_focus(edit_id));
+                    let shortcut =
+                        egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
+                    let shortcut_send =
+                        has_focus && ui.input_mut(|i| i.consume_shortcut(&shortcut));
 
-    if !n.detail.trim().is_empty() {
-        section(ui, "Details");
-        editorial_card(ui, Some(p.amber), |ui| {
-            drawer_markdown(ui, &n.detail);
-        });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.request_reply)
+                            .id(edit_id)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(8, 6))
+                            .hint_text("Write your response to unblock the team…"),
+                    );
+                    ui.add_space(6.0_f32);
+
+                    let can_send = !view.busy && !state.request_reply.trim().is_empty();
+                    let mut do_send = shortcut_send && can_send;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0_f32, 4.0_f32);
+                        if ui
+                            .add_enabled_ui(can_send, |ui| theme::primary_btn(ui, "Send reply"))
+                            .inner
+                            .clicked()
+                        {
+                            do_send = true;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} to send",
+                                ui.ctx().format_shortcut(&shortcut)
+                            ))
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                        );
+                        if secondary_link(ui, "Full request options ↗").clicked() {
+                            actions.push(Action::OpenTool(Tool::Inbox));
+                        }
+                    });
+
+                    if do_send {
+                        let note = state.request_reply.trim().to_owned();
+                        actions.push(Action::RespondRequest {
+                            request: reference.to_owned(),
+                            note,
+                        });
+                        state.request_reply.clear();
+                    }
+                });
+            });
+    let composer_rect = composer_panel.response.rect;
+    if composer_rect.height() <= avail_before_composer.height() + 0.5_f32
+        && (composer_rect.bottom() - avail_before_composer.bottom()).abs() > 1.0_f32
+    {
+        ui.ctx().request_repaint();
     }
 
-    // Direct Inline Reply Composer
-    section(ui, "Your reply");
-    editorial_card(ui, None, |ui| {
-        let edit_id = ui.make_persistent_id(("request-reply", reference));
-        let has_focus = ui.memory(|m| m.has_focus(edit_id));
-        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
-        let shortcut_send = has_focus && ui.input_mut(|i| i.consume_shortcut(&shortcut));
-
-        ui.add(
-            egui::TextEdit::multiline(&mut state.request_reply)
-                .id(edit_id)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .margin(egui::Margin::symmetric(8, 6))
-                .hint_text("Write your response to unblock the team…"),
-        );
-        ui.add_space(6.0_f32);
-
-        let can_send = !view.busy && !state.request_reply.trim().is_empty();
-        let mut do_send = shortcut_send && can_send;
+    drawer_scroll_body(ui, ("stage-drawer-request", reference), 4, 24, |ui| {
+        // Persona & Work chips
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0_f32, 4.0_f32);
-            if ui
-                .add_enabled_ui(can_send, |ui| theme::primary_btn(ui, "Send reply"))
-                .inner
-                .clicked()
-            {
-                do_send = true;
+            ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+            if let Some(pid) = &n.persona {
+                if model.persona(pid).is_some() {
+                    persona_chip(ui, view, pid, focus);
+                }
             }
-            ui.label(
-                RichText::new(format!("{} to send", ui.ctx().format_shortcut(&shortcut)))
-                    .monospace()
-                    .size(10.0_f32)
-                    .color(p.muted),
-            );
-            if secondary_link(ui, "Full request options ↗").clicked() {
-                actions.push(Action::OpenTool(Tool::Inbox));
+            if let Some(wid) = &n.work {
+                work_chip(ui, model, wid, focus);
             }
         });
 
-        if do_send {
-            let note = state.request_reply.trim().to_owned();
-            actions.push(Action::RespondRequest {
-                request: reference.to_owned(),
-                note,
+        if !n.detail.trim().is_empty() {
+            section(ui, "Details");
+            editorial_card(ui, Some(p.amber), |ui| {
+                drawer_markdown(ui, &n.detail);
             });
-            state.request_reply.clear();
         }
-    });
     });
 }

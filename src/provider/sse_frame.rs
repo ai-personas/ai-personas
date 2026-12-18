@@ -203,53 +203,6 @@ impl SseFrameParser {
         Ok(None)
     }
 
-    /// Zero-allocation fast-path for complete single-line `data: ...\n\n` (or `\r\n\r\n`)
-    /// frames. Returns `Ok(Some(borrowed_data))` tied directly to `'b` (releasing `&mut self`
-    /// immediately), or `Ok(None)` when the caller should fall back to `next_event`.
-    pub(super) fn try_next_direct_data<'b>(
-        &mut self,
-        remaining: &mut &'b [u8],
-    ) -> Result<Option<&'b str>, SseFrameError> {
-        if !self.line.is_empty()
-            || self.saw_data
-            || self.event_name.is_some()
-            || !remaining.starts_with(b"data:")
-        {
-            return Ok(None);
-        }
-        let Some(nl) = remaining.iter().position(|&b| b == b'\n') else {
-            return Ok(None);
-        };
-        let advance = if remaining.get(nl + 1) == Some(&b'\n') {
-            nl + 2
-        } else if remaining.get(nl + 1) == Some(&b'\r') && remaining.get(nl + 2) == Some(&b'\n') {
-            nl + 3
-        } else {
-            return Ok(None);
-        };
-        let new_frame_bytes = self.frame_bytes.saturating_add(advance);
-        if new_frame_bytes > self.max_frame_bytes {
-            let allowed = self.max_frame_bytes.saturating_sub(self.frame_bytes);
-            *remaining = &remaining[allowed.saturating_add(1).min(remaining.len())..];
-            self.frame_bytes = self.max_frame_bytes + 1;
-            return Err(SseFrameError::FrameLimitExceeded);
-        }
-        let line_end = if nl > 0 && remaining[nl - 1] == b'\r' {
-            nl - 1
-        } else {
-            nl
-        };
-        let mut val_bytes = &remaining[5..line_end];
-        if val_bytes.first() == Some(&b' ') {
-            val_bytes = &val_bytes[1..];
-        }
-        let data = std::str::from_utf8(val_bytes).map_err(|_| SseFrameError::InvalidUtf8)?;
-        *remaining = &remaining[advance..];
-        self.first_line = false;
-        self.frame_bytes = 0;
-        Ok(Some(data))
-    }
-
     fn step_to_ready(&mut self, remaining: &mut &[u8]) -> Result<bool, SseFrameError> {
         while !remaining.is_empty() {
             if let Some(nl) = remaining.iter().position(|&b| b == b'\n') {

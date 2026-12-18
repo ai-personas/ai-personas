@@ -21,7 +21,7 @@ $binaries = @(
     "personas-desktop.exe",
     "ai-personas.exe",
     "personas-auth.exe",
-    "personas-provider.exe",
+    "personas-provider.exe"
 )
 
 foreach ($name in $binaries) {
@@ -80,7 +80,7 @@ The bundle includes the three runtime helper executables (`ai-personas.exe`, `pe
 
 For CLI usage, run `bin\ai-personas.exe --help` or `bin\ai-personas.exe neural --help`.
 
-[Desktop guide](https://github.com/ai-personas/ai-personas-runtime/blob/main/docs/desktop.md)
+[AI Personas Design](https://github.com/ai-personas/ai-personas-design)
 '@
 [System.IO.File]::WriteAllText(
     (Join-Path $OutputDir "README.md"),

@@ -39,6 +39,23 @@ pub(super) struct KicadReport {
     pub(super) errors: usize,
     pub(super) warnings: usize,
     pub(super) unconnected: usize,
+    pub(super) saw_end_of_report: bool,
+    pub(super) declared_total: Option<usize>,
+    pub(super) parse_mismatch: bool,
+}
+
+fn parse_first_usize(s: &str) -> Option<usize> {
+    let mut started = false;
+    let mut val = 0_usize;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            started = true;
+            val = val.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+        } else if started {
+            break;
+        }
+    }
+    started.then_some(val)
 }
 
 pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
@@ -46,17 +63,22 @@ pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
     let head_lower = head.to_ascii_lowercase();
     let looks_kicad = head_lower.contains("drc report")
         || head_lower.contains("erc report")
+        || head_lower.contains("erc messages:")
         || (head_lower.contains("found ")
-            && (head_lower.contains("drc violations") || head_lower.contains("unconnected")))
+            && (head_lower.contains("drc violation")
+                || head_lower.contains("drc error")
+                || head_lower.contains("unconnected")
+                || head_lower.contains("footprint error")))
         || text.lines().take(80).any(|l| {
             let t = l.trim();
-            t.starts_with('[') && t.contains("]: ")
+            (t.starts_with('[') && t.contains("]: "))
+                || (t.starts_with("ErrType(") && t.contains("):"))
         });
     if !looks_kicad {
         return None;
     }
 
-    let mut kind = if head_lower.contains("erc report") {
+    let mut kind = if head_lower.contains("erc report") || head_lower.contains("erc messages:") {
         "ERC Report".to_owned()
     } else if head_lower.contains("drc report") {
         "DRC Report".to_owned()
@@ -68,6 +90,11 @@ pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
     let mut current_sheet: Option<String> = None;
     let mut in_unconnected_section = false;
     let mut violations: Vec<KicadViolation> = Vec::new();
+    let mut saw_end_of_report = false;
+    let mut declared_drc: Option<usize> = None;
+    let mut declared_unconnected: Option<usize> = None;
+    let mut declared_footprint: Option<usize> = None;
+    let mut declared_erc: Option<usize> = None;
 
     for (idx, raw) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -75,8 +102,8 @@ pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("** ") && trimmed.ends_with(" **") && trimmed.len() > 6 {
-            let inner = trimmed[3..trimmed.len() - 3].trim();
+        if let Some(after_stars) = trimmed.strip_prefix("**") {
+            let inner = after_stars.trim_end_matches('*').trim();
             let low = inner.to_ascii_lowercase();
             if let Some(rest) = inner
                 .strip_prefix("Drc report for ")
@@ -86,13 +113,55 @@ pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
                 target = rest.trim().to_owned();
             } else if let Some(rest) = inner.strip_prefix("Created on ") {
                 created = rest.trim().to_owned();
+            } else if let Some(pos) = low.find("erc messages:") {
+                kind = "ERC Report".to_owned();
+                in_unconnected_section = false;
+                if let Some(n) = parse_first_usize(&inner[pos + "erc messages:".len()..]) {
+                    declared_erc = Some(n);
+                    saw_end_of_report = true;
+                }
+            } else if low.starts_with("found ") {
+                let count = parse_first_usize(&inner["found ".len()..]);
+                if low.contains("unconnected") {
+                    in_unconnected_section = true;
+                    if let Some(n) = count {
+                        declared_unconnected =
+                            Some(declared_unconnected.unwrap_or(0).saturating_add(n));
+                    }
+                } else if low.contains("footprint error") {
+                    in_unconnected_section = false;
+                    if let Some(n) = count {
+                        declared_footprint =
+                            Some(declared_footprint.unwrap_or(0).saturating_add(n));
+                    }
+                } else if low.contains("drc violation") || low.contains("drc error") {
+                    in_unconnected_section = false;
+                    if let Some(n) = count {
+                        declared_drc = Some(declared_drc.unwrap_or(0).saturating_add(n));
+                    }
+                }
+            } else if low.contains("end of report") {
+                in_unconnected_section = false;
+                saw_end_of_report = true;
             } else if low.contains("unconnected") {
                 in_unconnected_section = true;
-            } else if low.contains("drc violations")
-                || low.contains("footprint errors")
-                || low.contains("end of report")
+            } else if low.contains("drc violation")
+                || low.contains("drc error")
+                || low.contains("footprint error")
             {
                 in_unconnected_section = false;
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("ERC messages:")
+            .or_else(|| trimmed.strip_prefix("Erc messages:"))
+        {
+            kind = "ERC Report".to_owned();
+            in_unconnected_section = false;
+            if let Some(n) = parse_first_usize(rest) {
+                declared_erc = Some(n);
+                saw_end_of_report = true;
             }
             continue;
         }
@@ -110,6 +179,34 @@ pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
         if let Some(sheet) = trimmed.strip_prefix("***** Sheet ") {
             current_sheet = Some(sheet.trim().to_owned());
             continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("ErrType(") {
+            if let Some((num_part, after_close)) = rest.split_once("):") {
+                let code_num = num_part.trim();
+                if !code_num.is_empty() {
+                    let code = format!("ErrType({code_num})");
+                    let title = after_close.trim().to_owned();
+                    let title_low = title.to_ascii_lowercase();
+                    let default_sev =
+                        if in_unconnected_section || title_low.contains("unconnected") {
+                            ViolationSeverity::Unconnected
+                        } else if title_low.contains("error") {
+                            ViolationSeverity::Error
+                        } else {
+                            ViolationSeverity::Warning
+                        };
+                    violations.push(KicadViolation {
+                        code,
+                        title,
+                        severity: default_sev,
+                        sheet: current_sheet.clone(),
+                        rule: None,
+                        locations: Vec::new(),
+                        line: line_no,
+                    });
+                    continue;
+                }
+            }
         }
         if trimmed.starts_with('[') {
             if let Some(close) = trimmed.find("]:") {
@@ -184,6 +281,23 @@ pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
         .filter(|v| v.severity == ViolationSeverity::Unconnected)
         .count();
 
+    let declared_total = if declared_drc.is_some()
+        || declared_unconnected.is_some()
+        || declared_footprint.is_some()
+        || declared_erc.is_some()
+    {
+        Some(
+            declared_drc
+                .unwrap_or(0)
+                .saturating_add(declared_unconnected.unwrap_or(0))
+                .saturating_add(declared_footprint.unwrap_or(0))
+                .saturating_add(declared_erc.unwrap_or(0)),
+        )
+    } else {
+        None
+    };
+    let parse_mismatch = declared_total.is_some_and(|declared| declared != violations.len());
+
     Some(KicadReport {
         kind,
         target,
@@ -192,6 +306,9 @@ pub(super) fn parse_kicad_report(text: &str) -> Option<KicadReport> {
         errors,
         warnings,
         unconnected,
+        saw_end_of_report,
+        declared_total,
+        parse_mismatch,
     })
 }
 

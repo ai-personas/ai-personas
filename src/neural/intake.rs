@@ -31,6 +31,9 @@ pub struct Page {
 /// Call inside one inspection snapshot. Opening facts belong to version one,
 /// even if someone has since amended, closed or reopened the activity.
 pub fn inspect(db: &Connection, work: &str, page: &Page) -> Result<Value> {
+    if page.page_size == 0 {
+        return Err(failure("Use a positive intake page size"));
+    }
     let original = store::exact(db, &format!("work:{work}@1"))?;
     let created: String = db.query_row(
         "SELECT strftime('%Y-%m-%d %H:%M:%S UTC',created,'unixepoch') FROM versions

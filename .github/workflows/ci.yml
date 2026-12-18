@@ -212,7 +212,7 @@ jobs:
             test -f "${bundle_dir}/share/applications/org.ai-personas.desktop.desktop"
           fi
 
-          for bin in ai-personas personas-auth personas-provider personas-session; do
+          for bin in ai-personas personas-auth personas-provider; do
             test -x "${bin_dir}/${bin}"
             "${bin_dir}/${bin}" --help >/dev/null
           done
@@ -242,7 +242,7 @@ jobs:
           $bundleDir = "dist\ai-personas-$env:PLATFORM"
           $binDir = Join-Path $bundleDir "bin"
           if (-not (Test-Path (Join-Path $bundleDir "Personas.cmd"))) { throw "Missing Personas.cmd" }
-          foreach ($bin in @("ai-personas.exe", "personas-auth.exe", "personas-provider.exe", "personas-session.exe")) {
+          foreach ($bin in @("ai-personas.exe", "personas-auth.exe", "personas-provider.exe")) {
             $exe = Join-Path $binDir $bin
             if (-not (Test-Path $exe)) { throw "Missing $exe" }
             & $exe --help | Out-Null
@@ -294,7 +294,6 @@ jobs:
             /usr/bin/ai-personas neural --help >/dev/null
             /opt/ai-personas/bin/personas-auth --help >/dev/null
             /opt/ai-personas/bin/personas-provider --help >/dev/null
-            /opt/ai-personas/bin/personas-session --help >/dev/null
             test -x /usr/bin/personas-desktop
             test -f /usr/share/applications/org.ai-personas.desktop.desktop
             test -f /usr/share/icons/hicolor/scalable/apps/org.ai-personas.desktop.svg

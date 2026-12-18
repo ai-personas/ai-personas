@@ -1,12 +1,13 @@
 //! Files selected from the workspace and the runtime's portable computation interface.
 pub(crate) mod open;
-pub(crate) mod bundle;
+pub mod bundle;
 pub(crate) mod stage;
 use super::{failure, store, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -84,21 +85,71 @@ impl Read for WorkspaceEntry {
 
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_LIST_ENTRIES: usize = 10_000;
+const MAX_DIRECT_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FIND_EXCERPT_BYTES: usize = 240;
+const MAX_FIND_MATCHES: usize = 100;
+const MAX_RECORDED_WALK_ERRORS: usize = 32;
+
+fn push_walk_error(errors: &mut Vec<String>, total: &mut usize, message: String) {
+    *total = total.saturating_add(1);
+    if errors.len() < MAX_RECORDED_WALK_ERRORS {
+        errors.push(message);
+    }
+}
 
 /// Walk from the open workspace directory. A rename or symlink substitution
 /// cannot redirect a later path component to an unrelated host file.
 pub(super) fn read_file(directory: &Path, name: &str) -> Result<(PathBuf, Vec<u8>)> {
-    let (path, mut file) = open_entry(directory, name)?;
+    let (path, file) = open_entry(directory, name)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(failure(
+            "The selected workspace entry is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_DIRECT_READ_BYTES {
+        return Err(failure(format!(
+            "Workspace file {name:?} is {} bytes, exceeding the {} MiB direct-read cap ({} bytes); inspect it in bounded ranges or via command.local",
+            meta.len(),
+            MAX_DIRECT_READ_BYTES / (1024 * 1024),
+            MAX_DIRECT_READ_BYTES
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DIRECT_READ_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DIRECT_READ_BYTES {
+        return Err(failure(format!(
+            "Workspace file {name:?} exceeded the {} MiB direct-read cap ({} bytes) while reading; inspect it in bounded ranges or via command.local",
+            MAX_DIRECT_READ_BYTES / (1024 * 1024),
+            MAX_DIRECT_READ_BYTES
+        )));
+    }
+    Ok((path, bytes))
+}
+
+/// Stream SHA-256 and byte length of a regular workspace file through anchored descriptors
+/// without reading the entire file into RAM.
+pub(super) fn hash_file_streaming(directory: &Path, name: &str) -> Result<(String, u64)> {
+    let (_, mut file) = open_entry(directory, name)?;
     if !file.metadata()?.is_file() {
         return Err(failure(
             "The selected workspace entry is not a regular file",
         ));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok((path, bytes))
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hex::encode(hasher.finalize()), total))
 }
 
 fn open_entry(directory: &Path, name: &str) -> Result<(PathBuf, WorkspaceEntry)> {
@@ -602,7 +653,14 @@ pub(crate) fn open_root_dir(root: &Path) -> Result<WorkspaceEntry> {
     }
 }
 
-fn open_child_dir(parent: &WorkspaceEntry, name: &OsStr) -> Result<Option<WorkspaceEntry>> {
+enum OpenChild<T> {
+    Opened(T),
+    Missing,
+    Symlink,
+    Unreadable(String),
+}
+
+fn open_child_dir(parent: &WorkspaceEntry, name: &OsStr) -> Result<OpenChild<WorkspaceEntry>> {
     #[cfg(unix)]
     {
         let c = CString::new(name.as_bytes())?;
@@ -614,41 +672,40 @@ fn open_child_dir(parent: &WorkspaceEntry, name: &OsStr) -> Result<Option<Worksp
         let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
         if fd < 0 {
             let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES)
-            ) {
-                return Ok(None);
-            }
-            return Err(err.into());
+            return match err.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => Ok(OpenChild::Missing),
+                Some(libc::ELOOP) => Ok(OpenChild::Symlink),
+                Some(libc::EACCES | libc::EPERM | libc::EIO | libc::ENAMETOOLONG) => {
+                    Ok(OpenChild::Unreadable(err.to_string()))
+                }
+                _ => Err(err.into()),
+            };
         }
-        Ok(Some(unsafe { File::from_raw_fd(fd) }))
+        Ok(OpenChild::Opened(unsafe { File::from_raw_fd(fd) }))
     }
     #[cfg(not(unix))]
     {
         let path = parent.dir_path()?.join(name);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
-                if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_dir() {
-                    Ok(None)
+                if crate::platform::is_reparse_or_symlink(&meta) {
+                    Ok(OpenChild::Symlink)
+                } else if !meta.is_dir() {
+                    Ok(OpenChild::Missing)
                 } else {
-                    Ok(Some(WorkspaceEntry::Dir(path)))
+                    Ok(OpenChild::Opened(WorkspaceEntry::Dir(path)))
                 }
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                Ok(None)
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(OpenChild::Missing),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(OpenChild::Unreadable(err.to_string()))
             }
             Err(err) => Err(err.into()),
         }
     }
 }
 
-fn open_child_file(parent: &WorkspaceEntry, name: &OsStr) -> Result<Option<File>> {
+fn open_child_file(parent: &WorkspaceEntry, name: &OsStr) -> Result<OpenChild<File>> {
     #[cfg(unix)]
     {
         let c = CString::new(name.as_bytes())?;
@@ -656,65 +713,98 @@ fn open_child_file(parent: &WorkspaceEntry, name: &OsStr) -> Result<Option<File>
         let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
         if fd < 0 {
             let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES | libc::EISDIR)
-            ) {
-                return Ok(None);
-            }
-            return Err(err.into());
+            return match err.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR | libc::EISDIR) => Ok(OpenChild::Missing),
+                Some(libc::ELOOP) => Ok(OpenChild::Symlink),
+                Some(libc::EACCES | libc::EPERM | libc::EIO | libc::ENAMETOOLONG) => {
+                    Ok(OpenChild::Unreadable(err.to_string()))
+                }
+                _ => Err(err.into()),
+            };
         }
-        Ok(Some(unsafe { File::from_raw_fd(fd) }))
+        Ok(OpenChild::Opened(unsafe { File::from_raw_fd(fd) }))
     }
     #[cfg(not(unix))]
     {
         let path = parent.dir_path()?.join(name);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
-                if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
-                    return Ok(None);
+                if crate::platform::is_reparse_or_symlink(&meta) {
+                    return Ok(OpenChild::Symlink);
+                }
+                if !meta.is_file() {
+                    return Ok(OpenChild::Missing);
                 }
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                return Ok(None);
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(OpenChild::Missing),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(OpenChild::Unreadable(err.to_string()));
             }
             Err(err) => return Err(err.into()),
         }
         match File::open(&path) {
-            Ok(file) => Ok(Some(file)),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                Ok(None)
+            Ok(file) => Ok(OpenChild::Opened(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(OpenChild::Missing),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(OpenChild::Unreadable(err.to_string()))
             }
             Err(err) => Err(err.into()),
         }
     }
 }
 
-fn validate_relative_file_path(path: &str) -> Result<()> {
+/// Normalize a workspace-relative file path to canonical forward-slash form,
+/// rejecting absolute paths, traversal (`..`), backslashes, NUL bytes, trailing
+/// slashes, and empty paths.
+pub fn normalize_relative_path(path: &str) -> Result<String> {
     if path.is_empty()
         || path.contains(['\0', '\\'])
-        || path.split('/').any(|c| matches!(c, "" | "." | ".."))
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || Path::new(path).is_absolute()
     {
         return Err(failure(format!(
             "Choose a relative file path inside the workspace: {path:?}"
         )));
     }
+    let mut parts = Vec::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(part) => {
+                let s = part
+                    .to_str()
+                    .ok_or_else(|| failure("Workspace path must be valid UTF-8"))?;
+                if s.is_empty() {
+                    return Err(failure(format!(
+                        "Choose a relative file path inside the workspace: {path:?}"
+                    )));
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(failure(format!(
+                    "Choose a relative file path inside the workspace: {path:?}"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(failure(format!(
+            "Choose a relative file path inside the workspace: {path:?}"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_relative_file_path(path: &str) -> Result<()> {
+    let _ = normalize_relative_path(path)?;
     Ok(())
 }
 
 fn split_parent_leaf(path: &str) -> Result<(Vec<&str>, &str)> {
     validate_relative_file_path(path)?;
-    let mut parts: Vec<&str> = path.split('/').collect();
+    let mut parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
     let leaf = parts
         .pop()
         .ok_or_else(|| failure("Choose a relative file path inside the workspace"))?;
@@ -729,10 +819,16 @@ struct ListEntry {
 }
 
 struct ListCtx {
+    recursive: bool,
     max_depth: usize,
     include_hidden: bool,
     entries: Vec<ListEntry>,
     truncated: bool,
+    skipped_symlinks: usize,
+    skipped_depth_limit: usize,
+    skipped_unreadable: usize,
+    errors: Vec<String>,
+    walk_errors_total: usize,
 }
 
 fn walk_list(
@@ -742,8 +838,21 @@ fn walk_list(
     depth: usize,
     ctx: &mut ListCtx,
 ) -> Result<()> {
+    let raw_entries = match directory_entries(dir_fd) {
+        Ok(entries) => entries,
+        Err(err) if depth > 1 => {
+            ctx.skipped_unreadable += 1;
+            push_walk_error(
+                &mut ctx.errors,
+                &mut ctx.walk_errors_total,
+                format!("{prefix}: {err}"),
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let mut items: Vec<(OsString, EntryKind, Option<u64>)> = Vec::new();
-    for entry in directory_entries(dir_fd)? {
+    for entry in raw_entries {
         let name = entry.name;
         if !ctx.include_hidden && is_hidden_name(&name) {
             continue;
@@ -753,9 +862,23 @@ fn walk_list(
             continue;
         }
         let bytes = if kind.is_file() {
-            match entry_file_len(dir_fd, &name)? {
-                Some(len) => Some(len),
-                None => continue,
+            match entry_file_len(dir_fd, &name) {
+                Ok(Some(len)) => Some(len),
+                Ok(None) => continue,
+                Err(err) => {
+                    let display = if prefix.is_empty() {
+                        name.to_string_lossy().into_owned()
+                    } else {
+                        format!("{prefix}/{}", name.to_string_lossy())
+                    };
+                    ctx.skipped_unreadable += 1;
+                    push_walk_error(
+                        &mut ctx.errors,
+                        &mut ctx.walk_errors_total,
+                        format!("{display}: {err}"),
+                    );
+                    None
+                }
             }
         } else {
             None
@@ -789,12 +912,32 @@ fn walk_list(
             utf8_name,
             bytes,
         });
-        if kind.is_dir() && depth < ctx.max_depth {
-            if let Some(child) = open_child_dir(dir_fd, &name)? {
-                walk_list(&child, &display, utf8_name, depth + 1, ctx)?;
-                if ctx.truncated {
-                    return Ok(());
+        if kind.is_symlink() {
+            ctx.skipped_symlinks += 1;
+        } else if kind.is_dir() {
+            if depth < ctx.max_depth {
+                match open_child_dir(dir_fd, &name)? {
+                    OpenChild::Opened(child) => {
+                        walk_list(&child, &display, utf8_name, depth + 1, ctx)?;
+                        if ctx.truncated {
+                            return Ok(());
+                        }
+                    }
+                    OpenChild::Missing => {}
+                    OpenChild::Symlink => {
+                        ctx.skipped_symlinks += 1;
+                    }
+                    OpenChild::Unreadable(msg) => {
+                        ctx.skipped_unreadable += 1;
+                        push_walk_error(
+                            &mut ctx.errors,
+                            &mut ctx.walk_errors_total,
+                            format!("{display}: {msg}"),
+                        );
+                    }
                 }
+            } else if ctx.recursive {
+                ctx.skipped_depth_limit += 1;
             }
         }
     }
@@ -810,20 +953,35 @@ pub fn list(
     max_depth: Option<usize>,
     include_hidden: bool,
 ) -> Result<Value> {
+    let started = std::time::Instant::now();
     let (selected, opened) = open_entry(directory, subpath)?;
     if !opened.metadata()?.is_dir() {
         return Err(failure("Choose a directory to list"));
     }
     let effective_max = if recursive {
-        max_depth.unwrap_or(MAX_WALK_DEPTH).clamp(1, MAX_WALK_DEPTH)
+        match max_depth {
+            Some(depth) if depth == 0 || depth > MAX_WALK_DEPTH => {
+                return Err(failure(format!(
+                    "workspace.list max_depth must be between 1 and {MAX_WALK_DEPTH} (got {depth})"
+                )));
+            }
+            Some(depth) => depth,
+            None => MAX_WALK_DEPTH,
+        }
     } else {
         1
     };
     let mut ctx = ListCtx {
+        recursive,
         max_depth: effective_max,
         include_hidden,
         entries: Vec::new(),
         truncated: false,
+        skipped_symlinks: 0,
+        skipped_depth_limit: 0,
+        skipped_unreadable: 0,
+        errors: Vec::new(),
+        walk_errors_total: 0,
     };
     walk_list(&opened, "", true, 1, &mut ctx)?;
     let count = ctx.entries.len();
@@ -844,14 +1002,28 @@ pub fn list(
             item
         })
         .collect();
+    let end = offset.saturating_add(page.len());
+    let next_offset = (!page.is_empty() && end < count).then_some(end);
+    let errors_truncated = ctx.walk_errors_total > ctx.errors.len();
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut result = json!({
         "directory": selected.strip_prefix(directory)?,
         "entries": page,
         "total": count,
+        "total_is_capped": ctx.truncated,
         "offset": offset,
+        "next_offset": next_offset,
         "recursive": recursive,
         "include_hidden": include_hidden,
         "contents_supplied": false,
+        "lead_only_not_full_read": true,
+        "skipped_symlinks": ctx.skipped_symlinks,
+        "skipped_depth_limit": ctx.skipped_depth_limit,
+        "skipped_unreadable": ctx.skipped_unreadable,
+        "errors": ctx.errors,
+        "walk_errors_total": ctx.walk_errors_total,
+        "errors_truncated": errors_truncated,
+        "elapsed_ms": elapsed_ms,
     });
     if let Some(depth) = max_depth {
         result["max_depth"] = json!(depth);
@@ -907,8 +1079,64 @@ fn with_file_write_lock<T>(
     f()
 }
 
+pub(super) fn normalize_expected_sha256(raw: Option<&str>) -> Option<&str> {
+    raw.map(|s| {
+        let trimmed = s.trim();
+        trimmed.strip_prefix("object:").unwrap_or(trimmed)
+    })
+}
+
+fn is_transient_sqlite_busy(err: &super::Error) -> bool {
+    err.downcast_ref::<rusqlite::Error>().is_some_and(|sql_err| {
+        matches!(
+            sql_err,
+            rusqlite::Error::SqliteFailure(inner, _)
+                if matches!(
+                    inner.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
+}
+
+fn put_bytes_retry_busy(db: &Connection, media: &str, bytes: &[u8]) -> Result<String> {
+    const MAX_ATTEMPTS: usize = 8;
+    static JITTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for attempt in 1..=MAX_ATTEMPTS {
+        match store::put_bytes(db, media, bytes) {
+            Ok(digest) => return Ok(digest),
+            Err(err) if is_transient_sqlite_busy(&err) && attempt < MAX_ATTEMPTS => {
+                let seq = JITTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| u64::from(d.subsec_nanos()))
+                    .unwrap_or(0);
+                let mut mix = nanos
+                    ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ (attempt as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+                mix ^= mix >> 30;
+                mix = mix.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                mix ^= mix >> 27;
+                let cap = 40u64
+                    .saturating_mul((attempt as u64).saturating_add(1))
+                    .min(250);
+                let span = cap.saturating_sub(40).saturating_add(1);
+                let ms = 40u64.saturating_add(mix % span);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("MAX_ATTEMPTS >= 1")
+}
+
 /// Write UTF-8 text atomically strictly inside `root` (creating missing parent
 /// directories via anchored descriptors, refusing symlinks and path traversal).
+///
+/// Enforces optimistic concurrency:
+/// - Absent file requires `expected_sha256.is_none()` and commits with no-clobber (`linkat`).
+/// - Existing file with `overwrite == false` or `expected_sha256.is_some()` requires
+///   exact `expected_sha256 == Some(actual_disk_sha256)`.
 pub fn write_file(
     db: &Connection,
     root: &Path,
@@ -917,7 +1145,10 @@ pub fn write_file(
     overwrite: bool,
     expected_sha256: Option<&str>,
 ) -> Result<Value> {
+    let normalized = normalize_relative_path(path)?;
+    let path = normalized.as_str();
     let (parents, leaf) = split_parent_leaf(path)?;
+    let expected_sha256 = normalize_expected_sha256(expected_sha256);
     with_file_write_lock(root, path, || {
         let root_fd = open_root_dir(root)?;
         let (existed, existing_mode) = match open_relative(&root_fd, Path::new(path)) {
@@ -928,19 +1159,23 @@ pub fn write_file(
                         "The selected workspace entry is not a regular file",
                     ));
                 }
-                if !overwrite {
-                    return Err(failure(format!(
-                        "File {path:?} already exists; set overwrite=true to replace it"
-                    )));
-                }
-                if let Some(expected) = expected_sha256 {
+                if !overwrite || expected_sha256.is_some() {
                     let mut current = Vec::new();
                     file.read_to_end(&mut current)?;
-                    let actual = crate::store::sha256_bytes(&current);
-                    if actual != expected {
-                        return Err(failure(format!(
-                            "File {path:?} changed on disk (expected sha256 {expected}, found {actual})"
-                        )));
+                    let actual_sha256 = crate::store::sha256_bytes(&current);
+                    let actual_bytes = current.len();
+                    match expected_sha256 {
+                        Some(expected) if expected == actual_sha256 => {}
+                        Some(expected) => {
+                            return Err(failure(format!(
+                                "Optimistic concurrency conflict on {path:?}: expected_sha256={expected}, actual_sha256={actual_sha256}, actual_bytes={actual_bytes}"
+                            )));
+                        }
+                        None => {
+                            return Err(failure(format!(
+                                "Optimistic concurrency conflict on {path:?}: file already exists (expected_sha256=none, actual_sha256={actual_sha256}, actual_bytes={actual_bytes}); pass expected_sha256={actual_sha256:?} or overwrite=true to replace it"
+                            )));
+                        }
                     }
                 }
                 #[cfg(unix)]
@@ -954,9 +1189,9 @@ pub fn write_file(
                     .downcast_ref::<io::Error>()
                     .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
             {
-                if expected_sha256.is_some() {
+                if let Some(expected) = expected_sha256 {
                     return Err(failure(format!(
-                        "File {path:?} does not exist to match expected_sha256"
+                        "Optimistic concurrency conflict on {path:?}: expected_sha256={expected}, but file does not exist on disk (actual_sha256=none, actual_bytes=0)"
                     )));
                 }
                 (false, None)
@@ -978,17 +1213,34 @@ pub fn write_file(
         }
         let bytes = text.as_bytes();
         #[cfg(unix)]
-        let mode = Some(existing_mode.unwrap_or(0o644));
+        let mode = Some(existing_mode.unwrap_or_else(|| {
+            if bytes.starts_with(b"#!") {
+                0o755
+            } else {
+                0o644
+            }
+        }));
         #[cfg(not(unix))]
         let mode = {
             let _ = existing_mode;
             None
         };
         let staged = StagedFile::create(&parent, bytes, mode)?;
-        // Persist bytes into SQLite before replacing the host file so DB errors
-        // never leave workspace files mutated out of sync with the store.
-        let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
-        staged.commit(OsStr::new(leaf), existed)?;
+        // Persist content-addressed bytes into SQLite (with bounded SQLITE_BUSY retry)
+        // BEFORE the final atomic disk swap so DB errors never leave disk out of sync.
+        let digest = put_bytes_retry_busy(db, "text/plain; charset=utf-8", bytes)?;
+        if let Err(err) = staged.commit(OsStr::new(leaf), existed) {
+            if !existed && err.kind() == io::ErrorKind::AlreadyExists {
+                if let Ok((_, disk)) = read_file(root, path) {
+                    let actual_sha256 = crate::store::sha256_bytes(&disk);
+                    return Err(failure(format!(
+                        "Optimistic concurrency conflict on {path:?}: file was created concurrently on disk (expected_sha256=none, actual_sha256={actual_sha256}, actual_bytes={})",
+                        disk.len()
+                    )));
+                }
+            }
+            return Err(err.into());
+        }
         parent.sync_all()?;
         Ok(json!({
             "path": path,
@@ -1000,9 +1252,53 @@ pub fn write_file(
     })
 }
 
+/// Pure deterministic exact-text edit helper for both pre-validation and disk execution.
+/// Rejects empty `old_text`, missing `old_text` (reporting whether `new_text` already
+/// exists in `content`), ambiguous multi-matches when `replace_all` is false, and
+/// no-op edits (`updated == content`).
+pub fn apply_exact_edit(
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> Result<String> {
+    if old_text.is_empty() {
+        return Err(failure("old_text must be non-empty"));
+    }
+    let count = content.matches(old_text).count();
+    if count == 0 {
+        let new_present = !new_text.is_empty() && content.contains(new_text);
+        if new_present {
+            return Err(failure(
+                "old_text not found; new_text already exists in the file (the edit may already have been applied)",
+            ));
+        }
+        return Err(failure(
+            "old_text not found (new_text is not present in the file either)",
+        ));
+    }
+    if !replace_all && count > 1 {
+        return Err(failure(format!(
+            "old_text matched {count} times; provide more surrounding context or set replace_all=true"
+        )));
+    }
+    let updated = if replace_all {
+        content.replace(old_text, new_text)
+    } else {
+        content.replacen(old_text, new_text, 1)
+    };
+    if updated == content {
+        return Err(failure(
+            "edit is a no-op (updated content is identical to current content)",
+        ));
+    }
+    Ok(updated)
+}
+
 /// Replace exact UTF-8 text atomically strictly inside `root` (no symlink or
-/// traversal escape). Fails if `old_text` is empty, missing, or ambiguous when
-/// `replace_all` is false.
+/// traversal escape). Checks `expected_sha256` against live disk bytes before
+/// matching `old_text`, rejects no-op edits, and reports whether `new_text` is
+/// already present when `old_text` is missing.
 pub fn edit_file(
     db: &Connection,
     root: &Path,
@@ -1010,11 +1306,15 @@ pub fn edit_file(
     old_text: &str,
     new_text: &str,
     replace_all: bool,
+    expected_sha256: Option<&str>,
 ) -> Result<Value> {
     if old_text.is_empty() {
         return Err(failure("old_text must be non-empty"));
     }
+    let normalized = normalize_relative_path(path)?;
+    let path = normalized.as_str();
     let (parents, leaf) = split_parent_leaf(path)?;
+    let expected_sha256 = normalize_expected_sha256(expected_sha256);
     with_file_write_lock(root, path, || {
         let mut parent = open_root_dir(root)?;
         for part in parents {
@@ -1038,27 +1338,26 @@ pub fn edit_file(
         file.read_to_end(&mut raw)?;
         // Drop the open read handle before replacing the file (required on Windows).
         drop(file);
+        let actual_sha256 = crate::store::sha256_bytes(&raw);
+        let actual_bytes = raw.len();
+        if let Some(expected) = expected_sha256 {
+            if actual_sha256 != expected {
+                return Err(failure(format!(
+                    "Optimistic concurrency conflict editing {path:?}: expected_sha256={expected}, actual_sha256={actual_sha256}, actual_bytes={actual_bytes}"
+                )));
+            }
+        }
         let content = String::from_utf8(raw)
             .map_err(|_| failure(format!("File {path:?} is not valid UTF-8")))?;
         let count = content.matches(old_text).count();
-        if count == 0 {
-            return Err(failure(format!("old_text not found in {path:?}")));
-        }
-        if !replace_all && count > 1 {
-            return Err(failure(format!(
-                "old_text matched {count} times in {path:?}; provide more surrounding context or set replace_all=true"
-            )));
-        }
-        let (updated, replacements) = if replace_all {
-            (content.replace(old_text, new_text), count)
-        } else {
-            (content.replacen(old_text, new_text, 1), 1)
-        };
+        let updated = apply_exact_edit(&content, old_text, new_text, replace_all)
+            .map_err(|err| failure(format!("Cannot edit {path:?}: {err}")))?;
+        let replacements = if replace_all { count } else { 1 };
         let bytes = updated.as_bytes();
         let staged = StagedFile::create(&parent, bytes, mode)?;
-        // Persist bytes into SQLite before replacing the host file so DB errors
-        // never leave workspace files mutated out of sync with the store.
-        let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
+        // Persist content-addressed bytes into SQLite (with bounded SQLITE_BUSY retry)
+        // BEFORE the final atomic disk swap so DB errors never leave disk out of sync.
+        let digest = put_bytes_retry_busy(db, "text/plain; charset=utf-8", bytes)?;
         staged.commit(OsStr::new(leaf), true)?;
         parent.sync_all()?;
         Ok(json!({
@@ -1066,6 +1365,7 @@ pub fn edit_file(
             "replacements": replacements,
             "bytes": bytes.len(),
             "sha256": digest,
+            "previous_sha256": actual_sha256,
             "object": format!("object:{digest}"),
         }))
     })
@@ -1087,9 +1387,9 @@ fn utf8_ceil_boundary(s: &str, min_index: usize) -> usize {
     i
 }
 
-fn line_excerpt(line: &str, match_start: usize, max_bytes: usize) -> String {
+fn line_excerpt(line: &str, match_start: usize, max_bytes: usize) -> (String, bool) {
     if line.len() <= max_bytes {
-        return line.to_owned();
+        return (line.to_owned(), false);
     }
     let half = max_bytes / 2;
     let raw_start = match_start.saturating_sub(half);
@@ -1109,7 +1409,7 @@ fn line_excerpt(line: &str, match_start: usize, max_bytes: usize) -> String {
     if end < line.len() {
         excerpt.push_str("...");
     }
-    excerpt
+    (excerpt, start > 0 || end < line.len())
 }
 
 struct FindCtx<'a> {
@@ -1120,23 +1420,64 @@ struct FindCtx<'a> {
     matches: Vec<Value>,
     truncated: bool,
     files_searched: usize,
+    bytes_searched: u64,
+    skipped_oversized: usize,
+    skipped_binary_or_non_utf8: usize,
+    skipped_symlinks: usize,
+    skipped_depth_limit: usize,
+    skipped_unreadable: usize,
+    errors: Vec<String>,
+    walk_errors_total: usize,
 }
 
 fn search_open_file(file: File, rel_path: &str, ctx: &mut FindCtx<'_>) -> Result<()> {
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            ctx.skipped_unreadable += 1;
+            push_walk_error(
+                &mut ctx.errors,
+                &mut ctx.walk_errors_total,
+                format!("{rel_path}: {err}"),
+            );
+            return Ok(());
+        }
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    if meta.len() > MAX_SEARCH_FILE_BYTES {
+        ctx.skipped_oversized += 1;
         return Ok(());
     }
     let mut buf = Vec::new();
-    file.take(MAX_SEARCH_FILE_BYTES + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_SEARCH_FILE_BYTES || buf.contains(&0) {
+    if let Err(err) = file.take(MAX_SEARCH_FILE_BYTES + 1).read_to_end(&mut buf) {
+        ctx.skipped_unreadable += 1;
+        push_walk_error(
+            &mut ctx.errors,
+            &mut ctx.walk_errors_total,
+            format!("{rel_path}: {err}"),
+        );
+        return Ok(());
+    }
+    if buf.len() as u64 > MAX_SEARCH_FILE_BYTES {
+        ctx.skipped_oversized += 1;
+        return Ok(());
+    }
+    if buf.contains(&0) {
+        ctx.skipped_binary_or_non_utf8 += 1;
         return Ok(());
     }
     let Ok(text) = std::str::from_utf8(&buf) else {
+        ctx.skipped_binary_or_non_utf8 += 1;
         return Ok(());
     };
     ctx.files_searched += 1;
-    for (idx, line) in text.lines().enumerate() {
+    ctx.bytes_searched = ctx.bytes_searched.saturating_add(buf.len() as u64);
+    let mut line_byte_offset = 0usize;
+    for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let found = match ctx.compiled {
             Some(re) => re.find(line).map(|m| m.start()),
             None => line.find(ctx.query),
@@ -1146,12 +1487,17 @@ fn search_open_file(file: File, rel_path: &str, ctx: &mut FindCtx<'_>) -> Result
                 ctx.truncated = true;
                 return Ok(());
             }
+            let (excerpt, excerpt_truncated) =
+                line_excerpt(line, match_start, MAX_FIND_EXCERPT_BYTES);
             ctx.matches.push(json!({
                 "path": rel_path,
                 "line": idx + 1,
-                "excerpt": line_excerpt(line, match_start, MAX_FIND_EXCERPT_BYTES),
+                "byte_offset": line_byte_offset.saturating_add(match_start),
+                "excerpt": excerpt,
+                "excerpt_truncated": excerpt_truncated,
             }));
         }
+        line_byte_offset = line_byte_offset.saturating_add(raw_line.len());
     }
     Ok(())
 }
@@ -1162,14 +1508,31 @@ fn walk_find(
     depth: usize,
     ctx: &mut FindCtx<'_>,
 ) -> Result<()> {
+    let raw_entries = match directory_entries(dir_fd) {
+        Ok(entries) => entries,
+        Err(err) if depth > 0 => {
+            ctx.skipped_unreadable += 1;
+            push_walk_error(
+                &mut ctx.errors,
+                &mut ctx.walk_errors_total,
+                format!("{prefix}: {err}"),
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let mut items: Vec<(OsString, EntryKind)> = Vec::new();
-    for entry in directory_entries(dir_fd)? {
+    for entry in raw_entries {
         let name = entry.name;
         if !ctx.include_hidden && is_hidden_name(&name) {
             continue;
         }
         let kind = entry.kind;
-        if kind.is_symlink() || (!ctx.include_hidden && is_pycache_dir(&name, kind)) {
+        if kind.is_symlink() {
+            ctx.skipped_symlinks += 1;
+            continue;
+        }
+        if !ctx.include_hidden && is_pycache_dir(&name, kind) {
             continue;
         }
         items.push((name, kind));
@@ -1186,13 +1549,43 @@ fn walk_find(
         };
         if kind.is_dir() {
             if depth < MAX_WALK_DEPTH {
-                if let Some(child) = open_child_dir(dir_fd, &name)? {
-                    walk_find(&child, &rel, depth + 1, ctx)?;
+                match open_child_dir(dir_fd, &name)? {
+                    OpenChild::Opened(child) => {
+                        walk_find(&child, &rel, depth + 1, ctx)?;
+                    }
+                    OpenChild::Missing => {}
+                    OpenChild::Symlink => {
+                        ctx.skipped_symlinks += 1;
+                    }
+                    OpenChild::Unreadable(msg) => {
+                        ctx.skipped_unreadable += 1;
+                        push_walk_error(
+                            &mut ctx.errors,
+                            &mut ctx.walk_errors_total,
+                            format!("{rel}: {msg}"),
+                        );
+                    }
                 }
+            } else {
+                ctx.skipped_depth_limit += 1;
             }
         } else if kind.is_file() {
-            if let Some(file) = open_child_file(dir_fd, &name)? {
-                search_open_file(file, &rel, ctx)?;
+            match open_child_file(dir_fd, &name)? {
+                OpenChild::Opened(file) => {
+                    search_open_file(file, &rel, ctx)?;
+                }
+                OpenChild::Missing => {}
+                OpenChild::Symlink => {
+                    ctx.skipped_symlinks += 1;
+                }
+                OpenChild::Unreadable(msg) => {
+                    ctx.skipped_unreadable += 1;
+                    push_walk_error(
+                        &mut ctx.errors,
+                        &mut ctx.walk_errors_total,
+                        format!("{rel}: {msg}"),
+                    );
+                }
             }
         }
     }
@@ -1201,7 +1594,8 @@ fn walk_find(
 
 /// Walk `root` (or `path_prefix` inside `root`) skipping symlinks, hidden
 /// entries by default, binary files, and files > 2 MiB. Returns bounded line
-/// matches capped at `max_matches.clamp(1, 100)`.
+/// matches with explicit validation of `max_matches` (`1..=100`) and honest
+/// scope-skip receipts.
 pub fn find_text(
     root: &Path,
     query: &str,
@@ -1210,14 +1604,20 @@ pub fn find_text(
     include_hidden: bool,
     max_matches: usize,
 ) -> Result<Value> {
+    let started = std::time::Instant::now();
     if query.is_empty() {
         return Err(failure("Provide a non-empty search query"));
+    }
+    if max_matches == 0 || max_matches > MAX_FIND_MATCHES {
+        return Err(failure(format!(
+            "workspace.find max_matches must be between 1 and {MAX_FIND_MATCHES} (got {max_matches})"
+        )));
     }
     let compiled = regex
         .then(|| regex::RegexBuilder::new(query).size_limit(1 << 20).build())
         .transpose()
         .map_err(|e| failure(format!("Invalid regular expression: {e}")))?;
-    let limit = max_matches.clamp(1, 100);
+    let limit = max_matches;
     let root_fd = open_root_dir(root)?;
     let prefix_clean = match path_prefix {
         None | Some("") | Some(".") => String::new(),
@@ -1261,6 +1661,14 @@ pub fn find_text(
         matches: Vec::new(),
         truncated: false,
         files_searched: 0,
+        bytes_searched: 0,
+        skipped_oversized: 0,
+        skipped_binary_or_non_utf8: 0,
+        skipped_symlinks: 0,
+        skipped_depth_limit: 0,
+        skipped_unreadable: 0,
+        errors: Vec::new(),
+        walk_errors_total: 0,
     };
     if start_meta.is_file() {
         #[cfg(unix)]
@@ -1278,6 +1686,8 @@ pub fn find_text(
             "path_prefix must name a directory or regular file inside the workspace",
         ));
     }
+    let errors_truncated = ctx.walk_errors_total > ctx.errors.len();
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(json!({
         "query": query,
         "regex": regex,
@@ -1287,7 +1697,18 @@ pub fn find_text(
         "matches": ctx.matches,
         "match_count": ctx.matches.len(),
         "truncated": ctx.truncated,
+        "lead_only_not_full_read": true,
         "files_searched": ctx.files_searched,
+        "scanned_bytes": ctx.bytes_searched,
+        "skipped_oversized": ctx.skipped_oversized,
+        "skipped_binary_or_non_utf8": ctx.skipped_binary_or_non_utf8,
+        "skipped_symlinks": ctx.skipped_symlinks,
+        "skipped_depth_limit": ctx.skipped_depth_limit,
+        "skipped_unreadable": ctx.skipped_unreadable,
+        "errors": ctx.errors,
+        "walk_errors_total": ctx.walk_errors_total,
+        "errors_truncated": errors_truncated,
+        "elapsed_ms": elapsed_ms,
     }))
 }
 

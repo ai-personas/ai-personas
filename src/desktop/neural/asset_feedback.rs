@@ -11,18 +11,35 @@ use ai_personas::neural::{
 };
 use eframe::egui::{self, RichText, Stroke, Ui};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, sync::mpsc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::mpsc,
+};
 
 const PAGE: usize = 8;
 type Response = Result<Value, String>;
 
-#[derive(Default)]
 struct Draft {
     work: String,
+    kind: String,
     text: String,
     evidence: String,
     reply: Option<(String, String)>,
     request: Option<(String, String)>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            work: String::new(),
+            kind: "note".to_owned(),
+            text: String::new(),
+            evidence: String::new(),
+            reply: None,
+            request: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -89,11 +106,17 @@ impl Window {
             .drafts
             .get_mut(&self.reference)
             .ok_or_else(|| neural::failure("Choose a revision"))?;
+        let kind = match draft.kind.trim() {
+            "warning" => "warning",
+            "resolved" => "resolved",
+            _ => "note",
+        };
         let command = Command::AssetFeedback {
             work: draft.work.clone(),
             feedback: Feedback {
                 reference: self.reference.clone(),
                 text: draft.text.trim().into(),
+                kind: kind.to_owned(),
                 evidence: draft
                     .evidence
                     .split_whitespace()
@@ -213,7 +236,130 @@ impl Window {
                     {
                         ctx.copy_text(self.reference.clone());
                     }
+                    if let Some(peg) = page["pegboard"].as_object() {
+                        design::pill_tag(ui, "Community Pegboard", TEAL, false, true);
+                        if let Some(ancestor) = peg
+                            .get("adapted_from")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if ui
+                                .link(format!("Adapted from {ancestor}"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Open ancestor lineage reference\n{ancestor}"))
+                                .clicked()
+                            {
+                                inspect = Some(ancestor.to_owned());
+                            }
+                        }
+                    } else if self.page.is_some() {
+                        design::pill_tag(ui, "Studio Archive", p.muted, false, false);
+                    }
                 });
+                if let Some(purpose) = page["pegboard"]["purpose"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.add_space(2.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Pegboard purpose: {purpose}"))
+                                .size(theme::SMALL_TEXT)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                }
+                let active_warnings: Vec<Value> = page["active_warnings"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let active_warning_refs: BTreeSet<String> = active_warnings
+                    .iter()
+                    .filter_map(|w| w["reference"].as_str().map(str::to_owned))
+                    .collect();
+                let mut resolve_prefill: Option<(String, String)> = None;
+                if !active_warnings.is_empty() {
+                    ui.add_space(6.0_f32);
+                    let wash = p.wash(theme::CORAL);
+                    let ink = p.ink_on(theme::CORAL, wash);
+                    egui::Frame::new()
+                        .fill(wash)
+                        .stroke(Stroke::new(1.0_f32, p.border_for(theme::CORAL)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                design::pill_tag(
+                                    ui,
+                                    &format!("Enduring Active Warnings ({})", active_warnings.len()),
+                                    theme::CORAL,
+                                    false,
+                                    true,
+                                );
+                                ui.label(
+                                    RichText::new("Pinned across all revisions until resolved")
+                                        .size(11.5_f32)
+                                        .color(ink),
+                                );
+                            });
+                            for (w_idx, w) in active_warnings.iter().enumerate() {
+                                if w_idx > 0 {
+                                    ui.add_space(4.0_f32);
+                                    design::divider_h(ui);
+                                    ui.add_space(4.0_f32);
+                                } else {
+                                    ui.add_space(4.0_f32);
+                                }
+                                let w_ref = s(w, "reference");
+                                let w_author = person_name(
+                                    status,
+                                    s(w, "author"),
+                                    s(w, "author_kind"),
+                                );
+                                let w_asset = s(w, "asset");
+                                let w_text = s(w, "text");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        design::semibold(w_author, 12.5_f32).color(ink),
+                                    );
+                                    if !w_asset.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("on {w_asset}"))
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                    if !w_ref.is_empty()
+                                        && ui
+                                            .small_button("Resolve warning")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "Pre-fill a resolution targeting {w_ref}"
+                                            ))
+                                            .clicked()
+                                    {
+                                        resolve_prefill =
+                                            Some((w_ref.to_owned(), w_author.to_owned()));
+                                    }
+                                });
+                                if !w_text.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(document::excerpt(w_text, 240))
+                                                .size(theme::SMALL_TEXT)
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        });
+                }
                 ui.add_space(6.0_f32);
                 let total = page["total"].as_u64().unwrap_or(0) as usize;
                 let mode_tabs = [
@@ -300,6 +446,11 @@ impl Window {
                 let Some(draft) = self.drafts.get_mut(&self.reference) else {
                     return;
                 };
+                if let Some((w_ref, w_author)) = resolve_prefill {
+                    draft.kind = "resolved".to_owned();
+                    draft.reply = Some((w_ref, w_author));
+                    self.composing = true;
+                }
                 ui.add_enabled_ui(!self.publishing, |ui| {
                     if !self.composing {
                         if total == 0 && self.page.is_some() {
@@ -328,9 +479,25 @@ impl Window {
                                 &work_title(s(report, "work")),
                                 status,
                                 &page["evidence_labels"],
+                                &active_warning_refs,
                             ) {
                                 Some(ReportAction::Inspect(reference)) => inspect = Some(reference),
                                 Some(ReportAction::Reply) => {
+                                    draft.kind = "note".to_owned();
+                                    draft.reply = Some((
+                                        s(report, "reference").into(),
+                                        person_name(
+                                            status,
+                                            s(report, "author"),
+                                            s(report, "author_kind"),
+                                        )
+                                        .into(),
+                                    ));
+                                    self.composing = true;
+                                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                                }
+                                Some(ReportAction::ResolveWarning) => {
+                                    draft.kind = "resolved".to_owned();
                                     draft.reply = Some((
                                         s(report, "reference").into(),
                                         person_name(
@@ -365,12 +532,122 @@ impl Window {
                         }
                         return;
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(design::medium("Kind", theme::SMALL_TEXT).color(p.muted));
+                        let mut kind_sel = match draft.kind.as_str() {
+                            "warning" => "warning",
+                            "resolved" => "resolved",
+                            _ => "note",
+                        };
+                        let kind_tone = match kind_sel {
+                            "warning" => Some(theme::CORAL),
+                            "resolved" => Some(theme::GREEN),
+                            _ => None,
+                        };
+                        if design::segmented_tabs(
+                            ui,
+                            "asset-feedback-kind",
+                            &mut kind_sel,
+                            &[
+                                ("note", "Note", None),
+                                ("warning", "Warning", None),
+                                ("resolved", "Resolved", None),
+                            ],
+                            kind_tone,
+                        ) {
+                            draft.kind = kind_sel.to_owned();
+                            if draft.kind == "resolved" {
+                                let reply_is_active_warning = draft
+                                    .reply
+                                    .as_ref()
+                                    .is_some_and(|(h, _)| active_warning_refs.contains(h));
+                                if !reply_is_active_warning {
+                                    draft.reply = active_warnings.first().and_then(|w| {
+                                        let r = w["reference"].as_str()?;
+                                        let author = person_name(
+                                            status,
+                                            s(w, "author"),
+                                            s(w, "author_kind"),
+                                        );
+                                        Some((r.to_owned(), author.to_owned()))
+                                    });
+                                }
+                            }
+                        }
+                    });
+                    if draft.kind == "warning" {
+                        ui.label(
+                            RichText::new("Enduring warning: stays pinned across all revisions of this asset until explicitly resolved.")
+                                .size(11.5_f32)
+                                .color(p.ink(theme::CORAL)),
+                        );
+                    } else if draft.kind == "resolved" {
+                        if active_warnings.is_empty() {
+                            ui.label(
+                                RichText::new("No active warnings on this asset to resolve.")
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    design::medium("Target warning", theme::SMALL_TEXT)
+                                        .color(p.muted),
+                                );
+                                let selected_ref = draft
+                                    .reply
+                                    .as_ref()
+                                    .filter(|(h, _)| active_warning_refs.contains(h))
+                                    .map(|(h, who)| format!("{who} · {h}"))
+                                    .unwrap_or_else(|| "Choose active warning…".to_owned());
+                                egui::ComboBox::from_id_salt("resolve-warning-target")
+                                    .width(320.0_f32)
+                                    .selected_text(document::excerpt(&selected_ref, 44))
+                                    .show_ui(ui, |ui| {
+                                        for w in &active_warnings {
+                                            let w_ref = s(w, "reference");
+                                            let w_who = person_name(
+                                                status,
+                                                s(w, "author"),
+                                                s(w, "author_kind"),
+                                            );
+                                            let label = format!(
+                                                "{w_who}: {}",
+                                                document::excerpt(s(w, "text"), 48)
+                                            );
+                                            let is_sel = draft
+                                                .reply
+                                                .as_ref()
+                                                .is_some_and(|(h, _)| h == w_ref);
+                                            if ui
+                                                .selectable_label(is_sel, label)
+                                                .on_hover_text(w_ref)
+                                                .clicked()
+                                            {
+                                                draft.reply =
+                                                    Some((w_ref.to_owned(), w_who.to_owned()));
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                    }
+                    ui.add_space(4.0_f32);
                     if let Some((handle, who)) = draft.reply.clone() {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(design::semibold(format!("Reply to {who}"), 14.5_f32).color(p.text))
+                            let heading = if draft.kind == "resolved" {
+                                format!("Resolving warning from {who}")
+                            } else {
+                                format!("Reply to {who}")
+                            };
+                            ui.label(design::semibold(heading, 14.5_f32).color(p.text))
                                 .on_hover_text(handle);
                             if ui
-                                .small_button("Cancel reply")
+                                .small_button(if draft.kind == "resolved" {
+                                    "Clear target"
+                                } else {
+                                    "Cancel reply"
+                                })
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -443,6 +720,10 @@ impl Window {
                             ),
                     );
                     ui.add_space(8.0_f32);
+                    let reply_targets_active_warning = draft
+                        .reply
+                        .as_ref()
+                        .is_some_and(|(h, _)| active_warning_refs.contains(h));
                     let disabled_reason = if busy {
                         Some("Waiting for the current request to finish.")
                     } else if self.page.is_none() {
@@ -451,6 +732,8 @@ impl Window {
                         Some("Set an operator name before publishing feedback.")
                     } else if draft.work.is_empty() {
                         Some("Choose a reporting activity before publishing.")
+                    } else if draft.kind == "resolved" && !reply_targets_active_warning {
+                        Some("Resolving requires selecting an active warning to reply to.")
                     } else if draft.text.trim().is_empty() {
                         Some("Write a feedback note before publishing.")
                     } else {
@@ -485,6 +768,7 @@ impl Window {
 enum ReportAction {
     Inspect(String),
     Reply,
+    ResolveWarning,
 }
 
 fn person_name<'a>(status: &'a Value, name: &'a str, kind: &str) -> &'a str {
@@ -504,7 +788,14 @@ fn person_name<'a>(status: &'a Value, name: &'a str, kind: &str) -> &'a str {
 
 fn feedback_page(db: &rusqlite::Connection, query: &History) -> neural::Result<Value> {
     let mut page = asset_feedback::history(db, query)?;
-    let mut labels = BTreeMap::new();
+    let warnings = asset_feedback::active_warnings(db, &query.reference)?;
+    page["active_warnings"] = serde_json::to_value(&warnings)?;
+    if let Ok(source) = store::exact(db, &query.reference) {
+        if source.body["pegboard"].is_object() {
+            page["pegboard"] = source.body["pegboard"].clone();
+        }
+    }
+    let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for entry in page["reports"].as_array().into_iter().flatten() {
         for reference in entry["report"]["evidence"]
             .as_array()
@@ -513,7 +804,19 @@ fn feedback_page(db: &rusqlite::Connection, query: &History) -> neural::Result<V
             .filter_map(Value::as_str)
         {
             labels
-                .entry(reference)
+                .entry(reference.to_owned())
+                .or_insert_with(|| evidence_label(db, reference));
+        }
+    }
+    for w in &warnings {
+        for reference in w["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            labels
+                .entry(reference.to_owned())
                 .or_insert_with(|| evidence_label(db, reference));
         }
     }
@@ -580,9 +883,13 @@ fn report_card(
     activity: &str,
     status: &Value,
     evidence_labels: &Value,
+    active_warning_refs: &BTreeSet<String>,
 ) -> Option<ReportAction> {
     let mut inspect = None;
     let p = theme::palette(ui);
+    let report_ref = s(report, "reference");
+    let kind = report["kind"].as_str().unwrap_or("note");
+    let is_active_warning = kind == "warning" && active_warning_refs.contains(report_ref);
     let author_id = s(report, "author");
     let author_kind = s(report, "author_kind");
     let author_name = person_name(status, author_id, author_kind);
@@ -635,6 +942,13 @@ fn report_card(
             let role_label = title(author_kind);
             let role_tone = if is_persona { TEAL } else { theme::BLUE };
             design::pill_tag(ui, &role_label, role_tone, false, false);
+            let (kind_label, kind_tone) = match kind {
+                "warning" if is_active_warning => ("Warning (Active)", theme::CORAL),
+                "warning" => ("Warning (Resolved)", p.amber),
+                "resolved" => ("Resolved", theme::GREEN),
+                _ => ("Note", p.muted),
+            };
+            design::pill_tag(ui, kind_label, kind_tone, false, true);
             ui.label(
                 RichText::new(
                     entry["time_utc"]
@@ -723,6 +1037,14 @@ fn report_card(
         }
         ui.add_space(4.0_f32);
         ui.horizontal(|ui| {
+            if is_active_warning
+                && ui
+                    .small_button("Resolve warning")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            {
+                inspect = Some(ReportAction::ResolveWarning);
+            }
             if ui
                 .small_button("Reply")
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -735,7 +1057,7 @@ fn report_card(
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                inspect = Some(ReportAction::Inspect(s(report, "reference").into()));
+                inspect = Some(ReportAction::Inspect(report_ref.into()));
             }
         });
     });

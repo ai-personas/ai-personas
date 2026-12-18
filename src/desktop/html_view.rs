@@ -4191,13 +4191,10 @@ impl Document {
             ui.add_space(5.0_f32);
         }
 
-        if source_truncated {
-            ui.label(
-                RichText::new("Showing the first 8 MiB of this HTML file.")
-                    .size(theme::SMALL_TEXT)
-                    .color(p.ink(p.amber)),
-            );
-            ui.add_space(3.0_f32);
+        if let Some(notice) = html_truncation_notice(source_truncated, self.reading.truncated) {
+            if !super::renderers::shell::shell_truncation_banner_active(ui.ctx()) {
+                super::renderers::chrome_kit::amber_notice_banner(ui, &notice);
+            }
         }
 
         if *source {
@@ -4758,7 +4755,23 @@ impl RenderedView for HtmlRenderedView {
                 if i == 1 { "image" } else { "images" }
             )));
         }
+        if self.truncated {
+            chips.push(MetadataChip::tinted(
+                "Truncated at 8 MiB",
+                super::renderers::chrome_kit::AMBER_TONE,
+            ));
+        }
+        if self.doc.reading.truncated {
+            chips.push(MetadataChip::tinted(
+                "Capped at 8k blocks",
+                super::renderers::chrome_kit::AMBER_TONE,
+            ));
+        }
         chips
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        html_truncation_notice(self.truncated, self.doc.reading.truncated)
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
@@ -4774,5 +4787,23 @@ impl RenderedView for HtmlRenderedView {
             active_match,
             &mut self.scroll_to_active,
         );
+    }
+}
+
+fn html_truncation_notice(source_truncated: bool, reading_truncated: bool) -> Option<String> {
+    match (source_truncated, reading_truncated) {
+        (true, true) => Some(
+            "Showing first 8 MiB of HTML file and first 8,000 rendered blocks — trailing content and search matches are omitted."
+                .to_owned(),
+        ),
+        (true, false) => Some(
+            "Showing first 8 MiB of this HTML file — trailing content and search matches are omitted."
+                .to_owned(),
+        ),
+        (false, true) => Some(
+            "Rendered HTML document capped at 8,000 blocks — switch to HTML Source to inspect the remaining markup."
+                .to_owned(),
+        ),
+        (false, false) => None,
     }
 }

@@ -16,7 +16,7 @@ mod view;
 use super::RendererRegistry;
 use std::sync::Arc;
 
-pub use view::SpiceCircuitRenderer;
+use view::SpiceCircuitRenderer;
 
 /// Register `SpiceCircuitRenderer` into the given `RendererRegistry`.
 pub fn register(registry: &mut RendererRegistry) {

@@ -74,6 +74,20 @@ pub(in crate::neural) fn issue(
         &snapshot.invocation,
         now(),
     )?;
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    let mut scan = crate::secret_hygiene::ScanReport::default();
+    crate::neural::operations::scan_text_hygiene(
+        "human.issue_packet.instructions",
+        &input.instructions,
+        &live_secrets,
+        &mut scan,
+    );
+    if !scan.is_clean() {
+        return Err(failure(scan.format_block_error(
+            "human.issue_packet",
+            "Remove or redact credentials, API keys, private keys, live provider tokens, and URL userinfo (user:pass@) from the field packet instructions before issuing it.",
+        )));
+    }
     let edition = store::write(
         db,
         "human_request",

@@ -5,6 +5,7 @@ mod issued;
 mod judgment;
 pub(super) use subject::{issued_candidate, preceding_epoch};
 pub mod atlas;
+pub mod staircase;
 pub use judgment::inspect_follow_up;
 
 use super::{character_paths, experience, failure, store, Result};
@@ -26,7 +27,7 @@ pub enum Basis {
 #[derive(Clone, Debug, Args, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
-    /// Exact candidate revision, model_changed experience, or its accepted activation/rollback decision.
+    /// Exact adoption:<id>@rev, candidate revision, model_changed experience, or its accepted activation/rollback decision.
     pub reference: String,
     /// Only decisions in this activity.
     #[arg(long)]
@@ -119,11 +120,32 @@ fn projection(db: &Connection, subject: &Subject, call: &str) -> Result<Value> {
         let body: Value = store::object(db, &digest)?;
         effects.push(json!({"experience":format!("experience:event-{seq}@1"),"kind":kind,"tool":body["tool"],"operation":body["operation"]}));
     }
-    let mut entry = json!({"decision":decision,"work":work,"epoch":report["epoch"],"character_use":report["character_use"],
-        "basis":report["basis"],"evaluation":report["evaluation"],"known_features":report["appraisal"]["features"].as_object().into_iter()
-            .flat_map(|v|v.iter()).filter(|(_,v)|v["value"].as_f64().is_some()).map(|(k,_)|k).collect::<Vec<_>>(),
-        "input":report["snapshot"],"receipt":report["provider_receipt"],"response":report["choice"]["response"],"response_binding":current.binding,
-        "judgment":current.response["work"]["status"],"changed_outputs":changed,"decision_events":effects,"linked_responses":linked});
+    let mut entry = json!({
+        "decision": decision,
+        "work": work,
+        "epoch": report["epoch"],
+        "character_use": report["character_use"],
+        "wrapper_digest": subject.supplied,
+        "numerical_digest": subject.supplied_numerical,
+        "basis": report["basis"],
+        "evaluation": report["evaluation"],
+        "known_features": report["appraisal"]["features"].as_object().into_iter()
+            .flat_map(|v| v.iter()).filter(|(_, v)| v["value"].as_f64().is_some()).map(|(k, _)| k).collect::<Vec<_>>(),
+        "input": report["snapshot"],
+        "receipt": report["provider_receipt"],
+        "response": report["choice"]["response"],
+        "response_binding": current.binding,
+        "judgment": current.response["work"]["status"],
+        "changed_outputs": changed,
+        "decision_events": effects,
+        "linked_responses": linked,
+    });
+    if let Some(alt_wrapper) = &subject.alternate {
+        entry["comparison_wrapper_digest"] = json!(alt_wrapper);
+    }
+    if let Some(alt_numerical) = &subject.alternate_numerical {
+        entry["comparison_numerical_digest"] = json!(alt_numerical);
+    }
     if let Some(stance) = current
         .response
         .get("character_stance")
@@ -144,9 +166,12 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
         Basis::Contextual => true,
     });
     let epoch = subject.epoch.map(|n| n.to_string());
-    let scope="FROM invocations i JOIN objects s ON i.snapshot=s.digest WHERE i.state='accepted' AND i.actor=?1
+    let contextual_basis = crate::neural::tray::SQL_SNAP_CONTEXTUAL_BASIS;
+    let scope = format!(
+        "FROM invocations i JOIN objects s ON i.snapshot=s.digest WHERE i.state='accepted' AND i.actor=?1
         AND json_extract(CAST(s.bytes AS TEXT),'$.model')=?2 AND (?3 IS NULL OR (CAST(s.bytes AS TEXT)->'$.epoch')=?3)
-        AND (?4 IS NULL OR i.work=?4) AND (?5 IS NULL OR (json_type(CAST(s.bytes AS TEXT),'$.data.last_contextual_evaluation.outputs') IS 'object')=?5)";
+        AND (?4 IS NULL OR i.work=?4) AND (?5 IS NULL OR {contextual_basis}=?5)"
+    );
     let count: i64 = db.query_row(
         &format!("SELECT COUNT(*) {scope}"),
         params![subject.owner, subject.supplied, epoch, query.work, basis],
@@ -192,12 +217,33 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
         }
         decisions.push(item);
     }
-    Ok(
-        json!({"subject":subject.detail,"owner":subject.owner,"supplied_package":format!("object:{}",subject.supplied),
-        "comparison_package":subject.alternate.map(|d|format!("object:{d}")),"basis_filter":query.basis,"work_filter":query.work,
-        "total_decisions":count,"offset":query.offset,"on_page":{"inspected":decisions.len(),"unavailable":unavailable.len(),
-            "different_outputs":different,"equal_outputs":equal},"decisions":decisions,"unavailable_decisions":unavailable}),
-    )
+    let numerical_change = subject
+        .alternate_numerical
+        .as_ref()
+        .map(|other| other != &subject.supplied_numerical);
+    Ok(json!({
+        "subject": subject.detail,
+        "owner": subject.owner,
+        "supplied_package": format!("object:{}", subject.supplied),
+        "wrapper_digest": subject.supplied,
+        "numerical_digest": subject.supplied_numerical,
+        "comparison_package": subject.alternate.as_ref().map(|d| format!("object:{d}")),
+        "comparison_wrapper_digest": subject.alternate,
+        "comparison_numerical_digest": subject.alternate_numerical,
+        "numerical_change": numerical_change,
+        "basis_filter": query.basis,
+        "work_filter": query.work,
+        "total_decisions": count,
+        "offset": query.offset,
+        "on_page": {
+            "inspected": decisions.len(),
+            "unavailable": unavailable.len(),
+            "different_outputs": different,
+            "equal_outputs": equal,
+        },
+        "decisions": decisions,
+        "unavailable_decisions": unavailable,
+    }))
 }
 
 /// Hold a claimed later character use to the same exact switch, identity and
@@ -228,9 +274,24 @@ pub(super) fn follow_up(
                 "later_elsewhere"
             }
         });
-    Ok(
-        json!({"transition":subject.detail["reference"],"before":subject.detail["before"],"after":subject.detail["after"],
-        "epoch":row["epoch"],"basis":row["basis"],"input":row["input"],"changed_outputs":row["changed_outputs"],
-        "outcome_relation":relation,"linked_target":matched.map(|r|&r["target"])}),
-    )
+    let numerical_change = subject
+        .alternate_numerical
+        .as_ref()
+        .map(|other| other != &subject.supplied_numerical);
+    Ok(json!({
+        "transition": subject.detail["reference"],
+        "before": subject.detail["before"],
+        "after": subject.detail["after"],
+        "wrapper_digest": subject.supplied,
+        "numerical_digest": subject.supplied_numerical,
+        "prior_wrapper_digest": subject.alternate,
+        "prior_numerical_digest": subject.alternate_numerical,
+        "numerical_change": numerical_change,
+        "epoch": row["epoch"],
+        "basis": row["basis"],
+        "input": row["input"],
+        "changed_outputs": row["changed_outputs"],
+        "outcome_relation": relation,
+        "linked_target": matched.map(|r| &r["target"]),
+    }))
 }

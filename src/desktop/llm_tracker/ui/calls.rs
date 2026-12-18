@@ -2,7 +2,7 @@
 
 use super::{
     fmt::{
-        badge, billing_color, fmt_tok_s, format_colab_accelerator_headline,
+        badge, billing_color, fmt_call_raw_bytes, fmt_tok_s, format_colab_accelerator_headline,
         format_colab_compact_badge, format_colab_memory_spec, is_colab_disconnect_call,
         is_true_rate_limit_or_quota, paint_inline_persona_sigil, persona_key,
     },
@@ -10,7 +10,7 @@ use super::{
 };
 use super::super::{
     hardware::{remote_hardware_tier_badge, RemoteAcceleratorKind},
-    store::{fmt_utc_datetime_sec, EnrichedCall, TrackerRollup},
+    store::{fmt_utc_datetime_sec, CostObservation, EnrichedCall, TrackerRollup},
     CallFilter, TrackerController,
 };
 use crate::desktop::{design, theme};
@@ -21,8 +21,22 @@ fn estimate_call_row_height(item: &EnrichedCall, avail_w: f32) -> f32 {
     let c = &item.raw;
     let header_h = if avail_w < 640.0 { 42.0_f32 } else { 22.0_f32 };
     let purpose_h = 16.0_f32;
-    let tokens_h = if c.tokens_reported { 16.0_f32 } else { 0.0_f32 };
-    let abandoned_h = if (c.is_abandoned || c.state == "abandoned_preparation")
+    let tokens_h = if c.tokens_reported || c.is_uncertain {
+        16.0_f32
+    } else {
+        0.0_f32
+    };
+    let bytes_h = if c.prompt_bytes > 0
+        || c.request_bytes > 0
+        || c.schema_bytes > 0
+        || c.stream_bytes > 0
+    {
+        15.0_f32
+    } else {
+        0.0_f32
+    };
+    let abandoned_h = if !c.is_uncertain
+        && (c.is_abandoned || c.state == "abandoned_preparation")
         && !c.tokens_reported
         && c.error_message.is_none()
     {
@@ -39,7 +53,7 @@ fn estimate_call_row_height(item: &EnrichedCall, avail_w: f32) -> f32 {
     };
     let rl_h = if c.rate_limit.is_some() { 16.0_f32 } else { 0.0_f32 };
     // Frame vertical margin (12px) + inter-line spacing (~8px) + card gap (4px)
-    24.0_f32 + header_h + purpose_h + tokens_h + abandoned_h + err_h + rl_h
+    24.0_f32 + header_h + purpose_h + tokens_h + bytes_h + abandoned_h + err_h + rl_h
 }
 
 fn rebuild_prefix_y(heights: &[f32], prefix_y: &mut Vec<f32>) {
@@ -104,7 +118,10 @@ pub(super) fn show_calls_tab(
                 CallFilter::All => true,
                 CallFilter::QuotaAnd429 => is_true_rate_limit_or_quota(&c.raw),
                 CallFilter::Failed => c.raw.state == "provider_failed" || c.raw.state == "failed",
-                CallFilter::Rejected => c.raw.state == "rejected" || c.raw.state == "probe_invalid",
+                CallFilter::Rejected => matches!(
+                    c.raw.state.as_str(),
+                    "rejected" | "probe_invalid" | "unverified_response"
+                ),
                 CallFilter::Cached => c.raw.cached_input_tokens > 0,
             };
             if !matches_filter {
@@ -258,12 +275,16 @@ pub(super) fn show_calls_tab(
 fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
     let c = &item.raw;
     let is_abandoned_prep = c.state == "abandoned_preparation";
-    let is_abandoned = c.is_abandoned || is_abandoned_prep;
+    let is_uncertain = c.is_uncertain || c.state == "uncertain";
+    let is_abandoned = !is_uncertain && (c.is_abandoned || is_abandoned_prep);
     let is_colab_dc = is_colab_disconnect_call(c);
     let is_quota_or_429 = is_true_rate_limit_or_quota(c);
     let abandoned_tone = p.amber.lerp_to_gamma(p.muted, 0.25);
+    let uncertain_tone = p.coral.lerp_to_gamma(p.amber, 0.35);
 
-    let (st_label, st_tone): (Cow<'static, str>, egui::Color32) = if is_abandoned_prep {
+    let (st_label, st_tone): (Cow<'static, str>, egui::Color32) = if is_uncertain {
+        (Cow::Borrowed("UNCERTAIN (Lane C)"), uncertain_tone)
+    } else if is_abandoned_prep {
         (Cow::Borrowed("ABANDONED"), abandoned_tone)
     } else if c.is_daily_free_limit {
         (Cow::Borrowed("429 DAILY LIMIT"), p.coral)
@@ -286,14 +307,14 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
     } else if c.state == "rejected" || c.state == "probe_invalid" {
         (Cow::Borrowed("REJECTED"), p.amber)
     } else if c.state == "probe_complete" {
-        (Cow::Borrowed("APPRAISAL"), p.blue)
+        (Cow::Borrowed("BLIND TWIN"), p.blue)
     } else if c.state == "accepted" || c.state == "completed" {
         (Cow::Borrowed("ACCEPTED"), p.green)
     } else if matches!(c.state.as_str(), "probe_canceled" | "canceled_response") {
         (Cow::Borrowed("CANCELED"), p.muted)
     } else if c.state == "interrupted" {
         (Cow::Borrowed("INTERRUPTED"), p.amber)
-    } else if matches!(c.state.as_str(), "unverified_response" | "uncertain") {
+    } else if c.state == "unverified_response" {
         (Cow::Borrowed("UNVERIFIED"), p.amber)
     } else if is_abandoned {
         (Cow::Borrowed("ABANDONED"), abandoned_tone)
@@ -303,7 +324,7 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
         (Cow::Owned(c.state.to_ascii_uppercase()), p.muted)
     };
 
-    let border_col = if is_quota_or_429 {
+    let border_col = if is_quota_or_429 || is_uncertain {
         p.coral.gamma_multiply(0.55)
     } else if is_colab_dc || is_abandoned {
         p.amber.gamma_multiply(0.45)
@@ -316,32 +337,65 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
     } else {
         String::new()
     };
-    let speed_part = if is_abandoned_prep || (is_abandoned && c.elapsed_ms == 0) {
+    let speed_part = if is_abandoned_prep || is_uncertain || (is_abandoned && c.elapsed_ms == 0) {
         String::new()
     } else {
         fmt_tok_s(c.measured_decode_tok_s, c.effective_output_tok_s())
             .map(|s| format!(" · {s}"))
             .unwrap_or_default()
     };
-    let duration_str = if is_abandoned_prep {
+    let duration_str = if is_uncertain {
+        if c.elapsed_ms > 0 {
+            format!("{} (interrupted)", fmt_duration_ms(c.elapsed_ms))
+        } else {
+            "Crash-interrupted".to_owned()
+        }
+    } else if is_abandoned_prep {
         "Timed out".to_owned()
     } else if is_abandoned && c.elapsed_ms == 0 {
         "Abandoned".to_owned()
     } else {
         fmt_duration_ms(c.elapsed_ms)
     };
-    let cost_tag = if item.actual_is_measured {
-        "Measured"
-    } else if item.actual_usd > 1e-9 {
-        "Est."
-    } else {
-        "Billed"
+    let (cost_str, cost_hover, right_tone) = match item.cost_observation {
+        CostObservation::MeasuredUsd(usd) => (
+            format!("Measured {}", fmt_usd(usd)),
+            format!("Measured spend (provider-reported): {}", fmt_usd(usd)),
+            p.accent,
+        ),
+        CostObservation::EstimatedCatalogUsd { usd, source } => (
+            format!("Est. {}", fmt_usd(usd)),
+            format!("Estimated spend ({source}): {}", fmt_usd(usd)),
+            p.accent,
+        ),
+        CostObservation::PlanIncluded => (
+            "Plan / unbilled".to_owned(),
+            "Plan-included / subscription or self-hosted tier (no direct per-call API charge reported)"
+                .to_owned(),
+            p.muted,
+        ),
+        CostObservation::ComputeUnits => (
+            "Colab CU".to_owned(),
+            "Billed in Google Colab Compute Units ($0.00 direct API token charge)".to_owned(),
+            p.blue,
+        ),
+        CostObservation::LocalPowerOnly => (
+            "Local power".to_owned(),
+            "Self-hosted local inference ($0.00 API charge; electricity only)".to_owned(),
+            p.teal,
+        ),
+        CostObservation::Unknown { reason } => (
+            "cost unknown".to_owned(),
+            format!("Billed spend: unknown — {reason}"),
+            p.amber,
+        ),
     };
-    let right_metrics_text = format!(
-        "{duration_str}{speed_part} · {cost_tag} {} · ~{}",
-        fmt_usd(item.actual_usd),
-        fmt_usd(item.market_equiv_usd),
-    );
+    let market_str = if c.tokens_reported {
+        format!("~{}", fmt_usd(item.market_equiv_usd))
+    } else {
+        "unknown".to_owned()
+    };
+    let right_metrics_text = format!("{duration_str}{speed_part} · {cost_str} · mkt {market_str}");
     let meta_trail = format!("· {}{effort_part} · {}", c.model, c.kind.label());
 
     egui::Frame::new()
@@ -360,10 +414,16 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                         .color(p.muted),
                 );
                 let st_resp = badge(ui, st_label.as_ref(), st_tone, p);
-                if is_abandoned_prep {
+                if is_uncertain {
+                    st_resp.on_hover_text(
+                        "Dispatched before crash — remote provider tokens & cost unknown",
+                    );
+                } else if is_abandoned_prep {
                     st_resp.on_hover_text("Preparation timed out before provider dispatch.");
                 } else if is_abandoned && st_label == "ABANDONED" {
                     st_resp.on_hover_text("Invocation abandoned before provider completion.");
+                } else if c.state == "probe_complete" {
+                    st_resp.on_hover_text("Blind Twin rehearsal invocation (probe_complete).");
                 } else if is_colab_dc {
                     st_resp.on_hover_text(
                         "Google Colab runtime or tunnel disconnect (not a 429 rate limit).",
@@ -451,14 +511,16 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                     RichText::new(&right_metrics_text)
                         .monospace()
                         .size(11.0)
-                        .color(p.ink_on(p.accent, p.panel)),
+                        .color(p.ink_on(right_tone, p.panel)),
                 )
                 .on_hover_ui(|ui| {
                     ui.label(format!(
-                        "{cost_tag} spend: {}\nCommercial API market equiv: ~{}\nElapsed: {}",
-                        fmt_usd(item.actual_usd),
-                        fmt_usd(item.market_equiv_usd),
-                        fmt_duration_ms(c.elapsed_ms),
+                        "{cost_hover}\nCommercial API market equiv: {market_str}\nElapsed: {}",
+                        if is_uncertain && c.elapsed_ms == 0 {
+                            "unknown".to_owned()
+                        } else {
+                            fmt_duration_ms(c.elapsed_ms)
+                        },
                     ));
                 });
             };
@@ -504,6 +566,16 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                 });
             });
 
+            if is_uncertain {
+                ui.label(
+                    RichText::new(
+                        "Dispatched before crash — remote provider tokens & cost unknown",
+                    )
+                    .monospace()
+                    .size(11.0)
+                    .color(p.ink_on(uncertain_tone, p.panel)),
+                );
+            }
             if c.tokens_reported {
                 let cache_part = if c.cache_reported && c.input_tokens > 0 {
                     let cache_pct =
@@ -549,7 +621,7 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                         ));
                     });
                 }
-            } else if is_abandoned && c.error_message.is_none() {
+            } else if !is_uncertain && is_abandoned && c.error_message.is_none() {
                 let note = if is_abandoned_prep {
                     "Timed out before dispatch · preparation abandoned before reaching provider"
                 } else {
@@ -560,6 +632,14 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                         .monospace()
                         .size(11.0)
                         .color(p.ink_on(abandoned_tone, p.panel)),
+                );
+            }
+            if let Some(raw_bytes) = fmt_call_raw_bytes(c) {
+                ui.label(
+                    RichText::new(format!("Raw bytes: {raw_bytes}"))
+                        .monospace()
+                        .size(10.5)
+                        .color(p.muted),
                 );
             }
             if let Some(err) = &c.error_message {

@@ -32,5 +32,14 @@ pub(super) fn label(result: &Value) -> Option<String> {
             counted(count, "field report", "field reports")
         ));
     }
+    if let Some(warnings) = result["active_warnings"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    {
+        label.push_str(&format!(
+            " · {}",
+            counted(warnings.len() as u64, "active warning", "active warnings")
+        ));
+    }
     Some(label)
 }

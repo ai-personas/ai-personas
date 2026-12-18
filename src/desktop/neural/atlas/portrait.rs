@@ -1,8 +1,9 @@
+use super::super::character;
 use super::super::radar::{
     layout_radar_perimeter_labels, radar_axis_code, radar_dir, RADAR_ZERO_RATIO,
 };
 use super::*;
-use ai_personas::persona_model::ModelPackage;
+use ai_personas::{neural::protocol::PersonaOrigin, persona_model::ModelPackage};
 use model::{Entry, Epoch, Profile, Reading};
 
 const VAD_ROSE: Color32 = Color32::from_rgb(219, 134, 158);
@@ -105,7 +106,7 @@ impl ArchSummary {
 fn has_distinct_e1_baseline(epochs: &[Epoch], first: &Epoch, chosen: &Epoch) -> bool {
     epochs.len() > 1
         && chosen.epoch > first.epoch
-        && first.package != chosen.package
+        && first.numerical != chosen.numerical
         && !first.inclinations.is_empty()
 }
 
@@ -133,6 +134,7 @@ pub(super) fn show(
     focus: &mut usize,
     mut pinned: Option<u64>,
     source: Option<&model::Recorded>,
+    persona_origin: Option<&PersonaOrigin>,
     pair_spotlight: Option<bool>,
     hover_highlight: bool,
 ) -> (Option<u64>, Option<Action>, bool) {
@@ -298,7 +300,7 @@ pub(super) fn show(
                 |_| {},
             );
             ui.add_space(6.0_f32);
-            origin(ui, profile, &mut action);
+            origin(ui, profile, 0, persona_origin, &mut action);
             return;
         };
         let chosen = pinned
@@ -496,7 +498,11 @@ pub(super) fn show(
                         .on_hover_text(status_note);
                         ui.label(
                             RichText::new(if chosen.epoch > first.epoch {
-                                "· same package as E1"
+                                if first.package == chosen.package {
+                                    "· same package as E1"
+                                } else {
+                                    "· same weights as E1 (metadata rewrap)"
+                                }
                             } else {
                                 "· first model"
                             })
@@ -544,14 +550,77 @@ pub(super) fn show(
 
         ui.add_space(3.0_f32);
         ui.collapsing("Model & origin", |ui| {
-            ui.label(
-                design::semibold(
-                    format!("Epoch {} · {}", chosen.epoch, title(&chosen.kind)),
-                    14.0_f32,
-                )
-                .color(p.text),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    design::semibold(
+                        format!("Epoch {} · {}", chosen.epoch, title(&chosen.kind)),
+                        14.0_f32,
+                    )
+                    .color(p.text),
+                );
+                if let Some(orig) = persona_origin {
+                    character::paint_persona_origin_badge(ui, orig, chosen.epoch, p);
+                }
+            });
             ui.small(RichText::new(model_status_note(first, chosen)).color(p.muted));
+            let shifted_axes = if chosen.epoch > first.epoch && first.numerical != chosen.numerical
+            {
+                contract
+                    .outputs
+                    .iter()
+                    .filter(|ax| {
+                        first
+                            .inclinations
+                            .get(&ax.id)
+                            .zip(chosen.inclinations.get(&ax.id))
+                            .is_some_and(|(a, b)| (b - a).abs() >= 1e-4_f64)
+                    })
+                    .count()
+            } else {
+                0
+            };
+            let (out_diff_lbl, out_diff_tone, out_extra) = if chosen.epoch == first.epoch {
+                (
+                    "Out Δ E1 origin".to_owned(),
+                    p.muted,
+                    Some("Epoch 1 origin model; output values depend on the active probe situation."),
+                )
+            } else if first.numerical == chosen.numerical {
+                (
+                    "Out Δ 0 · identical weights".to_owned(),
+                    p.amber,
+                    Some("Wrapper hash differs from E1 only if metadata/intent changed; canonical weights are identical."),
+                )
+            } else if shifted_axes > 0 {
+                (
+                    format!("Out Δ {shifted_axes}/{} vs E1", contract.outputs.len()),
+                    TEAL,
+                    None,
+                )
+            } else if probe_inputs.is_empty() {
+                (
+                    "Out Δ 0 at all-unknown baseline".to_owned(),
+                    p.amber,
+                    Some("Weights differ from E1, but all probe inputs are unknown (0.00, known=0). Pick a situational preset to inspect input-driven shifts."),
+                )
+            } else {
+                (
+                    "Out Δ 0 on this situation".to_owned(),
+                    p.muted,
+                    Some("Weights differ from E1, though outputs agree on this specific situational probe."),
+                )
+            };
+            ui.add_space(3.0_f32);
+            character::paint_identity_triptych(
+                ui,
+                &chosen.package,
+                Some(&chosen.numerical),
+                &out_diff_lbl,
+                out_diff_tone,
+                out_extra,
+                p,
+            );
+            ui.add_space(3.0_f32);
             if !chosen.reason.trim().is_empty() {
                 document::message_markdown(ui, &chosen.reason);
             }
@@ -565,7 +634,7 @@ pub(super) fn show(
                     }
                 }
             });
-            origin(ui, profile, &mut action);
+            origin(ui, profile, chosen.epoch, persona_origin, &mut action);
             if ui.button("Open persona profile").clicked() {
                 action = Some(Action::Profile(entry.owner.clone()));
             }
@@ -677,11 +746,11 @@ fn model_status_note(first: &Epoch, chosen: &Epoch) -> &'static str {
     } else if first.package == chosen.package {
         "Back at the first package"
     } else if first.numerical == chosen.numerical {
-        "Different package · same parameters"
+        "Different wrapper hash · identical weight digest"
     } else if first.inclinations == chosen.inclinations {
-        "Changed parameters · same outputs here"
+        "Changed weight digest · same outputs here"
     } else {
-        "Changed parameters and outputs here"
+        "Changed weight digest and outputs here"
     }
 }
 
@@ -1182,7 +1251,7 @@ fn paint_specimen_radar_emblem(
         .map(|(i, v)| v.map(|val| point_for(i, val)))
         .collect();
 
-    // E1 Ghost layer (ONLY when chosen.epoch > first.epoch && first.package != chosen.package)
+    // E1 Ghost layer (ONLY when chosen.epoch > first.epoch && first.numerical != chosen.numerical)
     if show_e1 && e1_pts.iter().filter(|p| p.is_some()).count() >= 2 {
         let e1_stroke = Stroke::new(
             1.1_f32,
@@ -2462,10 +2531,17 @@ fn chart(
                 )
             }
             (_, _, Some(vn)) if chosen.epoch > first.epoch && !show_e1_baseline => {
-                format!(
-                    "Epoch {} {vn:+.3} (same package as E{})",
-                    chosen.epoch, first.epoch
-                )
+                if first.package == chosen.package {
+                    format!(
+                        "Epoch {} {vn:+.3} (same package as E{})",
+                        chosen.epoch, first.epoch
+                    )
+                } else {
+                    format!(
+                        "Epoch {} {vn:+.3} (same weights as E{} · metadata rewrap)",
+                        chosen.epoch, first.epoch
+                    )
+                }
             }
             (_, _, Some(vn)) => format!("Epoch {} {vn:+.3}", chosen.epoch),
             _ => "No finite output recorded on this axis".to_owned(),
@@ -2482,8 +2558,57 @@ fn chart(
     hover_idx
 }
 
-fn origin(ui: &mut Ui, profile: &Profile, action: &mut Option<Action>) {
-    ui.small(format!("Starting profile by {}", profile.seed_author));
+fn origin(
+    ui: &mut Ui,
+    profile: &Profile,
+    epoch: u64,
+    persona_origin: Option<&PersonaOrigin>,
+    action: &mut Option<Action>,
+) {
+    let p = theme::palette(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.small(format!("Starting profile by {}", profile.seed_author));
+        if let Some(orig) = persona_origin {
+            character::paint_persona_origin_badge(ui, orig, epoch, p);
+        }
+    });
+    if let Some(orig) = persona_origin {
+        match orig {
+            PersonaOrigin::FreshSeed => {}
+            PersonaOrigin::ImportedProse { source } if !source.trim().is_empty() => {
+                ui.small(
+                    RichText::new(format!("Imported prose source: {source}")).color(p.muted),
+                );
+            }
+            PersonaOrigin::ImportedCompass {
+                package_digest,
+                source,
+            } => {
+                let src = if source.trim().is_empty() {
+                    "external compass"
+                } else {
+                    source.trim()
+                };
+                ui.small(
+                    RichText::new(format!(
+                        "Imported compass from {src} · package {}",
+                        character::short_digest(package_digest)
+                    ))
+                    .color(p.muted),
+                );
+            }
+            _ => {}
+        }
+    }
+    if epoch >= 1 {
+        ui.label(
+            RichText::new(
+                "Retired seed provenance (Epoch ≥ 1): starting profile prose is archived origin history only — active choices run on numerical weights, never a ghost second system prompt.",
+            )
+            .size(11.0_f32)
+            .color(p.muted),
+        );
+    }
     if !profile.seed.trim().is_empty() {
         document::markdown(ui, &profile.seed);
     }

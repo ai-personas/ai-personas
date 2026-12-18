@@ -21,7 +21,8 @@ type FilledPoly = (Vec<[f64; 2]>, Vec<[u32; 3]>);
 
 /// Parse a KiCad 5/6/7/8/9 board file (`.kicad_pcb`) into a [`PcbDoc`].
 pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
-    let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad PCB".to_owned())?;
+    let parsed = parse_root(src).ok_or_else(|| "Empty or invalid KiCad PCB".to_owned())?;
+    let root = parsed.root;
     if root.tag() != Some("kicad_pcb") {
         return Err(format!(
             "Expected (kicad_pcb ...) root, found ({})",
@@ -59,10 +60,13 @@ pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
         nets,
         edge_cuts_bbox: BBox::empty(),
         bounds: BBox::empty(),
+        had_unclosed_lists: parsed.had_unclosed_lists,
+        depth_capped: parsed.depth_capped,
         ..PcbDoc::default()
     };
 
     let mut triangulated_zone_polys = 0usize;
+    let mut omitted_zone_polys = 0usize;
 
     if let Some(children) = root.as_list() {
         for child in children.iter().skip(1) {
@@ -99,6 +103,7 @@ pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
                         &doc.nets,
                         &board_copper_layers,
                         &mut triangulated_zone_polys,
+                        &mut omitted_zone_polys,
                     );
                     doc.zones.extend(parsed);
                 }
@@ -123,13 +128,15 @@ pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
         }
     }
 
+    doc.omitted_zone_polys = omitted_zone_polys;
     doc.bounds = compute_pcb_bounds(&doc);
     Ok(doc)
 }
 
 /// Parse a standalone KiCad footprint file (`.kicad_mod`) as a single-footprint [`PcbDoc`].
 pub fn parse_footprint(src: &str) -> Result<PcbDoc, String> {
-    let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad footprint".to_owned())?;
+    let parsed = parse_root(src).ok_or_else(|| "Empty or invalid KiCad footprint".to_owned())?;
+    let root = parsed.root;
     if !matches!(root.tag(), Some("footprint" | "module")) {
         return Err(format!(
             "Expected (footprint ...) or (module ...) root, found ({})",
@@ -152,6 +159,9 @@ pub fn parse_footprint(src: &str) -> Result<PcbDoc, String> {
         graphics: Vec::new(),
         edge_cuts_bbox: BBox::empty(),
         bounds,
+        had_unclosed_lists: parsed.had_unclosed_lists,
+        depth_capped: parsed.depth_capped,
+        omitted_zone_polys: 0,
     })
 }
 
@@ -333,6 +343,7 @@ fn parse_zones(
     nets: &BTreeMap<i32, String>,
     board_copper_layers: &[String],
     triangulated_count: &mut usize,
+    omitted_zone_polys: &mut usize,
 ) -> Vec<PcbZone> {
     let uuid = node.extract_uuid().unwrap_or("").to_owned();
     let net_id = node
@@ -364,7 +375,8 @@ fn parse_zones(
     let mut layer_buckets: Vec<(String, Vec<FilledPoly>)> = Vec::new();
     for fp_node in node.children_by_tag("filled_polygon") {
         if *triangulated_count >= MAX_ZONE_FILLED_POLYS {
-            break;
+            *omitted_zone_polys += 1;
+            continue;
         }
         let pts = fp_node.collect_pts();
         if pts.len() < 3 {

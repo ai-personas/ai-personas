@@ -50,7 +50,17 @@ impl Call {
             Self::SELECT
         );
         Ok(db.query_row(&sql, [actor], Self::row).optional()?.map(|call| match call.read(db) {
-            Ok((attempt, _)) => json!({"receipt":call.receipt.map(|d|format!("object:{d}")),"usage":attempt["usage"]}),
+            Ok((attempt, _)) => {
+                let transport_profile = attempt["audit"]["transport_profile"]
+                    .as_str()
+                    .unwrap_or("");
+                let usage = if attempt["usage"].is_object() {
+                    super::normalize_receipt_usage_value(transport_profile, &attempt["usage"])
+                } else {
+                    attempt["usage"].clone()
+                };
+                json!({"receipt":call.receipt.map(|d|format!("object:{d}")),"usage":usage})
+            }
             Err(e) => json!({"invocation":call.id,"receipt":null,"usage":null,"unavailable":e.to_string()}),
         }))
     }

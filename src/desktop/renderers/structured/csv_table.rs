@@ -2,10 +2,10 @@
 
 use super::common::{counted, rows_to_tsv, MAX_STRUCTURED_BYTES};
 use crate::desktop::renderers::{
-    FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-    RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+    chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
+    RenderedView, RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
 };
-use crate::desktop::{data_view, theme};
+use crate::desktop::data_view;
 use eframe::egui::{self, Ui};
 
 pub struct CsvTableRenderer {
@@ -97,12 +97,16 @@ impl FileRenderer for CsvTableRenderer {
             MetadataChip::plain(counted(cols, "col", "cols")),
         ];
         if truncated {
-            cached_chips.push(MetadataChip::tinted("truncated at 24 MB", theme::ACCENT));
+            cached_chips.push(MetadataChip::tinted(
+                "Truncated at 24 MiB",
+                chrome_kit::AMBER_TONE,
+            ));
         }
         Ok(Box::new(CsvTableView {
             rows,
             cached_chips,
             hosted_chrome: false,
+            truncated,
             table: data_view::TableView::default(),
         }))
     }
@@ -164,6 +168,7 @@ struct CsvTableView {
     rows: Vec<Vec<String>>,
     cached_chips: Vec<MetadataChip>,
     hosted_chrome: bool,
+    truncated: bool,
     table: data_view::TableView,
 }
 
@@ -218,7 +223,23 @@ impl RenderedView for CsvTableView {
         self.cached_chips.clone()
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        if self.truncated {
+            Some(
+                "Showing first 24 MiB of delimited file — row counts, filtering, and plots reflect only the loaded prefix."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+        if self.truncated && !shell::shell_truncation_banner_active(ui.ctx()) {
+            if let Some(msg) = self.truncation_notice() {
+                chrome_kit::amber_notice_banner(ui, &msg);
+            }
+        }
         self.table.ui(ui, &self.rows);
     }
 }

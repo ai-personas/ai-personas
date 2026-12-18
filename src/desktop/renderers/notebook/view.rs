@@ -8,7 +8,7 @@ use super::parse::{
 };
 use super::MAX_CELLS;
 use crate::desktop::renderers::chrome_kit::{
-    compact_seg_button, copy_button_with_feedback, neutral_pill, tinted_pill,
+    self, compact_seg_button, copy_button_with_feedback, neutral_pill, tinted_pill,
 };
 use crate::desktop::renderers::shell;
 use crate::desktop::renderers::{
@@ -341,12 +341,32 @@ impl RenderedView for NotebookView {
             chips.push(MetadataChip::plain(format!("{} raw", self.nb.raw_count)));
         }
         if self.nb.truncated_cells > 0 {
+            let noun = if self.nb.truncated_cells == 1 {
+                "cell"
+            } else {
+                "cells"
+            };
             chips.push(MetadataChip::tinted(
-                format!("+{} cells omitted", self.nb.truncated_cells),
-                theme::ACCENT,
+                format!("+{} {noun} omitted", self.nb.truncated_cells),
+                chrome_kit::AMBER_TONE,
             ));
         }
         chips
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        if self.nb.truncated_cells == 0 {
+            return None;
+        }
+        let noun = if self.nb.truncated_cells == 1 {
+            "cell"
+        } else {
+            "cells"
+        };
+        Some(format!(
+            "Showing the first {MAX_CELLS} cells ({} additional {noun} omitted from preview).",
+            self.nb.truncated_cells
+        ))
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
@@ -568,26 +588,18 @@ impl RenderedView for NotebookView {
             self.reset_height_estimates();
         }
 
-        if self.nb.truncated_cells > 0 {
-            ui.allocate_ui_with_layout(
-                egui::vec2(avail_w, 0.0_f32),
-                egui::Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_max_width(avail_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "Showing the first {MAX_CELLS} cells ({} additional cells omitted from preview).",
-                                self.nb.truncated_cells
-                            ))
-                            .size(theme::SMALL_TEXT)
-                            .color(p.ink(p.amber)),
-                        )
-                        .wrap(),
-                    );
-                },
-            );
-            ui.add_space(4.0_f32);
+        if let Some(notice) = self.truncation_notice() {
+            if !crate::desktop::renderers::shell::shell_truncation_banner_active(ui.ctx()) {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail_w, 0.0_f32),
+                    egui::Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(avail_w);
+                        chrome_kit::amber_notice_banner(ui, &notice);
+                    },
+                );
+                ui.add_space(4.0_f32);
+            }
         }
 
         if self.visible_indices.is_empty() {

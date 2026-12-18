@@ -119,6 +119,7 @@ impl CommandRunSummary {
 #[derive(Clone, Debug)]
 pub struct TurnResponseSummary {
     pub invocation_id: String,
+    pub work_id: String,
     pub actor: String,
     pub created: i64,
     pub updated: i64,
@@ -130,6 +131,10 @@ pub struct TurnResponseSummary {
     pub continuation_kind: String,
     pub continuation_detail: String,
     pub stance_effect: Option<String>,
+    pub reply_to: Option<String>,
+    pub maintenance_summary: Option<String>,
+    pub next_model_summary: Option<String>,
+    pub appraisal_choice: Option<String>,
     pub working_note: Option<String>,
     pub op_tools: Vec<String>,
 }
@@ -258,6 +263,7 @@ pub struct FlowLedger {
     pub has_older: bool,
     pub relays: Arc<Vec<FlowRelay>>,
     pub by_persona: BTreeMap<String, PersonaFlowSummary>,
+    pub by_persona_work: HashMap<(String, String), PersonaFlowSummary>,
     pub pair_edges: BTreeMap<(String, String), PairFlowEdge>,
     pub relay_indices_by_persona: BTreeMap<String, Vec<usize>>,
     pub relay_indices_by_work: BTreeMap<String, Vec<usize>>,
@@ -273,6 +279,22 @@ pub struct FlowLedger {
 impl FlowLedger {
     pub fn persona(&self, id: &str) -> Option<&PersonaFlowSummary> {
         self.by_persona.get(id)
+    }
+
+    pub fn persona_for_work(&self, id: &str, work_id: &str) -> Option<&PersonaFlowSummary> {
+        self.by_persona_work
+            .get(&(id.to_owned(), work_id.to_owned()))
+    }
+
+    pub fn persona_for_scope(
+        &self,
+        id: &str,
+        scope_work: Option<&str>,
+    ) -> Option<&PersonaFlowSummary> {
+        match scope_work {
+            Some(wid) => self.persona_for_work(id, wid),
+            None => self.persona(id),
+        }
     }
 
     /// O(log E) lookup of directional flow aggregates between personas `a` and `b`:
@@ -357,6 +379,10 @@ pub enum FlowDetail {
         work_reason: String,
         continuation_detail: String,
         stance_effect: Option<String>,
+        reply_to: Option<String>,
+        maintenance_summary: Option<String>,
+        next_model_summary: Option<String>,
+        appraisal_choice: Option<String>,
         working_note: Option<String>,
         operations: Vec<(String, String, String)>,
         heap_bytes: usize,

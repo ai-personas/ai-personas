@@ -86,7 +86,33 @@ struct FastSnap {
 }
 
 #[derive(Default, Deserialize)]
+struct FastTray2Commission {
+    #[serde(default)]
+    new_events: Vec<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct FastTray3ChosenPages {
+    #[serde(default)]
+    selected_resources: Vec<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct FastTray4Receipt {
+    #[serde(default)]
+    context_recovery: Value,
+    #[serde(default)]
+    images: Vec<Value>,
+}
+
+#[derive(Default, Deserialize)]
 struct FastSnapData {
+    #[serde(default)]
+    tray_2_commission: Option<FastTray2Commission>,
+    #[serde(default)]
+    tray_3_chosen_pages: Option<FastTray3ChosenPages>,
+    #[serde(default)]
+    tray_4_receipt: Option<FastTray4Receipt>,
     #[serde(default)]
     context_recovery: Value,
     #[serde(default)]
@@ -95,6 +121,40 @@ struct FastSnapData {
     new_events: Vec<Value>,
     #[serde(default)]
     selected_resources: Vec<Value>,
+}
+
+impl FastSnapData {
+    fn has_context_recovery(&self) -> bool {
+        self.tray_4_receipt
+            .as_ref()
+            .is_some_and(|t| !t.context_recovery.is_null())
+            || !self.context_recovery.is_null()
+    }
+
+    fn effective_new_events(&self) -> &[Value] {
+        self.tray_2_commission
+            .as_ref()
+            .filter(|t| !t.new_events.is_empty())
+            .map_or(self.new_events.as_slice(), |t| t.new_events.as_slice())
+    }
+
+    fn effective_selected_resources(&self) -> &[Value] {
+        self.tray_3_chosen_pages
+            .as_ref()
+            .filter(|t| !t.selected_resources.is_empty())
+            .map_or(self.selected_resources.as_slice(), |t| {
+                t.selected_resources.as_slice()
+            })
+    }
+
+    fn effective_images(&self) -> &[Value] {
+        self.tray_4_receipt
+            .as_ref()
+            .filter(|t| !t.images.is_empty())
+            .map_or(self.context_accounting.images.as_slice(), |t| {
+                t.images.as_slice()
+            })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -243,14 +303,14 @@ fn fast_sources(
             },
         });
     };
-    for e in &snap.data.new_events {
+    for e in snap.data.effective_new_events() {
         if e["kind"] == "tool_result" && e["target"] == snap.actor && e["actor"] == snap.actor {
             if let Some(tool) = e["body"]["tool"].as_str() {
                 add(&e["supplied_result"], tool, Some(e));
             }
         }
     }
-    for r in &snap.data.selected_resources {
+    for r in snap.data.effective_selected_resources() {
         add(
             r,
             if r.get("opened_from").is_some() {
@@ -393,7 +453,7 @@ fn fast_visual_search(db: &Connection, owner: &str, q: &Query) -> Result<Page, S
         let Ok(snap) = serde_json::from_slice::<FastSnap>(&snap_bytes) else {
             continue;
         };
-        if !snap.data.context_recovery.is_null() {
+        if snap.data.has_context_recovery() {
             continue;
         }
         let image_blobs = if snap.image_blobs.is_empty() {
@@ -423,8 +483,7 @@ fn fast_visual_search(db: &Connection, owner: &str, q: &Query) -> Result<Page, S
             let reference = format!("object:{digest}");
             let bytes = snap
                 .data
-                .context_accounting
-                .images
+                .effective_images()
                 .get(index)
                 .filter(|a| a["reference"] == reference && a["mime"] == *mime)
                 .and_then(|a| a["bytes"].as_u64())

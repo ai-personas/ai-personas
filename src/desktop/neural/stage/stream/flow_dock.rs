@@ -10,7 +10,10 @@ use super::super::{
 };
 use super::{
     actor_display_name, actor_tone, clock_hms,
-    dock::{paint_hscroll_overflow_controls, HScrollOverflowSpec},
+    dock::{
+        consume_hwheel_card_step, measure_edge_stepper_rail_w, paint_edge_stepper_rail,
+        solve_whole_card_window, WholeCardWindowSpec,
+    },
     elide_filename_middle_chars, format_bytes, format_duration_ms, paint_filter_chip,
     paint_persona_filter_chips,
     prose::fit_docked_prose_job,
@@ -95,7 +98,9 @@ pub(super) fn work_status_tone(status: &str, p: theme::Palette) -> Color32 {
 
 pub(super) fn command_status_pill_spec(cmd: &CommandRunSummary, p: theme::Palette) -> (String, Color32) {
     if cmd.is_live {
-        if cmd.live_state == "pending" {
+        if cmd.live_state == "uncertain" {
+            ("UNCERTAIN".to_owned(), CORAL)
+        } else if cmd.live_state == "pending" {
             ("QUEUED".to_owned(), p.amber)
         } else {
             ("RUN".to_owned(), TEAL)
@@ -141,10 +146,17 @@ pub(super) fn command_output_preview_line(
             p.ink_on(TEAL, well_fill),
         )
     } else if cmd.is_live {
-        (
-            format!("{} · {}", cmd.live_state, cmd.directory_mode),
-            p.ink_on(TEAL, well_fill),
-        )
+        if cmd.live_state == "uncertain" {
+            (
+                "Uncertain outcome — verify before retrying".to_owned(),
+                p.ink_on(CORAL, well_fill),
+            )
+        } else {
+            (
+                format!("{} · {}", cmd.live_state, cmd.directory_mode),
+                p.ink_on(TEAL, well_fill),
+            )
+        }
     } else if let Some(err) = cmd.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let cleaned = sanitize_single_line_preview(&strip_workspace_prefixes(err, root));
         (clip(&cleaned, 96), p.ink_on(CORAL, well_fill))
@@ -153,12 +165,17 @@ pub(super) fn command_output_preview_line(
     }
 }
 
-fn actor_is_paused(view: &View, actor: &str) -> bool {
-    !actor.is_empty()
-        && view
-            .model
-            .persona(actor)
-            .is_some_and(|pr| pr.state == NowState::Paused)
+fn actor_now_state(view: &View, actor: &str, work_id: &str) -> Option<NowState> {
+    if actor.is_empty() {
+        return None;
+    }
+    if !work_id.is_empty() {
+        view.model.persona_in_work(actor, work_id).map(|pr| pr.state)
+    } else {
+        view.model
+            .persona_for_scope(actor, view.scope_work)
+            .map(|pr| pr.state)
+    }
 }
 
 /// True when a line is empty or contains only structural braces/punctuation/dividers
@@ -351,11 +368,13 @@ fn whole_rows_fitting(galley: &egui::Galley, max_h: f32) -> usize {
     count
 }
 
-fn relay_badge_spec(relay: &FlowRelay, p: theme::Palette) -> (String, Color32) {
+pub(super) fn relay_badge_spec(relay: &FlowRelay, p: theme::Palette) -> (String, Color32) {
     if relay.kind == FlowRelayKind::Command {
         if let Some(cmd) = &relay.command {
             if cmd.is_live {
-                return if cmd.live_state == "pending" {
+                return if cmd.live_state == "uncertain" {
+                    ("UNCERTAIN".to_owned(), CORAL)
+                } else if cmd.live_state == "pending" {
                     ("QUEUED".to_owned(), p.amber)
                 } else {
                     ("RUN".to_owned(), TEAL)
@@ -381,26 +400,175 @@ fn relay_badge_spec(relay: &FlowRelay, p: theme::Palette) -> (String, Color32) {
             ("CMD".to_owned(), theme::GREEN)
         };
     }
+    let badge = relay.kind_badge.trim();
+    let lower = badge.to_ascii_lowercase();
     match relay.kind {
-        FlowRelayKind::Handoff => ("HANDOFF".to_owned(), p.blue),
-        FlowRelayKind::Message => ("MSG".to_owned(), p.blue),
-        FlowRelayKind::FileHandoff => ("FILE".to_owned(), p.amber),
-        FlowRelayKind::Delivery => ("DELIVERY".to_owned(), theme::GREEN),
-        FlowRelayKind::Review => {
-            if relay.problem {
-                ("REVIEW ✗".to_owned(), CORAL)
+        FlowRelayKind::Handoff => {
+            let label = if badge.is_empty() {
+                if relay.problem {
+                    "HANDOFF ✗".to_owned()
+                } else {
+                    "HANDOFF".to_owned()
+                }
             } else {
-                ("REVIEW".to_owned(), theme::GREEN)
+                badge.to_ascii_uppercase()
+            };
+            let tone = if relay.problem
+                || matches!(label.as_str(), "DECLINED" | "WITHDRAWN" | "REJECTED")
+                || label.contains('✗')
+            {
+                p.coral
+            } else if matches!(label.as_str(), "JOINED" | "ACCEPTED" | "RESUMED")
+                || label.contains('✓')
+            {
+                p.green
+            } else if matches!(
+                label.as_str(),
+                "INVITE" | "INVITED" | "PROPOSAL" | "PROPOSED" | "AMENDED"
+            ) {
+                p.amber
+            } else if matches!(label.as_str(), "HUMAN REQ" | "REQ PACKET") {
+                p.accent
+            } else {
+                p.blue
+            };
+            (label, tone)
+        }
+        FlowRelayKind::Message => {
+            let to_user = !relay.from_is_operator
+                && matches!(relay.to, RelayTarget::User | RelayTarget::Operator(_));
+            let label = if badge.is_empty() || lower == "message" {
+                if to_user {
+                    "NOTE".to_owned()
+                } else {
+                    "MSG".to_owned()
+                }
+            } else {
+                badge.to_ascii_uppercase()
+            };
+            let tone = if relay.problem {
+                p.coral
+            } else if to_user && lower != "feedback" {
+                p.accent
+            } else if matches!(
+                lower.as_str(),
+                "reply" | "human" | "requester" | "req reply" | "human prog"
+            ) {
+                p.accent
+            } else if lower == "feedback" {
+                p.amber
+            } else {
+                p.blue
+            };
+            (label, tone)
+        }
+        FlowRelayKind::FileHandoff => {
+            let label = match lower.as_str() {
+                "" => "FILE".to_owned(),
+                "sharedinmessage" => "SHARED".to_owned(),
+                "stagedforrun" => "STAGED".to_owned(),
+                _ => badge.to_ascii_uppercase(),
+            };
+            let tone = if relay.problem { p.coral } else { p.amber };
+            (label, tone)
+        }
+        FlowRelayKind::Delivery => {
+            let label = if badge.is_empty() {
+                "DELIVERY".to_owned()
+            } else {
+                badge.to_ascii_uppercase()
+            };
+            let tone = if relay.problem { p.coral } else { p.green };
+            (label, tone)
+        }
+        FlowRelayKind::Review => {
+            if badge.eq_ignore_ascii_case("inconclusive")
+                || relay
+                    .verdict
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("inconclusive"))
+            {
+                ("INCONCLUSIVE".to_owned(), p.amber)
+            } else if lower.starts_with("check") {
+                (
+                    badge.to_ascii_uppercase(),
+                    if relay.problem { p.coral } else { p.green },
+                )
+            } else if lower == "rejected" {
+                ("REJECTED".to_owned(), p.coral)
+            } else if lower == "accepted" {
+                ("ACCEPTED".to_owned(), p.green)
+            } else if lower.starts_with("req review") {
+                (
+                    badge.to_ascii_uppercase(),
+                    if relay.problem { p.coral } else { p.green },
+                )
+            } else if relay.problem {
+                ("CONCERN !".to_owned(), p.coral)
+            } else if relay
+                .verdict
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+                || badge.contains('✓')
+                || lower == "supported"
+            {
+                ("REVIEW ✓".to_owned(), p.green)
+            } else {
+                ("REVIEW".to_owned(), p.green)
             }
         }
         FlowRelayKind::Agreement => {
-            if relay.problem {
-                ("AGREE !".to_owned(), CORAL)
+            if matches!(lower.as_str(), "endorsed" | "endorse") {
+                ("ENDORSED".to_owned(), p.green)
+            } else if matches!(lower.as_str(), "dissented" | "dissent") {
+                ("DISSENTED".to_owned(), p.coral)
+            } else if matches!(lower.as_str(), "withdrew" | "withdraw" | "withdrawn") {
+                ("WITHDREW".to_owned(), p.muted)
+            } else if relay.problem {
+                let label = if badge.is_empty() || lower == "agreement" {
+                    "AGREE !".to_owned()
+                } else {
+                    badge.to_ascii_uppercase()
+                };
+                (label, p.coral)
+            } else if lower == "proposal" {
+                ("PROPOSAL".to_owned(), p.amber)
+            } else if matches!(lower.as_str(), "proposed" | "agreement") {
+                ("PROPOSED".to_owned(), p.amber)
+            } else if !badge.is_empty() {
+                (badge.to_ascii_uppercase(), INDIGO_AGREEMENT)
             } else {
                 ("AGREE".to_owned(), INDIGO_AGREEMENT)
             }
         }
-        FlowRelayKind::Command => ("CMD".to_owned(), theme::GREEN),
+        FlowRelayKind::Command => ("CMD".to_owned(), p.green),
+    }
+}
+
+fn relay_badge_tooltip(relay: &FlowRelay) -> Option<&'static str> {
+    if relay.kind != FlowRelayKind::Message {
+        return None;
+    }
+    let lower = relay.kind_badge.trim().to_ascii_lowercase();
+    let to_user = !relay.from_is_operator
+        && matches!(relay.to, RelayTarget::User | RelayTarget::Operator(_));
+    if to_user {
+        match lower.as_str() {
+            "reply" => Some("Direct reply to you"),
+            "req reply" => Some("Direct reply to your request"),
+            "human prog" => Some("Progress update on your request"),
+            "feedback" => Some("Feedback sent to you"),
+            "" | "message" => Some("Direct note to you (sent via peer.message)"),
+            _ => Some("Message addressed to you"),
+        }
+    } else if relay.from_is_operator || matches!(lower.as_str(), "human" | "requester") {
+        Some("Message from you")
+    } else if lower == "broadcast" {
+        Some("Broadcast message to the room")
+    } else if lower.is_empty() || lower == "message" {
+        Some("Direct peer-to-peer message")
+    } else {
+        None
     }
 }
 
@@ -542,7 +710,7 @@ fn target_compact_spec(view: &View, target: &RelayTarget, p: theme::Palette) -> 
             };
             (lbl, p.amber)
         }
-        RelayTarget::Team(_) => ("Team".to_owned(), p.blue),
+        RelayTarget::Team(_) => ("Room notice".to_owned(), p.blue),
         RelayTarget::User | RelayTarget::Operator(_) => ("You".to_owned(), p.accent),
         RelayTarget::Runtime => ("Runtime".to_owned(), p.muted),
     }
@@ -911,6 +1079,10 @@ fn show_flow_docked_ribbon(
     dark: bool,
 ) {
     let total = filtered.len();
+    if total == 0 {
+        return;
+    }
+    let avail_w = ui.available_width().max(1.0_f32);
     let avail_h = ui.available_height().max(1.0_f32);
     let rail_h = 19.0_f32;
     let rail_gap = 3.0_f32;
@@ -918,12 +1090,16 @@ fn show_flow_docked_ribbon(
         .max(72.0_f32)
         .min((avail_h - rail_h - rail_gap).max(1.0_f32));
     let slot_h = (rail_h + rail_gap + card_h).min(avail_h);
-    let card_w = 290.0_f32;
-    let gap = 18.0_f32;
-    let edge_pad_x = 6.0_f32;
-    let stride = card_w + gap;
-    let total_w =
-        edge_pad_x * 2.0_f32 + (total as f32) * card_w + (total.saturating_sub(1) as f32) * gap;
+    let min_card_w = 264.0_f32;
+    let max_card_w = 360.0_f32;
+    let gap = 16.0_f32;
+    let edge_pad_x = 4.0_f32;
+    let stepper_gap = 8.0_f32;
+    let compact_rails = avail_w < 480.0_f32;
+    let left_btn_w = measure_edge_stepper_rail_w(ui, total, true, compact_rails);
+    let right_btn_w = measure_edge_stepper_rail_w(ui, total, false, compact_rails);
+    let left_rail_w = left_btn_w + stepper_gap;
+    let right_rail_w = right_btn_w + stepper_gap;
 
     let display_index_of = |chrono_idx: usize| -> usize {
         if newest_first {
@@ -940,173 +1116,264 @@ fn show_flow_docked_ribbon(
         }
     };
 
-    let mut picked: Option<(u64, String, bool, bool)> = None;
-    let nudge_id = egui::Id::new((
-        "stage-flow-docked-ribbon-nudge",
+    let win_id = egui::Id::new((
+        "stage-flow-docked-window-start",
         state.persona_filter.as_deref(),
         state.flow_kind_filter as u8,
         newest_first,
     ));
-    let mut ribbon_scroll = egui::ScrollArea::horizontal()
-        .id_salt((
-            "stage-flow-docked-ribbon",
-            state.persona_filter.as_deref(),
-            state.flow_kind_filter as u8,
-            newest_first,
-        ))
-        .max_height(avail_h)
-        .auto_shrink([false, false]);
-    if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
-        ribbon_scroll = ribbon_scroll.horizontal_scroll_offset(off);
-    }
+    let saved_start = ui.ctx().data(|d| d.get_temp::<usize>(win_id).unwrap_or(0));
 
-    let scroll_out = ribbon_scroll.show_viewport(ui, |ui, viewport| {
-            let (content_rect, _) =
-                ui.allocate_exact_size(vec2(total_w.max(1.0_f32), slot_h), Sense::hover());
-
-            // One-shot auto-scroll on selection or posture change (strict 0.0 Hz idle)
-            if state.last_scrolled_flow_id != active_flow_id || state.last_flow_expanded {
-                state.last_scrolled_flow_id = active_flow_id;
-                state.last_flow_expanded = false;
-                if let Some(sel_disp) = active_flow_id
-                    .and_then(|id| filtered.iter().position(|r| r.id == id))
-                    .map(display_index_of)
-                {
-                    let sel_x = content_rect.left() + edge_pad_x + (sel_disp as f32) * stride;
-                    let sel_rect = Rect::from_min_size(
-                        pos2(sel_x, content_rect.top()),
-                        vec2(card_w, slot_h),
-                    );
-                    let align = if state.flow_follow_live {
-                        Some(if newest_first { Align::Min } else { Align::Max })
-                    } else {
-                        None
-                    };
-                    ui.scroll_to_rect(sel_rect.expand2(vec2(edge_pad_x, 0.0_f32)), align);
-                }
-            }
-
-            let vis_start = (((viewport.min.x - edge_pad_x) / stride).floor().max(0.0_f32) as usize)
-                .saturating_sub(1)
-                .min(total);
-            let vis_end = ((((viewport.max.x - edge_pad_x) / stride).ceil().max(0.0_f32) as usize)
-                .saturating_add(2))
-            .max(vis_start)
-            .min(total);
-
-            for disp_idx in vis_start..vis_end {
-                let chrono_idx = chrono_index_of(disp_idx);
-                let relay = filtered[chrono_idx];
-                let step_no = chrono_idx.saturating_add(1);
-                let is_selected = active_flow_id == Some(relay.id);
-                let from_hue = actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
-                let slot_x = content_rect.left() + edge_pad_x + (disp_idx as f32) * stride;
-
-                // Top 15px sequence connector rail painted directly on ScrollArea painter so arrows span the 18px gap
-                let rail_rect = Rect::from_min_size(
-                    pos2(slot_x, content_rect.top()),
-                    vec2(card_w, rail_h),
-                );
-                {
-                    let painter = ui.painter();
-                    let cy = rail_rect.center().y;
-                    let dot_c = pos2(rail_rect.left() + 5.0_f32, cy);
-                    let dot_col = if is_selected {
-                        p.ink(from_hue)
-                    } else {
-                        p.ink(from_hue).gamma_multiply(0.78_f32)
-                    };
-                    if is_selected {
-                        painter.circle_filled(dot_c, 4.4_f32, dot_col.gamma_multiply(0.24_f32));
-                    }
-                    painter.circle_filled(dot_c, if is_selected { 2.8_f32 } else { 2.2_f32 }, dot_col);
-                    let label_txt = if relay.created > 0 {
-                        format!("#{step_no} · {}", clock(relay.created))
-                    } else {
-                        format!("#{step_no}")
-                    };
-                    let lbl_col = if is_selected { p.text } else { p.muted };
-                    let g = painter.layout_no_wrap(label_txt, FontId::monospace(10.0_f32), lbl_col);
-                    let gsz = g.size();
-                    let txt_x = dot_c.x + 6.5_f32;
-                    painter.galley(pos2(txt_x, cy - gsz.y * 0.5_f32), g, lbl_col);
-
-                    if disp_idx.saturating_add(1) < total {
-                        let next_relay = filtered[chrono_index_of(disp_idx.saturating_add(1))];
-                        let chained = if newest_first {
-                            relays_form_baton_chain(next_relay, relay)
-                        } else {
-                            relays_form_baton_chain(relay, next_relay)
-                        };
-                        let x0 = txt_x + gsz.x + 7.0_f32;
-                        let x1 = rail_rect.right() + gap - 1.5_f32;
-                        if chained {
-                            paint_vector_arrow(
-                                painter,
-                                x0,
-                                x1,
-                                cy,
-                                p.ink(from_hue),
-                                1.6_f32,
-                                5.2_f32,
-                                2.8_f32,
-                            );
-                        } else if x1 > x0 + 2.0_f32 {
-                            painter.line_segment(
-                                [pos2(x0, cy), pos2(x1, cy)],
-                                Stroke::new(0.9_f32, p.hairline),
-                            );
-                        }
-                    }
-                }
-
-                // Visual Relay Card (`290 × card_h`)
-                let card_rect = Rect::from_min_size(
-                    pos2(slot_x, content_rect.top() + rail_h + rail_gap),
-                    vec2(card_w, card_h),
-                );
-                let mut card_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(("flow-docked-card", relay.id))
-                        .max_rect(card_rect)
-                        .layout(egui::Layout::top_down(Align::Min)),
-                );
-                let (clicked, inspect_expand) = paint_docked_flow_relay_card(
-                    &mut card_ui,
-                    view,
-                    relay,
-                    is_selected,
-                    card_w,
-                    card_h,
-                    p,
-                    dark,
-                );
-                if inspect_expand {
-                    picked = Some((relay.id, relay.from_actor.clone(), relay.from_is_operator, true));
-                } else if clicked {
-                    picked = Some((relay.id, relay.from_actor.clone(), relay.from_is_operator, false));
-                }
-            }
-        });
-
-    paint_hscroll_overflow_controls(
-        ui,
-        HScrollOverflowSpec {
-            viewport: scroll_out.inner_rect,
-            offset_x: scroll_out.state.offset.x,
-            content_w: scroll_out.content_size.x,
-            item_count: total,
-            card_w,
+    let solve = |desired_start: usize, anchor_to_end: bool| {
+        solve_whole_card_window(WholeCardWindowSpec {
+            total,
+            avail_w,
+            desired_start,
+            anchor_to_end,
+            min_card_w,
+            max_card_w,
             gap,
             edge_pad_x,
-            nudge_id,
-            tone: p.blue,
-            bg: p.panel,
-            top_lane_h: Some(rail_h),
-        },
-        p,
-        dark,
+            left_rail_w,
+            right_rail_w,
+        })
+    };
+
+    let mut desired_start = saved_start;
+    let mut anchor_to_end = false;
+    let selection_changed =
+        state.last_scrolled_flow_id != active_flow_id || state.last_flow_expanded;
+    let mut ensure_sel_disp: Option<usize> = None;
+
+    if state.flow_follow_live {
+        if newest_first {
+            desired_start = 0;
+        } else {
+            anchor_to_end = true;
+        }
+        state.last_scrolled_flow_id = active_flow_id;
+        state.last_flow_expanded = false;
+    } else if selection_changed {
+        state.last_scrolled_flow_id = active_flow_id;
+        state.last_flow_expanded = false;
+        if let Some(sel_disp) = active_flow_id
+            .and_then(|id| filtered.iter().position(|r| r.id == id))
+            .map(display_index_of)
+        {
+            ensure_sel_disp = Some(sel_disp);
+            let prov = solve(saved_start, false);
+            let in_view = sel_disp >= prov.start_idx
+                && sel_disp < prov.start_idx.saturating_add(prov.visible_count);
+            if !in_view {
+                if sel_disp.saturating_add(1) >= total {
+                    anchor_to_end = true;
+                } else if sel_disp < prov.start_idx {
+                    desired_start = sel_disp;
+                } else {
+                    desired_start = sel_disp
+                        .saturating_add(1)
+                        .saturating_sub(prov.visible_count.max(1));
+                }
+            }
+        }
+    }
+
+    let mut win = solve(desired_start, anchor_to_end);
+    if let Some(sel_disp) = ensure_sel_disp {
+        let vis_end = win.start_idx.saturating_add(win.visible_count);
+        if sel_disp >= vis_end {
+            win = solve(sel_disp, sel_disp.saturating_add(1) >= total);
+        } else if sel_disp < win.start_idx {
+            win = solve(sel_disp, false);
+        }
+    }
+
+    let (ribbon_rect, _) = ui.allocate_exact_size(vec2(avail_w, slot_h), Sense::hover());
+    let card_top_y = ribbon_rect.top() + rail_h + rail_gap;
+    let cards_left = ribbon_rect.left() + edge_pad_x + win.left_rail_reserved;
+    let card_w = win.card_w;
+    let stride = card_w + gap;
+
+    let mut next_start: Option<usize> = (win.start_idx != saved_start).then_some(win.start_idx);
+    let mut manual_nav = false;
+    let mut picked: Option<(u64, String, bool, bool)> = None;
+
+    // Dedicated non-overlapping left overflow rail (`‹ +N`)
+    if win.hidden_left > 0 {
+        let left_rect = Rect::from_min_size(
+            pos2(ribbon_rect.left() + edge_pad_x, card_top_y),
+            vec2(left_btn_w, card_h),
+        );
+        if paint_edge_stepper_rail(
+            ui,
+            left_rect,
+            true,
+            win.hidden_left,
+            compact_rails,
+            p.blue,
+            win_id.with("left-rail"),
+            &format!("Show earlier relays ({} hidden on left)", win.hidden_left),
+            p,
+            dark,
+        ) {
+            next_start = Some(win.start_idx.saturating_sub(win.visible_count.max(1)));
+            manual_nav = true;
+        }
+    }
+
+    // Render ONLY whole cards that fit 100% unclipped inside the remaining width
+    for slot_i in 0..win.visible_count {
+        let disp_idx = win.start_idx.saturating_add(slot_i);
+        if disp_idx >= total {
+            break;
+        }
+        let chrono_idx = chrono_index_of(disp_idx);
+        let relay = filtered[chrono_idx];
+        let step_no = chrono_idx.saturating_add(1);
+        let is_selected = active_flow_id == Some(relay.id);
+        let from_hue = actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
+        let slot_x = cards_left + (slot_i as f32) * stride;
+
+        // Top 19px sequence connector rail
+        let rail_rect = Rect::from_min_size(pos2(slot_x, ribbon_rect.top()), vec2(card_w, rail_h));
+        {
+            let painter = ui
+                .painter()
+                .with_clip_rect(ui.clip_rect().intersect(ribbon_rect));
+            let cy = rail_rect.center().y;
+            let dot_c = pos2(rail_rect.left() + 5.0_f32, cy);
+            let dot_col = if is_selected {
+                p.ink(from_hue)
+            } else {
+                p.ink(from_hue).gamma_multiply(0.78_f32)
+            };
+            if is_selected {
+                painter.circle_filled(dot_c, 4.4_f32, dot_col.gamma_multiply(0.24_f32));
+            }
+            painter.circle_filled(dot_c, if is_selected { 2.8_f32 } else { 2.2_f32 }, dot_col);
+            let label_txt = if relay.created > 0 {
+                format!("#{step_no} · {}", clock(relay.created))
+            } else {
+                format!("#{step_no}")
+            };
+            let lbl_col = if is_selected { p.text } else { p.muted };
+            let g = painter.layout_no_wrap(label_txt, FontId::monospace(10.0_f32), lbl_col);
+            let gsz = g.size();
+            let txt_x = dot_c.x + 6.5_f32;
+            painter.galley(pos2(txt_x, cy - gsz.y * 0.5_f32), g, lbl_col);
+
+            let has_next_visible = slot_i.saturating_add(1) < win.visible_count
+                && disp_idx.saturating_add(1) < total;
+            if has_next_visible {
+                let next_relay = filtered[chrono_index_of(disp_idx.saturating_add(1))];
+                let chained = if newest_first {
+                    relays_form_baton_chain(next_relay, relay)
+                } else {
+                    relays_form_baton_chain(relay, next_relay)
+                };
+                let x0 = txt_x + gsz.x + 7.0_f32;
+                let x1 = rail_rect.right() + gap - 1.5_f32;
+                if chained {
+                    paint_vector_arrow(
+                        &painter,
+                        x0,
+                        x1,
+                        cy,
+                        p.ink(from_hue),
+                        1.6_f32,
+                        5.2_f32,
+                        2.8_f32,
+                    );
+                } else if x1 > x0 + 2.0_f32 {
+                    painter.line_segment(
+                        [pos2(x0, cy), pos2(x1, cy)],
+                        Stroke::new(0.9_f32, p.hairline),
+                    );
+                }
+            } else if disp_idx.saturating_add(1) < total {
+                let x0 = txt_x + gsz.x + 7.0_f32;
+                let x1 = rail_rect.right() - 2.0_f32;
+                if x1 > x0 + 6.0_f32 {
+                    painter.line_segment(
+                        [pos2(x0, cy), pos2(x1, cy)],
+                        Stroke::new(0.9_f32, p.hairline),
+                    );
+                }
+            }
+        }
+
+        // Visual Relay Card (`card_w × card_h`)
+        let card_rect = Rect::from_min_size(pos2(slot_x, card_top_y), vec2(card_w, card_h));
+        let mut card_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("flow-docked-card", relay.id))
+                .max_rect(card_rect)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        let (clicked, inspect_expand) = paint_docked_flow_relay_card(
+            &mut card_ui,
+            view,
+            relay,
+            is_selected,
+            card_w,
+            card_h,
+            p,
+            dark,
+        );
+        if inspect_expand {
+            picked = Some((relay.id, relay.from_actor.clone(), relay.from_is_operator, true));
+        } else if clicked {
+            picked = Some((relay.id, relay.from_actor.clone(), relay.from_is_operator, false));
+        }
+    }
+
+    // Dedicated non-overlapping right overflow rail (`+N more ›`)
+    if win.hidden_right > 0 {
+        let right_rect = Rect::from_min_size(
+            pos2(ribbon_rect.right() - edge_pad_x - right_btn_w, card_top_y),
+            vec2(right_btn_w, card_h),
+        );
+        if paint_edge_stepper_rail(
+            ui,
+            right_rect,
+            false,
+            win.hidden_right,
+            compact_rails,
+            p.blue,
+            win_id.with("right-rail"),
+            &format!("Show more relays ({} more on right)", win.hidden_right),
+            p,
+            dark,
+        ) {
+            next_start = Some(win.start_idx.saturating_add(win.visible_count.max(1)));
+            manual_nav = true;
+        }
+    }
+
+    let wheel_step = consume_hwheel_card_step(
+        ui,
+        ribbon_rect,
+        win_id.with("wheel"),
+        win.hidden_left > 0,
+        win.hidden_right > 0,
     );
+    if wheel_step > 0 {
+        next_start = Some(win.start_idx.saturating_add(wheel_step as usize));
+        manual_nav = true;
+    } else if wheel_step < 0 {
+        next_start = Some(win.start_idx.saturating_sub(wheel_step.unsigned_abs()));
+        manual_nav = true;
+    }
+
+    if manual_nav {
+        state.flow_follow_live = false;
+    }
+    if let Some(ns) = next_start {
+        ui.ctx().data_mut(|d| d.insert_temp(win_id, ns));
+        if manual_nav && ns != win.start_idx {
+            ui.ctx().request_repaint();
+        }
+    }
 
     if let Some((rid, actor, is_op, expand)) = picked {
         state.selected_flow_id = Some(rid);
@@ -1133,8 +1400,12 @@ fn paint_docked_flow_relay_card(
     dark: bool,
 ) -> (bool, bool) {
     let from_hue = actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
-    let is_live_cmd = relay.command.as_ref().is_some_and(|c| c.is_live);
-    let card_tone = if relay.problem {
+    let is_uncertain_cmd = relay
+        .command
+        .as_ref()
+        .is_some_and(|c| c.is_live && c.live_state == "uncertain");
+    let is_live_cmd = relay.command.as_ref().is_some_and(|c| c.is_live) && !is_uncertain_cmd;
+    let card_tone = if relay.problem || is_uncertain_cmd {
         CORAL
     } else if is_live_cmd {
         TEAL
@@ -1146,7 +1417,7 @@ fn paint_docked_flow_relay_card(
     let fill = if selected {
         p.panel
             .lerp_to_gamma(card_tone, if dark { 0.13_f32 } else { 0.07_f32 })
-    } else if relay.problem {
+    } else if relay.problem || is_uncertain_cmd {
         p.panel
             .lerp_to_gamma(CORAL, if dark { 0.06_f32 } else { 0.035_f32 })
     } else if is_live_cmd {
@@ -1157,7 +1428,7 @@ fn paint_docked_flow_relay_card(
     };
     let border_col = if selected {
         p.ink_on(card_tone, fill)
-    } else if relay.problem {
+    } else if relay.problem || is_uncertain_cmd {
         p.border_for(CORAL)
     } else if is_live_cmd {
         p.border_for(TEAL)
@@ -1277,7 +1548,15 @@ fn paint_docked_flow_relay_card(
                     },
                     |ui| {
                         let (badge_txt, badge_tone) = relay_badge_spec(relay, p);
-                        paint_micro_tag(ui, &badge_txt, badge_tone, 10.0_f32, p, dark);
+                        paint_micro_tag_with_tip(
+                            ui,
+                            &badge_txt,
+                            badge_tone,
+                            10.0_f32,
+                            relay_badge_tooltip(relay),
+                            p,
+                            dark,
+                        );
                     },
                 );
 
@@ -1355,12 +1634,24 @@ fn paint_micro_tag(
     p: theme::Palette,
     dark: bool,
 ) {
+    paint_micro_tag_with_tip(ui, label, tone, font_size, None, p, dark);
+}
+
+fn paint_micro_tag_with_tip(
+    ui: &mut Ui,
+    label: &str,
+    tone: Color32,
+    font_size: f32,
+    tooltip: Option<&str>,
+    p: theme::Palette,
+    dark: bool,
+) {
     let fill = widgets::dual_wash(p, dark, tone);
     let ink = p.ink_on(tone, fill);
     let g = WidgetText::from(design::mono_bold(label, font_size.max(10.0_f32)).color(ink))
         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let sz = g.size();
-    let (r, _) = ui.allocate_exact_size(
+    let (r, resp) = ui.allocate_exact_size(
         vec2(sz.x.ceil() + 9.0_f32, (sz.y.ceil() + 3.5_f32).max(16.5_f32)),
         Sense::hover(),
     );
@@ -1377,6 +1668,9 @@ fn paint_micro_tag(
             g,
             ink,
         );
+    }
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
     }
 }
 
@@ -1420,7 +1714,15 @@ fn flow_card_footer_meta(view: &View, relay: &FlowRelay) -> String {
         parts.push(clip(view.model.work_title(&relay.work_id), 24));
     }
     if parts.is_empty() {
-        relay.kind_badge.clone()
+        if relay.kind == FlowRelayKind::Message
+            && !relay.from_is_operator
+            && matches!(relay.to, RelayTarget::User | RelayTarget::Operator(_))
+            && (relay.kind_badge.is_empty() || relay.kind_badge.eq_ignore_ascii_case("message"))
+        {
+            "Direct note".to_owned()
+        } else {
+            relay.kind_badge.clone()
+        }
     } else {
         parts.join(" · ")
     }
@@ -1445,7 +1747,7 @@ fn paint_flow_payload_well(
     }
     let base_clip = ui.clip_rect().intersect(rect);
     let painter = ui.painter().with_clip_rect(base_clip);
-    let actor_paused = actor_is_paused(view, &relay.from_actor);
+    let actor_state = actor_now_state(view, &relay.from_actor, &relay.work_id);
     painter.rect(
         rect,
         CornerRadius::same(6),
@@ -1457,7 +1759,9 @@ fn paint_flow_payload_well(
     if relay.kind == FlowRelayKind::Command {
         if let Some(cmd) = &relay.command {
             let stripe_tone = if cmd.is_live {
-                if cmd.live_state == "pending" {
+                if cmd.live_state == "uncertain" {
+                    CORAL
+                } else if cmd.live_state == "pending" {
                     p.amber
                 } else {
                     TEAL
@@ -1676,7 +1980,7 @@ fn paint_flow_payload_well(
                     } else if !nt.continuation_detail.trim().is_empty() {
                         nt.continuation_detail.trim()
                     } else {
-                        resolve_work_status_chip(&nt.work_status, actor_paused, p)
+                        resolve_work_status_chip(&nt.work_status, actor_state, p)
                             .map_or("", |(lbl, _)| lbl)
                     };
                     let excerpt = document::excerpt(reason, 90);
@@ -1925,13 +2229,15 @@ fn show_flow_expanded_diagram(
     dark: bool,
 ) {
     let total = filtered.len();
-    let card_w = 348.0_f32;
+    if total == 0 {
+        return;
+    }
+    let min_card_w = 316.0_f32;
+    let max_card_w = 420.0_f32;
     let card_h = EXPANDED_TRI_STAGE_CARD_H;
-    let gap = 22.0_f32;
-    let edge_pad_x = 8.0_f32;
-    let stride = card_w + gap;
-    let total_w =
-        edge_pad_x * 2.0_f32 + (total as f32) * card_w + (total.saturating_sub(1) as f32) * gap;
+    let gap = 20.0_f32;
+    let edge_pad_x = 6.0_f32;
+    let stepper_gap = 8.0_f32;
 
     let display_index_of = |chrono_idx: usize| -> usize {
         if newest_first {
@@ -1971,7 +2277,8 @@ fn show_flow_expanded_diagram(
                     let canvas_rect =
                         Rect::from_min_size(ui.cursor().min, vec2(inner_w, inner_h));
                     design::paint_cached_dot_grid(
-                        &ui.painter().with_clip_rect(ui.clip_rect().intersect(canvas_rect)),
+                        &ui.painter()
+                            .with_clip_rect(ui.clip_rect().intersect(canvas_rect)),
                         canvas_rect,
                         p,
                         22.0_f32,
@@ -1982,171 +2289,244 @@ fn show_flow_expanded_diagram(
                     ui.set_min_height(inner_h);
                     ui.set_max_height(inner_h);
 
-                    let top_pad = ((inner_h - card_h - 14.0_f32) * 0.5_f32).clamp(3.0_f32, 8.0_f32);
-                    let content_h = (top_pad + card_h + 4.0_f32).min(inner_h);
-                    let nudge_id = egui::Id::new((
-                        "stage-flow-expanded-diagram-nudge",
+                    let compact_rails = inner_w < 520.0_f32;
+                    let left_btn_w = measure_edge_stepper_rail_w(ui, total, true, compact_rails);
+                    let right_btn_w = measure_edge_stepper_rail_w(ui, total, false, compact_rails);
+                    let left_rail_w = left_btn_w + stepper_gap;
+                    let right_rail_w = right_btn_w + stepper_gap;
+
+                    let win_id = egui::Id::new((
+                        "stage-flow-expanded-window-start",
                         state.persona_filter.as_deref(),
                         state.flow_kind_filter as u8,
                         newest_first,
                     ));
-                    let mut diag_scroll = egui::ScrollArea::horizontal()
-                        .id_salt((
-                            "stage-flow-expanded-diagram",
-                            state.persona_filter.as_deref(),
-                            state.flow_kind_filter as u8,
-                            newest_first,
-                        ))
-                        .max_height(inner_h)
-                        .min_scrolled_height(inner_h)
-                        .auto_shrink([false, false]);
-                    if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
-                        diag_scroll = diag_scroll.horizontal_scroll_offset(off);
-                    }
+                    let saved_start =
+                        ui.ctx().data(|d| d.get_temp::<usize>(win_id).unwrap_or(0));
 
-                    let scroll_out = diag_scroll.show_viewport(ui, |ui, viewport| {
-                            let (content_rect, _) = ui.allocate_exact_size(
-                                vec2(total_w.max(1.0_f32), content_h),
-                                Sense::hover(),
-                            );
-
-                            if state.last_scrolled_flow_id != active_flow_id
-                                || !state.last_flow_expanded
-                            {
-                                state.last_scrolled_flow_id = active_flow_id;
-                                state.last_flow_expanded = true;
-                                if let Some(sel_disp) = active_flow_id
-                                    .and_then(|id| filtered.iter().position(|r| r.id == id))
-                                    .map(display_index_of)
-                                {
-                                    let sel_x = content_rect.left()
-                                        + edge_pad_x
-                                        + (sel_disp as f32) * stride;
-                                    let sel_rect = Rect::from_min_size(
-                                        pos2(sel_x, content_rect.top() + top_pad),
-                                        vec2(card_w, card_h),
-                                    );
-                                    let align = if state.flow_follow_live {
-                                        Some(if newest_first { Align::Min } else { Align::Max })
-                                    } else {
-                                        Some(Align::Center)
-                                    };
-                                    ui.scroll_to_rect(
-                                        sel_rect.expand2(vec2(edge_pad_x, 0.0_f32)),
-                                        align,
-                                    );
-                                }
-                            }
-
-                            let vis_start = (((viewport.min.x - edge_pad_x) / stride)
-                                .floor()
-                                .max(0.0_f32)
-                                as usize)
-                                .saturating_sub(1)
-                                .min(total);
-                            let vis_end = ((((viewport.max.x - edge_pad_x) / stride)
-                                .ceil()
-                                .max(0.0_f32)
-                                as usize)
-                                .saturating_add(2))
-                            .max(vis_start)
-                            .min(total);
-
-                            for disp_idx in vis_start..vis_end {
-                                let chrono_idx = chrono_index_of(disp_idx);
-                                let relay = filtered[chrono_idx];
-                                let step_no = chrono_idx.saturating_add(1);
-                                let is_selected = active_flow_id == Some(relay.id);
-                                let from_hue =
-                                    actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
-                                let card_x =
-                                    content_rect.left() + edge_pad_x + (disp_idx as f32) * stride;
-                                let card_y = content_rect.top() + top_pad;
-                                let card_rect = Rect::from_min_size(
-                                    pos2(card_x, card_y),
-                                    vec2(card_w, card_h),
-                                );
-
-                                // Inter-card baton connector across the 22px gap at top bridge level
-                                if disp_idx.saturating_add(1) < total {
-                                    let next_relay =
-                                        filtered[chrono_index_of(disp_idx.saturating_add(1))];
-                                    let chained = if newest_first {
-                                        relays_form_baton_chain(next_relay, relay)
-                                    } else {
-                                        relays_form_baton_chain(relay, next_relay)
-                                    };
-                                    let cy = card_rect.top() + 29.0_f32;
-                                    let x0 = card_rect.right() + 1.0_f32;
-                                    let x1 = card_rect.right() + gap - 1.0_f32;
-                                    let painter = ui.painter();
-                                    if chained {
-                                        let glow_col = p.ink(from_hue);
-                                        painter.line_segment(
-                                            [pos2(x0, cy), pos2(x1 - 5.0_f32, cy)],
-                                            Stroke::new(5.0_f32, glow_col.gamma_multiply(0.18_f32)),
-                                        );
-                                        paint_vector_arrow(
-                                            painter,
-                                            x0,
-                                            x1,
-                                            cy,
-                                            glow_col,
-                                            2.0_f32,
-                                            6.2_f32,
-                                            3.6_f32,
-                                        );
-                                    } else {
-                                        painter.line_segment(
-                                            [pos2(x0 + 2.0_f32, cy), pos2(x1 - 2.0_f32, cy)],
-                                            Stroke::new(0.95_f32, p.hairline),
-                                        );
-                                    }
-                                }
-
-                                let mut card_ui = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .id_salt(("flow-tri-stage-card", relay.id))
-                                        .max_rect(card_rect)
-                                        .layout(egui::Layout::top_down(Align::Min)),
-                                );
-                                if paint_expanded_tri_stage_card(
-                                    &mut card_ui,
-                                    view,
-                                    relay,
-                                    step_no,
-                                    is_selected,
-                                    card_w,
-                                    card_h,
-                                    p,
-                                    dark,
-                                ) {
-                                    picked = Some((
-                                        relay.id,
-                                        relay.from_actor.clone(),
-                                        relay.from_is_operator,
-                                    ));
-                                }
-                            }
-                        });
-                    paint_hscroll_overflow_controls(
-                        ui,
-                        HScrollOverflowSpec {
-                            viewport: scroll_out.inner_rect,
-                            offset_x: scroll_out.state.offset.x,
-                            content_w: scroll_out.content_size.x,
-                            item_count: total,
-                            card_w,
+                    let solve = |desired_start: usize, anchor_to_end: bool| {
+                        solve_whole_card_window(WholeCardWindowSpec {
+                            total,
+                            avail_w: inner_w,
+                            desired_start,
+                            anchor_to_end,
+                            min_card_w,
+                            max_card_w,
                             gap,
                             edge_pad_x,
-                            nudge_id,
-                            tone: p.blue,
-                            bg: canvas_bg,
-                            top_lane_h: None,
-                        },
-                        p,
-                        dark,
+                            left_rail_w,
+                            right_rail_w,
+                        })
+                    };
+
+                    let mut desired_start = saved_start;
+                    let mut anchor_to_end = false;
+                    let selection_changed =
+                        state.last_scrolled_flow_id != active_flow_id || !state.last_flow_expanded;
+                    let mut ensure_sel_disp: Option<usize> = None;
+
+                    if state.flow_follow_live {
+                        if newest_first {
+                            desired_start = 0;
+                        } else {
+                            anchor_to_end = true;
+                        }
+                        state.last_scrolled_flow_id = active_flow_id;
+                        state.last_flow_expanded = true;
+                    } else if selection_changed {
+                        state.last_scrolled_flow_id = active_flow_id;
+                        state.last_flow_expanded = true;
+                        if let Some(sel_disp) = active_flow_id
+                            .and_then(|id| filtered.iter().position(|r| r.id == id))
+                            .map(display_index_of)
+                        {
+                            ensure_sel_disp = Some(sel_disp);
+                            let prov = solve(saved_start, false);
+                            let in_view = sel_disp >= prov.start_idx
+                                && sel_disp < prov.start_idx.saturating_add(prov.visible_count);
+                            if !in_view {
+                                if sel_disp.saturating_add(1) >= total {
+                                    anchor_to_end = true;
+                                } else {
+                                    desired_start =
+                                        sel_disp.saturating_sub(prov.visible_count / 2);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut win = solve(desired_start, anchor_to_end);
+                    if let Some(sel_disp) = ensure_sel_disp {
+                        let vis_end = win.start_idx.saturating_add(win.visible_count);
+                        if sel_disp >= vis_end {
+                            win = solve(sel_disp, sel_disp.saturating_add(1) >= total);
+                        } else if sel_disp < win.start_idx {
+                            win = solve(sel_disp, false);
+                        }
+                    }
+
+                    let (diag_rect, _) =
+                        ui.allocate_exact_size(vec2(inner_w, inner_h), Sense::hover());
+                    let top_pad = ((inner_h - card_h) * 0.5_f32).clamp(2.0_f32, 12.0_f32);
+                    let card_y = diag_rect.top() + top_pad;
+                    let cards_left = diag_rect.left() + edge_pad_x + win.left_rail_reserved;
+                    let card_w = win.card_w;
+                    let stride = card_w + gap;
+
+                    let mut next_start: Option<usize> =
+                        (win.start_idx != saved_start).then_some(win.start_idx);
+                    let mut manual_nav = false;
+
+                    if win.hidden_left > 0 {
+                        let left_rect = Rect::from_min_size(
+                            pos2(diag_rect.left() + edge_pad_x, card_y),
+                            vec2(left_btn_w, card_h),
+                        );
+                        if paint_edge_stepper_rail(
+                            ui,
+                            left_rect,
+                            true,
+                            win.hidden_left,
+                            compact_rails,
+                            p.blue,
+                            win_id.with("left-rail"),
+                            &format!("Show earlier relays ({} hidden on left)", win.hidden_left),
+                            p,
+                            dark,
+                        ) {
+                            next_start =
+                                Some(win.start_idx.saturating_sub(win.visible_count.max(1)));
+                            manual_nav = true;
+                        }
+                    }
+
+                    for slot_i in 0..win.visible_count {
+                        let disp_idx = win.start_idx.saturating_add(slot_i);
+                        if disp_idx >= total {
+                            break;
+                        }
+                        let chrono_idx = chrono_index_of(disp_idx);
+                        let relay = filtered[chrono_idx];
+                        let step_no = chrono_idx.saturating_add(1);
+                        let is_selected = active_flow_id == Some(relay.id);
+                        let from_hue =
+                            actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
+                        let card_x = cards_left + (slot_i as f32) * stride;
+                        let card_rect =
+                            Rect::from_min_size(pos2(card_x, card_y), vec2(card_w, card_h));
+
+                        // Inter-card baton connector across the gap between visible cards
+                        if slot_i.saturating_add(1) < win.visible_count
+                            && disp_idx.saturating_add(1) < total
+                        {
+                            let next_relay = filtered[chrono_index_of(disp_idx.saturating_add(1))];
+                            let chained = if newest_first {
+                                relays_form_baton_chain(next_relay, relay)
+                            } else {
+                                relays_form_baton_chain(relay, next_relay)
+                            };
+                            let cy = card_rect.top() + 29.0_f32;
+                            let x0 = card_rect.right() + 1.0_f32;
+                            let x1 = card_rect.right() + gap - 1.0_f32;
+                            let painter = ui
+                                .painter()
+                                .with_clip_rect(ui.clip_rect().intersect(diag_rect));
+                            if chained {
+                                let glow_col = p.ink(from_hue);
+                                painter.line_segment(
+                                    [pos2(x0, cy), pos2(x1 - 5.0_f32, cy)],
+                                    Stroke::new(5.0_f32, glow_col.gamma_multiply(0.18_f32)),
+                                );
+                                paint_vector_arrow(
+                                    &painter,
+                                    x0,
+                                    x1,
+                                    cy,
+                                    glow_col,
+                                    2.0_f32,
+                                    6.2_f32,
+                                    3.6_f32,
+                                );
+                            } else {
+                                painter.line_segment(
+                                    [pos2(x0 + 2.0_f32, cy), pos2(x1 - 2.0_f32, cy)],
+                                    Stroke::new(0.95_f32, p.hairline),
+                                );
+                            }
+                        }
+
+                        let mut card_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt(("flow-tri-stage-card", relay.id))
+                                .max_rect(card_rect)
+                                .layout(egui::Layout::top_down(Align::Min)),
+                        );
+                        if paint_expanded_tri_stage_card(
+                            &mut card_ui,
+                            view,
+                            relay,
+                            step_no,
+                            is_selected,
+                            card_w,
+                            card_h,
+                            p,
+                            dark,
+                        ) {
+                            picked = Some((
+                                relay.id,
+                                relay.from_actor.clone(),
+                                relay.from_is_operator,
+                            ));
+                        }
+                    }
+
+                    if win.hidden_right > 0 {
+                        let right_rect = Rect::from_min_size(
+                            pos2(diag_rect.right() - edge_pad_x - right_btn_w, card_y),
+                            vec2(right_btn_w, card_h),
+                        );
+                        if paint_edge_stepper_rail(
+                            ui,
+                            right_rect,
+                            false,
+                            win.hidden_right,
+                            compact_rails,
+                            p.blue,
+                            win_id.with("right-rail"),
+                            &format!("Show more relays ({} more on right)", win.hidden_right),
+                            p,
+                            dark,
+                        ) {
+                            next_start =
+                                Some(win.start_idx.saturating_add(win.visible_count.max(1)));
+                            manual_nav = true;
+                        }
+                    }
+
+                    let wheel_step = consume_hwheel_card_step(
+                        ui,
+                        diag_rect,
+                        win_id.with("wheel"),
+                        win.hidden_left > 0,
+                        win.hidden_right > 0,
                     );
+                    if wheel_step > 0 {
+                        next_start = Some(win.start_idx.saturating_add(wheel_step as usize));
+                        manual_nav = true;
+                    } else if wheel_step < 0 {
+                        next_start = Some(win.start_idx.saturating_sub(wheel_step.unsigned_abs()));
+                        manual_nav = true;
+                    }
+
+                    if manual_nav {
+                        state.flow_follow_live = false;
+                    }
+                    if let Some(ns) = next_start {
+                        ui.ctx().data_mut(|d| d.insert_temp(win_id, ns));
+                        if manual_nav && ns != win.start_idx {
+                            ui.ctx().request_repaint();
+                        }
+                    }
                 });
             let _ = frame_r;
         },
@@ -2174,8 +2554,12 @@ fn paint_expanded_tri_stage_card(
     dark: bool,
 ) -> bool {
     let from_hue = actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
-    let is_live_cmd = relay.command.as_ref().is_some_and(|c| c.is_live);
-    let accent = if relay.problem {
+    let is_uncertain_cmd = relay
+        .command
+        .as_ref()
+        .is_some_and(|c| c.is_live && c.live_state == "uncertain");
+    let is_live_cmd = relay.command.as_ref().is_some_and(|c| c.is_live) && !is_uncertain_cmd;
+    let accent = if relay.problem || is_uncertain_cmd {
         CORAL
     } else if is_live_cmd {
         TEAL
@@ -2187,7 +2571,7 @@ fn paint_expanded_tri_stage_card(
     let fill = if selected {
         p.panel
             .lerp_to_gamma(accent, if dark { 0.14_f32 } else { 0.08_f32 })
-    } else if relay.problem {
+    } else if relay.problem || is_uncertain_cmd {
         p.panel
             .lerp_to_gamma(CORAL, if dark { 0.055_f32 } else { 0.03_f32 })
     } else {
@@ -2195,7 +2579,7 @@ fn paint_expanded_tri_stage_card(
     };
     let border = if selected {
         p.ink_on(accent, fill)
-    } else if relay.problem {
+    } else if relay.problem || is_uncertain_cmd {
         p.border_for(CORAL)
     } else if is_live_cmd {
         p.border_for(TEAL)
@@ -2211,6 +2595,7 @@ fn paint_expanded_tri_stage_card(
     let gap_y = 4.0_f32;
     let stage2_h = (inner_h - stage1_h - stage3_h - gap_y * 2.0_f32).max(52.0_f32);
 
+    let mut badge_rect: Option<Rect> = None;
     let frame_resp = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(stroke_w, border))
@@ -2359,6 +2744,7 @@ fn paint_expanded_tri_stage_card(
                             ),
                             vec2(bsz.x + 8.0_f32, bh),
                         );
+                        badge_rect = Some(br);
                         painter.rect(
                             br,
                             CornerRadius::same(4),
@@ -2400,6 +2786,7 @@ fn paint_expanded_tri_stage_card(
                             ),
                             vec2(bsz.x + 8.0_f32, bh),
                         );
+                        badge_rect = Some(br);
                         painter.rect(
                             br,
                             CornerRadius::same(4),
@@ -2465,13 +2852,19 @@ fn paint_expanded_tri_stage_card(
         dark,
     );
 
-    ui.interact(
-        frame_resp.rect,
-        ui.id().with(("flow-tri-stage-click", relay.id)),
-        Sense::click(),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
-    .clicked()
+    let mut click_resp = ui
+        .interact(
+            frame_resp.rect,
+            ui.id().with(("flow-tri-stage-click", relay.id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if let (Some(br), Some(tip)) = (badge_rect, relay_badge_tooltip(relay)) {
+        if ui.rect_contains_pointer(br) {
+            click_resp = click_resp.on_hover_text(tip);
+        }
+    }
+    click_resp.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2651,7 +3044,15 @@ fn show_flow_expanded_inspector(
                                 }
 
                                 let (badge_txt, badge_tone) = relay_badge_spec(relay, p);
-                                paint_micro_tag(ui, &badge_txt, badge_tone, 10.0_f32, p, dark);
+                                paint_micro_tag_with_tip(
+                                    ui,
+                                    &badge_txt,
+                                    badge_tone,
+                                    10.0_f32,
+                                    relay_badge_tooltip(relay),
+                                    p,
+                                    dark,
+                                );
 
                                 if relay.created > 0 {
                                     ui.add(
@@ -3042,7 +3443,9 @@ fn paint_command_terminal_inspector(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
                 let (exit_txt, exit_tone) = if cmd.is_live {
-                    if cmd.live_state == "pending" {
+                    if cmd.live_state == "uncertain" {
+                        ("Uncertain outcome".to_owned(), CORAL)
+                    } else if cmd.live_state == "pending" {
                         ("Queued".to_owned(), p.amber)
                     } else {
                         ("Running…".to_owned(), TEAL)
@@ -3203,7 +3606,7 @@ fn paint_command_terminal_inspector(
     let rem_h = ui.available_height().max(96.0_f32).min(avail_h);
     let side_by_side = cmd.next_turn.is_some() && avail_w >= 860.0_f32;
 
-    let actor_paused = actor_is_paused(view, &cmd.actor);
+    let actor_state = actor_now_state(view, &cmd.actor, &cmd.work_id);
     if side_by_side {
         let gap_x = 10.0_f32;
         let term_w = ((avail_w - gap_x) * 0.65_f32).floor().max(320.0_f32);
@@ -3228,7 +3631,7 @@ fn paint_command_terminal_inspector(
                     dark,
                 );
                 if let Some(rx) = &cmd.next_turn {
-                    paint_next_turn_callout_card(ui, rx, actor_paused, rx_w, rem_h, p, dark);
+                    paint_next_turn_callout_card(ui, rx, actor_state, rx_w, rem_h, p, dark);
                 }
             },
         );
@@ -3249,7 +3652,7 @@ fn paint_command_terminal_inspector(
             p,
             dark,
         );
-        paint_next_turn_callout_card(ui, rx, actor_paused, avail_w, rx_h, p, dark);
+        paint_next_turn_callout_card(ui, rx, actor_state, avail_w, rx_h, p, dark);
     } else {
         paint_monospace_terminal_box(
             ui,
@@ -3366,7 +3769,11 @@ fn paint_monospace_terminal_box(
 
                     if rows.is_empty() {
                         let empty_msg = if cmd.is_live {
-                            "Command is currently running — captured streams will hydrate when the receipt completes."
+                            if cmd.live_state == "uncertain" {
+                                "Command outcome is uncertain — verify external side effects before re-running."
+                            } else {
+                                "Command is currently running — captured streams will hydrate when the receipt completes."
+                            }
                         } else if stream_tab == CommandStreamTab::Stderr {
                             "No stderr output captured."
                         } else if stream_tab == CommandStreamTab::Stdout {
@@ -3529,7 +3936,7 @@ fn stream_message_markdown(ui: &mut Ui, text: &str, body_size: f32) {
 fn paint_next_turn_callout_card(
     ui: &mut Ui,
     rx: &NextTurnReaction,
-    actor_paused: bool,
+    actor_state: Option<NowState>,
     card_w: f32,
     card_h: f32,
     p: theme::Palette,
@@ -3582,7 +3989,7 @@ fn paint_next_turn_callout_card(
                             |ui| {
                                 let (turn_meta, tone) = match resolve_work_status_chip(
                                     &rx.work_status,
-                                    actor_paused,
+                                    actor_state,
                                     p,
                                 ) {
                                     Some((lbl, tone)) => {
@@ -3694,8 +4101,32 @@ fn paint_exchange_response_inspector(
 
                     // Verdict / reply-to / hydration meta strip
                     let reply_to = match primary_detail {
-                        Some(FlowDetail::PeerExchange { reply_to: Some(rt), .. }) => Some(rt.as_str()),
-                        _ => relay.reply_to.as_deref(),
+                        Some(FlowDetail::PeerExchange {
+                            reply_to: Some(rt), ..
+                        }) if !rt.trim().is_empty() => Some(rt.as_str()),
+                        Some(FlowDetail::TurnResponse {
+                            reply_to: Some(rt), ..
+                        }) if !rt.trim().is_empty() => Some(rt.as_str()),
+                        _ => resp_detail
+                            .and_then(|d| match d {
+                                FlowDetail::TurnResponse {
+                                    reply_to: Some(rt), ..
+                                } if !rt.trim().is_empty() => Some(rt.as_str()),
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                relay
+                                    .reply_to
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                relay
+                                    .response
+                                    .as_ref()
+                                    .and_then(|r| r.reply_to.as_deref())
+                                    .filter(|s| !s.trim().is_empty())
+                            }),
                     };
                     if relay.verdict.is_some() || reply_to.is_some() || is_loading {
                         ui.horizontal_wrapped(|ui| {
@@ -3751,44 +4182,129 @@ fn paint_exchange_response_inspector(
                         stream_message_markdown(ui, main_body, 12.2_f32);
                     }
 
-                    // Attached Turn Response details (`work.reason`, `continuation`, `working_note`, `operations`)
+                    // Attached Turn Response details (`work.reason`, `continuation`, DecisionV4 fields, `working_note`, `operations`)
+                    fn trim_non_empty(opt: Option<&str>) -> Option<&str> {
+                        opt.map(str::trim).filter(|s| !s.is_empty())
+                    }
+                    struct TurnInfo<'a> {
+                        status: &'a str,
+                        reason: &'a str,
+                        cont: &'a str,
+                        stance_effect: Option<&'a str>,
+                        reply_to: Option<&'a str>,
+                        maintenance_summary: Option<&'a str>,
+                        next_model_summary: Option<&'a str>,
+                        appraisal_choice: Option<&'a str>,
+                        working_note: Option<&'a str>,
+                        operations: Option<&'a [(String, String, String)]>,
+                    }
                     let turn_info = match resp_detail.or(primary_detail) {
                         Some(FlowDetail::TurnResponse {
                             work_reason,
                             continuation_detail,
                             stance_effect,
+                            reply_to: detail_reply_to,
+                            maintenance_summary,
+                            next_model_summary,
+                            appraisal_choice,
                             working_note,
                             operations,
                             ..
-                        }) => Some((
-                            relay
+                        }) => Some(TurnInfo {
+                            status: relay
                                 .response
                                 .as_ref()
                                 .map(|r| r.work_status.as_str())
                                 .unwrap_or(""),
-                            work_reason.as_str(),
-                            continuation_detail.as_str(),
-                            stance_effect.as_deref(),
-                            working_note.as_deref(),
-                            Some(operations.as_slice()),
-                        )),
-                        _ => relay.response.as_ref().map(|r| {
-                            (
-                                r.work_status.as_str(),
-                                r.work_reason.as_str(),
-                                r.continuation_detail.as_str(),
-                                r.stance_effect.as_deref(),
-                                r.working_note.as_deref(),
-                                None,
-                            )
+                            reason: work_reason.as_str(),
+                            cont: continuation_detail.as_str(),
+                            stance_effect: trim_non_empty(stance_effect.as_deref()).or_else(|| {
+                                trim_non_empty(
+                                    relay
+                                        .response
+                                        .as_ref()
+                                        .and_then(|r| r.stance_effect.as_deref()),
+                                )
+                            }),
+                            reply_to: trim_non_empty(detail_reply_to.as_deref()).or_else(|| {
+                                trim_non_empty(
+                                    relay.response.as_ref().and_then(|r| r.reply_to.as_deref()),
+                                )
+                            }),
+                            maintenance_summary: trim_non_empty(maintenance_summary.as_deref())
+                                .or_else(|| {
+                                    trim_non_empty(
+                                        relay
+                                            .response
+                                            .as_ref()
+                                            .and_then(|r| r.maintenance_summary.as_deref()),
+                                    )
+                                }),
+                            next_model_summary: trim_non_empty(next_model_summary.as_deref())
+                                .or_else(|| {
+                                    trim_non_empty(
+                                        relay
+                                            .response
+                                            .as_ref()
+                                            .and_then(|r| r.next_model_summary.as_deref()),
+                                    )
+                                }),
+                            appraisal_choice: trim_non_empty(appraisal_choice.as_deref()).or_else(
+                                || {
+                                    trim_non_empty(
+                                        relay
+                                            .response
+                                            .as_ref()
+                                            .and_then(|r| r.appraisal_choice.as_deref()),
+                                    )
+                                },
+                            ),
+                            working_note: trim_non_empty(working_note.as_deref()).or_else(|| {
+                                trim_non_empty(
+                                    relay
+                                        .response
+                                        .as_ref()
+                                        .and_then(|r| r.working_note.as_deref()),
+                                )
+                            }),
+                            operations: Some(operations.as_slice()),
+                        }),
+                        _ => relay.response.as_ref().map(|r| TurnInfo {
+                            status: r.work_status.as_str(),
+                            reason: r.work_reason.as_str(),
+                            cont: r.continuation_detail.as_str(),
+                            stance_effect: trim_non_empty(r.stance_effect.as_deref()),
+                            reply_to: trim_non_empty(r.reply_to.as_deref()),
+                            maintenance_summary: trim_non_empty(r.maintenance_summary.as_deref()),
+                            next_model_summary: trim_non_empty(r.next_model_summary.as_deref()),
+                            appraisal_choice: trim_non_empty(r.appraisal_choice.as_deref()),
+                            working_note: trim_non_empty(r.working_note.as_deref()),
+                            operations: None,
                         }),
                     };
 
-                    if let Some((status, reason, cont, stance_eff, note, ops)) = turn_info {
+                    if let Some(ti) = turn_info {
+                        let status = ti.status;
+                        let reason = ti.reason;
+                        let cont = ti.cont;
+                        let stance_eff = ti.stance_effect;
+                        let note = ti.working_note;
+                        let ops = ti.operations;
+                        let reply_to_val = ti
+                            .reply_to
+                            .filter(|s| Some(*s) != reply_to.map(str::trim));
+                        let appraisal_val = ti.appraisal_choice;
+                        let maintenance_val = ti.maintenance_summary;
+                        let next_model_val = ti.next_model_summary;
+                        let has_v4_details = reply_to_val.is_some()
+                            || appraisal_val.is_some()
+                            || maintenance_val.is_some()
+                            || next_model_val.is_some();
                         let has_turn_content = !reason.trim().is_empty()
                             || !cont.trim().is_empty()
-                            || stance_eff.is_some_and(|s| !s.trim().is_empty())
-                            || note.is_some_and(|n| !n.trim().is_empty())
+                            || has_v4_details
+                            || stance_eff.is_some()
+                            || note.is_some()
                             || ops.is_some_and(|o| !o.is_empty())
                             || relay
                                 .response
@@ -3820,7 +4336,7 @@ fn paint_exchange_response_inspector(
                                     );
                                     if let Some((lbl, tone)) = resolve_work_status_chip(
                                         status,
-                                        actor_is_paused(view, &relay.from_actor),
+                                        actor_now_state(view, &relay.from_actor, &relay.work_id),
                                         p,
                                     ) {
                                         paint_micro_tag(ui, lbl, tone, 10.0_f32, p, dark);
@@ -3837,9 +4353,70 @@ fn paint_exchange_response_inspector(
                                     );
                                     stream_message_markdown(ui, cont.trim(), 11.0_f32);
                                 }
-                                if let Some(se) =
-                                    stance_eff.map(str::trim).filter(|s| !s.is_empty())
-                                {
+                                if has_v4_details {
+                                    if let Some(rt) = reply_to_val {
+                                        ui.label(
+                                            design::mono_bold("REPLY TO", 10.0_f32)
+                                                .extra_letter_spacing(0.6_f32)
+                                                .color(p.muted),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(rt)
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(p.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                    if let Some(app) = appraisal_val {
+                                        ui.label(
+                                            design::mono_bold("APPRAISAL", 10.0_f32)
+                                                .extra_letter_spacing(0.6_f32)
+                                                .color(p.muted),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(app).size(11.2_f32).color(p.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                    if let Some(maint) = maintenance_val {
+                                        ui.label(
+                                            design::mono_bold("MAINTENANCE", 10.0_f32)
+                                                .extra_letter_spacing(0.6_f32)
+                                                .color(p.muted),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(maint).size(11.2_f32).color(p.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                    if let Some(nm) = next_model_val {
+                                        ui.label(
+                                            design::mono_bold("NEXT MODEL", 10.0_f32)
+                                                .extra_letter_spacing(0.6_f32)
+                                                .color(p.muted),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(nm)
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                } else if let Some(se) = stance_eff {
                                     ui.label(
                                         design::mono_bold("STANCE", 10.0_f32)
                                             .extra_letter_spacing(0.6_f32)
@@ -3853,7 +4430,7 @@ fn paint_exchange_response_inspector(
                                         .selectable(true),
                                     );
                                 }
-                                if let Some(wn) = note.map(str::trim).filter(|s| !s.is_empty()) {
+                                if let Some(wn) = note {
                                     ui.label(
                                         design::mono_bold("WORKING NOTE", 10.0_f32)
                                             .extra_letter_spacing(0.6_f32)

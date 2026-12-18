@@ -9,7 +9,6 @@ pub mod footprint;
 pub mod geometry;
 pub mod html_print;
 mod archive;
-mod appraisal_phase;
 mod assessment;
 pub use assessment::inspect as replay_input;
 pub mod asset_feedback;
@@ -26,7 +25,6 @@ pub mod activity_sources;
 mod accepted_choice;
 mod peer_timing;
 mod peer_wait;
-mod work_choice;
 pub mod package_review;
 pub mod relationships;
 mod character;
@@ -59,6 +57,9 @@ pub mod recovery;
 pub mod runner;
 pub mod store;
 pub mod tools;
+pub mod tray;
+pub mod manifest;
+pub mod adoption;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -72,7 +73,7 @@ pub fn now() -> i64 {
     }
 }
 pub fn id(prefix: &str) -> Result<String> {
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; 6];
     getrandom::fill(&mut bytes).map_err(|e| failure(e.to_string()))?;
     Ok(format!("{prefix}-{}", hex::encode(bytes)))
 }
@@ -116,37 +117,7 @@ pub(crate) fn serialize_ordered_json(
     Ok(String::from_utf8(bytes)?)
 }
 
-/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a valid character boundary.
-pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 /// Return `true` iff `s` is a 64-character lowercase ASCII hexadecimal SHA-256 digest.
 pub(crate) fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Named capability queries over a decision snapshot's `development_version`,
-/// replacing scattered raw integer version checks across `src/neural/`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SnapshotCapabilities {
-    pub version: u32,
-}
-
-impl SnapshotCapabilities {
-    pub(crate) const fn new(version: u32) -> Self {
-        Self { version }
-    }
-
-    /// v19+: supports automatic `trial_auto_assess` dispatch from personal trials.
-    pub(crate) const fn supports_trial_auto_assess(self) -> bool {
-        self.version >= 19
-    }
 }

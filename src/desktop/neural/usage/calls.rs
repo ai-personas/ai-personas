@@ -3,11 +3,13 @@
 
 use super::super::{
     card, counted, design, excerpt, number, persona_color, s, theme, time_label, title, Icon,
+    PURPLE, TEAL,
 };
 use super::{
     stats::{
-        call_mode_label, connection, counted_value, persona_name, reasoning_note, value,
-        ActivityStats, CallBarMix, PersonaIndex,
+        call_kind, call_kind_pill_label, call_mode_label, connection, counted_value, format_ms,
+        human_bytes, persona_name, reasoning_note, value, ActivityStats, CallBarMix, CallKind,
+        PersonaIndex,
     },
     view::{quiet_chip, quiet_chip_resp},
 };
@@ -53,7 +55,8 @@ fn estimate_receipt_row_height(
     }
     if expanded {
         let sources_n = call["sources"].as_array().map_or(0, Vec::len);
-        h += 86.0_f32 + (sources_n as f32) * 20.0_f32;
+        let images_n = call["images"].as_array().map_or(0, Vec::len);
+        h += 140.0_f32 + ((sources_n + images_n) as f32) * 20.0_f32;
     }
     let evidence = s(call, "input_evidence");
     if evidence != "verified_completed_input" && evidence != "pending_verification" {
@@ -67,6 +70,17 @@ fn estimate_receipt_row_height(
     h
 }
 
+fn call_kind_badge(call: &Value, p: theme::Palette) -> (&'static str, Color32) {
+    let label = call_kind_pill_label(call);
+    let tone = match call_kind(call) {
+        CallKind::OrdinaryTurn => TEAL,
+        CallKind::BirthInit => theme::BLUE,
+        CallKind::BlindTwin => PURPLE,
+        CallKind::LegacyPreDecision => p.muted,
+    };
+    (label, tone)
+}
+
 fn call_state_badge(call: &Value, p: theme::Palette) -> (String, Color32) {
     let state = s(call, "state");
     let is_abandoned =
@@ -75,7 +89,7 @@ fn call_state_badge(call: &Value, p: theme::Palette) -> (String, Color32) {
     match state {
         "abandoned_preparation" => ("ABANDONED".to_owned(), abandoned_tone),
         "completed" | "accepted" | "recorded" => ("Accepted".to_owned(), theme::GREEN),
-        "probe_complete" | "probe_completed" => ("Appraisal".to_owned(), theme::GREEN),
+        "probe_complete" | "probe_completed" => ("Rehearsal complete".to_owned(), theme::GREEN),
         "provider_failed" | "failed" | "error" | "probe_failed" => {
             let http = call["http_status"].as_u64();
             let is_dc = call["is_colab_disconnect"].as_bool().unwrap_or(false) || http == Some(502);
@@ -92,8 +106,10 @@ fn call_state_badge(call: &Value, p: theme::Palette) -> (String, Color32) {
         "interrupted" => ("Interrupted".to_owned(), p.amber),
         "unverified_response" | "uncertain" => ("Unverified".to_owned(), p.amber),
         _ if is_abandoned => ("ABANDONED".to_owned(), abandoned_tone),
-        "probe_dispatched" | "probe_prepared" | "running" | "dispatched" | "pending"
-        | "prepared" | "responded" => ("LIVE".to_owned(), theme::ACCENT),
+        "probe_dispatched" | "probe_prepared" => ("Blind Twin LIVE".to_owned(), theme::ACCENT),
+        "running" | "dispatched" | "pending" | "prepared" | "responded" => {
+            ("LIVE".to_owned(), theme::ACCENT)
+        }
         _ => (title(state), p.muted),
     }
 }
@@ -137,7 +153,7 @@ fn paint_call_row_tooltip(ui: &mut Ui, id: &str, call: &Value, chartable: bool) 
         ));
     } else {
         ui.label(format!(
-            "{id}\nToken breakdown unreported\nClick to inspect details"
+            "{id}\nToken breakdown unknown\nClick to inspect details"
         ));
     }
 }
@@ -284,11 +300,15 @@ pub(super) fn call_list(
                         let id = s(call, "id");
                         let state_raw = s(call, "state");
                         let mode_raw = s(call, "mode");
+                        let kind_pill = call_kind_pill_label(call);
+                        let mode_label = call_mode_label(call);
                         name.to_lowercase().contains(&query_lower)
                             || actor.to_lowercase().contains(&query_lower)
                             || id.to_lowercase().contains(&query_lower)
                             || state_raw.to_lowercase().contains(&query_lower)
                             || mode_raw.to_lowercase().contains(&query_lower)
+                            || kind_pill.to_lowercase().contains(&query_lower)
+                            || mode_label.to_lowercase().contains(&query_lower)
                     };
                     if gaps_only {
                         for &idx in stats.gap_indices.iter().rev() {
@@ -312,26 +332,28 @@ pub(super) fn call_list(
 
             let total_matching = filter_cache.indices.len();
             let inner_w = ui.available_width();
-            let wide_table = inner_w >= 640.0_f32;
+            let wide_table = inner_w >= 720.0_f32;
             let col_gap = 8.0_f32;
             let num_w = if stats.call_count >= 1_000 {
                 48.0_f32
             } else {
                 38.0_f32
             };
-            let persona_w = (inner_w * 0.21_f32).clamp(112.0_f32, 168.0_f32);
-            let total_w = 68.0_f32;
-            let status_w = 130.0_f32;
+            let persona_w = (inner_w * 0.19_f32).clamp(108.0_f32, 160.0_f32);
+            let kind_w = 82.0_f32;
+            let total_w = 72.0_f32;
+            let status_w = 138.0_f32;
             let actions_w = 116.0_f32;
             let bar_w = (inner_w
                 - num_w
                 - persona_w
+                - kind_w
                 - total_w
                 - status_w
                 - actions_w
-                - col_gap * 5.0_f32
+                - col_gap * 6.0_f32
                 - 8.0_f32)
-                .max(76.0_f32);
+                .max(64.0_f32);
 
             if wide_table && total_matching > 0 {
                 egui::Frame::NONE
@@ -359,6 +381,15 @@ pub(super) fn call_list(
                             );
                             table_cell(
                                 ui,
+                                kind_w,
+                                16.0_f32,
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(design::caption("Kind", p.muted));
+                                },
+                            );
+                            table_cell(
+                                ui,
                                 bar_w,
                                 16.0_f32,
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -372,7 +403,7 @@ pub(super) fn call_list(
                                 16.0_f32,
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(design::caption("Total", p.muted));
+                                    ui.label(design::caption("Tokens", p.muted));
                                 },
                             );
                             table_cell(
@@ -484,11 +515,12 @@ pub(super) fn call_list(
                             let actor = s(call, "actor");
                             let actor_name = persona_name(personas, actor);
                             let call_num = base_offset + i + 1;
+                            let (kind_label, kind_tone) = call_kind_badge(call, p);
                             let (state_label, state_tone) = call_state_badge(call, p);
                             let total_str = call["usage"]["total_tokens"]
                                 .as_u64()
                                 .map(number)
-                                .unwrap_or_else(|| "—".into());
+                                .unwrap_or_else(|| "unknown".into());
                             let total_col = if call["usage"]["total_tokens"].is_u64() {
                                 p.text
                             } else {
@@ -586,6 +618,23 @@ pub(super) fn call_list(
                                                                     egui::Label::new(name_rich)
                                                                         .truncate()
                                                                         .selectable(false),
+                                                                );
+                                                            },
+                                                        );
+                                                        table_cell(
+                                                            ui,
+                                                            kind_w,
+                                                            row_h,
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                design::pill_tag(
+                                                                    ui,
+                                                                    kind_label,
+                                                                    kind_tone,
+                                                                    false,
+                                                                    true,
                                                                 );
                                                             },
                                                         );
@@ -741,6 +790,13 @@ pub(super) fn call_list(
                                                         )
                                                         .truncate()
                                                         .selectable(false),
+                                                    );
+                                                    design::pill_tag(
+                                                        ui,
+                                                        kind_label,
+                                                        kind_tone,
+                                                        false,
+                                                        true,
                                                     );
                                                     design::pill_tag(
                                                         ui,
@@ -985,6 +1041,8 @@ fn paint_expanded_call_detail(ui: &mut Ui, call: &Value, p: theme::Palette) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
+                let (kind_label, kind_tone) = call_kind_badge(call, p);
+                design::pill_tag(ui, kind_label, kind_tone, false, true);
                 ui.label(
                     RichText::new(format!(
                         "{}  ·  {}  ·  {}",
@@ -1011,7 +1069,7 @@ fn paint_expanded_call_detail(ui: &mut Ui, call: &Value, p: theme::Palette) {
                             "Provider report: {}",
                             call["reported_model"]
                                 .as_str()
-                                .unwrap_or("model unreported")
+                                .unwrap_or("model unknown")
                         ))
                         .size(12.0_f32)
                         .color(p.muted),
@@ -1020,12 +1078,22 @@ fn paint_expanded_call_detail(ui: &mut Ui, call: &Value, p: theme::Palette) {
                         ui,
                         call["reported_effort"]
                             .as_str()
-                            .unwrap_or("effort unreported"),
+                            .unwrap_or("effort unknown"),
                         p.muted,
                         true,
                         false,
                     );
                 });
+
+                let fmt_opt_bytes = |v: &Value| -> String {
+                    v.as_u64()
+                        .map(|b| format!("{} ({} B)", human_bytes(b), number(b)))
+                        .unwrap_or_else(|| "unknown".to_owned())
+                };
+                let prompt_s = fmt_opt_bytes(&call["prompt_bytes"]);
+                let req_s = fmt_opt_bytes(&call["request_bytes"]);
+                let schema_s = fmt_opt_bytes(&call["schema_bytes"]);
+
                 let reasoning = reasoning_note(&call["usage"]["reasoning_tokens"])
                     .map(|n| format!(" ({n})"))
                     .unwrap_or_default();
@@ -1043,25 +1111,75 @@ fn paint_expanded_call_detail(ui: &mut Ui, call: &Value, p: theme::Palette) {
                     .or_else(|| (ttl_write_sum > 0).then_some(ttl_write_sum))
                     .map(|w| format!("  ·  {} cache write", number(w)))
                     .unwrap_or_default();
-                let cost_part = call["usage"]["actual_cost_microusd"]
+
+                let elapsed_s = call["elapsed_ms"]
+                    .as_u64()
+                    .map(format_ms)
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let cost_s = call["usage"]["actual_cost_microusd"]
                     .as_u64()
                     .map(|micro| {
                         let usd = micro as f64 / 1_000_000.0_f64;
-                        format!("  ·  ${usd:.6} USD")
+                        format!("${usd:.6} USD")
                     })
-                    .unwrap_or_default();
-                ui.add_space(2.0_f32);
+                    .unwrap_or_else(|| "unknown".to_owned());
+
+                ui.add_space(4.0_f32);
                 ui.label(
                     RichText::new(format!(
-                        "{} input  ·  {} cached{cache_write_part}  ·  {}{reasoning}{cost_part}",
-                        value(&call["usage"]["input_tokens"]),
-                        value(&call["usage"]["cached_input_tokens"]),
-                        counted_value(&call["usage"]["output_tokens"], "output token", "output tokens"),
+                        "Raw bytes:  Prompt {prompt_s}  ·  Request {req_s}  ·  Schema {schema_s}"
                     ))
                     .monospace()
                     .size(11.5_f32)
                     .color(p.text),
                 );
+                ui.label(
+                    RichText::new(format!(
+                        "Tokens:     Total {}  ·  Input {}  ·  Cached {}{cache_write_part}  ·  Output {}{reasoning}",
+                        value(&call["usage"]["total_tokens"]),
+                        value(&call["usage"]["input_tokens"]),
+                        value(&call["usage"]["cached_input_tokens"]),
+                        value(&call["usage"]["output_tokens"]),
+                    ))
+                    .monospace()
+                    .size(11.5_f32)
+                    .color(p.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Wall-clock: {elapsed_s}  ·  Billed USD: {cost_s}"
+                    ))
+                    .monospace()
+                    .size(11.5_f32)
+                    .color(p.text),
+                );
+
+                let call_images = call["images"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if !call_images.is_empty() {
+                    ui.add_space(4.0_f32);
+                    for img in call_images {
+                        let reference = s(img, "reference");
+                        let mime = img["mime"].as_str().unwrap_or("image");
+                        let size_s = img["bytes"]
+                            .as_u64()
+                            .map(|b| format!("{} ({} B)", human_bytes(b), number(b)))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        ui.horizontal_wrapped(|ui| {
+                            design::pill_tag(ui, mime, PURPLE, true, false);
+                            ui.label(
+                                RichText::new(format!("{}  ·  {size_s}", excerpt(reference, 42)))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            )
+                            .on_hover_text(reference);
+                        });
+                    }
+                }
+
                 let call_sources = call["sources"]
                     .as_array()
                     .map(Vec::as_slice)

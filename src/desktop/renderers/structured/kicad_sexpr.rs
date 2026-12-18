@@ -7,8 +7,8 @@ use super::common::{
 };
 use crate::desktop::renderers::kicad::sexpr::{parse_root_checked, Sexpr};
 use crate::desktop::renderers::{
-    FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-    RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+    chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
+    RenderedView, RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
 };
 use crate::desktop::{data_view, design, theme};
 use eframe::egui::{self, FontId, RichText, Stroke, Ui};
@@ -26,7 +26,7 @@ impl KicadSexprRenderer {
                 "EDA Structure",
                 RendererGroup::Structured,
                 78,
-                Some(32 * 1024 * 1024),
+                Some(MAX_STRUCTURED_BYTES),
                 true,
                 "Pure-Rust KiCad S-expression inspector extracting board/sheet metadata, layers, counts, and schedules",
             ),
@@ -74,8 +74,8 @@ impl FileRenderer for KicadSexprRenderer {
 
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
         let (text, truncated) = input.read_text_capped(MAX_STRUCTURED_BYTES)?;
-        let root = parse_root_checked(&text)?;
-        let summary = analyze_kicad_sexpr(&root, &input.display_name)?;
+        let parsed = parse_root_checked(&text)?;
+        let summary = analyze_kicad_sexpr(&parsed.root, &input.display_name)?;
         let tables: Vec<data_view::TableView> = summary
             .schedules
             .iter()
@@ -124,7 +124,12 @@ impl FileRenderer for KicadSexprRenderer {
             }
         }
         if truncated {
-            cached_chips.push(MetadataChip::tinted("truncated at 24 MB", theme::ACCENT));
+            cached_chips.push(MetadataChip::tinted(
+                "Truncated at 24 MiB",
+                chrome_kit::AMBER_TONE,
+            ));
+        } else if parsed.had_unclosed_lists || parsed.depth_capped {
+            cached_chips.push(MetadataChip::tinted("Partial parse", chrome_kit::AMBER_TONE));
         }
         Ok(Box::new(KicadSexprView {
             summary,
@@ -135,6 +140,9 @@ impl FileRenderer for KicadSexprRenderer {
             copper_layers_text,
             hosted_chrome: false,
             cached_chips,
+            truncated,
+            had_unclosed_lists: parsed.had_unclosed_lists,
+            depth_capped: parsed.depth_capped,
         }))
     }
 }
@@ -1371,6 +1379,9 @@ struct KicadSexprView {
     copper_layers_text: String,
     hosted_chrome: bool,
     cached_chips: Vec<MetadataChip>,
+    truncated: bool,
+    had_unclosed_lists: bool,
+    depth_capped: bool,
 }
 
 impl RenderedView for KicadSexprView {
@@ -1442,9 +1453,33 @@ impl RenderedView for KicadSexprView {
         self.cached_chips.clone()
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        let mut parts: Vec<&'static str> = Vec::new();
+        if self.truncated {
+            parts.push("Showing first 24 MiB of KiCad S-expression — counts and schedules reflect only the loaded prefix");
+        }
+        if self.depth_capped {
+            parts.push("S-expression nesting depth limit reached");
+        }
+        if self.had_unclosed_lists && !self.truncated {
+            parts.push("Unclosed S-expression lists at EOF — file may be incomplete");
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
+
+        if !shell::shell_truncation_banner_active(ui.ctx()) {
+            if let Some(notice) = self.truncation_notice() {
+                chrome_kit::amber_notice_banner(ui, &notice);
+            }
+        }
 
         if !self.summary.schedules.is_empty() {
             self.active_tab = self

@@ -3,7 +3,7 @@
 mod history;
 mod wasi;
 pub mod local;
-pub use history::{history, History};
+pub use history::{history, history_for, History};
 pub use wasi::worker as wasi_worker;
 
 use super::{failure, store, workspace, Result};
@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -25,7 +25,7 @@ const NGSPICE_SHA: &str = "b285fc2d5b19135ed9b775ab41a6ceeb9bb75482bc6b3a44956cc
 const NGSPICE_WORKER: &str = include_str!("ngspice.mjs");
 const PYTHON_URL: &str = "https://github.com/vmware-labs/webassembly-language-runtimes/releases/download/python%2F3.12.0%2B20231211-040d5a6/python-3.12.0.wasm";
 const PYTHON_SHA: &str = "e5dc5a398b07b54ea8fdb503bf68fb583d533f10ec3f930963e02b9505f7a763";
-const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_WORKER_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, clap::ValueEnum, PartialEq)]
@@ -73,6 +73,9 @@ pub struct Run {
     pub outputs: Vec<String>,
     /// Optional exact asset or object for standard input. Otherwise the input is empty.
     pub stdin: Option<String>,
+    /// Optional process deadline in seconds; omit for no deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
 }
 
 fn relative(path: &str) -> Result<()> {
@@ -158,6 +161,11 @@ fn installation(db: &Connection, reference: &str) -> Result<(store::Record, Engi
 }
 
 pub(super) fn validate_run(db: &Connection, run: &Run) -> Result<()> {
+    if run.timeout_seconds == Some(0) {
+        return Err(failure(
+            "Choose a positive timeout_seconds or omit the deadline",
+        ));
+    }
     check_run_paths(&run.arguments, &run.files, &run.outputs)?;
     installation(db, &run.installation)?;
     for reference in run.files.values().chain(&run.stdin) {
@@ -668,6 +676,7 @@ async fn execute(
     engine: Engine,
     program: ProgramSource<'_>,
     payload: &Invocation,
+    timeout: Option<Duration>,
     stopped: &mut impl FnMut() -> bool,
 ) -> Result<Outcome> {
     let executable = match engine {
@@ -686,23 +695,22 @@ async fn execute(
     };
     let mut result: Outcome = workspace::controlled(
         async {
-            tokio::time::timeout(
-                WORKER_TIMEOUT,
-                execute_worker(
-                    engine,
-                    &executable,
-                    program,
-                    payload,
-                    cached_ngspice.as_ref(),
-                ),
-            )
-            .await
-            .map_err(|_| {
-                failure(format!(
-                    "Command worker timed out after {}s",
-                    WORKER_TIMEOUT.as_secs()
-                ))
-            })?
+            let fut = execute_worker(
+                engine,
+                &executable,
+                program,
+                payload,
+                cached_ngspice.as_ref(),
+            );
+            match timeout {
+                Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| {
+                    failure(format!(
+                        "Command worker timed out after {}s",
+                        limit.as_secs()
+                    ))
+                })?,
+                None => fut.await,
+            }
         },
         stopped,
     )
@@ -836,6 +844,7 @@ pub async fn install(
                     outputs: vec![],
                     stdin: String::new(),
                 },
+                Some(PROBE_TIMEOUT),
                 &mut stopped,
             )
             .await?;
@@ -871,14 +880,32 @@ pub struct Origin<'a> {
     pub operation: Option<&'a str>,
 }
 
-fn content(db: &Connection, reference: &str) -> Result<(String, Vec<u8>)> {
-    let digest = workspace::byte_digest(db, reference)?;
-    let bytes = super::provider_evidence::resource_bytes(db, &digest)?;
-    Ok((digest, bytes))
+fn content(db: &Connection, actor: Option<&str>, reference: &str) -> Result<(String, Vec<u8>)> {
+    let resource = super::context::byte_resource_for(db, actor, reference)?;
+    Ok((resource.digest, resource.bytes))
 }
 
 fn stored_output(db: &Connection, encoded: &str) -> Result<Value> {
     let bytes = STANDARD.decode(encoded)?;
+    store_output_bytes(db, &bytes)
+}
+
+fn stored_redacted_stream(
+    db: &Connection,
+    encoded: &str,
+    live: &crate::secret_hygiene::LiveSecretSet,
+) -> Result<Value> {
+    let bytes = STANDARD.decode(encoded)?;
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let redacted = crate::secret_hygiene::redact_text(text, live);
+        if redacted.redacted_count > 0 {
+            let mut val = store_output_bytes(db, redacted.text.as_bytes())?;
+            val["secrets_redacted"] = json!(true);
+            val["redacted"] = json!(true);
+            val["redacted_secret_count"] = json!(redacted.redacted_count);
+            return Ok(val);
+        }
+    }
     store_output_bytes(db, &bytes)
 }
 
@@ -898,6 +925,7 @@ pub async fn run(
     input: &Run,
     mut stopped: impl FnMut() -> bool,
 ) -> Result<Value> {
+    let wall_started = Instant::now();
     let mut db = store::Store::open(root)?;
     validate_run(&db.db, input)?;
     let (record, engine, digest) = installation(&db.db, &input.installation)?;
@@ -909,7 +937,14 @@ pub async fn run(
     } else {
         super::id("command")?
     };
-    let intent = serde_json::to_value(input)?;
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(&db.db, &[]);
+    let redacted_arguments: Vec<String> = input
+        .arguments
+        .iter()
+        .map(|arg| crate::secret_hygiene::redact_text(arg, &live_secrets).text)
+        .collect();
+    let mut intent = serde_json::to_value(input)?;
+    intent["arguments"] = json!(redacted_arguments);
     let existing = |c: &Connection| -> Result<Option<Value>> {
         let Some(r) = store::head(c, "command_run", &id)? else {
             return Ok(None);
@@ -926,10 +961,15 @@ pub async fn run(
     if let Some(previous) = existing(&db.db)? {
         return Ok(previous);
     }
+    let actor_scope = if origin.invocation.is_some() || origin.work.is_some() {
+        Some(origin.actor)
+    } else {
+        None
+    };
     let mut files = BTreeMap::new();
     let mut mounted = BTreeMap::new();
     for (name, reference) in &input.files {
-        let (digest, bytes) = content(&db.db, reference)?;
+        let (digest, bytes) = content(&db.db, actor_scope, reference)?;
         files.insert(name.clone(), STANDARD.encode(&bytes));
         mounted.insert(
             name,
@@ -937,7 +977,7 @@ pub async fn run(
         );
     }
     let (stdin, stdin_source) = if let Some(reference) = &input.stdin {
-        let (digest, bytes) = content(&db.db, reference)?;
+        let (digest, bytes) = content(&db.db, actor_scope, reference)?;
         (
             STANDARD.encode(&bytes),
             json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len()}),
@@ -965,6 +1005,7 @@ pub async fn run(
             bytes: &program_bytes,
         },
         &invocation,
+        input.timeout_seconds.map(Duration::from_secs),
         &mut stopped,
     )
     .await?;
@@ -977,13 +1018,25 @@ pub async fn run(
         }
         let missing:Vec<_>=input.outputs.iter().filter(|name| !outputs.contains_key(name)).collect();
         let process_succeeded=run.exit_code==Some(0)&&run.error.is_none();
+        let redacted_error = run
+            .error
+            .as_deref()
+            .map(|e| crate::secret_hygiene::redact_text(e, &live_secrets).text);
+        let redacted_file_errors: BTreeMap<String, String> = run
+            .file_errors
+            .iter()
+            .map(|(k, v)| (k.clone(), crate::secret_hygiene::redact_text(v, &live_secrets).text))
+            .collect();
+        let elapsed_ms = u64::try_from(wall_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let body=json!({"format":"portable-command-run-v1","origin":if origin.invocation.is_some(){"persona"}else{"operator"},
             "actor":origin.actor,"work":origin.work,"invocation":origin.invocation,"operation":origin.operation,
             "intent":intent,"installation":input.installation,"program":format!("object:{digest}"),"engine":engine,
-            "argv0":invocation.name,"arguments":input.arguments,"files_supplied":mounted,"stdin":stdin_source,
-            "outputs":outputs,"missing_outputs":missing,"file_errors":run.file_errors,"stdout":stored_output(c,&run.stdout)?,
-            "stderr":stored_output(c,&run.stderr)?,"host":run.host,"exit_code":run.exit_code,"error":run.error,
-            "started":started,"finished":super::now(),"process_succeeded":process_succeeded,
+            "argv0":invocation.name,"arguments":redacted_arguments,"files_supplied":mounted,"stdin":stdin_source,
+            "outputs":outputs,"missing_outputs":missing,"file_errors":redacted_file_errors,
+            "stdout":stored_redacted_stream(c,&run.stdout,&live_secrets)?,
+            "stderr":stored_redacted_stream(c,&run.stderr,&live_secrets)?,
+            "host":run.host,"exit_code":run.exit_code,"error":redacted_error,
+            "started":started,"finished":super::now(),"elapsed_ms":elapsed_ms,"process_succeeded":process_succeeded,
             "outputs_complete":missing.is_empty(),"success":process_succeeded&&missing.is_empty()});
         let r=store::write(c,"command_run",&id,0,&body,origin.invocation)?;
         Ok(json!({"receipt":r.handle(),"result":body}))

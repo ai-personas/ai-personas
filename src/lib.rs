@@ -1,8 +1,6 @@
 #![recursion_limit = "256"]
-//! AI Personas Rust implementation. See deployment limitations before use.
-mod phase_timing;
+//! AI Personas runtime library: persona workspaces, providers, storage, and secret hygiene.
 mod schema_diagnostics;
-mod shared_values;
 pub mod auth;
 pub mod colab_cli;
 pub mod computation;
@@ -18,6 +16,7 @@ pub mod platform;
 pub mod neural;
 pub mod process_control;
 pub mod provider;
+pub mod secret_hygiene;
 pub mod store;
 pub mod vector_preview;
 

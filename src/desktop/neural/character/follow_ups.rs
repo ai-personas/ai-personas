@@ -102,6 +102,99 @@ fn origin(report: &Value) -> (String, bool) {
     (title(kind), false)
 }
 
+fn short_hash(raw: &str) -> String {
+    let trimmed = raw.trim().strip_prefix("object:").unwrap_or(raw.trim());
+    if trimmed.is_empty() {
+        return "—".to_owned();
+    }
+    let head: String = trimmed.chars().take(10).collect();
+    if trimmed.chars().count() > 10 {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn classify_follow_up_transfer(row: &Value, note: &Value) -> Option<usize> {
+    let explicit = row
+        .get("transfer_classification")
+        .or_else(|| row.get("transfer_gauge"))
+        .or_else(|| note.get("transfer_outcome"))
+        .or_else(|| note.get("transfer_classification"))
+        .and_then(Value::as_str);
+    if let Some(tag) = explicit {
+        return match tag {
+            "helpful_transfer" => Some(0),
+            "no_shift" => Some(1),
+            "overcorrection" => Some(2),
+            "missed_cue" => Some(3),
+            _ => None,
+        };
+    }
+    match row["disposition"].as_str() {
+        Some("helpful_transfer" | "supported" | "confirmed" | "consistent") => Some(0),
+        Some("no_shift" | "unchanged" | "no_effect") => Some(1),
+        Some("overcorrection" | "regressed" | "contrary") => Some(2),
+        Some("missed_cue" | "refuted") => Some(3),
+        _ => None,
+    }
+}
+
+fn render_transfer_gauges_strip(ui: &mut Ui, active_idx: Option<usize>, p: theme::Palette) {
+    const GAUGES: [(&str, &str); 4] = [
+        (
+            "Helpful Transfer",
+            "Adopted revision improved craft on the target cue without harming guardrails.",
+        ),
+        (
+            "No Shift",
+            "Observed behavior stayed equivalent to the prior epoch on this encounter.",
+        ),
+        (
+            "Overcorrection",
+            "Revision overshot or degraded a non-goal / counterexample constraint.",
+        ),
+        (
+            "Missed Cue",
+            "Revision failed to respond to the situational cue it was meant to catch.",
+        ),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+        ui.label(
+            RichText::new("Transfer gauges:")
+                .size(11.0_f32)
+                .color(p.muted),
+        );
+        for (idx, (label, tip)) in GAUGES.iter().enumerate() {
+            let is_active = active_idx == Some(idx);
+            let tone = if !is_active {
+                p.muted
+            } else {
+                match idx {
+                    0 => TEAL,
+                    1 => p.muted,
+                    2 => theme::ACCENT,
+                    _ => p.amber,
+                }
+            };
+            let chip_text = if is_active {
+                format!("● {label}")
+            } else {
+                format!("○ {label}")
+            };
+            design::pill_tag(ui, &chip_text, tone, false, is_active).on_hover_text(*tip);
+        }
+        if active_idx.is_none() {
+            ui.label(
+                RichText::new("unclassified")
+                    .size(10.5_f32)
+                    .color(p.muted),
+            );
+        }
+    });
+}
+
 fn paragraph(ui: &mut Ui, label: &str, value: &Value) {
     if let Some(text) = value.as_str().filter(|s| !s.trim().is_empty()) {
         ui.label(design::semibold(label, theme::SMALL_TEXT).color(theme::palette(ui).text));
@@ -157,20 +250,138 @@ impl App {
                     });
             });
         }
+        let owner = s(body, "owner");
+        let adoptions = body["adoptions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         for rollback in body["rollbacks"].as_array().into_iter().flatten() {
-            ui.horizontal_wrapped(|ui| {
-                ui.small("Recorded rollback");
-                if let Some(call) = rollback["decision"].as_str() {
-                    let reference = format!("experience:{call}@1");
-                    if ui
-                        .link("Rollback decision")
-                        .on_hover_text(&reference)
-                        .clicked()
-                    {
-                        self.open_resource(ui.ctx(), reference);
-                    }
-                }
+            let p = theme::palette(ui);
+            let call = s(rollback, "decision");
+            let from_pkg = s(rollback, "from");
+            let to_pkg = s(rollback, "to");
+            let reason = s(rollback, "reason").trim();
+            let matching_restore = adoptions.iter().find(|a| {
+                a["kind"] == "rollback_restore"
+                    && ((!call.is_empty() && a["decision"].as_str() == Some(call))
+                        || (!to_pkg.is_empty() && a["model"].as_str() == Some(to_pkg)))
             });
+            let restored_from_epoch = matching_restore
+                .and_then(|a| a["restored_from_epoch"].as_u64());
+            let new_epoch = matching_restore.and_then(|a| a["epoch"].as_u64());
+            let matching_event = self.events.iter().rev().find(|e| {
+                e["kind"] == "model_changed"
+                    && e["actor"] == owner
+                    && ((!call.is_empty() && e["invocation"].as_str() == Some(call))
+                        || (!to_pkg.is_empty()
+                            && e["body"]["choice"]["kind"] == "rollback"
+                            && e["body"]["model"].as_str() == Some(to_pkg)))
+            });
+            let event_epoch = matching_event
+                .and_then(|e| e["body"]["epoch"].as_u64())
+                .or(new_epoch);
+            let restored_weight_digest: Option<String> = matching_event
+                .and_then(|e| e["body"]["numerical"].as_str())
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned);
+            let event_reason: Option<String> = matching_event
+                .and_then(|e| e["body"]["choice"]["reason"].as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let display_reason: Option<String> = if !reason.is_empty() {
+                Some(reason.to_owned())
+            } else {
+                event_reason
+            };
+
+            let mut open_ref: Option<String> = None;
+            ui.add_space(5.0_f32);
+            egui::Frame::new()
+                .fill(p.wash(PURPLE))
+                .stroke(Stroke::new(1.0_f32, p.border_for(PURPLE)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        theme::badge(ui, "Rollback Cord", PURPLE);
+                        match (restored_from_epoch, event_epoch) {
+                            (Some(anc), Some(ep)) => {
+                                theme::badge(ui, &format!("Restored E{anc} → E{ep}"), TEAL);
+                            }
+                            (Some(anc), None) => {
+                                theme::badge(ui, &format!("Restored ancestor E{anc}"), TEAL);
+                            }
+                            (None, Some(ep)) => {
+                                theme::badge(ui, &format!("Epoch {ep}"), TEAL);
+                            }
+                            (None, None) => {}
+                        }
+                        if let Some(wd) = restored_weight_digest.as_deref() {
+                            design::pill_tag(
+                                ui,
+                                &format!("Restored weights {}", short_hash(wd)),
+                                TEAL,
+                                false,
+                                false,
+                            )
+                            .on_hover_text(format!("Restored ancestral weight digest: {wd}"));
+                        }
+                        if !to_pkg.is_empty() {
+                            design::pill_tag(
+                                ui,
+                                &format!("Ancestor pkg {}", short_hash(to_pkg)),
+                                p.muted,
+                                false,
+                                false,
+                            )
+                            .on_hover_text(format!(
+                                "Restored package: object:{to_pkg}\nReplaced package: {}",
+                                if from_pkg.is_empty() { "—" } else { from_pkg }
+                            ));
+                        }
+                    });
+                    if let Some(text) = display_reason.as_deref() {
+                        ui.add_space(4.0_f32);
+                        document::message_markdown(ui, text);
+                    }
+                    ui.add_space(4.0_f32);
+                    ui.label(
+                        RichText::new(
+                            "Preservation guarantee: memories, open commitments, promises, and sleeping stops were preserved intact — rollback restores ancestral weights only without erasing workspace history or waking stopped participations.",
+                        )
+                        .size(11.0_f32)
+                        .color(p.muted),
+                    );
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        if !call.is_empty() {
+                            let reference = format!("experience:{call}@1");
+                            if ui
+                                .small_button("Rollback decision ↗")
+                                .on_hover_text(&reference)
+                                .clicked()
+                            {
+                                open_ref = Some(reference);
+                            }
+                        }
+                        if !to_pkg.is_empty() {
+                            let pkg_ref = format!("object:{to_pkg}");
+                            if ui
+                                .small_button("Restored ancestor package ↗")
+                                .on_hover_text(&pkg_ref)
+                                .clicked()
+                            {
+                                open_ref = Some(pkg_ref);
+                            }
+                        }
+                    });
+                });
+            if let Some(reference) = open_ref {
+                self.open_resource(ui.ctx(), reference);
+            }
         }
         if !rows.is_empty() {
             ui.add_space(6.);
@@ -210,6 +421,8 @@ impl App {
         if let Some(text) = note["observed_behavior"].as_str() {
             document::message_markdown(ui, text);
         }
+        ui.add_space(3.0_f32);
+        render_transfer_gauges_strip(ui, classify_follow_up_transfer(row, note), theme::palette(ui));
         ui.add_space(4.);
         match read.get() {
             None => {
@@ -242,8 +455,42 @@ impl App {
             }
             Some(Ok(report)) => self.follow_up_evidence(ui, body, row, report),
         }
-        ui.collapsing("Scope, retained strengths and other explanations", |ui| {
-            paragraph(ui, "Scope", &note["scope"]);
+        ui.collapsing("Scope limits, guardrails & other explanations", |ui| {
+            let scope_val = note
+                .get("scope_limits")
+                .or_else(|| row.get("scope_limits"))
+                .or_else(|| note.get("scope"))
+                .unwrap_or(&Value::Null);
+            if scope_val.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                paragraph(ui, "Scope limits", scope_val);
+            } else {
+                ui.label(
+                    RichText::new("Scope limits: none explicitly recorded on this follow-up.")
+                        .size(11.5_f32)
+                        .color(theme::palette(ui).muted),
+                );
+            }
+            if let Some(ce) = note
+                .get("counterexamples")
+                .or_else(|| note.get("non_goals"))
+                .or_else(|| row.get("non_goals"))
+            {
+                if let Some(arr) = ce.as_array().filter(|a| !a.is_empty()) {
+                    ui.label(
+                        design::semibold("Counterexamples & non-goals", theme::SMALL_TEXT)
+                            .color(theme::palette(ui).text),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for item in arr {
+                            if let Some(text) = item.as_str().filter(|t| !t.trim().is_empty()) {
+                                design::pill_tag(ui, text, theme::palette(ui).amber, false, false);
+                            }
+                        }
+                    });
+                } else {
+                    paragraph(ui, "Counterexamples & non-goals", ce);
+                }
+            }
             paragraph(ui, "Retained strengths", &note["retained_strengths"]);
             paragraph(ui, "Other explanations", &row["alternative_explanations"]);
             for (label, work) in [

@@ -2,16 +2,21 @@
 
 import base64
 import codecs
+from collections import OrderedDict
+import http.client
 from html.parser import HTMLParser
 import ipaddress
 import json
 import os
+import queue
 import re
+import select
 import shutil
+import signal
 import socket
-import subprocess
+import ssl
 import sys
-import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,10 +28,31 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path = [p for p in sys.path if p not in ("", _SCRIPT_DIR)]
 
 
-USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+DEFAULT_CHROME_VERSION = "136.0.0.0"
+_CHROME_VER_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)")
+
+
+def _platform_ua_token():
+    if sys.platform == "darwin":
+        return "Macintosh; Intel Mac OS X 10_15_7"
+    if os.name == "nt" or sys.platform.startswith("win"):
+        return "Windows NT 10.0; Win64; x64"
+    return "X11; Linux x86_64"
+
+
+def build_user_agent(browser_version=None):
+    ver = DEFAULT_CHROME_VERSION
+    if browser_version:
+        m = _CHROME_VER_RE.search(str(browser_version))
+        if m:
+            ver = m.group(1)
+    return (
+        f"Mozilla/5.0 ({_platform_ua_token()}) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{ver} Safari/537.36"
+    )
+
+
+USER_AGENT = build_user_agent()
 
 ACCEPT_HEADER = (
     "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7"
@@ -46,25 +72,221 @@ BOT_CHALLENGE_PATTERNS = (
     "access denied | cloudflare",
 )
 
+LOGIN_URL_MARKERS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/oauth",
+    "/oauth2",
+    "/sso",
+    "/auth",
+    "/authwall",
+    "/uas/login",
+    "/accounts/login",
+    "/account/login",
+    "/checkpoint",
+    "/session/new",
+)
+
+LOGIN_URL_SEGMENTS = frozenset({
+    "login",
+    "signin",
+    "sign-in",
+    "oauth",
+    "oauth2",
+    "sso",
+    "auth",
+    "authwall",
+    "checkpoint",
+})
+
+LOGIN_GATE_PATTERNS = (
+    "sign in",
+    "log in",
+    "login",
+    "signin",
+    "enter your password",
+    "enter your email",
+    "email or phone",
+    "forgot password",
+    "forgot your password",
+    "create an account",
+    "members only",
+    "authentication required",
+    "please sign in",
+    "please log in",
+    "sign in to continue",
+    "log in to continue",
+    "sign in with",
+    "log in with",
+    "continue with google",
+    "continue with apple",
+    "continue with email",
+    "continue with microsoft",
+    "use your google account",
+    "use your microsoft account",
+)
+
+_AUTH_403_PATTERNS = (
+    "unauthorized",
+    "not authorized",
+    "not authenticated",
+    "login required",
+    "sign in required",
+    "account required",
+    "subscription required",
+    "subscriber only",
+    "must be logged in",
+    "must be signed in",
+    "please authenticate",
+    "session expired",
+)
+
+EMPTY_SHELL_PATTERNS = (
+    "enable javascript",
+    "you need to enable javascript",
+    "javascript is required",
+    "javascript must be enabled",
+    "requires javascript to run",
+    "please enable javascript",
+    "please turn on javascript",
+    "browser does not support javascript",
+)
+
+_AD_IFRAME_HOSTS = frozenset({
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "adnxs.com",
+    "amazon-adsystem.com",
+    "criteo.com",
+    "criteo.net",
+    "taboola.com",
+    "outbrain.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "casalemedia.com",
+    "adsafeprotected.com",
+    "moatads.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "analytics.google.com",
+    "hotjar.com",
+    "clarity.ms",
+    "cookiebot.com",
+    "onetrust.com",
+    "cookielaw.org",
+    "trustarc.com",
+    "consensu.org",
+    "consentmanager.net",
+    "recaptcha.net",
+    "hcaptcha.com",
+    "challenges.cloudflare.com",
+    "bat.bing.com",
+    "advertising.com",
+    "ads.yahoo.com",
+    "ads.linkedin.com",
+    "snap.licdn.com",
+    "connect.facebook.net",
+})
+
+_AD_IFRAME_PATH_MARKERS = (
+    "/pagead/",
+    "/safeframe/",
+    "/google_ads_iframe",
+    "/recaptcha/",
+    "/hcaptcha/",
+    "/aclk?",
+    "/beacon",
+    "/pixel",
+    "/tr?",
+)
+
 MAX_TEXT_CHARS = 512_000
 MAX_LINKS = 400
 MAX_LINK_TEXT_CHARS = 140
-MAX_LINK_HREF_CHARS = 300
+MAX_LINK_HREF_CHARS = 2048
+MAX_IFRAMES = 12
+IFRAME_EXTRACT_TIMEOUT_MS = 1500
 MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
 DECOMPRESS_CHUNK_BYTES = 64 * 1024
 MAX_HTTP_REDIRECTS = 10
 MAX_CONTENT_ENCODINGS = 3
+DAEMON_MAX_CONTEXTS = 50
+DAEMON_IDLE_TIMEOUT_SECS = 300.0
+DAEMON_PROCESS_IDLE_EXIT_SECS = 360.0
+DAEMON_MAX_LINE_BYTES = 2 * 1024 * 1024
+
+_DNS_CACHE_MAX_ENTRIES = 2048
+_DNS_CACHE_OK_TTL_SECS = 60.0
+_DNS_CACHE_ERR_TTL_SECS = 5.0
+_DNS_CACHE = OrderedDict()
+_DNS_CACHE_LOCK = threading.Lock()
 
 # Precompiled module-level regex patterns.
 _HORIZONTAL_SPACE_RE = re.compile(r"[ \t]+")
 _WHITESPACE_RE = re.compile(r"\s+")
-_TRAILING_PCT_RE = re.compile(r"%[0-9a-fA-F]?$")
 _CHARSET_HEADER_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", re.IGNORECASE)
 _META_CHARSET_RE = re.compile(
     rb"<meta\b[^>]*?\bcharset\s*=\s*['\"]?\s*([A-Za-z0-9._-]+)",
     re.IGNORECASE,
 )
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@'\"<>]+@)")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(Bearer|Basic|Bot|Token)\s+[A-Za-z0-9._~+/=-]{8,}"
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
+)
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:api_?key|access_?token|auth_?token|token|secret|password|passwd|auth|key|signature|sig)=)([^&\s'\"<>]+)"
+)
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE|COOKIE|SESSION)"
+)
+
+
+def _strip_url_userinfo(raw_url):
+    text = str(raw_url or "").strip()
+    if not text:
+        return text
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except Exception:
+        return _URL_USERINFO_RE.sub(r"\1", text)
+    if parts.username is None and parts.password is None:
+        return text
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        return _URL_USERINFO_RE.sub(r"\1", text)
+    netloc = f"{host}:{port}" if port is not None else host
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _redact_error_text(value):
+    text = str(value or "")
+    if not text:
+        return ""
+    text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    text = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", text)
+    text = _SECRET_TOKEN_RE.sub("[REDACTED]", text)
+    text = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", text)
+    for k, v in os.environ.items():
+        if v and len(v) >= 8 and _SECRET_ENV_KEY_RE.search(k):
+            if v in text:
+                text = text.replace(v, "[REDACTED]")
+    return text
 
 _GENERIC_LINK_LABEL_RE = re.compile(
     r"^(?:apply(?:\s+now)?|view(?:\s+(?:job|role|details|more))?|details|"
@@ -75,9 +297,9 @@ _SKIP_LINK_TEXT_RE = re.compile(r"^skip\s+to\s+(?:main\s+)?content$", re.IGNOREC
 
 TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
     const body = document.body;
-    if (!body) return '';
+    if (!body) return { text: '', chrome_excluded: false, body_total_chars: 0 };
     const bodyLen = (body.innerText || '').trim().length;
-    if (!bodyLen) return '';
+    if (!bodyLen) return { text: '', chrome_excluded: false, body_total_chars: 0 };
 
     const isVisuallyHidden = (cs) => {
         if (!cs) return false;
@@ -88,7 +310,7 @@ TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
     };
 
     const pickPrimaryRoot = () => {
-        if (explicitRoot) return { root: explicitRoot, isMain: true };
+        if (explicitRoot) return { root: explicitRoot, isMain: true, narrowed: false };
         const mains = Array.from(document.querySelectorAll('main, [role="main"]'));
         let bestMain = null;
         let bestLen = 0;
@@ -103,7 +325,7 @@ TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
             }
         }
         if (bestMain && bestLen >= 160 && (bestLen >= bodyLen * 0.20 || bodyLen <= 2000)) {
-            return { root: bestMain, isMain: true };
+            return { root: bestMain, isMain: true, narrowed: bestLen < bodyLen };
         }
         const articles = Array.from(document.querySelectorAll('article'));
         if (articles.length === 1) {
@@ -112,14 +334,15 @@ TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
             if (!art.hidden && !isVisuallyHidden(cs)) {
                 const artLen = (art.innerText || '').trim().length;
                 if (artLen >= 200 && artLen >= bodyLen * 0.35) {
-                    return { root: art, isMain: true };
+                    return { root: art, isMain: true, narrowed: artLen < bodyLen };
                 }
             }
         }
-        return { root: body, isMain: false };
+        return { root: body, isMain: false, narrowed: false };
     };
 
-    const { root, isMain } = pickPrimaryRoot();
+    const { root, isMain, narrowed } = pickPrimaryRoot();
+    let chromeExcluded = Boolean(narrowed);
     const SKIP_TAGS = new Set([
         'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'HEAD',
         'IFRAME', 'OBJECT', 'EMBED', 'OPTION', 'OPTGROUP', 'DATALIST',
@@ -211,9 +434,15 @@ TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
         if (node !== root) {
             if (!isMain && (CHROME_TAGS.has(tag) || CHROME_ROLES.has((node.getAttribute('role') || '').toLowerCase()))) {
                 const len = (node.innerText || '').trim().length;
-                if (len < bodyLen * 0.35) return;
+                if (len < bodyLen * 0.35) {
+                    if (len > 0) chromeExcluded = true;
+                    return;
+                }
             }
-            if (isCookieBanner(node)) return;
+            if (isCookieBanner(node)) {
+                chromeExcluded = true;
+                return;
+            }
             if (tag === 'A' && SKIP_LINK_RE.test((node.textContent || '').trim())) return;
         }
 
@@ -249,14 +478,23 @@ TEXT_EXTRACTOR_JS = r"""(explicitRoot) => {
     walk(root);
     const out = parts.join('');
     if (out.trim().length < 80 && bodyLen >= 200) {
-        return explicitRoot ? (explicitRoot.innerText || '') : (body.innerText || '');
+        const fallbackText = explicitRoot ? (explicitRoot.innerText || '') : (body.innerText || '');
+        return { text: fallbackText, chrome_excluded: false, body_total_chars: bodyLen };
     }
-    return out;
+    return { text: out, chrome_excluded: chromeExcluded, body_total_chars: bodyLen };
 }"""
 
 LINK_EXTRACTOR_JS = r"""(explicitRoot) => {
     const root = explicitRoot || document.body;
-    if (!root) return [];
+    if (!root) {
+        return {
+            links: [],
+            total_links: 0,
+            links_truncated: false,
+            labels_truncated: false,
+            links_dropped_over_limit: 0,
+        };
+    }
     const bodyLen = document.body ? (document.body.innerText || '').trim().length : 0;
 
     let primaryRoot = null;
@@ -315,6 +553,7 @@ LINK_EXTRACTOR_JS = r"""(explicitRoot) => {
     const byHref = new Map();
     const primaryList = [];
     const secondaryList = [];
+    let linksDroppedOverLimit = 0;
 
     const collectFrom = (container, forcePrimary) => {
         const candidates = container.matches && container.matches('a[href]')
@@ -328,20 +567,34 @@ LINK_EXTRACTOR_JS = r"""(explicitRoot) => {
             if (el.getClientRects().length === 0) continue;
             const label = (el.innerText || el.getAttribute('aria-label') || el.title || '').replace(/\s+/g, ' ').trim();
             if (!label || SKIP_LINK_RE.test(label)) continue;
-            const cappedHref = href.slice(0, 300).replace(/%[0-9a-fA-F]?$/, '');
-            if (!cappedHref) continue;
+            let normHref = href;
+            try {
+                const u = new URL(href);
+                u.username = '';
+                u.password = '';
+                normHref = u.href;
+            } catch (_) {}
+            if (!normHref) continue;
+            if (normHref.length > 2048) {
+                linksDroppedOverLimit += 1;
+                continue;
+            }
+            const labelTruncated = label.length > 140;
             const cappedLabel = label.slice(0, 140);
 
-            const existing = byHref.get(cappedHref);
+            const existing = byHref.get(normHref);
             if (existing) {
-                if (shouldUpgradeLabel(existing.text, cappedLabel)) existing.text = cappedLabel;
+                if (shouldUpgradeLabel(existing.text, cappedLabel)) {
+                    existing.text = cappedLabel;
+                    existing.label_truncated = labelTruncated;
+                }
                 continue;
             }
             const isPrimary = forcePrimary !== null
                 ? (forcePrimary && !isCookieLink(el))
                 : (!isCookieLink(el) && !isChromeAncestor(el));
-            const entry = { text: cappedLabel, href: cappedHref };
-            byHref.set(cappedHref, entry);
+            const entry = { text: cappedLabel, href: normHref, label_truncated: labelTruncated };
+            byHref.set(normHref, entry);
             if (isPrimary) primaryList.push(entry);
             else secondaryList.push(entry);
         }
@@ -356,12 +609,16 @@ LINK_EXTRACTOR_JS = r"""(explicitRoot) => {
         collectFrom(root, null);
     }
 
-    return [...primaryList, ...secondaryList].slice(0, 400);
+    const allLinks = [...primaryList, ...secondaryList];
+    const kept = allLinks.slice(0, 400);
+    return {
+        links: kept,
+        total_links: allLinks.length,
+        links_truncated: allLinks.length > 400,
+        labels_truncated: kept.some((e) => Boolean(e.label_truncated)),
+        links_dropped_over_limit: linksDroppedOverLimit,
+    };
 }"""
-
-
-class SelectorFailure(RuntimeError):
-    """Raised when an explicit selector or wait_selector check fails."""
 
 
 class BlockedUrlError(RuntimeError):
@@ -413,23 +670,51 @@ def is_blocked_ip(ip_obj):
     return any(ip_obj in net for net in _BLOCKED_V6_NETS)
 
 
-def check_url_allowed(raw_url):
-    """Return (True, None) only for public http(s) URLs without userinfo."""
+def _dns_cache_get(cache_key):
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        entry = _DNS_CACHE.get(cache_key)
+        if entry is None:
+            return None
+        allowed, reason, ips, expires_at = entry
+        if now >= expires_at:
+            _DNS_CACHE.pop(cache_key, None)
+            return None
+        _DNS_CACHE.move_to_end(cache_key)
+        return allowed, reason, ips
+
+
+def _dns_cache_put(cache_key, allowed, reason, ips, ttl):
+    expires_at = time.monotonic() + ttl
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE[cache_key] = (allowed, reason, tuple(ips), expires_at)
+        _DNS_CACHE.move_to_end(cache_key)
+        if len(_DNS_CACHE) > _DNS_CACHE_MAX_ENTRIES:
+            now = time.monotonic()
+            expired = [k for k, v in _DNS_CACHE.items() if now >= v[3]]
+            for k in expired:
+                _DNS_CACHE.pop(k, None)
+            while len(_DNS_CACHE) > _DNS_CACHE_MAX_ENTRIES:
+                _DNS_CACHE.popitem(last=False)
+
+
+def resolve_and_check_url(raw_url, bypass_cache=False):
+    """Return (True, None, resolved_ips) only for public http(s) URLs without userinfo."""
     try:
         parsed = urllib.parse.urlsplit(str(raw_url or "").strip())
     except Exception as exc:
-        return False, f"Invalid URL: {exc}"
+        return False, f"Invalid URL: {_redact_error_text(exc)}", ()
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        return False, f"Blocked non-http(s) URL scheme: {scheme!r}"
+        return False, f"Blocked non-http(s) URL scheme: {scheme!r}", ()
     if parsed.username is not None or parsed.password is not None:
-        return False, "Blocked URL containing userinfo credentials"
+        return False, "Blocked URL containing userinfo credentials", ()
     host = (parsed.hostname or "").strip().rstrip(".")
     if not host:
-        return False, "URL missing hostname"
+        return False, "URL missing hostname", ()
     low_host = host.lower()
     if low_host in ("localhost", "metadata.google.internal", "metadata") or low_host.endswith(".localhost"):
-        return False, f"Blocked private/local hostname: {host}"
+        return False, f"Blocked private/local hostname: {host}", ()
     host_for_ip = host.split("%", 1)[0]
     try:
         ip_obj = ipaddress.ip_address(host_for_ip)
@@ -437,24 +722,54 @@ def check_url_allowed(raw_url):
         ip_obj = None
     if ip_obj is not None:
         if is_blocked_ip(ip_obj):
-            return False, f"Blocked non-public IP address: {host}"
-        return True, None
-    port = parsed.port or (443 if scheme == "https" else 80)
+            return False, f"Blocked non-public IP address: {host}", ()
+        return True, None, (str(ip_obj),)
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        return False, f"Invalid port in URL: {_redact_error_text(exc)}", ()
+    cache_key = (low_host, port)
+    if not bypass_cache:
+        cached = _dns_cache_get(cache_key)
+        if cached is not None:
+            return cached
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        return False, f"DNS resolution failed for {host}: {exc}"
+        reason = f"DNS resolution failed for {host}: {_redact_error_text(exc)}"
+        _dns_cache_put(cache_key, False, reason, (), _DNS_CACHE_ERR_TTL_SECS)
+        return False, reason, ()
     if not infos:
-        return False, f"DNS returned no addresses for {host}"
+        reason = f"DNS returned no addresses for {host}"
+        _dns_cache_put(cache_key, False, reason, (), _DNS_CACHE_ERR_TTL_SECS)
+        return False, reason, ()
+    validated_ips = []
+    seen_ips = set()
     for info in infos:
         addr = info[4][0].split("%", 1)[0]
         try:
             resolved_ip = ipaddress.ip_address(addr)
         except ValueError:
-            return False, f"Unparseable resolved address for {host}: {addr}"
+            reason = f"Unparseable resolved address for {host}: {addr}"
+            _dns_cache_put(cache_key, False, reason, (), _DNS_CACHE_ERR_TTL_SECS)
+            return False, reason, ()
         if is_blocked_ip(resolved_ip):
-            return False, f"Blocked host {host} resolving to non-public IP {resolved_ip}"
-    return True, None
+            reason = f"Blocked host {host} resolving to non-public IP {resolved_ip}"
+            _dns_cache_put(cache_key, False, reason, (), _DNS_CACHE_ERR_TTL_SECS)
+            return False, reason, ()
+        ip_str = str(resolved_ip)
+        if ip_str not in seen_ips:
+            seen_ips.add(ip_str)
+            validated_ips.append(ip_str)
+    ips_tuple = tuple(validated_ips)
+    _dns_cache_put(cache_key, True, None, ips_tuple, _DNS_CACHE_OK_TTL_SECS)
+    return True, None, ips_tuple
+
+
+def check_url_allowed(raw_url, bypass_cache=False):
+    """Return (True, None) only for public http(s) URLs without userinfo."""
+    ok, reason, _ips = resolve_and_check_url(raw_url, bypass_cache=bypass_cache)
+    return ok, reason
 
 
 CHROME_SANDBOX_ERROR_MARKERS = (
@@ -527,7 +842,7 @@ def find_system_browser():
     return None
 
 
-def clean_text(raw):
+def _normalize_text_lines(raw):
     if not raw:
         return ""
     lines = [_HORIZONTAL_SPACE_RE.sub(" ", line).strip() for line in raw.splitlines()]
@@ -541,9 +856,18 @@ def clean_text(raw):
         else:
             out.append(line)
             blank = False
-    text = "\n".join(out).strip()
-    if len(text) > MAX_TEXT_CHARS:
-        text = text[:MAX_TEXT_CHARS]
+    return "\n".join(out).strip()
+
+
+def clean_text_with_stats(raw):
+    full = _normalize_text_lines(raw)
+    raw_chars = len(full)
+    truncated = raw_chars > MAX_TEXT_CHARS
+    return (full[:MAX_TEXT_CHARS] if truncated else full), raw_chars, truncated
+
+
+def clean_text(raw):
+    text, _raw_chars, _truncated = clean_text_with_stats(raw)
     return text
 
 
@@ -554,6 +878,129 @@ def detect_bot_challenge(title, text, status):
     if status in (403, 429) and len((text or "").strip()) < 1500 and (
         "cloudflare" in sample or "captcha" in sample or "robot" in sample or "blocked" in sample
     ):
+        return True
+    return False
+
+
+def _normalize_full_href_checked(href):
+    raw = str(href or "").strip()
+    if not raw:
+        return None, False
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except Exception:
+        return None, False
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https") or not parts.netloc:
+        return None, False
+    host = (parts.hostname or "").lower()
+    if not host:
+        return None, False
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        return None, False
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{host}:{port}"
+    else:
+        netloc = host
+    normalized = urllib.parse.urlunsplit(
+        (scheme, netloc, parts.path or "/", parts.query, parts.fragment)
+    )
+    if len(normalized) > MAX_LINK_HREF_CHARS:
+        return None, True
+    return normalized, False
+
+
+def _normalize_full_href(href):
+    normalized, _dropped = _normalize_full_href_checked(href)
+    return normalized
+
+
+def _is_ad_or_tracker_iframe(raw_url):
+    try:
+        parsed = urllib.parse.urlsplit(str(raw_url or "").strip())
+    except Exception:
+        return True
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return True
+    if any(host == dom or host.endswith("." + dom) for dom in _AD_IFRAME_HOSTS):
+        return True
+    if host.startswith(("ads.", "ad.", "adserver.", "tracking.", "pixel.", "metrics.")):
+        return True
+    path_q = f"{parsed.path or ''}?{parsed.query or ''}".lower()
+    if any(m in path_q for m in _AD_IFRAME_PATH_MARKERS):
+        return True
+    return False
+
+
+def is_login_url(raw_url):
+    try:
+        parsed = urllib.parse.urlsplit(str(raw_url or "").strip())
+    except Exception:
+        return False
+    path = (parsed.path or "").lower().rstrip("/")
+    if not path:
+        return False
+    segments = [seg for seg in path.split("/") if seg]
+    if any(seg in LOGIN_URL_SEGMENTS for seg in segments):
+        return True
+    wrapped = f"/{'/'.join(segments)}/" if segments else "/"
+    for marker in LOGIN_URL_MARKERS:
+        if path == marker or path.startswith(marker + "/") or path.endswith(marker) or f"{marker}/" in wrapped:
+            return True
+    return False
+
+
+def detect_login_wall(
+    requested_url,
+    final_url,
+    title,
+    text,
+    has_password_input=False,
+    http_status=None,
+    has_login_input=False,
+):
+    if final_url and is_login_url(final_url) and not is_login_url(requested_url):
+        return True
+    stripped = (text or "").strip()
+    sample = f"{title or ''}\n{stripped}".lower()
+    if (has_password_input or has_login_input) and len(stripped) < 1500:
+        if any(marker in sample for marker in LOGIN_GATE_PATTERNS):
+            return True
+    if http_status == 401 and len(stripped) < 1500:
+        return True
+    if http_status == 403 and len(stripped) < 1500:
+        if (
+            has_password_input
+            or has_login_input
+            or any(marker in sample for marker in LOGIN_GATE_PATTERNS)
+            or any(marker in sample for marker in _AUTH_403_PATTERNS)
+        ):
+            return True
+    return False
+
+
+def detect_empty_shell(text, links, content_type, http_status=None, dom_link_count=None):
+    if http_status is not None and http_status >= 400:
+        return False
+    ct_lower = (content_type or "").lower()
+    is_html = (not ct_lower) or ("html" in ct_lower)
+    if not is_html:
+        return False
+    stripped = (text or "").strip()
+    low = stripped.lower()
+    if len(stripped) < 600 and any(p in low for p in EMPTY_SHELL_PATTERNS):
+        return True
+    link_count = dom_link_count if dom_link_count is not None else len(links or [])
+    if link_count >= 3:
+        return False
+    if len(stripped) < 80:
         return True
     return False
 
@@ -720,9 +1167,417 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return fp
 
 
-def browse_with_playwright(req, deadline=None):
-    from playwright.sync_api import sync_playwright
+def _connect_pinned_ips(pinned_ips, port, timeout, source_address=None):
+    last_err = None
+    for ip_str in pinned_ips:
+        ip_obj = ipaddress.ip_address(ip_str)
+        if is_blocked_ip(ip_obj):
+            raise BlockedUrlError(f"Blocked non-public IP address: {ip_str}")
+        family = socket.AF_INET6 if isinstance(ip_obj, ipaddress.IPv6Address) else socket.AF_INET
+        sock = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect((ip_str, port))
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError("No validated public IP addresses available to connect")
 
+
+def _norm_host_key(host):
+    return str(host or "").strip().strip("[]").lower().rstrip(".")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned to pre-validated public IP(s) to prevent DNS rebinding."""
+
+    def __init__(self, host, port=None, *, pinned_host=None, pinned_ips=(), **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_host = _norm_host_key(pinned_host)
+        self._pinned_ips = tuple(pinned_ips)
+
+    def connect(self):
+        if self._pinned_ips and _norm_host_key(self.host) == self._pinned_host:
+            self.sock = _connect_pinned_ips(
+                self._pinned_ips, self.port, self.timeout, self.source_address
+            )
+            if self._tunnel_host:
+                self._tunnel()
+            return
+        super().connect()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to pre-validated public IP(s) while preserving TLS SNI."""
+
+    def __init__(self, host, port=None, *, pinned_host=None, pinned_ips=(), **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_host = _norm_host_key(pinned_host)
+        self._pinned_ips = tuple(pinned_ips)
+
+    def connect(self):
+        if self._pinned_ips and _norm_host_key(self.host) == self._pinned_host:
+            sock = _connect_pinned_ips(
+                self._pinned_ips, self.port, self.timeout, self.source_address
+            )
+            if self._tunnel_host:
+                self.sock = sock
+                self._tunnel()
+            server_hostname = self._tunnel_host if self._tunnel_host else self.host
+            self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+            return
+        super().connect()
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_host, pinned_ips):
+        super().__init__()
+        self._pinned_host = pinned_host
+        self._pinned_ips = tuple(pinned_ips)
+
+    def http_open(self, req):
+        pinned_host = self._pinned_host
+        pinned_ips = self._pinned_ips
+
+        def _factory(host, **kwargs):
+            return _PinnedHTTPConnection(
+                host, pinned_host=pinned_host, pinned_ips=pinned_ips, **kwargs
+            )
+
+        return self.do_open(_factory, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_host, pinned_ips, context=None):
+        super().__init__(context=context or ssl.create_default_context())
+        self._pinned_host = pinned_host
+        self._pinned_ips = tuple(pinned_ips)
+
+    def https_open(self, req):
+        pinned_host = self._pinned_host
+        pinned_ips = self._pinned_ips
+
+        def _factory(host, **kwargs):
+            return _PinnedHTTPSConnection(
+                host, pinned_host=pinned_host, pinned_ips=pinned_ips, **kwargs
+            )
+
+        return self.do_open(_factory, req, context=self._context)
+
+
+def _launch_playwright_browser(p, rem_ms_fn=None):
+    launch_args = [
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-blink-features=AutomationControlled",
+    ] + chrome_sandbox_args()
+    sandbox_fallback = False
+    system_chrome = find_system_browser()
+    browser = None
+    engine = "playwright-chromium"
+    launch_errors = []
+
+    def _rem():
+        return rem_ms_fn() if rem_ms_fn is not None else 30_000
+
+    def _launch_chromium(executable_path=None):
+        nonlocal sandbox_fallback
+        kwargs = {"headless": True, "args": list(launch_args)}
+        if executable_path:
+            kwargs["executable_path"] = executable_path
+        try:
+            return p.chromium.launch(**kwargs)
+        except Exception as exc:
+            if (
+                "--no-sandbox" not in launch_args
+                and is_chrome_sandbox_error(str(exc))
+                and _rem() >= 3000
+            ):
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs["args"] = with_sandbox_fallback_args(launch_args)
+                launched = p.chromium.launch(**fallback_kwargs)
+                sandbox_fallback = True
+                return launched
+            raise
+
+    # Check whether the bundled Playwright Chromium executable exists before attempting
+    # to launch it, avoiding guaranteed exception overhead when using system Chrome.
+    bundled_exec = None
+    try:
+        bundled_exec = p.chromium.executable_path
+    except Exception:
+        bundled_exec = None
+
+    if bundled_exec and os.path.exists(bundled_exec):
+        try:
+            browser = _launch_chromium()
+        except Exception as exc:
+            launch_errors.append(f"bundled: {exc}")
+
+    if browser is None:
+        if system_chrome:
+            engine = f"playwright:{os.path.basename(system_chrome)}"
+            try:
+                browser = _launch_chromium(executable_path=system_chrome)
+            except Exception as exc:
+                launch_errors.append(f"system: {exc}")
+        elif not launch_errors:
+            launch_errors.append(
+                "Bundled Playwright Chromium is not installed and no system Chrome/Chromium was found"
+            )
+
+    if browser is None:
+        raise RuntimeError("; ".join(launch_errors))
+
+    return browser, engine, sandbox_fallback
+
+
+def _unpack_text_extractor_result(raw):
+    if isinstance(raw, dict):
+        text = str(raw.get("text") or "")
+        chrome_excluded = bool(raw.get("chrome_excluded"))
+        try:
+            body_total_chars = int(raw.get("body_total_chars") or 0)
+        except Exception:
+            body_total_chars = len(text.strip())
+        return text, chrome_excluded, body_total_chars
+    text = str(raw or "")
+    return text, False, len(text.strip())
+
+
+def _extract_playwright_content(page, selector, extract_links, rem_ms):
+    title = ""
+    try:
+        title = page.title() or ""
+    except Exception:
+        pass
+
+    extraction_error = None
+    selector_warning = None
+    selector_matched = False
+    raw_text = ""
+    chrome_excluded = False
+    body_total_chars = 0
+    if selector:
+        sel_timeout = rem_ms(cap=6_000)
+        if sel_timeout > 0:
+            try:
+                loc = page.locator(selector).first
+                try:
+                    extracted = loc.evaluate(TEXT_EXTRACTOR_JS, timeout=max(500, sel_timeout))
+                    raw_text, chrome_excluded, body_total_chars = _unpack_text_extractor_result(extracted)
+                except Exception:
+                    raw_text = loc.inner_text(timeout=max(500, sel_timeout))
+                    body_total_chars = len((raw_text or "").strip())
+                selector_matched = True
+            except Exception:
+                selector_warning = (
+                    f"selector {selector!r} did not match; extracted full document body instead."
+                )
+        else:
+            selector_warning = (
+                f"selector {selector!r} timed out; extracted full document body instead."
+            )
+    if not selector_matched:
+        try:
+            extracted = page.evaluate(f"() => ({TEXT_EXTRACTOR_JS})(null)")
+            raw_text, chrome_excluded, body_total_chars = _unpack_text_extractor_result(extracted)
+        except Exception:
+            try:
+                raw_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                body_total_chars = len((raw_text or "").strip())
+            except Exception as exc:
+                extraction_error = f"Text extraction failed: {_redact_error_text(exc)}"
+                raw_text = ""
+                body_total_chars = 0
+    text, raw_text_chars, worker_text_truncated = clean_text_with_stats(raw_text)
+
+    links = []
+    seen_links = {}
+    seen_all_hrefs = set()
+    js_overflow_links = 0
+    links_dropped_over_limit = 0
+    worker_links_truncated = False
+    link_labels_truncated = False
+
+    def _ingest_js_link_payload(payload):
+        nonlocal js_overflow_links, links_dropped_over_limit, worker_links_truncated, link_labels_truncated
+        if isinstance(payload, dict):
+            items = payload.get("links") or []
+            js_total = int(payload.get("total_links") or len(items))
+            if payload.get("links_truncated") or js_total > len(items):
+                worker_links_truncated = True
+                js_overflow_links += max(0, js_total - len(items))
+            if payload.get("labels_truncated"):
+                link_labels_truncated = True
+            try:
+                links_dropped_over_limit += max(0, int(payload.get("links_dropped_over_limit") or 0))
+            except Exception:
+                pass
+        elif isinstance(payload, list):
+            items = payload
+        else:
+            items = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            norm_href, dropped_over_limit = _normalize_full_href_checked(item.get("href"))
+            if dropped_over_limit:
+                links_dropped_over_limit += 1
+                continue
+            full_label = _WHITESPACE_RE.sub(" ", str(item.get("text") or "")).strip()
+            was_label_truncated = bool(item.get("label_truncated")) or len(full_label) > MAX_LINK_TEXT_CHARS
+            label = full_label[:MAX_LINK_TEXT_CHARS]
+            if not norm_href or not label or _SKIP_LINK_TEXT_RE.match(label):
+                continue
+            seen_all_hrefs.add(norm_href)
+            existing = seen_links.get(norm_href)
+            if existing is not None:
+                if _should_upgrade_link_label(existing["text"], label):
+                    existing["text"] = label
+                    if was_label_truncated:
+                        link_labels_truncated = True
+            elif len(links) < MAX_LINKS:
+                entry = {"text": label, "href": norm_href}
+                seen_links[norm_href] = entry
+                links.append(entry)
+                if was_label_truncated:
+                    link_labels_truncated = True
+            else:
+                worker_links_truncated = True
+
+    if extract_links:
+        if selector and selector_matched:
+            link_timeout = max(500, rem_ms(cap=10_000))
+            try:
+                raw_links = page.locator(selector).first.evaluate(
+                    LINK_EXTRACTOR_JS,
+                    timeout=link_timeout,
+                )
+            except Exception:
+                try:
+                    raw_links = page.evaluate(f"() => ({LINK_EXTRACTOR_JS})(null)")
+                except Exception:
+                    raw_links = []
+        else:
+            try:
+                raw_links = page.evaluate(f"() => ({LINK_EXTRACTOR_JS})(null)")
+            except Exception:
+                raw_links = []
+        _ingest_js_link_payload(raw_links)
+
+    iframe_urls = []
+    seen_iframe_urls = set()
+    frames_processed = 0
+    iframes_omitted = 0
+    try:
+        all_frames = list(page.frames)
+    except Exception:
+        all_frames = []
+    for frame in all_frames:
+        if frame == page.main_frame:
+            continue
+        try:
+            if frame.is_detached():
+                continue
+            frame_url = (frame.url or "").strip()
+        except Exception:
+            continue
+        if not frame_url:
+            continue
+        norm_frame_url = _normalize_full_href(frame_url)
+        if not norm_frame_url or _is_ad_or_tracker_iframe(norm_frame_url):
+            continue
+        if norm_frame_url not in seen_iframe_urls:
+            seen_iframe_urls.add(norm_frame_url)
+            iframe_urls.append(norm_frame_url)
+        if selector_matched:
+            iframes_omitted += 1
+            continue
+        if frames_processed >= MAX_IFRAMES:
+            iframes_omitted += 1
+            continue
+        frame_budget = rem_ms(cap=IFRAME_EXTRACT_TIMEOUT_MS)
+        if frame_budget < 250:
+            iframes_omitted += 1
+            continue
+        frames_processed += 1
+        try:
+            body_loc = frame.locator("body").first
+            f_extracted = body_loc.evaluate(
+                f"() => ({TEXT_EXTRACTOR_JS})(null)",
+                timeout=frame_budget,
+            )
+            f_raw_text, f_chrome_excluded, _f_body_chars = _unpack_text_extractor_result(f_extracted)
+            if f_chrome_excluded:
+                chrome_excluded = True
+        except Exception:
+            f_raw_text = ""
+        f_text = _normalize_text_lines(f_raw_text)
+        if f_text and f_text not in text:
+            prefix = "\n\n" if (text or raw_text_chars > 0) else ""
+            header = f"{prefix}[Embedded frame: {norm_frame_url}]\n"
+            block = f"{header}{f_text}"
+            raw_text_chars += len(block)
+            remaining = MAX_TEXT_CHARS - len(text)
+            if remaining >= len(block):
+                text += block
+            elif remaining > len(header):
+                # Never slice inside the `[Embedded frame: <url>]\n` header.
+                text += header + f_text[: remaining - len(header)]
+                worker_text_truncated = True
+            else:
+                worker_text_truncated = True
+            if raw_text_chars > MAX_TEXT_CHARS:
+                worker_text_truncated = True
+        if extract_links:
+            link_budget = rem_ms(cap=IFRAME_EXTRACT_TIMEOUT_MS)
+            if link_budget >= 250:
+                try:
+                    f_raw_links = frame.locator("body").first.evaluate(
+                        f"() => ({LINK_EXTRACTOR_JS})(null)",
+                        timeout=link_budget,
+                    )
+                except Exception:
+                    f_raw_links = []
+                _ingest_js_link_payload(f_raw_links)
+
+    raw_link_count = len(seen_all_hrefs) + js_overflow_links
+    truncation_meta = {
+        "worker_text_truncated": worker_text_truncated,
+        "raw_text_chars": raw_text_chars,
+        "chrome_excluded": chrome_excluded,
+        "body_total_chars": body_total_chars,
+        "worker_links_truncated": worker_links_truncated,
+        "raw_link_count": raw_link_count,
+        "link_labels_truncated": link_labels_truncated,
+        "links_dropped_over_limit": links_dropped_over_limit,
+        "iframes_omitted": iframes_omitted,
+    }
+    return (
+        title,
+        text,
+        links,
+        iframe_urls,
+        selector_matched,
+        selector_warning,
+        extraction_error,
+        truncation_meta,
+    )
+
+
+def _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, deadline):
     url = req["url"]
     wait_selector = req.get("wait_selector")
     wait_ms = max(0, min(30_000, int(req.get("wait_ms") if req.get("wait_ms") is not None else 1500)))
@@ -731,6 +1586,395 @@ def browse_with_playwright(req, deadline=None):
     selector = req.get("selector")
     want_screenshot = bool(req.get("screenshot", False))
     full_page = bool(req.get("full_page", False))
+    timeout_secs = max(5, min(180, int(req.get("timeout_seconds") or 45)))
+
+    def rem_ms(cap=None):
+        rem = int((deadline - time.monotonic()) * 1000)
+        if cap is not None:
+            rem = min(rem, cap)
+        return rem
+
+    dynamic_ua = build_user_agent(getattr(browser, "version", None))
+    context = browser.new_context(
+        viewport={"width": 1440, "height": 900},
+        user_agent=dynamic_ua,
+        locale="en-US",
+    )
+    try:
+        blocked_reason = []
+        page = context.new_page()
+        page.set_default_timeout(max(1000, rem_ms()))
+
+        def _is_main_frame_request(request, default=False):
+            try:
+                return request.frame == page.main_frame
+            except Exception:
+                return default
+
+        def _guard_route(route):
+            req_url = (route.request.url or "").strip()
+            low_url = req_url.lower()
+            is_nav = route.request.is_navigation_request()
+            if low_url.startswith(("data:", "blob:", "about:")):
+                if not (is_nav and _is_main_frame_request(route.request, default=False)) or low_url == "about:blank":
+                    route.continue_()
+                    return
+            if not want_screenshot and not is_nav and route.request.resource_type in ("media", "font"):
+                route.abort("blockedbyclient")
+                return
+            ok, reason = check_url_allowed(req_url, bypass_cache=is_nav)
+            if not ok:
+                if is_nav and _is_main_frame_request(route.request, default=True) and not blocked_reason:
+                    blocked_reason.append(reason)
+                route.abort("blockedbyclient")
+                return
+            route.continue_()
+
+        context.route("**/*", _guard_route)
+
+        ok_url, reason = check_url_allowed(url, bypass_cache=True)
+        if not ok_url:
+            raise BlockedUrlError(reason)
+
+        goto_timeout = rem_ms()
+        if goto_timeout <= 0:
+            raise TimeoutError(f"Overall browse timeout ({timeout_secs}s) exceeded before navigation")
+        try:
+            response = page.goto(url, wait_until="domcontentloaded", timeout=max(1000, goto_timeout))
+        except Exception as exc:
+            if blocked_reason:
+                raise BlockedUrlError(blocked_reason[0]) from exc
+            raise
+        if blocked_reason:
+            raise BlockedUrlError(blocked_reason[0])
+        ok_final, final_reason = check_url_allowed(page.url, bypass_cache=True)
+        if not ok_final:
+            raise BlockedUrlError(final_reason)
+        http_status = response.status if response is not None else None
+        content_type = response.headers.get("content-type") if response is not None else None
+
+        wait_selector_warning = None
+        wait_selector_elapsed_ms = 0
+        if wait_selector:
+            ws_timeout = rem_ms(cap=6_000)
+            ws_started = time.monotonic()
+            try:
+                if ws_timeout <= 0:
+                    raise TimeoutError(f"overall timeout ({timeout_secs}s) exceeded")
+                page.wait_for_selector(wait_selector, timeout=max(500, ws_timeout))
+            except Exception:
+                final_url = page.url
+                title = ""
+                try:
+                    title = page.title() or ""
+                except Exception:
+                    pass
+                sample_text = ""
+                try:
+                    sample_text = page.evaluate(
+                        "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
+                    ) or ""
+                except Exception:
+                    pass
+                bot_challenge = detect_bot_challenge(title, sample_text, http_status)
+                if bot_challenge:
+                    res = {
+                        "success": False,
+                        "engine": engine,
+                        "final_url": _strip_url_userinfo(final_url),
+                        "http_status": http_status,
+                        "content_type": content_type,
+                        "title": title,
+                        "text": "",
+                        "links": [],
+                        "iframe_urls": [],
+                        "worker_text_truncated": False,
+                        "raw_text_chars": 0,
+                        "worker_links_truncated": False,
+                        "raw_link_count": 0,
+                        "link_labels_truncated": False,
+                        "iframes_omitted": 0,
+                        "actions_executed": 0,
+                        "action_error": None,
+                        "bot_challenge_detected": True,
+                        "login_wall_detected": False,
+                        "empty_shell_detected": False,
+                        "screenshot_base64": None,
+                        "error": "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly.",
+                    }
+                    if sandbox_fallback:
+                        res["sandbox_fallback"] = True
+                    return res
+                # Page loaded without a bot challenge; guessed CSS selectors should not
+                # discard an already-loaded page — fall through and extract body content.
+                wait_selector_warning = (
+                    f"wait_selector {wait_selector!r} was not found within {max(1, ws_timeout // 1000)}s; "
+                    f"extracted loaded page content anyway (omit wait_selector unless you know the exact CSS selector)."
+                )
+            finally:
+                wait_selector_elapsed_ms = int((time.monotonic() - ws_started) * 1000)
+
+        remaining_wait_ms = max(0, wait_ms - wait_selector_elapsed_ms)
+        if remaining_wait_ms > 0:
+            avail = rem_ms() - 1000
+            if avail > 0:
+                page.wait_for_timeout(min(remaining_wait_ms, avail))
+
+        actions_executed = 0
+        action_error = None
+        last_requested_url = url
+        for idx, act in enumerate(actions):
+            step_timeout = rem_ms()
+            if step_timeout <= 500:
+                action_error = (
+                    f"Action #{idx + 1} ({act.get('kind')}): "
+                    f"overall timeout ({timeout_secs}s) exceeded"
+                )
+                break
+            try:
+                kind = act.get("kind")
+                if kind == "click":
+                    page.locator(act["selector"]).first.click(timeout=step_timeout)
+                elif kind == "fill":
+                    page.locator(act["selector"]).first.fill(act["text"], timeout=step_timeout)
+                elif kind == "press":
+                    if act.get("selector"):
+                        page.locator(act["selector"]).first.press(act["key"], timeout=step_timeout)
+                    else:
+                        page.keyboard.press(act["key"])
+                elif kind == "scroll":
+                    page.mouse.wheel(0, int(act.get("delta_y", 800)))
+                elif kind == "wait":
+                    ms = max(0, min(30_000, int(act.get("ms", 1000))))
+                    actual_ms = min(ms, max(0, rem_ms() - 500))
+                    if actual_ms > 0:
+                        page.wait_for_timeout(actual_ms)
+                elif kind == "select_option":
+                    page.locator(act["selector"]).first.select_option(act["value"], timeout=step_timeout)
+                elif kind == "goto":
+                    ok_goto, goto_reason = check_url_allowed(act["url"], bypass_cache=True)
+                    if not ok_goto:
+                        raise BlockedUrlError(goto_reason)
+                    last_requested_url = act["url"]
+                    resp2 = page.goto(act["url"], wait_until="domcontentloaded", timeout=step_timeout)
+                    if blocked_reason:
+                        raise BlockedUrlError(blocked_reason[0])
+                    ok_after, after_reason = check_url_allowed(page.url, bypass_cache=True)
+                    if not ok_after:
+                        raise BlockedUrlError(after_reason)
+                    if resp2 is not None:
+                        http_status = resp2.status
+                        content_type = resp2.headers.get("content-type")
+                else:
+                    raise ValueError(f"Unknown browser action kind: {kind!r}")
+                actions_executed += 1
+                settle_ms = min(400, max(0, rem_ms() - 500))
+                if settle_ms > 0:
+                    page.wait_for_timeout(settle_ms)
+                if blocked_reason:
+                    raise BlockedUrlError(blocked_reason[0])
+                ok_after, after_reason = check_url_allowed(page.url, bypass_cache=True)
+                if not ok_after:
+                    raise BlockedUrlError(after_reason)
+            except BlockedUrlError:
+                raise
+            except Exception as exc:
+                action_error = f"Action #{idx + 1} ({act.get('kind')}): {_redact_error_text(exc)}"
+                break
+
+        def _inspect_signals(cur_title, cur_text, cur_links):
+            cur_final_url = page.url
+            try:
+                input_flags = page.evaluate(
+                    """() => {
+                        let hasPassword = false;
+                        let hasLoginInput = false;
+                        const LOGIN_HINT_RE = /(?:email|e-mail|username|user_?name|user_?id|login|identifier|account)/i;
+                        for (const el of document.querySelectorAll('input')) {
+                            if (el.hidden || el.disabled) continue;
+                            const t = (el.type || 'text').toLowerCase();
+                            if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio') continue;
+                            if (t === 'password') {
+                                hasPassword = true;
+                            } else if (t === 'email') {
+                                hasLoginInput = true;
+                            } else if (t === 'text' || t === 'tel' || t === '') {
+                                const hint = `${el.name || ''} ${el.id || ''} ${el.getAttribute('autocomplete') || ''} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('aria-label') || ''}`;
+                                if (LOGIN_HINT_RE.test(hint)) {
+                                    hasLoginInput = true;
+                                }
+                            }
+                        }
+                        return { hasPassword, hasLoginInput };
+                    }"""
+                ) or {}
+                has_pw = bool(input_flags.get("hasPassword"))
+                has_login_input = bool(input_flags.get("hasLoginInput"))
+            except Exception:
+                has_pw = False
+                has_login_input = False
+            dom_link_count = None
+            if not extract_links:
+                try:
+                    dom_link_count = int(
+                        page.evaluate("() => document.querySelectorAll('a[href]').length") or 0
+                    )
+                except Exception:
+                    dom_link_count = 0
+            bot_hit = detect_bot_challenge(cur_title, cur_text, http_status)
+            if not bot_hit and (
+                not cur_text or len(cur_text) < 2000 or (http_status in (403, 429))
+            ):
+                try:
+                    body_sample = page.evaluate(
+                        "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
+                    ) or ""
+                except Exception:
+                    body_sample = ""
+                if body_sample:
+                    bot_hit = detect_bot_challenge(cur_title, body_sample, http_status)
+            login_hit = detect_login_wall(
+                last_requested_url,
+                cur_final_url,
+                cur_title,
+                cur_text,
+                has_password_input=has_pw,
+                http_status=http_status,
+                has_login_input=has_login_input,
+            )
+            empty_hit = detect_empty_shell(
+                cur_text,
+                cur_links,
+                content_type,
+                http_status=http_status,
+                dom_link_count=dom_link_count,
+            )
+            return cur_final_url, bot_hit, login_hit, empty_hit
+
+        if blocked_reason:
+            raise BlockedUrlError(blocked_reason[0])
+        ok_before_extract, before_extract_reason = check_url_allowed(page.url, bypass_cache=True)
+        if not ok_before_extract:
+            raise BlockedUrlError(before_extract_reason)
+
+        (
+            title,
+            text,
+            links,
+            iframe_urls,
+            selector_matched,
+            selector_warning,
+            extraction_error,
+            truncation_meta,
+        ) = _extract_playwright_content(page, selector, extract_links, rem_ms)
+        final_url, bot_challenge, login_wall, empty_shell = _inspect_signals(title, text, links)
+
+        if (
+            empty_shell
+            and not bot_challenge
+            and not login_wall
+            and extraction_error is None
+        ):
+            growth_wait = min(3000, max(0, rem_ms() - 250))
+            if growth_wait >= 250:
+                prev_len = len(text)
+                try:
+                    page.wait_for_function(
+                        "(prevLen) => document.body && ((document.body.innerText || '').trim().length > Math.max(prevLen + 40, 80))",
+                        arg=prev_len,
+                        timeout=growth_wait,
+                    )
+                except Exception:
+                    pass
+                if blocked_reason:
+                    raise BlockedUrlError(blocked_reason[0])
+                ok_post_growth, post_growth_reason = check_url_allowed(page.url, bypass_cache=True)
+                if not ok_post_growth:
+                    raise BlockedUrlError(post_growth_reason)
+                (
+                    title,
+                    text,
+                    links,
+                    iframe_urls,
+                    selector_matched,
+                    selector_warning,
+                    extraction_error,
+                    truncation_meta,
+                ) = _extract_playwright_content(page, selector, extract_links, rem_ms)
+                final_url, bot_challenge, login_wall, empty_shell = _inspect_signals(title, text, links)
+
+        screenshot_b64 = None
+        if want_screenshot:
+            shot_timeout = max(2000, rem_ms(cap=15_000))
+            try:
+                png = page.screenshot(full_page=full_page, type="png", timeout=shot_timeout)
+                screenshot_b64 = base64.b64encode(png).decode("ascii")
+            except Exception as exc:
+                if extraction_error is None:
+                    extraction_error = f"Screenshot failed: {_redact_error_text(exc)}"
+
+        if bot_challenge:
+            error = "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
+        elif login_wall:
+            error = "Page redirected to or presented a login/authentication wall; content is gated behind sign-in."
+        elif empty_shell:
+            error = "Page rendered as an empty or JavaScript-required shell with no substantive content."
+        else:
+            error = action_error or extraction_error
+            if http_status is not None and http_status >= 400 and error is None:
+                error = f"HTTP {http_status}"
+
+        ok = (
+            (http_status is None or http_status < 400)
+            and action_error is None
+            and extraction_error is None
+            and not bot_challenge
+            and not login_wall
+            and not empty_shell
+        )
+        res = {
+            "success": ok,
+            "engine": engine,
+            "final_url": _strip_url_userinfo(final_url),
+            "http_status": http_status,
+            "content_type": content_type,
+            "title": title,
+            "text": text,
+            "links": links,
+            "iframe_urls": iframe_urls,
+            "worker_text_truncated": truncation_meta["worker_text_truncated"],
+            "raw_text_chars": truncation_meta["raw_text_chars"],
+            "chrome_excluded": truncation_meta["chrome_excluded"],
+            "body_total_chars": truncation_meta["body_total_chars"],
+            "worker_links_truncated": truncation_meta["worker_links_truncated"],
+            "raw_link_count": truncation_meta["raw_link_count"],
+            "link_labels_truncated": truncation_meta["link_labels_truncated"],
+            "links_dropped_over_limit": truncation_meta["links_dropped_over_limit"],
+            "iframes_omitted": truncation_meta["iframes_omitted"],
+            "actions_executed": actions_executed,
+            "action_error": action_error,
+            "bot_challenge_detected": bot_challenge,
+            "login_wall_detected": login_wall,
+            "empty_shell_detected": empty_shell,
+            "screenshot_base64": screenshot_b64,
+            "error": _redact_error_text(error) if error else None,
+        }
+        warnings = [w for w in (wait_selector_warning, selector_warning) if w]
+        if warnings:
+            res["warning"] = " ".join(warnings)
+        if sandbox_fallback:
+            res["sandbox_fallback"] = True
+        return res
+    finally:
+        try:
+            context.close()
+        except Exception:
+            pass
+
+
+def browse_with_playwright(req, deadline=None):
+    from playwright.sync_api import sync_playwright
+
     timeout_secs = max(5, min(180, int(req.get("timeout_seconds") or 45)))
     if deadline is None:
         deadline = time.monotonic() + timeout_secs
@@ -741,339 +1985,15 @@ def browse_with_playwright(req, deadline=None):
             rem = min(rem, cap)
         return rem
 
-    launch_args = ["--disable-dev-shm-usage", "--disable-gpu"] + chrome_sandbox_args()
-    sandbox_fallback = False
-    system_chrome = find_system_browser()
-
     with sync_playwright() as p:
-        browser = None
-        engine = "playwright-chromium"
-        launch_errors = []
-
-        def _launch_chromium(executable_path=None):
-            nonlocal sandbox_fallback
-            kwargs = {"headless": True, "args": list(launch_args)}
-            if executable_path:
-                kwargs["executable_path"] = executable_path
-            try:
-                return p.chromium.launch(**kwargs)
-            except Exception as exc:
-                if (
-                    "--no-sandbox" not in launch_args
-                    and is_chrome_sandbox_error(str(exc))
-                    and rem_ms() >= 3000
-                ):
-                    fallback_kwargs = dict(kwargs)
-                    fallback_kwargs["args"] = with_sandbox_fallback_args(launch_args)
-                    launched = p.chromium.launch(**fallback_kwargs)
-                    sandbox_fallback = True
-                    return launched
-                raise
-
-        # Check whether the bundled Playwright Chromium executable exists before attempting
-        # to launch it, avoiding guaranteed exception overhead when using system Chrome.
-        bundled_exec = None
+        browser, engine, sandbox_fallback = _launch_playwright_browser(p, rem_ms_fn=rem_ms)
         try:
-            bundled_exec = p.chromium.executable_path
-        except Exception:
-            bundled_exec = None
-
-        if bundled_exec and os.path.exists(bundled_exec):
+            return _browse_with_playwright_browser(browser, engine, sandbox_fallback, req, deadline)
+        finally:
             try:
-                browser = _launch_chromium()
-            except Exception as exc:
-                launch_errors.append(f"bundled: {exc}")
-
-        if browser is None:
-            if system_chrome:
-                engine = f"playwright:{os.path.basename(system_chrome)}"
-                try:
-                    browser = _launch_chromium(executable_path=system_chrome)
-                except Exception as exc:
-                    launch_errors.append(f"system: {exc}")
-            elif not launch_errors:
-                launch_errors.append(
-                    "Bundled Playwright Chromium is not installed and no system Chrome/Chromium was found"
-                )
-
-        if browser is None:
-            raise RuntimeError("; ".join(launch_errors))
-
-        try:
-            context = browser.new_context(
-                viewport={"width": 1440, "height": 900},
-                user_agent=USER_AGENT,
-                locale="en-US",
-            )
-            blocked_reason = []
-
-            def _guard_route(route):
-                ok, reason = check_url_allowed(route.request.url)
-                if not ok:
-                    if route.request.is_navigation_request() and not blocked_reason:
-                        blocked_reason.append(reason)
-                    route.abort("blockedbyclient")
-                    return
-                route.continue_()
-
-            context.route("**/*", _guard_route)
-            page = context.new_page()
-            page.set_default_timeout(max(1000, rem_ms()))
-
-            ok_url, reason = check_url_allowed(url)
-            if not ok_url:
-                raise BlockedUrlError(reason)
-
-            goto_timeout = rem_ms()
-            if goto_timeout <= 0:
-                raise TimeoutError(f"Overall browse timeout ({timeout_secs}s) exceeded before navigation")
-            try:
-                response = page.goto(url, wait_until="domcontentloaded", timeout=max(1000, goto_timeout))
-            except Exception as exc:
-                if blocked_reason:
-                    raise BlockedUrlError(blocked_reason[0]) from exc
-                raise
-            if blocked_reason:
-                raise BlockedUrlError(blocked_reason[0])
-            ok_final, final_reason = check_url_allowed(page.url)
-            if not ok_final:
-                raise BlockedUrlError(final_reason)
-            http_status = response.status if response is not None else None
-            content_type = response.headers.get("content-type") if response is not None else None
-
-            wait_selector_warning = None
-            wait_selector_elapsed_ms = 0
-            if wait_selector:
-                ws_timeout = rem_ms(cap=6_000)
-                ws_started = time.monotonic()
-                try:
-                    if ws_timeout <= 0:
-                        raise TimeoutError(f"overall timeout ({timeout_secs}s) exceeded")
-                    page.wait_for_selector(wait_selector, timeout=max(500, ws_timeout))
-                except Exception as exc:
-                    final_url = page.url
-                    title = ""
-                    try:
-                        title = page.title() or ""
-                    except Exception:
-                        pass
-                    sample_text = ""
-                    try:
-                        sample_text = page.evaluate(
-                            "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
-                        ) or ""
-                    except Exception:
-                        pass
-                    bot_challenge = detect_bot_challenge(title, sample_text, http_status)
-                    if bot_challenge:
-                        res = {
-                            "success": False,
-                            "engine": engine,
-                            "final_url": final_url,
-                            "http_status": http_status,
-                            "content_type": content_type,
-                            "title": title,
-                            "text": "",
-                            "links": [],
-                            "actions_executed": 0,
-                            "action_error": None,
-                            "bot_challenge_detected": True,
-                            "screenshot_base64": None,
-                            "error": "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly.",
-                        }
-                        if sandbox_fallback:
-                            res["sandbox_fallback"] = True
-                        return res
-                    # Page loaded without a bot challenge; guessed CSS selectors should not
-                    # discard an already-loaded page — fall through and extract body content.
-                    wait_selector_warning = (
-                        f"wait_selector {wait_selector!r} was not found within {max(1, ws_timeout // 1000)}s; "
-                        f"extracted loaded page content anyway (omit wait_selector unless you know the exact CSS selector)."
-                    )
-                finally:
-                    wait_selector_elapsed_ms = int((time.monotonic() - ws_started) * 1000)
-
-            remaining_wait_ms = max(0, wait_ms - wait_selector_elapsed_ms)
-            if remaining_wait_ms > 0:
-                avail = rem_ms() - 1000
-                if avail > 0:
-                    page.wait_for_timeout(min(remaining_wait_ms, avail))
-
-            actions_executed = 0
-            action_error = None
-            for idx, act in enumerate(actions):
-                step_timeout = rem_ms()
-                if step_timeout <= 500:
-                    action_error = (
-                        f"Action #{idx + 1} ({act.get('kind')}): "
-                        f"overall timeout ({timeout_secs}s) exceeded"
-                    )
-                    break
-                try:
-                    kind = act.get("kind")
-                    if kind == "click":
-                        page.locator(act["selector"]).first.click(timeout=step_timeout)
-                    elif kind == "fill":
-                        page.locator(act["selector"]).first.fill(act["text"], timeout=step_timeout)
-                    elif kind == "press":
-                        if act.get("selector"):
-                            page.locator(act["selector"]).first.press(act["key"], timeout=step_timeout)
-                        else:
-                            page.keyboard.press(act["key"])
-                    elif kind == "scroll":
-                        page.mouse.wheel(0, int(act.get("delta_y", 800)))
-                    elif kind == "wait":
-                        ms = max(0, min(30_000, int(act.get("ms", 1000))))
-                        actual_ms = min(ms, max(0, rem_ms() - 500))
-                        if actual_ms > 0:
-                            page.wait_for_timeout(actual_ms)
-                    elif kind == "select_option":
-                        page.locator(act["selector"]).first.select_option(act["value"], timeout=step_timeout)
-                    elif kind == "goto":
-                        ok_goto, goto_reason = check_url_allowed(act["url"])
-                        if not ok_goto:
-                            raise BlockedUrlError(goto_reason)
-                        resp2 = page.goto(act["url"], wait_until="domcontentloaded", timeout=step_timeout)
-                        if blocked_reason:
-                            raise BlockedUrlError(blocked_reason[0])
-                        ok_after, after_reason = check_url_allowed(page.url)
-                        if not ok_after:
-                            raise BlockedUrlError(after_reason)
-                        if resp2 is not None:
-                            http_status = resp2.status
-                            content_type = resp2.headers.get("content-type")
-                    else:
-                        raise ValueError(f"Unknown browser action kind: {kind!r}")
-                    actions_executed += 1
-                    settle_ms = min(400, max(0, rem_ms() - 500))
-                    if settle_ms > 0:
-                        page.wait_for_timeout(settle_ms)
-                except Exception as exc:
-                    action_error = f"Action #{idx + 1} ({act.get('kind')}): {exc}"
-                    break
-
-            final_url = page.url
-            title = ""
-            try:
-                title = page.title() or ""
+                browser.close()
             except Exception:
                 pass
-
-            extraction_error = None
-            selector_warning = None
-            selector_matched = False
-            if selector:
-                sel_timeout = rem_ms(cap=6_000)
-                if sel_timeout > 0:
-                    try:
-                        loc = page.locator(selector).first
-                        try:
-                            raw_text = loc.evaluate(TEXT_EXTRACTOR_JS, timeout=max(500, sel_timeout))
-                        except Exception:
-                            raw_text = loc.inner_text(timeout=max(500, sel_timeout))
-                        selector_matched = True
-                    except Exception:
-                        selector_warning = (
-                            f"selector {selector!r} did not match; extracted full document body instead."
-                        )
-                else:
-                    selector_warning = (
-                        f"selector {selector!r} timed out; extracted full document body instead."
-                    )
-            if not selector_matched:
-                try:
-                    raw_text = page.evaluate(f"() => ({TEXT_EXTRACTOR_JS})(null)")
-                except Exception:
-                    try:
-                        raw_text = page.evaluate("() => document.body ? document.body.innerText : ''")
-                    except Exception as exc:
-                        extraction_error = f"Text extraction failed: {exc}"
-                        raw_text = ""
-            text = clean_text(raw_text)
-
-            links = []
-            if extract_links:
-                if selector and selector_matched:
-                    link_timeout = max(500, rem_ms(cap=10_000))
-                    try:
-                        raw_links = page.locator(selector).first.evaluate(
-                            LINK_EXTRACTOR_JS,
-                            timeout=link_timeout,
-                        )
-                    except Exception:
-                        try:
-                            raw_links = page.evaluate(
-                                f"() => ({LINK_EXTRACTOR_JS})(null)"
-                            )
-                        except Exception:
-                            raw_links = []
-                else:
-                    try:
-                        raw_links = page.evaluate(
-                            f"() => ({LINK_EXTRACTOR_JS})(null)"
-                        )
-                    except Exception:
-                        raw_links = []
-                links = raw_links or []
-
-            screenshot_b64 = None
-            if want_screenshot:
-                shot_timeout = max(2000, rem_ms(cap=15_000))
-                try:
-                    png = page.screenshot(full_page=full_page, type="png", timeout=shot_timeout)
-                    screenshot_b64 = base64.b64encode(png).decode("ascii")
-                except Exception as exc:
-                    if extraction_error is None:
-                        extraction_error = f"Screenshot failed: {exc}"
-
-            bot_challenge = detect_bot_challenge(title, text, http_status)
-            if not bot_challenge and (
-                not text or len(text) < 2000 or (http_status in (403, 429))
-            ):
-                try:
-                    body_sample = page.evaluate(
-                        "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
-                    ) or ""
-                except Exception:
-                    body_sample = ""
-                if body_sample:
-                    bot_challenge = detect_bot_challenge(title, body_sample, http_status)
-            error = (
-                "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
-                if bot_challenge
-                else (action_error or extraction_error)
-            )
-            if http_status is not None and http_status >= 400 and error is None:
-                error = f"HTTP {http_status}"
-            ok = (
-                (http_status is None or http_status < 400)
-                and action_error is None
-                and extraction_error is None
-                and not bot_challenge
-            )
-            res = {
-                "success": ok,
-                "engine": engine,
-                "final_url": final_url,
-                "http_status": http_status,
-                "content_type": content_type,
-                "title": title,
-                "text": text,
-                "links": links,
-                "actions_executed": actions_executed,
-                "action_error": action_error,
-                "bot_challenge_detected": bot_challenge,
-                "screenshot_base64": screenshot_b64,
-                "error": error,
-            }
-            warnings = [w for w in (wait_selector_warning, selector_warning) if w]
-            if warnings:
-                res["warning"] = " ".join(warnings)
-            if sandbox_fallback:
-                res["sandbox_fallback"] = True
-            return res
-        finally:
-            browser.close()
 
 
 def _should_upgrade_link_label(old_label, new_label):
@@ -1125,6 +2045,13 @@ class SimpleHtmlExtractor(HTMLParser):
         self.a_in_main = False
         self.a_in_chrome = False
         self.links = []
+        self.iframe_urls = []
+        self._iframe_url_set = set()
+        self.total_iframe_count = 0
+        self.has_password_input = False
+        self.has_login_input = False
+        self.raw_link_count = 0
+        self.links_dropped_over_limit = 0
         self._link_records = []
         self._links_by_href = {}
 
@@ -1163,6 +2090,42 @@ class SimpleHtmlExtractor(HTMLParser):
                 self.skip_stack.append({"tag": t, "nested": 1})
             return
 
+        if t == "input":
+            input_type = attr_map.get("type", "").strip().lower()
+            if input_type == "password":
+                self.has_password_input = True
+            elif input_type == "email":
+                self.has_login_input = True
+            elif input_type in ("", "text", "tel"):
+                hint = " ".join(
+                    attr_map.get(k, "")
+                    for k in ("name", "id", "autocomplete", "placeholder", "aria-label")
+                ).lower()
+                if any(
+                    tok in hint
+                    for tok in ("email", "e-mail", "username", "user_name", "userid", "user_id", "login", "identifier", "account")
+                ):
+                    self.has_login_input = True
+
+        if t == "iframe":
+            raw_src = attr_map.get("src", "").strip()
+            if (
+                raw_src
+                and not raw_src.startswith("#")
+                and not raw_src.lower().startswith(("javascript:", "data:", "blob:", "about:"))
+            ):
+                resolved_src = urllib.parse.urljoin(self.base_url, raw_src)
+                norm_src = _normalize_full_href(resolved_src)
+                if (
+                    norm_src
+                    and not _is_ad_or_tracker_iframe(norm_src)
+                    and norm_src not in self._iframe_url_set
+                ):
+                    self._iframe_url_set.add(norm_src)
+                    self.total_iframe_count += 1
+                    if len(self.iframe_urls) < MAX_LINKS:
+                        self.iframe_urls.append(norm_src)
+
         role = attr_map.get("role", "").strip().lower()
         if not is_void:
             if t == "main" or role == "main":
@@ -1191,6 +2154,7 @@ class SimpleHtmlExtractor(HTMLParser):
                 and not raw_href.startswith("#")
                 and not raw_href.lower().startswith("javascript:")
             ):
+                self.raw_link_count += 1
                 self.in_a = True
                 self.a_href = urllib.parse.urljoin(self.base_url, raw_href)
                 self.a_parts = []
@@ -1207,15 +2171,19 @@ class SimpleHtmlExtractor(HTMLParser):
             self.in_title = False
         elif t == "a" and self.in_a:
             href = (self.a_href or "").strip()
-            label = _WHITESPACE_RE.sub(" ", "".join(self.a_parts)).strip()[:MAX_LINK_TEXT_CHARS]
+            full_label = _WHITESPACE_RE.sub(" ", "".join(self.a_parts)).strip()
+            label_truncated = len(full_label) > MAX_LINK_TEXT_CHARS
+            label = full_label[:MAX_LINK_TEXT_CHARS]
             if (
                 label
                 and not _SKIP_LINK_TEXT_RE.match(label)
                 and (href.startswith("http://") or href.startswith("https://"))
             ):
-                capped_href = _TRAILING_PCT_RE.sub("", href[:MAX_LINK_HREF_CHARS])
-                if capped_href:
-                    existing = self._links_by_href.get(capped_href)
+                norm_href, dropped_over_limit = _normalize_full_href_checked(href)
+                if dropped_over_limit:
+                    self.links_dropped_over_limit += 1
+                if norm_href:
+                    existing = self._links_by_href.get(norm_href)
                     if existing is not None:
                         if self.a_in_main and not existing["in_main"]:
                             existing["in_main"] = True
@@ -1223,14 +2191,16 @@ class SimpleHtmlExtractor(HTMLParser):
                             existing["in_chrome"] = False
                         if _should_upgrade_link_label(existing["text"], label):
                             existing["text"] = label
+                            existing["label_truncated"] = label_truncated
                     else:
                         rec = {
                             "text": label,
-                            "href": capped_href,
+                            "href": norm_href,
                             "in_main": self.a_in_main,
                             "in_chrome": self.a_in_chrome,
+                            "label_truncated": label_truncated,
                         }
-                        self._links_by_href[capped_href] = rec
+                        self._links_by_href[norm_href] = rec
                         self._link_records.append(rec)
             self.in_a = False
             self.a_href = None
@@ -1257,30 +2227,38 @@ class SimpleHtmlExtractor(HTMLParser):
                 self.a_parts.append(data)
 
 
-def extract_html_document(html_text, base_url, extract_links=True):
+def _extract_html_document_full(html_text, base_url, extract_links=True):
     parser = SimpleHtmlExtractor(base_url)
     parser.feed(html_text)
     parser.close()
     title = _WHITESPACE_RE.sub(" ", "".join(parser.title_parts)).strip()
-    all_text = clean_text("".join(parser.text_parts))
-    main_text = clean_text("".join(parser.main_text_parts))
-    non_chrome_text = clean_text("".join(parser.non_chrome_text_parts))
+    all_text = _normalize_text_lines("".join(parser.text_parts))
+    main_text = _normalize_text_lines("".join(parser.main_text_parts))
+    non_chrome_text = _normalize_text_lines("".join(parser.non_chrome_text_parts))
 
+    body_total_chars = len(all_text)
     use_main = bool(
         main_text
         and len(main_text) >= 160
         and (len(main_text) >= len(all_text) * 0.20 or len(all_text) <= 2000)
     )
     if use_main:
-        text = main_text
+        chosen_text = main_text
+        chrome_excluded = len(main_text) < body_total_chars
     elif (
         non_chrome_text
         and len(non_chrome_text) >= 160
         and len(non_chrome_text) >= len(all_text) * 0.50
     ):
-        text = non_chrome_text
+        chosen_text = non_chrome_text
+        chrome_excluded = len(non_chrome_text) < body_total_chars
     else:
-        text = all_text
+        chosen_text = all_text
+        chrome_excluded = False
+
+    raw_text_chars = len(chosen_text)
+    worker_text_truncated = raw_text_chars > MAX_TEXT_CHARS
+    text = chosen_text[:MAX_TEXT_CHARS] if worker_text_truncated else chosen_text
 
     if extract_links:
         recs = parser._link_records
@@ -1288,73 +2266,128 @@ def extract_html_document(html_text, base_url, extract_links=True):
             ordered = [r for r in recs if r["in_main"]] + [r for r in recs if not r["in_main"]]
         else:
             ordered = [r for r in recs if not r["in_chrome"]] + [r for r in recs if r["in_chrome"]]
-        links = [{"text": r["text"], "href": r["href"]} for r in ordered[:MAX_LINKS]]
+        unique_link_count = len(ordered)
+        worker_links_truncated = unique_link_count > MAX_LINKS
+        kept = ordered[:MAX_LINKS]
+        links = [{"text": r["text"], "href": r["href"]} for r in kept]
+        link_labels_truncated = any(r.get("label_truncated") for r in kept)
     else:
+        unique_link_count = 0
+        worker_links_truncated = False
         links = []
-    return title, text, links
+        link_labels_truncated = False
+
+    truncation_meta = {
+        "worker_text_truncated": worker_text_truncated,
+        "raw_text_chars": raw_text_chars,
+        "chrome_excluded": chrome_excluded,
+        "body_total_chars": body_total_chars,
+        "worker_links_truncated": worker_links_truncated,
+        "raw_link_count": unique_link_count,
+        "link_labels_truncated": link_labels_truncated,
+        "links_dropped_over_limit": parser.links_dropped_over_limit if extract_links else 0,
+        # Static HTTP retrieval never fetches or renders embedded iframes.
+        "iframes_omitted": parser.total_iframe_count,
+    }
+    return (
+        title,
+        text,
+        links,
+        parser.iframe_urls,
+        parser.has_password_input,
+        parser.has_login_input,
+        parser.raw_link_count,
+        truncation_meta,
+    )
 
 
 def browse_with_http(req, deadline=None, opener=None):
-    """SSRF-guarded, bounded, gzip/deflate-capable HTTP document browse fallback."""
+    """SSRF-guarded, IP-pinned, bounded, gzip/deflate-capable HTTP document browse fallback."""
     url = str(req.get("url") or "").strip()
-    ok_url, reason = check_url_allowed(url)
+    ok_url, reason, hop_ips = resolve_and_check_url(url, bypass_cache=True)
     if not ok_url:
         return {
             "success": False,
             "engine": "guard",
-            "final_url": url,
+            "final_url": _strip_url_userinfo(url),
             "http_status": None,
             "content_type": None,
             "title": "",
             "text": "",
             "links": [],
+            "iframe_urls": [],
+            "worker_text_truncated": False,
+            "raw_text_chars": 0,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "iframes_omitted": 0,
             "actions_executed": 0,
             "action_error": None,
             "bot_challenge_detected": False,
+            "login_wall_detected": False,
+            "empty_shell_detected": False,
             "screenshot_base64": None,
-            "error": reason,
+            "error": _redact_error_text(reason),
         }
     if req.get("actions"):
         return {
             "success": False,
             "engine": "urllib-http",
-            "final_url": url,
+            "final_url": _strip_url_userinfo(url),
             "http_status": None,
             "content_type": None,
             "title": "",
             "text": "",
             "links": [],
+            "iframe_urls": [],
+            "worker_text_truncated": False,
+            "raw_text_chars": 0,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "iframes_omitted": 0,
             "actions_executed": 0,
             "action_error": None,
             "bot_challenge_detected": False,
+            "login_wall_detected": False,
+            "empty_shell_detected": False,
             "screenshot_base64": None,
-            "error": "Interactive browser actions require the Python `playwright` package (installable via command.local).",
+            "error": "Interactive browser actions require the Python `playwright` package in the host Python environment outside the workspace (install on the host, for example `pip install --user playwright && playwright install chromium`).",
         }
     if req.get("screenshot"):
         return {
             "success": False,
             "engine": "urllib-http",
-            "final_url": url,
+            "final_url": _strip_url_userinfo(url),
             "http_status": None,
             "content_type": None,
             "title": "",
             "text": "",
             "links": [],
+            "iframe_urls": [],
+            "worker_text_truncated": False,
+            "raw_text_chars": 0,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "iframes_omitted": 0,
             "actions_executed": 0,
             "action_error": None,
             "bot_challenge_detected": False,
+            "login_wall_detected": False,
+            "empty_shell_detected": False,
             "screenshot_base64": None,
-            "error": "Rendered PNG screenshots require Playwright or headless Chrome/Chromium.",
+            "error": "Rendered PNG screenshots require the Python `playwright` package in the host Python environment outside the workspace (install on the host, for example `pip install --user playwright && playwright install chromium`).",
         }
 
     timeout_s = max(5, min(180, int(req.get("timeout_seconds") or 45)))
     if deadline is None:
         deadline = time.monotonic() + timeout_s
     extract_links = bool(req.get("extract_links", True))
-    if opener is None:
-        opener = urllib.request.build_opener(_NoRedirectHandler())
 
     current_url = url
+    current_ips = hop_ips
     visited = {current_url}
     http_status = None
     content_type = None
@@ -1367,6 +2400,15 @@ def browse_with_http(req, deadline=None, opener=None):
             if rem <= 0.5:
                 raise TimeoutError(f"Overall browse timeout ({timeout_s}s) exceeded")
             hop_timeout = max(1.0, min(30.0, rem))
+            if opener is not None:
+                hop_opener = opener
+            else:
+                hop_host = (urllib.parse.urlsplit(current_url).hostname or "").strip().rstrip(".")
+                hop_opener = urllib.request.build_opener(
+                    _NoRedirectHandler(),
+                    _PinnedHTTPHandler(hop_host, current_ips),
+                    _PinnedHTTPSHandler(hop_host, current_ips),
+                )
             http_req = urllib.request.Request(
                 current_url,
                 headers={
@@ -1378,7 +2420,7 @@ def browse_with_http(req, deadline=None, opener=None):
                 method="GET",
             )
             try:
-                resp = opener.open(http_req, timeout=hop_timeout)
+                resp = hop_opener.open(http_req, timeout=hop_timeout)
             except urllib.error.HTTPError as exc:
                 http_status = getattr(exc, "code", None)
                 headers = getattr(exc, "headers", None)
@@ -1409,13 +2451,16 @@ def browse_with_http(req, deadline=None, opener=None):
                             f"Exceeded maximum of {MAX_HTTP_REDIRECTS} HTTP redirects"
                         )
                     next_url = urllib.parse.urljoin(current_url, location.strip())
-                    ok_next, next_reason = check_url_allowed(next_url)
+                    ok_next, next_reason, next_ips = resolve_and_check_url(
+                        next_url, bypass_cache=True
+                    )
                     if not ok_next:
                         raise BlockedUrlError(next_reason)
                     if next_url in visited:
                         raise RuntimeError("HTTP redirect loop detected")
                     visited.add(next_url)
                     current_url = next_url
+                    current_ips = next_ips
                     continue
 
                 if headers is not None:
@@ -1425,7 +2470,9 @@ def browse_with_http(req, deadline=None, opener=None):
                     resp.geturl() if hasattr(resp, "geturl") else None
                 )
                 if resp_url and resp_url != current_url:
-                    ok_resp, resp_reason = check_url_allowed(resp_url)
+                    ok_resp, resp_reason, _resp_ips = resolve_and_check_url(
+                        resp_url, bypass_cache=True
+                    )
                     if not ok_resp:
                         raise BlockedUrlError(resp_reason)
                     current_url = resp_url
@@ -1442,218 +2489,149 @@ def browse_with_http(req, deadline=None, opener=None):
         return {
             "success": False,
             "engine": "guard",
-            "final_url": current_url,
+            "final_url": _strip_url_userinfo(current_url),
             "http_status": None,
             "content_type": None,
             "title": "",
             "text": "",
             "links": [],
+            "iframe_urls": [],
+            "worker_text_truncated": False,
+            "raw_text_chars": 0,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "iframes_omitted": 0,
             "actions_executed": 0,
             "action_error": None,
             "bot_challenge_detected": False,
+            "login_wall_detected": False,
+            "empty_shell_detected": False,
             "screenshot_base64": None,
-            "error": str(exc),
+            "error": _redact_error_text(exc),
         }
     except Exception as exc:
         return {
             "success": False,
             "engine": "urllib-http",
-            "final_url": current_url,
+            "final_url": _strip_url_userinfo(current_url),
             "http_status": http_status,
             "content_type": content_type,
             "title": "",
             "text": "",
             "links": [],
+            "iframe_urls": [],
+            "worker_text_truncated": False,
+            "raw_text_chars": 0,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "iframes_omitted": 0,
             "actions_executed": 0,
             "action_error": None,
             "bot_challenge_detected": False,
+            "login_wall_detected": False,
+            "empty_shell_detected": False,
             "screenshot_base64": None,
-            "error": f"HTTP retrieval failed: {exc}",
+            "error": f"HTTP retrieval failed: {_redact_error_text(exc)}",
         }
 
     decoded_text = decode_http_text(decompressed, content_type)
     ct_lower = (content_type or "").lower()
     is_plain = ct_lower.startswith("text/plain") or ct_lower.startswith("application/json")
+    has_password_input = False
+    has_login_input = False
+    raw_dom_link_count = None
     if is_plain:
         title = ""
-        text = clean_text(decoded_text)
+        text, raw_text_chars, worker_text_truncated = clean_text_with_stats(decoded_text)
         links = []
+        iframe_urls = []
+        truncation_meta = {
+            "worker_text_truncated": worker_text_truncated,
+            "raw_text_chars": raw_text_chars,
+            "chrome_excluded": False,
+            "body_total_chars": raw_text_chars,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "links_dropped_over_limit": 0,
+            "iframes_omitted": 0,
+        }
     else:
-        title, text, links = extract_html_document(
+        (
+            title,
+            text,
+            links,
+            iframe_urls,
+            has_password_input,
+            has_login_input,
+            raw_dom_link_count,
+            truncation_meta,
+        ) = _extract_html_document_full(
             decoded_text, current_url, extract_links=extract_links
         )
 
     bot_challenge = detect_bot_challenge(title, text, http_status)
+    login_wall = detect_login_wall(
+        url,
+        current_url,
+        title,
+        text,
+        has_password_input=has_password_input,
+        http_status=http_status,
+        has_login_input=has_login_input,
+    )
+    empty_shell = detect_empty_shell(
+        text,
+        links,
+        content_type,
+        http_status=http_status,
+        dom_link_count=None if extract_links else raw_dom_link_count,
+    )
     error = None
     if bot_challenge:
         error = "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
+    elif login_wall:
+        error = "Page redirected to or presented a login/authentication wall; content is gated behind sign-in."
+    elif empty_shell:
+        error = "Page rendered as an empty or JavaScript-required shell with no substantive content."
     elif http_status is not None and http_status >= 400:
         error = f"HTTP {http_status}"
 
     ok = (
         (http_status is None or http_status < 400)
         and not bot_challenge
+        and not login_wall
+        and not empty_shell
     )
     return {
         "success": ok,
         "engine": "urllib-http",
-        "final_url": current_url,
+        "final_url": _strip_url_userinfo(current_url),
         "http_status": http_status,
         "content_type": content_type,
         "title": title,
         "text": text,
         "links": links,
+        "iframe_urls": iframe_urls,
+        "worker_text_truncated": truncation_meta["worker_text_truncated"],
+        "raw_text_chars": truncation_meta["raw_text_chars"],
+        "chrome_excluded": truncation_meta["chrome_excluded"],
+        "body_total_chars": truncation_meta["body_total_chars"],
+        "worker_links_truncated": truncation_meta["worker_links_truncated"],
+        "raw_link_count": truncation_meta["raw_link_count"],
+        "link_labels_truncated": truncation_meta["link_labels_truncated"],
+        "links_dropped_over_limit": truncation_meta["links_dropped_over_limit"],
+        "iframes_omitted": truncation_meta["iframes_omitted"],
         "actions_executed": 0,
         "action_error": None,
         "bot_challenge_detected": bot_challenge,
+        "login_wall_detected": login_wall,
+        "empty_shell_detected": empty_shell,
         "screenshot_base64": None,
         "error": error,
     }
-
-
-def browse_with_chrome_cli(req, chrome_path, deadline=None):
-    url = req["url"]
-    ok_url, reason = check_url_allowed(url)
-    if not ok_url:
-        return {
-            "success": False,
-            "engine": os.path.basename(chrome_path),
-            "error": reason,
-            "text": "",
-            "links": [],
-            "bot_challenge_detected": False,
-        }
-    if req.get("actions"):
-        return {
-            "success": False,
-            "engine": os.path.basename(chrome_path),
-            "error": "Interactive browser actions require the Python `playwright` package (installable via command.local).",
-            "text": "",
-            "links": [],
-        }
-    timeout_s = max(5, min(180, int(req.get("timeout_seconds") or 45)))
-    if deadline is None:
-        deadline = time.monotonic() + timeout_s
-    wait_ms = max(1000, min(30_000, int(req.get("wait_ms") if req.get("wait_ms") is not None else 2500)))
-
-    sandbox_args = chrome_sandbox_args()
-    sandbox_fallback = False
-
-    def _build_chrome_cmd(extra_args, use_sandbox_fallback=False):
-        args = [
-            chrome_path,
-            "--headless=new",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            *sandbox_args,
-        ]
-        if use_sandbox_fallback:
-            args = with_sandbox_fallback_args(args)
-        args.extend(extra_args)
-        return args
-
-    dom_extra = [
-        f"--virtual-time-budget={wait_ms}",
-        "--window-size=1440,900",
-        "--dump-dom",
-        url,
-    ]
-    dom_timeout = max(3.0, deadline - time.monotonic())
-    cmd = _build_chrome_cmd(dom_extra, use_sandbox_fallback=False)
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=dom_timeout)
-    if (
-        proc.returncode != 0
-        and not (proc.stdout or "").strip()
-        and "--no-sandbox" not in cmd
-        and is_chrome_sandbox_error(proc.stderr)
-    ):
-        retry_timeout = deadline - time.monotonic()
-        if retry_timeout >= 3.0:
-            sandbox_fallback = True
-            cmd = _build_chrome_cmd(dom_extra, use_sandbox_fallback=True)
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=retry_timeout,
-            )
-    dom = proc.stdout or ""
-    title, text, links = extract_html_document(
-        dom, url, extract_links=bool(req.get("extract_links", True))
-    )
-
-    screenshot_b64 = None
-    if req.get("screenshot"):
-        shot_timeout = deadline - time.monotonic()
-        if shot_timeout >= 2.0:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                shot_path = tf.name
-            try:
-                shot_extra = [
-                    "--window-size=1440,900",
-                    f"--screenshot={shot_path}",
-                    url,
-                ]
-                shot_cmd = _build_chrome_cmd(shot_extra, use_sandbox_fallback=sandbox_fallback)
-                shot_proc = subprocess.run(
-                    shot_cmd,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=shot_timeout,
-                )
-                if (
-                    shot_proc.returncode != 0
-                    and not (os.path.isfile(shot_path) and os.path.getsize(shot_path) > 0)
-                    and "--no-sandbox" not in shot_cmd
-                    and is_chrome_sandbox_error(shot_proc.stderr)
-                ):
-                    retry_shot_timeout = deadline - time.monotonic()
-                    if retry_shot_timeout >= 2.0:
-                        sandbox_fallback = True
-                        shot_cmd = _build_chrome_cmd(shot_extra, use_sandbox_fallback=True)
-                        subprocess.run(
-                            shot_cmd,
-                            capture_output=True,
-                            text=True,
-                            errors="replace",
-                            timeout=retry_shot_timeout,
-                        )
-                if os.path.isfile(shot_path) and os.path.getsize(shot_path) > 0:
-                    with open(shot_path, "rb") as f:
-                        raw_shot = f.read(MAX_DOWNLOAD_BYTES + 1)
-                    if len(raw_shot) <= MAX_DOWNLOAD_BYTES:
-                        screenshot_b64 = base64.b64encode(raw_shot).decode("ascii")
-            finally:
-                try:
-                    os.unlink(shot_path)
-                except OSError:
-                    pass
-
-    bot_challenge = detect_bot_challenge(title, text, None)
-    res = {
-        "success": proc.returncode == 0 and bool(text) and not bot_challenge,
-        "engine": f"chrome-cli:{os.path.basename(chrome_path)}",
-        "final_url": url,
-        "http_status": None,
-        "content_type": "text/html",
-        "title": title,
-        "text": text,
-        "links": links,
-        "actions_executed": 0,
-        "action_error": None,
-        "bot_challenge_detected": bot_challenge,
-        "screenshot_base64": screenshot_b64,
-        "error": (
-            "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
-            if bot_challenge
-            else (None if proc.returncode == 0 else (proc.stderr.strip()[:400] or f"Chrome exited with code {proc.returncode}"))
-        ),
-    }
-    if sandbox_fallback:
-        res["sandbox_fallback"] = True
-    return res
 
 
 def _can_use_http_fallback(req):
@@ -1665,38 +2643,210 @@ def _can_use_http_fallback(req):
     )
 
 
-def main():
-    try:
-        req = json.loads(sys.stdin.read(2 * 1024 * 1024) or "{}")
-    except Exception as exc:
-        print(json.dumps({"success": False, "error": f"Invalid browse input: {exc}"}))
-        return 1
+def _http_fallback_usable(http_res):
+    return bool(
+        http_res.get("success")
+        or http_res.get("bot_challenge_detected")
+        or http_res.get("login_wall_detected")
+        or http_res.get("empty_shell_detected")
+        or http_res.get("http_status") is not None
+        or http_res.get("engine") == "guard"
+    )
 
+
+_DEAD_BROWSER_IPC_MARKERS = (
+    "target page, context or browser has been closed",
+    "browser has been closed",
+    "browser closed",
+    "target closed",
+    "target crashed",
+    "page crashed",
+    "connection closed",
+    "connection reset",
+    "broken pipe",
+    "epipe",
+    "econnreset",
+    "pipe closed",
+    "driver closed",
+    "channel closed",
+    "eof",
+    "browser has disconnected",
+    "disconnected",
+)
+
+
+def _is_dead_browser_or_ipc_error(exc, browser=None):
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, EOFError)):
+        return True
+    if browser is not None:
+        try:
+            if not browser.is_connected():
+                return True
+        except Exception:
+            return True
+    msg = str(exc or "").lower()
+    if "net::err_" in msg:
+        return False
+    return any(marker in msg for marker in _DEAD_BROWSER_IPC_MARKERS)
+
+
+class _PlaywrightDaemonSession:
+    """Maintains one live Playwright browser across requests with isolated contexts and bounded recycling."""
+
+    def __init__(self):
+        self.pw_cm = None
+        self.pw = None
+        self.browser = None
+        self.engine = "playwright-chromium"
+        self.sandbox_fallback = False
+        self.contexts_used = 0
+        self.last_activity = 0.0
+
+    def close_browser(self):
+        if self.browser is not None:
+            try:
+                self.browser.close()
+            except Exception:
+                pass
+            self.browser = None
+        self.contexts_used = 0
+
+    def shutdown(self):
+        self.close_browser()
+        if self.pw_cm is not None:
+            try:
+                self.pw_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self.pw_cm = None
+            self.pw = None
+
+    def maybe_recycle_idle(self):
+        if (
+            self.browser is not None
+            and (time.monotonic() - self.last_activity) >= DAEMON_IDLE_TIMEOUT_SECS
+        ):
+            self.close_browser()
+
+    def ensure_browser(self, rem_ms_fn):
+        reused = False
+        if self.browser is not None:
+            stale = (
+                self.contexts_used >= DAEMON_MAX_CONTEXTS
+                or (time.monotonic() - self.last_activity) >= DAEMON_IDLE_TIMEOUT_SECS
+            )
+            if not stale:
+                try:
+                    if not self.browser.is_connected():
+                        stale = True
+                except Exception:
+                    stale = True
+            if stale:
+                self.close_browser()
+            else:
+                reused = True
+
+        if self.browser is None:
+            reused = False
+            if self.pw is None:
+                from playwright.sync_api import sync_playwright
+
+                self.pw_cm = sync_playwright()
+                self.pw = self.pw_cm.__enter__()
+            self.browser, self.engine, self.sandbox_fallback = _launch_playwright_browser(
+                self.pw, rem_ms_fn=rem_ms_fn
+            )
+            self.contexts_used = 0
+            self.last_activity = time.monotonic()
+
+        return self.browser, self.engine, self.sandbox_fallback, reused
+
+    def browse(self, req, deadline):
+        def rem_ms():
+            return int((deadline - time.monotonic()) * 1000)
+
+        has_actions = bool(req.get("actions"))
+        max_attempts = 1 if has_actions else 2
+        for attempt in range(max_attempts):
+            browser, engine, sandbox_fallback, reused = self.ensure_browser(rem_ms)
+            try:
+                res = _browse_with_playwright_browser(
+                    browser, engine, sandbox_fallback, req, deadline
+                )
+                if attempt > 0:
+                    res["automatic_retry"] = True
+                self.contexts_used += 1
+                self.last_activity = time.monotonic()
+                if self.contexts_used >= DAEMON_MAX_CONTEXTS:
+                    self.close_browser()
+                return res
+            except BlockedUrlError:
+                self.contexts_used += 1
+                self.last_activity = time.monotonic()
+                if self.contexts_used >= DAEMON_MAX_CONTEXTS:
+                    self.close_browser()
+                raise
+            except Exception as exc:
+                is_dead = _is_dead_browser_or_ipc_error(exc, browser)
+                if is_dead:
+                    self.close_browser()
+                    if (
+                        not has_actions
+                        and reused
+                        and attempt == 0
+                        and (deadline - time.monotonic()) >= 5.0
+                    ):
+                        continue
+                else:
+                    self.contexts_used += 1
+                    self.last_activity = time.monotonic()
+                    if self.contexts_used >= DAEMON_MAX_CONTEXTS:
+                        self.close_browser()
+                raise
+
+
+def _execute_request(req, daemon_session=None):
     url = str(req.get("url") or "").strip()
-    ok_url, url_reason = check_url_allowed(url)
+    ok_url, url_reason = check_url_allowed(url, bypass_cache=True)
     if not ok_url:
-        print(json.dumps({
+        return {
             "success": False,
             "engine": "guard",
-            "error": url_reason,
+            "error": _redact_error_text(url_reason),
             "text": "",
             "links": [],
+            "iframe_urls": [],
+            "worker_text_truncated": False,
+            "raw_text_chars": 0,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "iframes_omitted": 0,
             "bot_challenge_detected": False,
-        }, ensure_ascii=False))
-        return 0
+            "login_wall_detected": False,
+            "empty_shell_detected": False,
+        }
     for act in req.get("actions") or []:
         if isinstance(act, dict) and act.get("kind") == "goto":
-            ok_goto, goto_reason = check_url_allowed(act.get("url"))
+            ok_goto, goto_reason = check_url_allowed(act.get("url"), bypass_cache=True)
             if not ok_goto:
-                print(json.dumps({
+                return {
                     "success": False,
                     "engine": "guard",
-                    "error": goto_reason,
+                    "error": _redact_error_text(goto_reason),
                     "text": "",
                     "links": [],
+                    "iframe_urls": [],
+                    "worker_text_truncated": False,
+                    "raw_text_chars": 0,
+                    "worker_links_truncated": False,
+                    "raw_link_count": 0,
+                    "link_labels_truncated": False,
+                    "iframes_omitted": 0,
                     "bot_challenge_detected": False,
-                }, ensure_ascii=False))
-                return 0
+                    "login_wall_detected": False,
+                    "empty_shell_detected": False,
+                }
 
     timeout_secs = max(5, min(180, int(req.get("timeout_seconds") or 45)))
     deadline = time.monotonic() + timeout_secs
@@ -1709,99 +2859,336 @@ def main():
 
     if has_playwright:
         try:
-            res = browse_with_playwright(req, deadline=deadline)
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
+            if daemon_session is not None:
+                return daemon_session.browse(req, deadline=deadline)
+            return browse_with_playwright(req, deadline=deadline)
         except Exception as exc:
-            chrome_path = find_system_browser()
-            can_fallback = (
-                chrome_path
-                and not req.get("actions")
-                and not isinstance(exc, (SelectorFailure, BlockedUrlError))
-                and (deadline - time.monotonic()) >= 5.0
-            )
-            if can_fallback:
-                try:
-                    res = browse_with_chrome_cli(req, chrome_path, deadline=deadline)
-                    res["playwright_note"] = str(exc)[:240]
-                    print(json.dumps(res, ensure_ascii=False))
-                    return 0
-                except Exception:
-                    pass
+            redacted_exc = _redact_error_text(exc)
             if (
                 _can_use_http_fallback(req)
-                and not isinstance(exc, (SelectorFailure, BlockedUrlError))
+                and not isinstance(exc, BlockedUrlError)
                 and (deadline - time.monotonic()) >= 2.0
             ):
                 http_res = browse_with_http(req, deadline=deadline)
-                if (
-                    http_res.get("success")
-                    or http_res.get("bot_challenge_detected")
-                    or http_res.get("http_status") is not None
-                    or http_res.get("engine") == "guard"
-                ):
-                    http_res["playwright_note"] = str(exc)[:240]
-                    print(json.dumps(http_res, ensure_ascii=False))
-                    return 0
-            print(json.dumps({
+                if _http_fallback_usable(http_res):
+                    http_res["playwright_note"] = redacted_exc[:240]
+                    return http_res
+            return {
                 "success": False,
                 "engine": "playwright",
-                "error": f"Browser navigation failed: {exc}",
+                "error": f"Browser navigation failed: {redacted_exc}",
                 "text": "",
                 "links": [],
+                "iframe_urls": [],
+                "worker_text_truncated": False,
+                "raw_text_chars": 0,
+                "worker_links_truncated": False,
+                "raw_link_count": 0,
+                "link_labels_truncated": False,
+                "iframes_omitted": 0,
                 "bot_challenge_detected": False,
-            }, ensure_ascii=False))
-            return 0
-
-    chrome_path = find_system_browser()
-    if chrome_path:
-        try:
-            res = browse_with_chrome_cli(req, chrome_path, deadline=deadline)
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
-        except Exception as exc:
-            if _can_use_http_fallback(req) and (deadline - time.monotonic()) >= 2.0:
-                http_res = browse_with_http(req, deadline=deadline)
-                if (
-                    http_res.get("success")
-                    or http_res.get("bot_challenge_detected")
-                    or http_res.get("http_status") is not None
-                    or http_res.get("engine") == "guard"
-                ):
-                    print(json.dumps(http_res, ensure_ascii=False))
-                    return 0
-            print(json.dumps({
-                "success": False,
-                "engine": os.path.basename(chrome_path),
-                "error": f"Headless Chrome failed: {exc}",
-                "text": "",
-                "links": [],
-                "bot_challenge_detected": False,
-            }, ensure_ascii=False))
-            return 0
+                "login_wall_detected": False,
+                "empty_shell_detected": False,
+            }
 
     if _can_use_http_fallback(req):
         http_res = browse_with_http(req, deadline=deadline)
-        if (
-            http_res.get("success")
-            or http_res.get("bot_challenge_detected")
-            or http_res.get("http_status") is not None
-            or http_res.get("engine") == "guard"
-        ):
-            print(json.dumps(http_res, ensure_ascii=False))
-            return 0
+        if _http_fallback_usable(http_res):
+            return http_res
 
-    print(json.dumps({
+    return {
         "success": False,
         "engine": "none",
         "error": (
-            "No headless browser (Playwright or Chrome/Chromium) is currently available on the host. "
-            "You can install Playwright/Chromium or any browser tool autonomously via command.local."
+            "Playwright is required for live headless browser rendering (including JavaScript pages, "
+            "CSS selectors, interactive actions, and screenshots); unguarded Chrome CLI fallback is "
+            "disabled to prevent SSRF redirect bypasses. Install `playwright` in the host Python "
+            "environment outside the workspace (for example `pip install --user playwright && "
+            "playwright install chromium`)."
         ),
         "text": "",
         "links": [],
+        "iframe_urls": [],
+        "worker_text_truncated": False,
+        "raw_text_chars": 0,
+        "worker_links_truncated": False,
+        "raw_link_count": 0,
+        "link_labels_truncated": False,
+        "iframes_omitted": 0,
         "bot_challenge_detected": False,
-    }, ensure_ascii=False))
+        "login_wall_detected": False,
+        "empty_shell_detected": False,
+    }
+
+
+_PROTO_STREAM = None
+
+
+def _emit_jsonl(obj):
+    out = _PROTO_STREAM if _PROTO_STREAM is not None else sys.stdout
+    out.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    out.flush()
+
+
+def run_daemon():
+    global _PROTO_STREAM
+    proto_stream = None
+    try:
+        sys.stdout.flush()
+        proto_fd = os.dup(1)
+        os.dup2(2, 1)
+        proto_stream = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+        _PROTO_STREAM = proto_stream
+    except Exception:
+        _PROTO_STREAM = sys.stdout
+
+    stop_requested = False
+
+    def _on_signal(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except Exception:
+                pass
+
+    session = _PlaywrightDaemonSession()
+    use_posix_select = os.name != "nt"
+    buf = bytearray()
+    stdin_fd = None
+    if use_posix_select:
+        try:
+            stdin_fd = sys.stdin.fileno()
+        except Exception:
+            use_posix_select = False
+
+    _OVERSIZED_LINE = object()
+    _EOF = object()
+    last_request_time = time.monotonic()
+
+    def _idle_wait_timeout():
+        now_t = time.monotonic()
+        rem_exit = (last_request_time + DAEMON_PROCESS_IDLE_EXIT_SECS) - now_t
+        if rem_exit <= 0:
+            return 0.0
+        wait = min(rem_exit, 5.0)
+        if session.browser is not None:
+            rem_browser = (session.last_activity + DAEMON_IDLE_TIMEOUT_SECS) - now_t
+            if rem_browser <= 0:
+                session.close_browser()
+            else:
+                wait = min(wait, rem_browser)
+        return max(0.05, wait)
+
+    def _next_line_posix():
+        nonlocal buf
+        oversized = False
+        while not stop_requested:
+            nl_idx = buf.find(b"\n")
+            if nl_idx != -1:
+                if oversized or nl_idx > DAEMON_MAX_LINE_BYTES:
+                    del buf[:nl_idx + 1]
+                    return _OVERSIZED_LINE
+                line = bytes(buf[:nl_idx])
+                del buf[:nl_idx + 1]
+                return line
+            if len(buf) > DAEMON_MAX_LINE_BYTES:
+                oversized = True
+                buf.clear()
+            session.maybe_recycle_idle()
+            wait_timeout = _idle_wait_timeout()
+            if wait_timeout <= 0.0:
+                return None
+            try:
+                readable, _, _ = select.select([stdin_fd], [], [], wait_timeout)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                return None
+            if not readable:
+                session.maybe_recycle_idle()
+                if (time.monotonic() - last_request_time) >= DAEMON_PROCESS_IDLE_EXIT_SECS:
+                    return None
+                continue
+            try:
+                chunk = os.read(stdin_fd, 65536)
+            except InterruptedError:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                if oversized:
+                    return _OVERSIZED_LINE
+                if buf:
+                    tail = bytes(buf)
+                    buf.clear()
+                    return tail
+                return None
+            buf.extend(chunk)
+        return None
+
+    win_queue = None
+    if not use_posix_select:
+        win_queue = queue.Queue(maxsize=4)
+
+        def _stdin_reader():
+            try:
+                while True:
+                    raw = sys.stdin.buffer.readline(DAEMON_MAX_LINE_BYTES + 1)
+                    if not raw:
+                        win_queue.put(_EOF)
+                        return
+                    if len(raw) > DAEMON_MAX_LINE_BYTES and not raw.endswith(b"\n"):
+                        while True:
+                            extra = sys.stdin.buffer.readline(65536)
+                            if not extra or extra.endswith(b"\n"):
+                                break
+                        win_queue.put(_OVERSIZED_LINE)
+                    elif len(raw) > DAEMON_MAX_LINE_BYTES:
+                        win_queue.put(_OVERSIZED_LINE)
+                    else:
+                        win_queue.put(raw)
+            except Exception:
+                win_queue.put(_EOF)
+
+        reader_thread = threading.Thread(target=_stdin_reader, daemon=True)
+        reader_thread.start()
+
+    def _next_line_threaded():
+        while not stop_requested:
+            session.maybe_recycle_idle()
+            wait_timeout = _idle_wait_timeout()
+            if wait_timeout <= 0.0:
+                return None
+            try:
+                item = win_queue.get(timeout=wait_timeout)
+            except queue.Empty:
+                session.maybe_recycle_idle()
+                if (time.monotonic() - last_request_time) >= DAEMON_PROCESS_IDLE_EXIT_SECS:
+                    return None
+                continue
+            if item is _EOF:
+                return None
+            return item
+        return None
+
+    try:
+        while not stop_requested:
+            raw_line = _next_line_posix() if use_posix_select else _next_line_threaded()
+            if raw_line is None:
+                break
+            last_request_time = time.monotonic()
+            if raw_line is _OVERSIZED_LINE:
+                _emit_jsonl({
+                    "success": False,
+                    "error": f"Browse daemon request exceeded {DAEMON_MAX_LINE_BYTES} byte limit",
+                    "text": "",
+                    "links": [],
+                    "iframe_urls": [],
+                    "worker_text_truncated": False,
+                    "raw_text_chars": 0,
+                    "worker_links_truncated": False,
+                    "raw_link_count": 0,
+                    "link_labels_truncated": False,
+                    "iframes_omitted": 0,
+                    "bot_challenge_detected": False,
+                    "login_wall_detected": False,
+                    "empty_shell_detected": False,
+                })
+                continue
+
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                req = json.loads(stripped.decode("utf-8", errors="replace"))
+                if not isinstance(req, dict):
+                    raise ValueError("Browse input must be a JSON object")
+            except Exception as exc:
+                _emit_jsonl({
+                    "success": False,
+                    "error": f"Invalid browse input: {_redact_error_text(exc)}",
+                    "text": "",
+                    "links": [],
+                    "iframe_urls": [],
+                    "worker_text_truncated": False,
+                    "raw_text_chars": 0,
+                    "worker_links_truncated": False,
+                    "raw_link_count": 0,
+                    "link_labels_truncated": False,
+                    "iframes_omitted": 0,
+                    "bot_challenge_detected": False,
+                    "login_wall_detected": False,
+                    "empty_shell_detected": False,
+                })
+                continue
+
+            try:
+                res = _execute_request(req, daemon_session=session)
+            except Exception as exc:
+                res = {
+                    "success": False,
+                    "engine": "daemon",
+                    "error": f"Unhandled daemon error: {_redact_error_text(exc)}",
+                    "text": "",
+                    "links": [],
+                    "iframe_urls": [],
+                    "worker_text_truncated": False,
+                    "raw_text_chars": 0,
+                    "worker_links_truncated": False,
+                    "raw_link_count": 0,
+                    "link_labels_truncated": False,
+                    "iframes_omitted": 0,
+                    "bot_challenge_detected": False,
+                    "login_wall_detected": False,
+                    "empty_shell_detected": False,
+                }
+            _emit_jsonl(res)
+    finally:
+        session.shutdown()
+        _PROTO_STREAM = None
+        if proto_stream is not None:
+            try:
+                proto_stream.flush()
+                proto_stream.close()
+            except Exception:
+                pass
+    return 0
+
+
+def main():
+    if "--daemon" in sys.argv[1:]:
+        return run_daemon()
+
+    try:
+        req = json.loads(sys.stdin.read(2 * 1024 * 1024) or "{}")
+        if not isinstance(req, dict):
+            raise ValueError("Browse input must be a JSON object")
+    except Exception as exc:
+        print(json.dumps({
+            "success": False,
+            "error": f"Invalid browse input: {_redact_error_text(exc)}",
+            "text": "",
+            "links": [],
+            "iframe_urls": [],
+            "worker_text_truncated": False,
+            "raw_text_chars": 0,
+            "worker_links_truncated": False,
+            "raw_link_count": 0,
+            "link_labels_truncated": False,
+            "iframes_omitted": 0,
+            "bot_challenge_detected": False,
+            "login_wall_detected": False,
+            "empty_shell_detected": False,
+        }))
+        return 1
+
+    res = _execute_request(req, daemon_session=None)
+    print(json.dumps(res, ensure_ascii=False))
     return 0
 
 

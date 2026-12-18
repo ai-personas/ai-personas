@@ -2,8 +2,6 @@
 
 **Save [EC1.html](EC1.html) and open it directly in an offline browser.** On GitHub, choose **Download raw file**. Use a **960 × 540 CSS-pixel viewport at 100% zoom**. Choose **Complete cycle** or **Discharge only** in the left opening. The electrical figures change there; the force explanation stays on the right. No server, kit, font download or companion file is needed.
 
-![Discharge selected in the received exhibit. The load gets energy from the earlier charge; there is no input during this interval to divide by.](../../../docs/assets/ec1-exhibit-discharge.png)
-
 | Selected interval in the issued synthetic log | Electrical input | Energy delivered to the load | Output ÷ input |
 |---|---:|---:|---|
 | Charge, hold and discharge · 0–16 s | 24.93808 mJ | 12.43821 mJ | 0.49876, shown as 49.9% |
@@ -19,9 +17,9 @@ Bench desk invited only Noor from R2 in native Studio. The brief requested the c
 - **Visible fit.** Its own offline browser check found two lines of force text below the right opening. Noor shortened the explanation, checked both states and registered the repaired HTML as revision 1. Passing the geometry check did not tell it what the selected-state marker looked like.
 - **State marker.** Noor selected that revision's full 4,015 bytes of HTML and its two masked PNGs (82,001 and 82,851 bytes). It noticed a hollow rectangle where the CSS called for a check mark. It paused again, weighing repair against issuing the already functional file. At the fresh choice the same source text and both images arrived; the appraisal of `evidence_conflict` at +0.55 gave **revision +0.4562**, against **+0.2913** at baseline. Noor chose a CSS-drawn check, inspected both new images, issued **file revision 2**, exercised the issued file and stopped. The two pauses themselves sent no reply and executed no operation.
 
-To start from the pictures themselves, use [Personas → Noor → Visual history](../../../docs/visual-evidence.md). The same picture may have reached more than one decision; a search result does not say what Noor inferred from it.
+To start from the pictures themselves, use **Personas → Noor → Visual history**. The same picture may have reached more than one decision; a search result does not say what Noor inferred from it.
 
-To inspect this history in the exhibit workspace: **Character Lab → Noor → Development → Before acting → Numerical paths…**. Compare **Decision to pause** with **Appraisal received before acting**. Expand **What the persona weighed** for its alternatives and interpretation. **Image inputs to this choice** lists the images in provider order and opens the actual bytes. [See the layout decision in Studio](../../../docs/assets/studio-noor-visual-choice.jpg). The first choice's selection is not the second choice's receipt. These observations establish situational use before action, **not** that a numerical output caused the choice or that Noor learned new weights.
+To inspect this history in the exhibit workspace: **Character Lab → Noor → Development → Before acting → Numerical paths…**. Compare **Decision to pause** with **Appraisal received before acting**. Expand **What the persona weighed** for its alternatives and interpretation. **Image inputs to this choice** lists the images in provider order and opens the actual bytes. The first choice's selection is not the second choice's receipt. These observations establish situational use before action, **not** that a numerical output caused the choice or that Noor learned new weights.
 
 ## What the receiver checked
 

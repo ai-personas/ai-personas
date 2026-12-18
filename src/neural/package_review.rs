@@ -10,7 +10,7 @@ pub use comparisons::lookup;
 pub(super) use comparisons::{edition_notes, lookup_for};
 pub(super) mod peer;
 mod publication;
-use super::{failure, id, operations, store, Result};
+use super::{context, failure, id, operations, store, tray, Result};
 use clap::{Args, ValueEnum};
 use rusqlite::{params, Connection};
 use schemars::JsonSchema;
@@ -115,6 +115,7 @@ impl Package {
 
 struct Target {
     package: Package,
+    delivery_owner: Option<String>,
     release_order: Option<i64>,
     cited: BTreeSet<String>,
     relied_on: BTreeSet<String>,
@@ -223,6 +224,7 @@ fn target(
                 .and_then(|r| r["delivered_under"].as_str())
                 .map(str::to_owned),
         };
+        let delivery_owner = item.body["owner"].as_str().map(str::to_owned);
         Ok(Target {
             package: Package {
                 delivery: Some(reference.clone()),
@@ -231,6 +233,7 @@ fn target(
                 members: members(db, &artifacts)?,
                 inputs: refs(&item.body["review_inputs"]),
             },
+            delivery_owner,
             release_order: Some(version_order(db, &item.reference)?),
             cited: refs(&item.body["evidence"]),
             relied_on: refs(&item.body["reviews"]),
@@ -248,6 +251,7 @@ fn target(
                 members: members(db, &subject.artifacts)?,
                 inputs: subject.inputs.iter().cloned().collect(),
             },
+            delivery_owner: None,
             release_order: None,
             cited: BTreeSet::new(),
             relied_on: BTreeSet::new(),
@@ -258,6 +262,222 @@ fn target(
 pub(super) enum Publisher<'a> {
     Persona(&'a str),
     Operator(&'a crate::neural::input_files::InputFiles),
+}
+
+fn collect_observed_artifact_reads(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    call: &str,
+    members: &Members,
+) -> Result<(BTreeMap<String, Vec<Value>>, Vec<String>)> {
+    let mut inspected: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut record_hit = |reference: &str, entry: Value| {
+        let list = inspected.entry(reference.to_owned()).or_default();
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    };
+
+    // 1. Direct authorship of the exact content bytes in this work counts (excluding
+    //    asset.import and asset.register, which retain host/tool bytes without supplying
+    //    their contents to the actor).
+    for member in members.values() {
+        let asset = typed(db, &member.reference, "asset")?;
+        if member.content_author.as_deref() == Some(actor)
+            && asset.body["work"].as_str() == Some(work)
+            && !operations::is_imported_or_registered_asset(db, &asset.body)?
+        {
+            record_hit(
+                &member.reference,
+                json!({
+                    "via": "authored_in_work",
+                    "content": member.content,
+                }),
+            );
+        }
+    }
+
+    // 2. Scan this actor's accepted snapshots in this work plus the current decision's
+    //    snapshot for genuine byte observations (never unopened handles, metadata-only
+    //    leads, context_recovery manifests, or auto-truncated previews).
+    let mut stmt = db.prepare_cached(
+        "SELECT snapshot FROM invocations
+         WHERE work=?1 AND actor=?2 AND (state='accepted' OR id=?3)
+         ORDER BY rowid",
+    )?;
+    let snap_digests: Vec<String> = stmt
+        .query_map(params![work, actor, call], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    for digest in snap_digests {
+        let snap: Value = store::object(db, &digest)?;
+        if snap["model"].is_null() {
+            continue;
+        }
+        let data = &snap["data"];
+        if tray::has_context_recovery(data) {
+            continue;
+        }
+
+        for source in context::supplied_resources(data) {
+            let val = source.value;
+            if val["truncated"] == true {
+                continue;
+            }
+            let Some(body) = context::read_observations::ReadBody::from_result(val) else {
+                continue;
+            };
+            let (kind, range, total) = match body {
+                context::read_observations::ReadBody::Bytes {
+                    view: context::read_observations::ByteView::Text,
+                    range,
+                    total,
+                } => ("text", range, total),
+                context::read_observations::ReadBody::Bytes {
+                    view: context::read_observations::ByteView::Image,
+                    range,
+                    total,
+                } => ("image", range, total),
+                _ => continue,
+            };
+            if total > 0 && range.start >= range.end {
+                continue;
+            }
+            let src_ref = val["reference"].as_str();
+            let meta_blob = val["metadata"]["blob"]
+                .as_str()
+                .map(|b| format!("object:{b}"));
+            let img_blob = val["image_blob"]
+                .as_str()
+                .map(|b| format!("object:{b}"));
+            for member in members.values() {
+                let ref_matches = src_ref == Some(member.reference.as_str())
+                    && meta_blob
+                        .as_deref()
+                        .is_none_or(|b| b == member.content.as_str());
+                let content_matches = src_ref == Some(member.content.as_str())
+                    || meta_blob.as_deref() == Some(member.content.as_str())
+                    || img_blob.as_deref() == Some(member.content.as_str());
+                if ref_matches || content_matches {
+                    record_hit(
+                        &member.reference,
+                        json!({
+                            "via": source.via,
+                            "kind": kind,
+                            "range": [range.start, range.end],
+                            "bytes": total,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // Specialized binary inspection receipts (ZIP member text, rendered PDF pages,
+        // rendered SVG previews, STL mesh inspections/profiles).
+        for event in tray::new_events(data) {
+            if event["kind"] != "tool_result"
+                || event["actor"] != actor
+                || event["target"] != actor
+            {
+                continue;
+            }
+            let Some(tool) = event["body"]["tool"].as_str() else {
+                continue;
+            };
+            let res = &event["supplied_result"];
+            match tool {
+                "asset.read_zip_text" if res["text_supplied"] == true => {
+                    let archive_ref = res["archive"]["reference"].as_str();
+                    let archive_blob = res["archive"]["sha256"]
+                        .as_str()
+                        .map(|s| format!("object:{s}"));
+                    for member in members.values() {
+                        if archive_ref == Some(member.reference.as_str())
+                            || archive_blob.as_deref() == Some(member.content.as_str())
+                        {
+                            record_hit(
+                                &member.reference,
+                                json!({
+                                    "via": tool,
+                                    "member": res["member"],
+                                    "range": res["member_range"],
+                                    "bytes": res["member_bytes"],
+                                }),
+                            );
+                        }
+                    }
+                }
+                "document.render_pdf"
+                    if res["success"] == true && res["image_blob"].is_string() =>
+                {
+                    let src = res["source"].as_str();
+                    let src_bytes = res["source_bytes"].as_str();
+                    for member in members.values() {
+                        if src == Some(member.reference.as_str())
+                            || src_bytes == Some(member.content.as_str())
+                        {
+                            record_hit(
+                                &member.reference,
+                                json!({
+                                    "via": tool,
+                                    "page": res["page"],
+                                    "page_count": res["page_count"],
+                                    "bytes": res["source_byte_count"],
+                                }),
+                            );
+                        }
+                    }
+                }
+                "image.render_svg" if res["image_blob"].is_string() => {
+                    let src = res["source"].as_str();
+                    let src_bytes = res["source_bytes"].as_str();
+                    for member in members.values() {
+                        if src == Some(member.reference.as_str())
+                            || src_bytes == Some(member.content.as_str())
+                        {
+                            record_hit(
+                                &member.reference,
+                                json!({
+                                    "via": tool,
+                                    "width": res["width"],
+                                    "height": res["height"],
+                                }),
+                            );
+                        }
+                    }
+                }
+                "geometry.inspect_stl" | "geometry.profile_stl"
+                    if res["error"].is_null() && res["mesh"].is_string() =>
+                {
+                    let src = res["reference"].as_str();
+                    let mesh = res["mesh"].as_str();
+                    for member in members.values() {
+                        if src == Some(member.reference.as_str())
+                            || mesh == Some(member.content.as_str())
+                        {
+                            record_hit(
+                                &member.reference,
+                                json!({
+                                    "via": tool,
+                                    "mesh": res["mesh"],
+                                    "bytes": res["bytes"],
+                                }),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let unread: Vec<String> = members
+        .iter()
+        .filter(|(_, m)| !inspected.contains_key(&m.reference))
+        .map(|(path, m)| format!("{} ({})", m.reference, path))
+        .collect();
+    Ok((inspected, unread))
 }
 
 pub(super) fn publish(
@@ -279,19 +499,63 @@ pub(super) fn publish(
             "Give the criterion you assessed and what you found",
         ));
     }
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    let mut scan = crate::secret_hygiene::scan_text(
+        "package_review.criterion",
+        &input.criterion,
+        &live_secrets,
+    );
+    scan.merge(crate::secret_hygiene::scan_text(
+        "package_review.finding",
+        &input.finding,
+        &live_secrets,
+    ));
+    if !scan.is_clean() {
+        return Err(failure(scan.format_block_error(
+            "package_review",
+            "Remove secrets or credentials from package review criterion and finding before publishing.",
+        )));
+    }
     let reporting = store::required(db, "work", work)?;
-    let subject = target(db, &input.subject, Some(work), call.map(|_| author))?.package;
+    let resolved_target = target(db, &input.subject, Some(work), call.map(|_| author))?;
+    let delivery_owner = resolved_target.delivery_owner;
+    let subject = resolved_target.package;
+    let reviewer_independent = !(call.is_some()
+        && (delivery_owner.as_deref() == Some(author)
+            || subject
+                .members
+                .values()
+                .any(|m| m.content_author.as_deref() == Some(author))));
     if let Some(expected) = &input.expected_mandate {
         if subject.mandate.as_ref() != Some(expected) {
+            if !(expected.starts_with("work:") && expected.contains('@')) {
+                return Err(failure(format!(
+                    "expected_mandate must be an exact work:<id>@<rev> handle (or omitted/null), not {expected:?}. Omit expected_mandate or pass the exact work:<id>@<rev> handle."
+                )));
+            }
             return Err(failure(
                 "The reviewed brief changed. Reload the package before publishing your finding.",
             ));
         }
     }
+    let read_verification = if let Some(call) = call {
+        let (inspected_ranges, unread) =
+            collect_observed_artifact_reads(db, work, author, call, &subject.members)?;
+        if input.verdict == Verdict::Supported && !unread.is_empty() {
+            return Err(failure(format!(
+                "Cannot issue verdict \"supported\" before reading the actual artifact bytes (unopened handles and truncated lead previews are not read pages). Read the artifact bytes via asset.read in an earlier turn (same-turn asset.read outputs arrive on the next turn) before issuing \"supported\" for: {}",
+                unread.join(", ")
+            )));
+        }
+        Some((inspected_ranges, unread.is_empty()))
+    } else {
+        None
+    };
     operations::check_shared_evidence(db, call.map(|_| author), &input.evidence)?;
     let key = id("review")?;
     let reference = format!("package_review:{key}@1");
     let mut body = json!({"reference":reference,"subject":subject,"author":author,"author_kind":if call.is_some(){"persona"}else{"operator"},
+        "reviewer_independent":reviewer_independent,
         "work":work,"reporting_mandate":reporting.reference.handle(),"decision":call,"criterion":input.criterion,
         "finding":input.finding,"verdict":input.verdict,"evidence":input.evidence});
     if let Publisher::Operator(files) = publisher {
@@ -311,7 +575,14 @@ pub(super) fn publish(
     // full finding. Commit its exact text and evidence to the broadcast.
     if call.is_none() { notice["published_record"] = json!(format!("object:{}", written.digest)); }
     store::event(db, work, &sender, "*", "package_review", &notice, call)?;
-    let mut result = json!({"reference":reference,"verdict":input.verdict,"reviewed_delivery":subject.delivery,"reviewed_mandate":subject.mandate});
+    let mut result = json!({"reference":reference,"verdict":input.verdict,"reviewer_independent":reviewer_independent,"reviewed_delivery":subject.delivery,"reviewed_mandate":subject.mandate});
+    if !reviewer_independent {
+        result["note"] = json!("Self-review recorded; independent peer review still requires a different persona.");
+    }
+    if let Some((inspected_ranges, all_read)) = read_verification {
+        result["read_verified"] = json!(all_read);
+        result["inspected_ranges"] = json!(inspected_ranges);
+    }
     if let (Some(call), Some(delivery)) = (call, subject.delivery.as_deref()) {
         if let Some(address) = peer::notify_issuer(db, work, author, call, delivery, &notice)? {
             result["issuer_notice"] = json!(address);

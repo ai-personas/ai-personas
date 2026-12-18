@@ -5,7 +5,8 @@ use super::{
     compact_tokens,
     fmt::{
         badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone,
-        colab_live_status_badge, fmt_tok_s, frameless_link, legend_dot, plural, responsive_grid_4,
+        colab_live_status_badge, fmt_billed_usd, fmt_market_equiv_usd, fmt_raw_bytes_summary,
+        fmt_tok_s, fmt_tokens_with_unknown, frameless_link, legend_dot, plural, responsive_grid_4,
         responsive_two_col, responsive_two_col_mut, show_instrument_card, show_section_card,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_rate, fmt_usd_short,
@@ -136,26 +137,33 @@ pub(super) fn show_economics_tab(
     });
     ui.add_space(10.0);
 
-    match ctrl.econ_tab {
-        EconomicsSubTab::Overview => {
-            show_econ_overview_pillar(ui, ctrl, r, p);
-        }
-        EconomicsSubTab::CloudCredits => {
-            if show_econ_cloud_pillar(ui, ctrl, r, p) {
-                changed = true;
+    egui::ScrollArea::vertical()
+        .id_salt(("llm-tracker-econ-body", ctrl.econ_tab as u8))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match ctrl.econ_tab {
+                EconomicsSubTab::Overview => {
+                    show_econ_overview_pillar(ui, ctrl, r, p);
+                }
+                EconomicsSubTab::CloudCredits => {
+                    if show_econ_cloud_pillar(ui, ctrl, r, p) {
+                        changed = true;
+                    }
+                }
+                EconomicsSubTab::LocalRig => {
+                    if show_econ_local_pillar(ui, ctrl, r, p) {
+                        changed = true;
+                    }
+                }
+                EconomicsSubTab::MarketRates => {
+                    if show_econ_rates_pillar(ui, ctrl, r, p) {
+                        changed = true;
+                    }
+                }
             }
-        }
-        EconomicsSubTab::LocalRig => {
-            if show_econ_local_pillar(ui, ctrl, r, p) {
-                changed = true;
-            }
-        }
-        EconomicsSubTab::MarketRates => {
-            if show_econ_rates_pillar(ui, ctrl, r, p) {
-                changed = true;
-            }
-        }
-    }
+            ui.add_space(16.0);
+        });
 
     if changed {
         ctrl.save_config();
@@ -255,9 +263,18 @@ fn show_economics_verdict_ribbon(
     let ls = &r.local_summary;
 
     let mut spend_parts = Vec::new();
+    let mut unconfigured_spend_notes: Vec<String> = Vec::new();
+    let mut has_unverified_subscription = false;
     for acct in &r.accounts {
         if acct.billing_mode == BillingMode::ColabCompute {
             continue;
+        }
+        if acct.billing_mode == BillingMode::SubscriptionOAuth
+            && (acct.verified_monthly_usd.is_none()
+                || (acct.verified_monthly_usd.is_some_and(|m| m > 0.0)
+                    && !acct.verified_month_matches_usage))
+        {
+            has_unverified_subscription = true;
         }
         if let Some(lbl) = &acct.verified_plan_label {
             match acct.verified_monthly_usd {
@@ -271,9 +288,15 @@ fn show_economics_verdict_ribbon(
             }
         }
     }
+    if has_unverified_subscription {
+        unconfigured_spend_notes.push("OAuth subscription price unverified".to_owned());
+    }
     let colab_active = colab.calls > 0 || colab.estimated_cu_burned > 0.005;
-    if r.total.actual_billed_usd > 0.0001 {
-        spend_parts.push(format!("{} API", fmt_usd(r.total.actual_billed_usd)));
+    if r.total.actual_billed_usd > 0.0001 || r.total.has_unknown_cost() {
+        spend_parts.push(format!(
+            "{} API",
+            fmt_billed_usd(r.total.actual_billed_usd, r.total.unreported_cost_calls)
+        ));
     } else if colab_active {
         spend_parts.push("$0 API".to_owned());
     }
@@ -338,6 +361,8 @@ fn show_economics_verdict_ribbon(
                     }
                     colab.estimated_cu_cost_usd
                 } else {
+                    unconfigured_spend_notes
+                        .push("Colab plan unconfigured (CU spend unknown)".to_owned());
                     if colab.estimated_cu_burned > 0.005 {
                         let est_note = if colab.estimated_cu_cost_usd > 0.0001 {
                             format!(" · ~{} est.", fmt_usd(colab.estimated_cu_cost_usd))
@@ -363,29 +388,65 @@ fn show_economics_verdict_ribbon(
     } else {
         0.0
     };
+    let has_unconfigured_cloud =
+        r.by_billing.contains_key(&BillingMode::CloudSelfHosted) && cs.instances.is_empty();
+    if has_unconfigured_cloud {
+        unconfigured_spend_notes.push("Cloud instance hourly rate unconfigured".to_owned());
+    }
+    let local_active = ls.calls > 0 || r.by_billing.contains_key(&BillingMode::LocalSelfHosted);
+    let local_rate_configured = ctrl.config.local_hosting.hourly_power_usd() > 1e-9;
+    if local_active {
+        if !local_rate_configured {
+            unconfigured_spend_notes.push("Local electricity rate unconfigured".to_owned());
+        } else if ls.actual_power_usd <= 1e-9 {
+            unconfigured_spend_notes.push("Local inference power unmeasured".to_owned());
+        }
+    }
     if ls.actual_power_usd > 0.0001 {
         spend_parts.push(format!("{} local power", fmt_usd(ls.actual_power_usd)));
     }
+    let has_unconfigured_spend = !unconfigured_spend_notes.is_empty();
     let real_out_of_pocket = r.total.actual_billed_usd
         + sub_monthly_total
         + cs.total_net_cash_usd
         + colab_spend_usd
         + ls.actual_power_usd;
-    let real_sub = if spend_parts.is_empty() {
+    let real_sub = if !spend_parts.is_empty() {
+        spend_parts.join(" · ")
+    } else if has_unconfigured_spend {
+        unconfigured_spend_notes.join(" · ")
+    } else {
         format!(
             "Across {} observed {}",
             r.accounts.len(),
             plural(r.accounts.len() as u64, "account", "accounts"),
         )
-    } else {
-        spend_parts.join(" · ")
     };
     let mut spend_hover_lines = vec![format!(
-        "Direct API billed: {} (measured {}, est. {})",
-        fmt_usd(r.total.actual_billed_usd),
+        "Direct API billed: {} (measured {} across {} {}, est. {})",
+        fmt_billed_usd(r.total.actual_billed_usd, r.total.unreported_cost_calls),
         fmt_usd(r.total.measured_billed_usd),
+        r.total.measured_cost_calls,
+        plural(r.total.measured_cost_calls, "call", "calls"),
         fmt_usd(r.total.estimated_billed_usd),
     )];
+    if r.total.unreported_cost_calls > 0 {
+        spend_hover_lines.push(format!(
+            "Unknown/unreported API cost: {} {}",
+            r.total.unreported_cost_calls,
+            plural(r.total.unreported_cost_calls, "call", "calls"),
+        ));
+    }
+    if r.total.uncertain_calls > 0 {
+        spend_hover_lines.push(format!(
+            "Uncertain (Lane C): {} {} dispatched before crash — remote provider tokens & cost unknown",
+            r.total.uncertain_calls,
+            plural(r.total.uncertain_calls, "call", "calls"),
+        ));
+    }
+    if let Some(raw_bytes) = fmt_raw_bytes_summary(&r.total) {
+        spend_hover_lines.push(format!("Raw bytes observed: {raw_bytes}"));
+    }
     if sub_monthly_total > 0.0001 {
         spend_hover_lines.push(format!(
             "Verified OAuth subscriptions: {}/mo",
@@ -410,7 +471,7 @@ fn show_economics_verdict_ribbon(
                 format!("~{} pay-as-you-go CU", fmt_usd(colab_spend_usd))
             }
             None => format!(
-                "~{} est. CU ref (excluded from $0 direct billing until plan set)",
+                "~{} est. CU ref (actual Colab plan spend unknown until plan is configured)",
                 fmt_usd(colab.estimated_cu_cost_usd),
             ),
         };
@@ -424,6 +485,9 @@ fn show_economics_verdict_ribbon(
             "Local electricity estimate: {}",
             fmt_usd(ls.actual_power_usd)
         ));
+    }
+    for note in &unconfigured_spend_notes {
+        spend_hover_lines.push(format!("Unconfigured / unknown: {note}"));
     }
     let spend_hover = spend_hover_lines.join("\n");
 
@@ -495,6 +559,15 @@ fn show_economics_verdict_ribbon(
         .saturating_add(ls.total_tokens);
     let self_hosted_api =
         cs.total_deployed_api_equiv_usd + colab.hypothetical_api_usd + ls.hypothetical_api_usd;
+    let self_hosted_unreported_tok: u64 = [
+        BillingMode::CloudSelfHosted,
+        BillingMode::ColabCompute,
+        BillingMode::LocalSelfHosted,
+    ]
+    .iter()
+    .filter_map(|m| r.by_billing.get(m))
+    .map(|b| b.unreported_token_calls)
+    .sum();
     let self_hosted_card = if self_hosted_tokens > 0 {
         let mut parts = Vec::new();
         if cs.total_deployed_tokens > 0 {
@@ -509,7 +582,15 @@ fn show_economics_verdict_ribbon(
         Some((
             "SELF-HOSTED USAGE",
             format!("{} tok", compact_tokens(self_hosted_tokens)),
-            format!("{} · ~{} API eq", parts.join(" + "), fmt_usd(self_hosted_api)),
+            format!(
+                "{} · {} API eq",
+                parts.join(" + "),
+                fmt_market_equiv_usd(
+                    self_hosted_api,
+                    self_hosted_tokens,
+                    self_hosted_unreported_tok,
+                ),
+            ),
             if colab.total_tokens > 0 && cs.total_deployed_tokens == 0 && ls.total_tokens == 0 {
                 p.blue
             } else {
@@ -530,33 +611,79 @@ fn show_economics_verdict_ribbon(
         None
     };
 
+    let has_verified_zero_spend = r.total.measured_cost_calls > 0
+        || (!cs.instances.is_empty() && cs.total_net_cash_usd <= 1e-9)
+        || (colab_active && colab.plan_monthly_usd.is_some_and(|m| m <= 0.0))
+        || r.accounts.iter().any(|a| {
+            a.billing_mode == BillingMode::FreeApi
+                || (a.billing_mode == BillingMode::SubscriptionOAuth
+                    && a.verified_monthly_usd.is_some_and(|m| m <= 0.0))
+        });
+    let (actual_spend_headline, actual_spend_tone) = if r.total.has_unknown_cost() {
+        (
+            fmt_billed_usd(real_out_of_pocket, r.total.unreported_cost_calls),
+            p.amber,
+        )
+    } else if has_unconfigured_spend {
+        if real_out_of_pocket > 0.0001 {
+            (format!("{} + unknown", fmt_usd(real_out_of_pocket)), p.amber)
+        } else {
+            ("unknown".to_owned(), p.amber)
+        }
+    } else if real_out_of_pocket > 0.001 {
+        (fmt_usd(real_out_of_pocket), p.purple)
+    } else if real_out_of_pocket > 1e-9 {
+        let lbl = if real_out_of_pocket >= 0.0001 {
+            fmt_usd(real_out_of_pocket)
+        } else {
+            "<$0.0001".to_owned()
+        };
+        (lbl, p.teal)
+    } else if has_verified_zero_spend {
+        ("$0.00".to_owned(), p.green)
+    } else if r.total.calls == 0 {
+        ("—".to_owned(), p.muted)
+    } else {
+        ("unknown".to_owned(), p.amber)
+    };
     let mut cards: Vec<(&str, String, String, Color32, Option<String>)> = Vec::with_capacity(4);
     cards.push((
         "ACTUAL SPEND",
-        fmt_usd(real_out_of_pocket),
+        actual_spend_headline,
         real_sub,
-        if real_out_of_pocket <= 0.001 {
-            p.green
-        } else {
-            p.purple
-        },
+        actual_spend_tone,
         Some(spend_hover),
     ));
-    let total_ab_note = if r.total.abandoned > 0 {
-        format!(" · {} abandoned", r.total.abandoned)
-    } else {
+    let mut total_notes = Vec::new();
+    if r.total.uncertain_calls > 0 {
+        total_notes.push(format!("{} uncertain (Lane C)", r.total.uncertain_calls));
+    }
+    if r.total.abandoned > 0 {
+        total_notes.push(format!("{} abandoned", r.total.abandoned));
+    }
+    let total_ab_note = if total_notes.is_empty() {
         String::new()
+    } else {
+        format!(" · {}", total_notes.join(" · "))
     };
     cards.push((
         "HYPOTHETICAL API VALUE",
-        format!("~{}", fmt_usd(r.total.market_equiv_usd)),
+        fmt_market_equiv_usd(
+            r.total.market_equiv_usd,
+            r.total.total_tokens,
+            r.total.unreported_token_calls,
+        ),
         format!(
             "Est. market rate for {} tok ({} {}{total_ab_note})",
-            compact_tokens(r.total.total_tokens),
+            fmt_tokens_with_unknown(r.total.total_tokens, r.total.unreported_token_calls),
             fmt_int(r.total.calls),
             plural(r.total.calls, "call", "calls"),
         ),
-        p.accent,
+        if r.total.has_unknown_tokens() && r.total.total_tokens == 0 {
+            p.amber
+        } else {
+            p.accent
+        },
         None,
     ));
     if let Some((k, v, sub, tone)) = cloud_credit_card {
@@ -698,17 +825,27 @@ fn show_econ_overview_pillar(
                         ui.label(design::semibold(&acct.display_name, 13.0_f32).color(p.text));
                         badge(ui, &format!("acct:{}", acct.short_hash), p.muted, p);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let ab_part = if acct.metrics.abandoned > 0 {
-                                format!(" ({} abandoned)", acct.metrics.abandoned)
-                            } else {
+                            let mut parts = Vec::new();
+                            if acct.metrics.uncertain_calls > 0 {
+                                parts.push(format!("{} uncertain", acct.metrics.uncertain_calls));
+                            }
+                            if acct.metrics.abandoned > 0 {
+                                parts.push(format!("{} abandoned", acct.metrics.abandoned));
+                            }
+                            let ab_part = if parts.is_empty() {
                                 String::new()
+                            } else {
+                                format!(" ({})", parts.join(", "))
                             };
                             mono_label(
                                 ui,
                                 format!(
                                     "{} · {} tok · {} {}{ab_part}",
                                     fmt_span(acct.first_used_unix, acct.last_used_unix),
-                                    compact_tokens(acct.metrics.total_tokens),
+                                    fmt_tokens_with_unknown(
+                                        acct.metrics.total_tokens,
+                                        acct.metrics.unreported_token_calls,
+                                    ),
                                     fmt_int(acct.metrics.calls),
                                     plural(acct.metrics.calls, "call", "calls"),
                                 ),
@@ -768,15 +905,22 @@ fn show_econ_overview_pillar(
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mkt_str = fmt_market_equiv_usd(
+                                        acct.metrics.market_equiv_usd,
+                                        acct.metrics.total_tokens,
+                                        acct.metrics.unreported_token_calls,
+                                    );
                                     match acct.verified_monthly_usd {
                                         Some(m) if m > 0.0 && acct.verified_month_matches_usage => {
-                                            let mult = acct.metrics.market_equiv_usd / m;
-                                            badge(
-                                                ui,
-                                                &format!("{mult:.1}× plan value"),
-                                                p.purple,
-                                                p,
-                                            );
+                                            if acct.metrics.total_tokens > 0 {
+                                                let mult = acct.metrics.market_equiv_usd / m;
+                                                badge(
+                                                    ui,
+                                                    &format!("{mult:.1}× plan value"),
+                                                    p.purple,
+                                                    p,
+                                                );
+                                            }
                                             let eff_m = (acct.metrics.total_tokens > 0).then_some(
                                                 m * 1_000_000.0
                                                     / acct.metrics.total_tokens as f64,
@@ -784,9 +928,8 @@ fn show_econ_overview_pillar(
                                             mono_label(
                                                 ui,
                                                 format!(
-                                                    "Plan {}/mo → Hypothetical API ~{}{}",
+                                                    "Plan {}/mo → Hypothetical API {mkt_str}{}",
                                                     fmt_usd_short(m),
-                                                    fmt_usd(acct.metrics.market_equiv_usd),
                                                     eff_m
                                                         .map(|e| format!(" ({}/1M)", fmt_usd(e)))
                                                         .unwrap_or_default()
@@ -794,12 +937,21 @@ fn show_econ_overview_pillar(
                                                 p.ink_on(p.accent, p.panel),
                                             );
                                         }
+                                        Some(m) if m > 0.0 => {
+                                            mono_label(
+                                                ui,
+                                                format!(
+                                                    "Prior-month plan unrecorded ({}/mo current) → Hypothetical API {mkt_str}",
+                                                    fmt_usd_short(m),
+                                                ),
+                                                p.ink_on(p.amber, p.panel),
+                                            );
+                                        }
                                         Some(_) => {
                                             mono_label(
                                                 ui,
                                                 format!(
-                                                    "Actual $0.00 → Hypothetical API ~{}",
-                                                    fmt_usd(acct.metrics.market_equiv_usd)
+                                                    "Verified $0/mo plan → Hypothetical API {mkt_str}",
                                                 ),
                                                 p.ink_on(p.green, p.panel),
                                             );
@@ -808,10 +960,9 @@ fn show_econ_overview_pillar(
                                             mono_label(
                                                 ui,
                                                 format!(
-                                                    "Hypothetical API ~{}",
-                                                    fmt_usd(acct.metrics.market_equiv_usd)
+                                                    "Plan spend unknown → Hypothetical API {mkt_str}",
                                                 ),
-                                                p.ink_on(p.accent, p.panel),
+                                                p.ink_on(p.amber, p.panel),
                                             );
                                         }
                                     }
@@ -892,14 +1043,36 @@ fn show_econ_overview_pillar(
                                     );
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    mono_label(
-                                        ui,
-                                        format!(
-                                            "Actual $0.00 → Hypothetical API ~{}",
-                                            fmt_usd(acct.metrics.market_equiv_usd)
-                                        ),
-                                        p.ink_on(p.green, p.panel),
-                                    );
+                                    let (lbl, tone) = if acct.metrics.has_unknown_cost() {
+                                        (
+                                            format!(
+                                                "Actual {} → Hypothetical API {}",
+                                                fmt_billed_usd(
+                                                    acct.metrics.actual_billed_usd,
+                                                    acct.metrics.unreported_cost_calls,
+                                                ),
+                                                fmt_market_equiv_usd(
+                                                    acct.metrics.market_equiv_usd,
+                                                    acct.metrics.total_tokens,
+                                                    acct.metrics.unreported_token_calls,
+                                                ),
+                                            ),
+                                            p.amber,
+                                        )
+                                    } else {
+                                        (
+                                            format!(
+                                                "Actual $0.00 → Hypothetical API {}",
+                                                fmt_market_equiv_usd(
+                                                    acct.metrics.market_equiv_usd,
+                                                    acct.metrics.total_tokens,
+                                                    acct.metrics.unreported_token_calls,
+                                                ),
+                                            ),
+                                            p.green,
+                                        )
+                                    };
+                                    mono_label(ui, lbl, p.ink_on(tone, p.panel));
                                 });
                             });
                         }
@@ -917,9 +1090,16 @@ fn show_econ_overview_pillar(
                                     mono_label(
                                         ui,
                                         format!(
-                                            "{billed_tag} {} · Market ~{}",
-                                            fmt_usd(acct.metrics.actual_billed_usd),
-                                            fmt_usd(acct.metrics.market_equiv_usd)
+                                            "{billed_tag} {} · Market {}",
+                                            fmt_billed_usd(
+                                                acct.metrics.actual_billed_usd,
+                                                acct.metrics.unreported_cost_calls,
+                                            ),
+                                            fmt_market_equiv_usd(
+                                                acct.metrics.market_equiv_usd,
+                                                acct.metrics.total_tokens,
+                                                acct.metrics.unreported_token_calls,
+                                            ),
                                         ),
                                         p.ink_on(p.amber, p.panel),
                                     );
@@ -993,15 +1173,23 @@ fn show_econ_overview_pillar(
                                         acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
                                     let cu_cost_tag = if is_free_plan {
                                         "$0 Free".to_owned()
+                                    } else if acct.verified_monthly_usd.is_none()
+                                        && acct.colab_estimated_cu_cost_usd <= 0.0001
+                                    {
+                                        "plan unknown".to_owned()
                                     } else {
                                         format!("~{} est.", fmt_usd(acct.colab_estimated_cu_cost_usd))
                                     };
                                     mono_label(
                                         ui,
                                         format!(
-                                            "$0 API · ~{:.2} CU ({cu_cost_tag}) → Hypothetical API ~{}",
+                                            "$0 API · ~{:.2} CU ({cu_cost_tag}) → Hypothetical API {}",
                                             acct.colab_estimated_cu_burned,
-                                            fmt_usd(acct.metrics.market_equiv_usd)
+                                            fmt_market_equiv_usd(
+                                                acct.metrics.market_equiv_usd,
+                                                acct.metrics.total_tokens,
+                                                acct.metrics.unreported_token_calls,
+                                            ),
                                         ),
                                         p.ink_on(p.blue, p.panel),
                                     );
@@ -1046,15 +1234,44 @@ fn show_econ_overview_pillar(
                                     ctrl.econ_tab = EconomicsSubTab::LocalRig;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    mono_label(
-                                        ui,
-                                        format!(
-                                            "Actual $0.00 (power {}) → Hypothetical API ~{}",
-                                            fmt_usd(acct_power_usd),
-                                            fmt_usd(acct.metrics.market_equiv_usd)
-                                        ),
-                                        p.ink_on(p.green, p.panel),
+                                    let power_rate_configured =
+                                        ctrl.config.local_hosting.hourly_power_usd() > 1e-9;
+                                    let mkt_str = fmt_market_equiv_usd(
+                                        acct.metrics.market_equiv_usd,
+                                        acct.metrics.total_tokens,
+                                        acct.metrics.unreported_token_calls,
                                     );
+                                    let (label_txt, tone) = if !power_rate_configured {
+                                        (
+                                            format!(
+                                                "Power unknown (rate unconfigured) → Hypothetical API {mkt_str}"
+                                            ),
+                                            p.amber,
+                                        )
+                                    } else if acct_power_usd >= 0.0001 {
+                                        (
+                                            format!(
+                                                "Est. power {} ($0 API) → Hypothetical API {mkt_str}",
+                                                fmt_usd(acct_power_usd),
+                                            ),
+                                            p.teal,
+                                        )
+                                    } else if acct.metrics.elapsed_ms_total > 0 {
+                                        (
+                                            format!(
+                                                "Est. power <$0.0001 ($0 API) → Hypothetical API {mkt_str}"
+                                            ),
+                                            p.teal,
+                                        )
+                                    } else {
+                                        (
+                                            format!(
+                                                "Power unmeasured → Hypothetical API {mkt_str}"
+                                            ),
+                                            p.amber,
+                                        )
+                                    };
+                                    mono_label(ui, label_txt, p.ink_on(tone, p.panel));
                                 });
                             });
                         }

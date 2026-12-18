@@ -41,8 +41,19 @@ impl Journal {
         root: &Path,
         selected: &Value,
     ) -> Option<CharacterStance> {
-        if let Some(embedded) = selected.get("character_stance") {
-            return parse_character_stance(embedded);
+        if let Some(parsed) = selected
+            .get("character_stance")
+            .filter(|v| v.is_object())
+            .and_then(parse_character_stance)
+        {
+            return Some(parsed);
+        }
+        if let Some(parsed) = selected
+            .get("character_state")
+            .filter(|v| v.is_object())
+            .and_then(parse_character_state_as_stance)
+        {
+            return Some(parsed);
         }
         let response_ref = selected["response"].as_str().filter(|r| !r.is_empty());
         let invocation = s(selected, "invocation");
@@ -122,6 +133,60 @@ fn clean_effect(raw: &str) -> &str {
         .trim()
 }
 
+fn parse_character_state_as_stance(state: &Value) -> Option<CharacterStance> {
+    let obj = state.as_object()?;
+    let read_poles = |key: &str| -> Vec<String> {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                item.get("axis")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.as_str())
+            })
+            .map(str::trim)
+            .filter(|item| !clean_axis_label(item).is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut leading_drives = read_poles("dominant_poles");
+    let mut restrained_axes = read_poles("restrained_poles");
+    if leading_drives.is_empty() && restrained_axes.is_empty() {
+        if let Some(incl) = obj.get("inclinations").and_then(Value::as_object) {
+            let mut vals: Vec<(f64, String)> = incl
+                .iter()
+                .filter_map(|(axis, v)| {
+                    let num = v.as_f64().or_else(|| v.get("value").and_then(Value::as_f64))?;
+                    (!clean_axis_label(axis).is_empty()).then(|| (num, axis.clone()))
+                })
+                .collect();
+            vals.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            leading_drives = vals
+                .iter()
+                .filter(|(v, _)| *v >= 0.25)
+                .take(3)
+                .map(|(_, axis)| axis.clone())
+                .collect();
+            restrained_axes = vals
+                .iter()
+                .rev()
+                .filter(|(v, _)| *v <= -0.20)
+                .take(3)
+                .map(|(_, axis)| axis.clone())
+                .collect();
+        }
+    }
+    if leading_drives.is_empty() && restrained_axes.is_empty() {
+        return None;
+    }
+    Some(CharacterStance {
+        leading_drives,
+        restrained_axes,
+        discretionary_effect: String::new(),
+    })
+}
+
 fn load_character_stance(
     root: &Path,
     response_ref: Option<&str>,
@@ -144,9 +209,174 @@ fn load_character_stance(
             .ok()
             .flatten()
             .filter(|d| !d.is_empty())
-        })?;
-    let decision: Value = store::object(&db, &digest).ok()?;
-    parse_character_stance(&decision["character_stance"])
+        });
+    if let Some(digest) = digest {
+        if let Ok(decision) = store::object::<Value>(&db, &digest) {
+            if let Some(stance) = parse_character_stance(&decision["character_stance"]) {
+                return Some(stance);
+            }
+        }
+    }
+    if invocation.is_empty() {
+        return None;
+    }
+    // DecisionV4: derive leading & restrained drives from `character_use.character_state`
+    // (or `compass`), falling back to the invocation snapshot's `data.tray_1_compass` / `data.character_state`.
+    if let Some(usage_bytes) = db
+        .query_row(
+            "SELECT o.bytes FROM heads h JOIN objects o ON o.digest = h.digest WHERE h.kind = 'character_use' AND h.id = ?1",
+            [invocation],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .ok()
+    {
+        if let Ok(usage) = serde_json::from_slice::<Value>(&usage_bytes) {
+            if let Some(stance) = parse_character_state_as_stance(&usage["character_state"])
+                .or_else(|| parse_character_state_as_stance(&usage["compass"]))
+            {
+                return Some(stance);
+            }
+        }
+    }
+    if let Some(snap_digest) = db
+        .query_row(
+            "SELECT snapshot FROM invocations WHERE id = ?1",
+            [invocation],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|d| !d.is_empty())
+    {
+        if let Ok(snap) = store::object::<Value>(&db, &snap_digest) {
+            if let Some(stance) = snap["data"]
+                .get("character_state")
+                .and_then(parse_character_state_as_stance)
+                .or_else(|| {
+                    snap["data"]
+                        .get("tray_1_compass")
+                        .and_then(parse_character_state_as_stance)
+                })
+                .or_else(|| {
+                    snap.get("tray_1_compass")
+                        .and_then(parse_character_state_as_stance)
+                })
+            {
+                return Some(stance);
+            }
+        }
+    }
+    None
+}
+
+fn parse_evaluation_as_stance(
+    eval: &ai_personas::persona_model::Evaluation,
+) -> Option<CharacterStance> {
+    let leading_drives: Vec<String> = widgets::top_drives(eval, 3)
+        .into_iter()
+        .filter(|(axis, val)| val.is_finite() && *val > 0.0 && !clean_axis_label(axis).is_empty())
+        .map(|(axis, _)| axis)
+        .collect();
+    let mut restrained: Vec<(f64, &str)> = eval
+        .outputs
+        .iter()
+        .filter_map(|(axis, out)| {
+            (out.value.is_finite() && out.value <= -0.20 && !clean_axis_label(axis).is_empty())
+                .then_some((out.value, axis.as_str()))
+        })
+        .collect();
+    restrained.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let restrained_axes: Vec<String> = restrained
+        .into_iter()
+        .take(3)
+        .map(|(_, axis)| axis.to_owned())
+        .collect();
+    if leading_drives.is_empty() && restrained_axes.is_empty() {
+        return None;
+    }
+    Some(CharacterStance {
+        leading_drives,
+        restrained_axes,
+        discretionary_effect: String::new(),
+    })
+}
+
+fn fallback_row_stance(
+    row: &Value,
+    participations: &[Value],
+    evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
+    characters: &BTreeMap<String, super::super::data::Character>,
+) -> Option<CharacterStance> {
+    if let Some(outputs) = row
+        .get("evaluation")
+        .and_then(|ev| ev.get("outputs"))
+        .and_then(Value::as_object)
+    {
+        let mut vals: Vec<(f64, String)> = outputs
+            .iter()
+            .filter_map(|(axis, v)| {
+                let num = v
+                    .as_f64()
+                    .or_else(|| v.get("value").and_then(Value::as_f64))?;
+                (num.is_finite() && !clean_axis_label(axis).is_empty())
+                    .then(|| (num, axis.clone()))
+            })
+            .collect();
+        vals.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let leading_drives: Vec<String> = vals
+            .iter()
+            .filter(|(v, _)| *v > 0.0)
+            .take(3)
+            .map(|(_, axis)| axis.clone())
+            .collect();
+        let restrained_axes: Vec<String> = vals
+            .iter()
+            .rev()
+            .filter(|(v, _)| *v <= -0.20)
+            .take(3)
+            .map(|(_, axis)| axis.clone())
+            .collect();
+        if !leading_drives.is_empty() || !restrained_axes.is_empty() {
+            return Some(CharacterStance {
+                leading_drives,
+                restrained_axes,
+                discretionary_effect: String::new(),
+            });
+        }
+    }
+    let actor = s(row, "actor");
+    let work = s(row, "work");
+    let eval = row["evaluation"]
+        .as_str()
+        .and_then(|eref| evaluations.get(eref))
+        .or_else(|| {
+            if actor.is_empty() {
+                return None;
+            }
+            if row["basis"].as_str() == Some("baseline") {
+                characters.get(actor).map(|c| &c.baseline)
+            } else {
+                participations
+                    .iter()
+                    .map(|r| &r["body"])
+                    .find(|b| b["work"] == work && b["persona"] == actor)
+                    .and_then(|b| b["last_evaluation"].as_str())
+                    .and_then(|eref| evaluations.get(eref))
+                    .or_else(|| characters.get(actor).map(|c| &c.baseline))
+            }
+        });
+    if let Some(stance) = eval.and_then(parse_evaluation_as_stance) {
+        return Some(stance);
+    }
+    let reason = clean_effect(s(&row["judgment"], "reason"));
+    if !reason.is_empty() {
+        return Some(CharacterStance {
+            leading_drives: Vec::new(),
+            restrained_axes: Vec::new(),
+            discretionary_effect: excerpt(reason, 180),
+        });
+    }
+    None
 }
 
 pub(super) fn clean_axis_label(raw: &str) -> String {
@@ -1166,6 +1396,22 @@ impl App {
                     let sel_inv = s(selected, "invocation");
                     for &row_idx in &choice_indices[win_start..win_end] {
                         let row = &self.character_decisions[row_idx];
+                        let row_stance = self
+                            .live_board
+                            .journal
+                            .stance(ui.ctx(), &self.root, row)
+                            .or_else(|| {
+                                let participations = self.snapshot.status["participation"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                fallback_row_stance(
+                                    row,
+                                    participations,
+                                    &self.snapshot.evaluations,
+                                    &self.snapshot.characters,
+                                )
+                            });
                         let row_inv = s(row, "invocation");
                         let is_selected = row_inv == sel_inv;
                         let row_actor = s(row, "actor");
@@ -1173,7 +1419,6 @@ impl App {
                         let row_hue = self.color(row_actor);
                         let row_bg = if is_selected { p.selection } else { p.panel };
                         let row_ink = p.ink_on(row_hue, row_bg);
-                        let row_stance = parse_character_stance(&row["character_stance"]);
                         let (step_tag, step_col) = match s(&row["continuation"], "kind") {
                             "ready" => ("CONT", TEAL),
                             "wait" => ("WAIT", theme::BLUE),
@@ -1182,18 +1427,34 @@ impl App {
                         };
                         let step_ink = p.ink_on(step_col, row_bg);
                         let row_reason = s(&row["judgment"], "reason").trim();
+                        let row_reason_excerpt =
+                            (!row_reason.is_empty()).then(|| excerpt(row_reason, 180));
                         let row_utc = s(row, "accepted_utc");
                         let mut tip = format!("{row_name} · {step_tag}");
                         if !row_utc.is_empty() {
                             tip.push_str(&format!(" · {row_utc}"));
                         }
                         if let Some(ref st) = row_stance {
-                            if !st.discretionary_effect.is_empty() {
-                                tip.push_str(&format!("\n“{}”", st.discretionary_effect));
+                            let drives: Vec<String> = st
+                                .leading_drives
+                                .iter()
+                                .take(3)
+                                .map(|axis| clean_axis_label(axis))
+                                .filter(|axis| !axis.is_empty())
+                                .collect();
+                            if !drives.is_empty() {
+                                tip.push_str(&format!("\nStance: ↑ {}", drives.join(" · ↑ ")));
+                            }
+                            let effect = clean_effect(&st.discretionary_effect);
+                            if !effect.is_empty()
+                                && effect != row_reason
+                                && row_reason_excerpt.as_deref() != Some(effect)
+                            {
+                                tip.push_str(&format!("\n“{effect}”"));
                             }
                         }
-                        if !row_reason.is_empty() {
-                            tip.push_str(&format!("\n{}", excerpt(row_reason, 180)));
+                        if let Some(ref text) = row_reason_excerpt {
+                            tip.push_str(&format!("\n{text}"));
                         }
                         ui.push_id(("journal-row", row_inv), |ui| {
                             let mut row_painter = None;

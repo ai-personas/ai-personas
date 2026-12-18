@@ -1403,6 +1403,7 @@ pub struct KicadCanvasView {
     find_query: String,
     find_matches: Vec<FindMatch>,
     find_cursor: usize,
+    find_matches_capped: bool,
 
     // HUD exclusion rects from previous frame
     prev_hud_rects: Vec<Rect>,
@@ -1469,6 +1470,7 @@ impl KicadCanvasView {
             find_query: String::new(),
             find_matches: Vec::new(),
             find_cursor: 0,
+            find_matches_capped: false,
             prev_hud_rects: Vec::new(),
             id_salt,
         }
@@ -1642,6 +1644,7 @@ impl KicadCanvasView {
             self.find_query.clear();
             self.find_matches.clear();
             self.find_cursor = 0;
+            self.find_matches_capped = false;
             return;
         }
         if trimmed.eq_ignore_ascii_case(&self.find_query) && !self.find_matches.is_empty() {
@@ -1651,6 +1654,7 @@ impl KicadCanvasView {
 
         let needle = trimmed.to_ascii_lowercase();
         let mut matches = Vec::new();
+        let mut matches_capped = false;
         match &self.doc {
             KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => {
                 for (i, fp) in pcb.footprints.iter().enumerate() {
@@ -1685,14 +1689,15 @@ impl KicadCanvasView {
                 for (i, tr) in pcb.tracks.iter().enumerate() {
                     if let Some(net) = pcb.nets.get(&tr.net_id) {
                         if !net.is_empty() && net.to_ascii_lowercase().contains(&needle) {
+                            if matches.len() >= 120 {
+                                matches_capped = true;
+                                break;
+                            }
                             matches.push(FindMatch {
                                 hit: HitId::PcbTrack(i),
                                 label: format!("Track [{net}]"),
                                 bbox: tr.bbox.expand(1.0),
                             });
-                            if matches.len() >= 120 {
-                                break;
-                            }
                         }
                     }
                 }
@@ -1746,6 +1751,7 @@ impl KicadCanvasView {
         self.find_query = trimmed;
         self.find_matches = matches;
         self.find_cursor = 0;
+        self.find_matches_capped = matches_capped;
         if let Some(first) = self.find_matches.first() {
             self.pending_focus_bbox = Some(first.bbox);
         }
@@ -3090,6 +3096,65 @@ impl KicadCanvasView {
         );
         hud_rects.push(tl_resp.inner);
 
+        if let Some(warn) = self.doc.parse_warning_summary() {
+            let warn_top = tl_resp.inner.bottom() + 6.0;
+            if warn_top + 22.0 < rect.bottom() - HUD_INSET {
+                let shell_active =
+                    crate::desktop::renderers::shell::shell_truncation_banner_active(ui.ctx());
+                let warn_max = Rect::from_min_max(
+                    Pos2::new(rect.left() + HUD_INSET, warn_top),
+                    Pos2::new(
+                        (rect.right() - HUD_INSET).max(rect.left() + 140.0),
+                        (warn_top + 48.0).min(rect.bottom() - HUD_INSET),
+                    ),
+                );
+                let warn_bg = if on_dark_canvas {
+                    Color32::from_rgba_unmultiplied(64, 46, 14, 236)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 246, 224, 240)
+                };
+                let warn_border =
+                    p.amber.gamma_multiply(if on_dark_canvas { 0.72 } else { 0.85 });
+                let warn_ink = if on_dark_canvas {
+                    Color32::from_rgb(252, 212, 114)
+                } else {
+                    Color32::from_rgb(138, 82, 0)
+                };
+                let warn_text = if shell_active {
+                    "Partial render".to_owned()
+                } else {
+                    warn.clone()
+                };
+                let warn_resp = ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt((self.id_salt, "tl-warn-hud"))
+                        .max_rect(warn_max)
+                        .layout(egui::Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(warn_bg)
+                            .stroke(Stroke::new(0.9_f32, warn_border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(design::semibold("!", 11.0_f32).color(warn_ink));
+                                ui.add(
+                                    egui::Label::new(
+                                        design::medium(&warn_text, 10.5_f32).color(warn_ink),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&warn);
+                            })
+                            .response
+                            .rect
+                    },
+                );
+                hud_rects.push(warn_resp.inner);
+            }
+        }
+
         // 2. Bottom-left surveyor scale bar + live cursor coordinates
         let painter = ui.painter().with_clip_rect(rect);
         let mut scale_bar_right = rect.left() + HUD_INSET;
@@ -3399,10 +3464,12 @@ impl KicadCanvasView {
                                     self.cycle_find(-1);
                                 }
                                 let cur_match = self.find_matches.get(self.find_cursor).cloned();
+                                let cap_suffix = if self.find_matches_capped { "+" } else { "" };
                                 let match_txt = format!(
-                                    "{}/{}",
+                                    "{}/{}{}",
                                     self.find_cursor + 1,
-                                    self.find_matches.len()
+                                    self.find_matches.len(),
+                                    cap_suffix,
                                 );
                                 let hover_lbl = cur_match
                                     .as_ref()
@@ -3670,6 +3737,14 @@ impl KicadCanvasView {
                                                 if resp.clicked() && pad.net_id > 0 {
                                                     set_pcb_net = Some(pad.net_id);
                                                 }
+                                            }
+                                            if fp.pads.len() > 48 {
+                                                let extra = fp.pads.len() - 48;
+                                                ui.label(
+                                                    RichText::new(format!("+{extra} more pads"))
+                                                        .size(10.5_f32)
+                                                        .color(hud_muted),
+                                                );
                                             }
                                         }
                                     }
@@ -3949,6 +4024,14 @@ impl KicadCanvasView {
                                                     }
                                                 }
                                             }
+                                            if sym.pins.len() > 48 {
+                                                let extra = sym.pins.len() - 48;
+                                                ui.label(
+                                                    RichText::new(format!("+{extra} more pins"))
+                                                        .size(10.5_f32)
+                                                        .color(hud_muted),
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -4112,6 +4195,14 @@ impl RenderedView for KicadCanvasView {
         }
     }
 
+    fn find_matches_capped(&self) -> bool {
+        self.find_matches_capped
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        self.doc.parse_warning_summary()
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         let mut chips = Vec::new();
         match &self.doc {
@@ -4179,6 +4270,22 @@ impl RenderedView for KicadCanvasView {
                 ));
                 chips.push(MetadataChip::plain(format!("{pins} pins")));
             }
+        }
+        if self.doc.parse_warning_summary().is_some() {
+            let chip_label = match &self.doc {
+                KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb)
+                    if pcb.omitted_zone_polys > 0
+                        && !pcb.had_unclosed_lists
+                        && !pcb.depth_capped =>
+                {
+                    format!("{} zone polys omitted", pcb.omitted_zone_polys)
+                }
+                _ => "Partial parse".to_owned(),
+            };
+            chips.push(MetadataChip::tinted(
+                chip_label,
+                crate::desktop::renderers::chrome_kit::AMBER_TONE,
+            ));
         }
         chips
     }

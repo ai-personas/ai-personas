@@ -6,8 +6,8 @@ use super::common::{
     MAX_STRUCTURED_BYTES, MAX_TREE_NODES,
 };
 use crate::desktop::renderers::{
-    shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-    RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+    chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
+    RenderedView, RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
 };
 use crate::desktop::{design, theme};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Stroke, Ui};
@@ -92,7 +92,10 @@ impl FileRenderer for JsonTreeRenderer {
             MetadataChip::plain(format!("depth {max_depth}")),
         ];
         if capped {
-            cached_chips.push(MetadataChip::tinted("tree capped at 250k nodes", theme::ACCENT));
+            cached_chips.push(MetadataChip::tinted(
+                "Tree capped at 250k nodes",
+                chrome_kit::AMBER_TONE,
+            ));
         }
         let mut view = JsonTreeView {
             nodes,
@@ -106,6 +109,7 @@ impl FileRenderer for JsonTreeRenderer {
             dirty: true,
             selected: None,
             hosted_chrome: false,
+            capped,
             cached_chips,
             type_pill_cache: JsonTypePillCache::default(),
             row_galley_cache: JsonRowGalleyCache::default(),
@@ -453,6 +457,7 @@ struct JsonTreeView {
     dirty: bool,
     selected: Option<usize>,
     hosted_chrome: bool,
+    capped: bool,
     cached_chips: Vec<MetadataChip>,
     type_pill_cache: JsonTypePillCache,
     row_galley_cache: JsonRowGalleyCache,
@@ -641,10 +646,27 @@ impl RenderedView for JsonTreeView {
         chips
     }
 
+    fn truncation_notice(&self) -> Option<String> {
+        if self.capped {
+            Some(
+                "JSON tree capped at 250,000 nodes — remaining nodes and search matches are omitted."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
         let safe = shell::hud_safe_zones(ui.ctx());
+
+        if self.capped && !shell::shell_truncation_banner_active(ui.ctx()) {
+            if let Some(msg) = self.truncation_notice() {
+                chrome_kit::amber_notice_banner(ui, &msg);
+            }
+        }
 
         if self.dirty {
             self.rebuild_visible();

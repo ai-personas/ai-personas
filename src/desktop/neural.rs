@@ -941,9 +941,6 @@ impl App {
             let _ = tx.send(PollSignal::Stop);
         }
     }
-    fn follow_activity(&mut self, ctx: &egui::Context) {
-        if !self.work.is_empty() { self.start_follow(ctx, Some(self.work.clone())); }
-    }
 
     pub(crate) fn start_work_run(&mut self, ctx: &egui::Context, work: &str) {
         let work = work.trim();
@@ -1027,7 +1024,10 @@ impl App {
         }
         let just_enabled = (v["state"] == "running").then(|| s(v, "scope"));
         let work = s(v, "work");
-        for scope in self.paused_controls_for_target(work, v["resumed"].as_str()) {
+        let target_persona = v["resumed"]
+            .as_str()
+            .or_else(|| v["target"].as_str());
+        for scope in self.paused_controls_for_target(work, target_persona) {
             if just_enabled != Some(scope.as_str())
                 && !scopes.iter().any(|existing| existing == &scope)
             {
@@ -1421,6 +1421,10 @@ impl App {
         self.last_synced_colab_session = Some(sync_key);
         self.colab_sync_in_flight = true;
         let can_try_connect = !self.running && !self.runner_observed() && !self.busy;
+        let strict_accelerator = !self.snapshot.status["config"]["colab_cli"]
+            ["allow_low_tier_fallback"]
+            .as_bool()
+            .unwrap_or(false);
         let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
         let live_clone = live.clone();
         std::thread::spawn(move || {
@@ -1455,7 +1459,7 @@ impl App {
                     hf_file,
                     auto_start: false,
                     auto_stop_on_exit: Some(live_clone.auto_stop_on_exit),
-                    strict_accelerator: false,
+                    strict_accelerator,
                 };
                 if operator_call(&root, &operator, connect_cmd, None).is_ok() {
                     synced_via_connect = true;
@@ -1507,7 +1511,15 @@ impl App {
                 self.remember_observed_colab_boot(&prev_live);
             }
         }
-        let start_workspace = start_workspace || matches!(&command, Command::Message { .. });
+        let start_workspace = match &command {
+            Command::Message { work, persona, .. } => {
+                let target_persona =
+                    (!persona.is_empty() && persona != "*").then_some(persona.as_str());
+                self.paused_controls_for_target(work, target_persona)
+                    .is_empty()
+            }
+            _ => start_workspace,
+        };
         let restore_global_after_colab = if is_connect_colab {
             std::mem::take(&mut self.restore_global_after_colab_switch)
         } else {
@@ -1630,6 +1642,53 @@ impl App {
                 Update::RoleDone(key, result)
             } else {
                 Update::Done { result, start_workspace }
+            });
+            ctx.request_repaint();
+        });
+    }
+    fn dispatch_resume_batch(
+        &mut self,
+        ctx: &egui::Context,
+        commands: Vec<Command>,
+        start_workspace: bool,
+    ) {
+        let operator = self.operator.trim().to_owned();
+        if self.submitting_dialog {
+            self.submitting_dialog_variant = self.dialog.as_ref().map(std::mem::discriminant);
+        }
+        self.busy = true;
+        self.error = None;
+        let work = commands
+            .first()
+            .and_then(|c| match c {
+                Command::Resume { work, .. } | Command::ResumeAll { work, .. } => {
+                    Some(work.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut decision_requests = Vec::with_capacity(commands.len());
+            let mut result: Result<Value, String> = Ok(Value::Null);
+            for cmd in commands {
+                match operator_call(&root, &operator, cmd, None) {
+                    Ok(v) => decision_requests.push(v),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            if result.is_ok() {
+                result = Ok(serde_json::json!({
+                    "work": work,
+                    "decision_requests": decision_requests,
+                }));
+            }
+            let _ = tx.send(Update::Done {
+                result,
+                start_workspace,
             });
             ctx.request_repaint();
         });
@@ -2198,31 +2257,20 @@ impl App {
                             if succeeded && !self.closing {
                                 let notice_before = self.notice.clone();
                                 if start_workspace {
-                                    if global_paused {
+                                    if global_paused || !paused_scopes.is_empty() {
                                         let hold = paused_scopes.join(", ");
                                         self.notice = if notice_before.is_empty() {
                                             format!(
-                                                "Scheduling is paused ({hold}), so the workspace runner was not started. Click Resume in the top bar to lift the hold."
+                                                "Scheduling is held ({hold}), so the workspace runner was not started. Resume the held scope to lift it."
                                             )
                                         } else {
                                             format!(
-                                                "{notice_before} - scheduling is paused ({hold}), so the runner was not started. Click Resume in the top bar to lift the hold."
+                                                "{notice_before} - scheduling is held ({hold}), so the runner was not started. Resume the held scope to lift it."
                                             )
                                         };
                                     } else if !self.running && !self.runner_observed() {
                                         self.spawn_follow(ctx, None);
-                                        if !paused_scopes.is_empty() {
-                                            let hold = paused_scopes.join(", ");
-                                            self.notice = if notice_before.is_empty() {
-                                                format!(
-                                                    "Workspace runner started, but scheduling is paused ({hold})."
-                                                )
-                                            } else {
-                                                format!(
-                                                    "{notice_before} - workspace runner started, but scheduling is paused ({hold})."
-                                                )
-                                            };
-                                        } else if colab_still_booting {
+                                        if colab_still_booting {
                                             self.notice = notice_before;
                                         } else if !notice_before.is_empty() {
                                             self.notice = format!(
@@ -2231,23 +2279,14 @@ impl App {
                                         } else {
                                             self.notice = "Workspace runner started.".into();
                                         }
-                                    } else if is_resume && !paused_scopes.is_empty() {
-                                        let hold = paused_scopes.join(", ");
-                                        self.notice = if notice_before.is_empty() {
-                                            format!("Scheduling is paused ({hold}).")
-                                        } else {
-                                            format!(
-                                                "{notice_before} - scheduling is paused ({hold})."
-                                            )
-                                        };
                                     }
                                 } else if is_resume && !paused_scopes.is_empty() {
                                     let hold = paused_scopes.join(", ");
                                     self.notice = if notice_before.is_empty() {
-                                        format!("Scheduling is paused ({hold}).")
+                                        format!("Scheduling is held ({hold}).")
                                     } else {
                                         format!(
-                                            "{notice_before} - scheduling is paused ({hold})."
+                                            "{notice_before} - scheduling is held ({hold})."
                                         )
                                     };
                                 }

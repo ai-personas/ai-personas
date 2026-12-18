@@ -1,7 +1,7 @@
 //! A page image can be identical for distinct PDFs. Keep the producing effect
 //! and its event attached to the image when checking an accepted provider input.
 use super::{context::Snapshot, provider_evidence, store, Event, Result};
-use crate::neural::{accepted_choice, pdf_evidence};
+use crate::neural::{accepted_choice, pdf_evidence, tray};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,7 +61,7 @@ impl Pages {
             // A decision already in flight when the file arrived cannot attest
             // to a render requested from this incoming file.
             if accepted.snapshot.model.is_none()
-                || !accepted.snapshot.data["context_recovery"].is_null()
+                || tray::has_context_recovery(&accepted.snapshot.data)
                 || !accepted
                     .snapshot
                     .observation_through
@@ -126,7 +126,7 @@ impl Pages {
             .iter()
             .filter_map(|(digest, mime)| (mime == "image/png").then_some(digest.as_str()))
             .collect();
-        for incoming in snapshot.data["new_events"].as_array().into_iter().flatten() {
+        for incoming in tray::new_events(&snapshot.data) {
             let Some(render) = incoming["event"]
                 .as_i64()
                 .and_then(|seq| self.renders.get_mut(&seq))
@@ -139,10 +139,7 @@ impl Pages {
                 render.observe(snapshot, order, &images, proof, "render_result");
             }
         }
-        let selected = snapshot.data["selected_resources"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let selected = tray::selected_resources(&snapshot.data);
         for resource in selected {
             let Some(seq) = resource["reference"]
                 .as_str()

@@ -1,6 +1,6 @@
 //! Operator measurements from immutable requests, provider receipts and local tool results.
 mod receipts;
-use super::{context, failure, store, Result};
+use super::{context, failure, store, tray, Result};
 use receipts::Call;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -175,9 +175,23 @@ impl Measure {
             self.missing += 1;
         }
     }
+    fn status(&self) -> &'static str {
+        if self.reported == 0 {
+            "unknown"
+        } else if self.missing == 0 {
+            "complete"
+        } else {
+            "partial"
+        }
+    }
     fn report(&self) -> Value {
-        json!({"sum":(self.reported>0).then_some(self.sum),"reported":self.reported,
-            "missing":self.missing,"complete":self.reported>0 && self.missing==0})
+        json!({
+            "sum": (self.reported > 0).then_some(self.sum),
+            "reported": self.reported,
+            "missing": self.missing,
+            "complete": self.reported > 0 && self.missing == 0,
+            "status": self.status(),
+        })
     }
 }
 
@@ -235,6 +249,7 @@ struct Input {
     digest: String,
     images: Vec<(String, String)>,
     mode: &'static str,
+    developer_prefix_bytes: Option<u64>,
 }
 
 fn render_ordered_data(data: &Value, data_order: Option<&Value>) -> Result<String> {
@@ -317,11 +332,16 @@ fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        let developer_prefix_bytes = prompt
+            .len()
+            .checked_sub(rendered.len())
+            .map(|n| n as u64);
         return Ok(Input {
             data: value["data"].take(),
             digest,
             images,
             mode: "assessment",
+            developer_prefix_bytes,
         });
     }
     if value["purpose"] == "pre_decision_appraisal" {
@@ -340,11 +360,16 @@ fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
             ));
         }
         let digest = crate::store::sha256_bytes(prompt.as_bytes());
+        let developer_prefix_bytes = prompt
+            .len()
+            .checked_sub(rendered.len())
+            .map(|n| n as u64);
         return Ok(Input {
             data: value["data"].take(),
             digest,
             images: vec![],
             mode: "pre_decision_appraisal",
+            developer_prefix_bytes,
         });
     }
     let snapshot: context::Snapshot = serde_json::from_value(value)?;
@@ -354,6 +379,7 @@ fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
             "The indexed input belongs to another call, activity or persona",
         ));
     }
+    let developer_prefix_bytes = Some(store::bytes_arc(db, &snapshot.contract_object)?.len() as u64);
     let digest = crate::store::sha256_bytes(context::prompt(db, &snapshot)?.as_bytes());
     let mode = if snapshot.model.is_none() {
         "initialization"
@@ -365,6 +391,7 @@ fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
         images: snapshot.image_blobs,
         digest,
         mode,
+        developer_prefix_bytes,
     })
 }
 
@@ -379,6 +406,36 @@ fn resource_row(
     };
     let mut row = json!({"reference":reference,"via":via});
     if let Some(text) = value["text"].as_str() {
+        if let (Some(head), Some(tail)) = (
+            value.get("head_range").and_then(Value::as_array),
+            value.get("tail_range").and_then(Value::as_array),
+        ) {
+            if let (Some(hs), Some(he), Some(ts), Some(te)) = (
+                head.first().and_then(Value::as_u64),
+                head.get(1).and_then(Value::as_u64),
+                tail.first().and_then(Value::as_u64),
+                tail.get(1).and_then(Value::as_u64),
+            ) {
+                if hs <= he && he <= ts && ts <= te {
+                    let covered = coverage.entry(reference.to_owned()).or_default();
+                    if covered.path.is_none() {
+                        covered.path = metadata
+                            .or_else(|| value.get("metadata"))
+                            .and_then(|m| m["path"].as_str())
+                            .map(str::to_owned);
+                    }
+                    covered.add(hs, he, false);
+                    covered.add(ts, te, false);
+                    row["kind"] = json!("text");
+                    row["range"] = json!([hs, he]);
+                    row["head_range"] = json!([hs, he]);
+                    row["tail_range"] = json!([ts, te]);
+                    row["text_bytes"] = json!(text.len());
+                    row["whole"] = json!(false);
+                    return Ok(Some(row));
+                }
+            }
+        }
         let start = value["range"][0]
             .as_u64()
             .ok_or_else(|| failure("Missing source range"))?;
@@ -423,44 +480,397 @@ struct ToolUse {
     scanned_text_bytes: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scanned_revisions: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scanned_files: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries_listed: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_items: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fetched_bytes: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_bytes: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wall_clock_ms: Option<Value>,
 }
 
-fn tool_results(db: &Connection, work: &str) -> Result<BTreeMap<String, ToolUse>> {
+fn object_byte_len(db: &Connection, reference: Option<&str>) -> Option<u64> {
+    let digest = reference?.strip_prefix("object:")?;
+    let mut stmt = db
+        .prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")
+        .ok()?;
+    let len: i64 = stmt.query_row([digest], |r| r.get(0)).ok()?;
+    u64::try_from(len).ok()
+}
+
+fn result_wall_clock_ms(result: &Value) -> Option<u64> {
+    if let Some(ms) = result["elapsed_ms"].as_u64() {
+        return Some(ms);
+    }
+    if let Some(ms) = result["result"]["elapsed_ms"].as_u64() {
+        return Some(ms);
+    }
+    let target = if result.get("started").is_some() {
+        result
+    } else {
+        &result["result"]
+    };
+    match (target["started"].as_i64(), target["finished"].as_i64()) {
+        (Some(s), Some(f)) if f >= s => u64::try_from(f - s).ok()?.checked_mul(1000),
+        _ => None,
+    }
+}
+
+fn web_browse_bytes(db: &Connection, result: &Value) -> Option<u64> {
+    let text_len = result["text_bytes"]
+        .as_u64()
+        .or_else(|| object_byte_len(db, result["reference"].as_str()))?;
+    let shot = if result.get("screenshot_bytes").is_some_and(|v| !v.is_null())
+        || result
+            .get("screenshot_reference")
+            .is_some_and(|v| !v.is_null())
+    {
+        result["screenshot_bytes"]
+            .as_u64()
+            .or_else(|| object_byte_len(db, result["screenshot_reference"].as_str()))?
+    } else {
+        0
+    };
+    let links = if result.get("links_reference").is_some_and(|v| !v.is_null()) {
+        object_byte_len(db, result["links_reference"].as_str())?
+    } else {
+        0
+    };
+    Some(text_len.saturating_add(shot).saturating_add(links))
+}
+
+fn command_output_bytes(db: &Connection, run: &Value) -> Option<u64> {
+    let stdout = run["stdout"]["bytes"]
+        .as_u64()
+        .or_else(|| object_byte_len(db, run["stdout"]["object"].as_str()))?;
+    let stderr = run["stderr"]["bytes"]
+        .as_u64()
+        .or_else(|| object_byte_len(db, run["stderr"]["object"].as_str()))?;
+    let mut sum = stdout.saturating_add(stderr);
+    if run.get("outputs").is_some_and(|v| !v.is_null()) {
+        let outputs = run["outputs"].as_object()?;
+        for file in outputs.values() {
+            let file_bytes = file["bytes"]
+                .as_u64()
+                .or_else(|| object_byte_len(db, file["object"].as_str()))?;
+            sum = sum.saturating_add(file_bytes);
+        }
+    }
+    Some(sum)
+}
+
+fn geometry_render_bytes(db: &Connection, result: &Value) -> Option<u64> {
+    let mesh = if result.get("mesh").is_some_and(|v| !v.is_null())
+        || result.get("bytes").is_some_and(|v| !v.is_null())
+    {
+        result["bytes"]
+            .as_u64()
+            .or_else(|| object_byte_len(db, result["mesh"].as_str()))?
+    } else if result["success"] == false {
+        0
+    } else {
+        return None;
+    };
+    let diag = if result.get("diagnostics").is_some_and(|v| !v.is_null()) {
+        object_byte_len(db, result["diagnostics"].as_str())?
+    } else {
+        0
+    };
+    let deps = if result.get("dependencies").is_some_and(|v| !v.is_null()) {
+        object_byte_len(db, result["dependencies"].as_str())?
+    } else {
+        0
+    };
+    Some(mesh.saturating_add(diag).saturating_add(deps))
+}
+
+struct ToolAccounting {
+    by_tool: BTreeMap<String, ToolUse>,
+    wall_clock_ms: Measure,
+    scanned_bytes: Measure,
+    fetched_bytes: Measure,
+    output_bytes: Measure,
+}
+
+fn tool_results(db: &Connection, work: &str) -> Result<ToolAccounting> {
     let mut stmt = db.prepare(
         "SELECT o.bytes FROM events e JOIN objects o ON e.digest=o.digest
         WHERE e.work=?1 AND e.kind='tool_result' ORDER BY e.seq",
     )?;
     let rows = stmt.query_map([work], |row| row.get::<_, Vec<u8>>(0))?;
     let mut counts = BTreeMap::<String, ToolUse>::new();
-    let mut scans = Measure::default();
-    let mut revisions = Measure::default();
+    let mut all_tool_ms = Measure::default();
+    let mut all_scanned_bytes = Measure::default();
+    let mut all_fetched_bytes = Measure::default();
+    let mut all_output_bytes = Measure::default();
+    let mut asset_find_scans = Measure::default();
+    let mut asset_find_matches = Measure::default();
+    let mut asset_find_out = Measure::default();
+    let mut asset_find_ms = Measure::default();
+    let mut asset_search_revisions = Measure::default();
+    let mut asset_search_matches = Measure::default();
+    let mut asset_search_out = Measure::default();
+    let mut asset_search_ms = Measure::default();
+    let mut asset_read_bytes = Measure::default();
+    let mut asset_read_ms = Measure::default();
+    let mut ws_find_files = Measure::default();
+    let mut ws_find_bytes = Measure::default();
+    let mut ws_find_matches = Measure::default();
+    let mut ws_find_ms = Measure::default();
+    let mut ws_list_entries = Measure::default();
+    let mut ws_list_ms = Measure::default();
+    let mut web_search_items = Measure::default();
+    let mut web_search_bytes = Measure::default();
+    let mut web_search_ms = Measure::default();
+    let mut web_browse_bytes_m = Measure::default();
+    let mut web_browse_links = Measure::default();
+    let mut web_browse_ms = Measure::default();
+    let mut web_fetch_bytes = Measure::default();
+    let mut web_fetch_ms = Measure::default();
+    let mut local_cmd_bytes = Measure::default();
+    let mut local_cmd_ms = Measure::default();
+    let mut portable_cmd_bytes = Measure::default();
+    let mut portable_cmd_ms = Measure::default();
+    let mut geometry_bytes = Measure::default();
+    let mut geometry_ms = Measure::default();
+    let mut print_html_bytes = Measure::default();
+    let mut print_html_ms = Measure::default();
+    let mut exp_search_items = Measure::default();
+    let mut exp_search_bytes = Measure::default();
+    let mut exp_search_ms = Measure::default();
+    let mut generic_ms = BTreeMap::<String, Measure>::new();
+    let mut generic_out = BTreeMap::<String, Measure>::new();
     for bytes in rows {
         let event: Value = serde_json::from_slice(&bytes?)?;
         let Some(tool) = event["tool"].as_str() else {
             continue;
         };
         counts.entry(tool.into()).or_default().results += 1;
-        if matches!(tool, "asset.find" | "asset.search") {
-            let result = event["result"]
-                .as_str()
-                .and_then(|r| r.strip_prefix("object:"))
-                .map(|digest| store::object::<Value>(db, digest))
-                .transpose()?
-                .unwrap_or(Value::Null);
-            if tool == "asset.find" {
-                scans.observe(result["scanned_text_bytes"].as_u64());
-            } else {
-                revisions.observe(result["scanned_revisions"].as_u64());
+        let result = if let Some(digest) = event["result"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("object:"))
+        {
+            store::object::<Value>(db, digest)?
+        } else if event["result"].is_object() {
+            event["result"].clone()
+        } else {
+            Value::Null
+        };
+        let elapsed = result_wall_clock_ms(&result).or_else(|| result_wall_clock_ms(&event));
+        all_tool_ms.observe(elapsed);
+        match tool {
+            "asset.find" => {
+                let scanned = result["scanned_text_bytes"].as_u64();
+                let out = if result["body_supplied"] == true {
+                    result["returned_text_bytes"].as_u64()
+                } else {
+                    object_byte_len(db, event["result"].as_str())
+                };
+                asset_find_scans.observe(scanned);
+                asset_find_matches.observe(result["total"].as_u64());
+                asset_find_out.observe(out);
+                asset_find_ms.observe(elapsed);
+                all_scanned_bytes.observe(scanned);
+                all_output_bytes.observe(out);
+            }
+            "asset.search" => {
+                let out = object_byte_len(db, event["result"].as_str());
+                asset_search_revisions.observe(result["scanned_revisions"].as_u64());
+                asset_search_matches.observe(result["total"].as_u64());
+                asset_search_out.observe(out);
+                asset_search_ms.observe(elapsed);
+                all_output_bytes.observe(out);
+            }
+            "asset.read" => {
+                let read_bytes = if let Some(text) = result["text"].as_str() {
+                    Some(text.len() as u64)
+                } else if result["image_blob"].is_string() {
+                    result["bytes"].as_u64()
+                } else if result.get("record").is_some() {
+                    serde_json::to_vec(&result["record"])
+                        .ok()
+                        .map(|b| b.len() as u64)
+                } else if result["binary"] == true {
+                    object_byte_len(db, event["result"].as_str())
+                } else {
+                    None
+                };
+                asset_read_bytes.observe(read_bytes);
+                asset_read_ms.observe(elapsed);
+                all_output_bytes.observe(read_bytes);
+            }
+            "workspace.find" => {
+                let scanned = result["scanned_bytes"]
+                    .as_u64()
+                    .or_else(|| result["scanned_text_bytes"].as_u64());
+                ws_find_files.observe(result["files_searched"].as_u64());
+                ws_find_bytes.observe(scanned);
+                ws_find_matches.observe(result["match_count"].as_u64());
+                ws_find_ms.observe(elapsed);
+                all_scanned_bytes.observe(scanned);
+            }
+            "workspace.list" => {
+                ws_list_entries.observe(
+                    result["total"]
+                        .as_u64()
+                        .or_else(|| result["entries"].as_array().map(|a| a.len() as u64)),
+                );
+                ws_list_ms.observe(elapsed);
+            }
+            "web.search" => {
+                let fetched = object_byte_len(db, result["reference"].as_str());
+                web_search_items.observe(result["result_count"].as_u64());
+                web_search_bytes.observe(fetched);
+                web_search_ms.observe(elapsed);
+                all_fetched_bytes.observe(fetched);
+            }
+            "web.browse" => {
+                let browse_bytes = web_browse_bytes(db, &result);
+                web_browse_bytes_m.observe(browse_bytes);
+                web_browse_links.observe(result["link_count"].as_u64());
+                web_browse_ms.observe(elapsed);
+                all_fetched_bytes.observe(browse_bytes);
+            }
+            "web.fetch" => {
+                let fetched = result["received_bytes"].as_u64();
+                web_fetch_bytes.observe(fetched);
+                web_fetch_ms.observe(elapsed);
+                all_fetched_bytes.observe(fetched);
+            }
+            "command.local" => {
+                let out_bytes = command_output_bytes(db, &result["result"]);
+                local_cmd_bytes.observe(out_bytes);
+                local_cmd_ms.observe(elapsed);
+                all_output_bytes.observe(out_bytes);
+            }
+            "command.run" => {
+                let out_bytes = command_output_bytes(db, &result["result"]);
+                portable_cmd_bytes.observe(out_bytes);
+                portable_cmd_ms.observe(elapsed);
+                all_output_bytes.observe(out_bytes);
+            }
+            "geometry.render" => {
+                let out_bytes = geometry_render_bytes(db, &result);
+                geometry_bytes.observe(out_bytes);
+                geometry_ms.observe(elapsed);
+                all_output_bytes.observe(out_bytes);
+            }
+            "document.print_html" => {
+                let out_bytes = result["bytes"]
+                    .as_u64()
+                    .or_else(|| object_byte_len(db, result["reference"].as_str()));
+                print_html_bytes.observe(out_bytes);
+                print_html_ms.observe(elapsed);
+                all_output_bytes.observe(out_bytes);
+            }
+            "experience.search" => {
+                let scanned = result["scanned_bytes"]
+                    .as_u64()
+                    .or_else(|| result["scanned_text_bytes"].as_u64());
+                exp_search_items.observe(result["total"].as_u64());
+                exp_search_bytes.observe(scanned);
+                exp_search_ms.observe(elapsed);
+                all_scanned_bytes.observe(scanned);
+            }
+            _ => {
+                let out_bytes = object_byte_len(db, event["result"].as_str()).or_else(|| {
+                    result
+                        .is_object()
+                        .then(|| serde_json::to_vec(&result).ok().map(|b| b.len() as u64))
+                        .flatten()
+                });
+                generic_ms.entry(tool.to_owned()).or_default().observe(elapsed);
+                generic_out
+                    .entry(tool.to_owned())
+                    .or_default()
+                    .observe(out_bytes);
+                all_output_bytes.observe(out_bytes);
             }
         }
     }
-    if let Some(search) = counts.get_mut("asset.find") {
-        search.scanned_text_bytes = Some(scans.report());
+    if let Some(entry) = counts.get_mut("asset.find") {
+        entry.scanned_text_bytes = Some(asset_find_scans.report());
+        entry.matched_items = Some(asset_find_matches.report());
+        entry.output_bytes = Some(asset_find_out.report());
+        entry.wall_clock_ms = Some(asset_find_ms.report());
     }
-    if let Some(search) = counts.get_mut("asset.search") {
-        search.scanned_revisions = Some(revisions.report());
+    if let Some(entry) = counts.get_mut("asset.search") {
+        entry.scanned_revisions = Some(asset_search_revisions.report());
+        entry.matched_items = Some(asset_search_matches.report());
+        entry.output_bytes = Some(asset_search_out.report());
+        entry.wall_clock_ms = Some(asset_search_ms.report());
     }
-    Ok(counts)
+    if let Some(entry) = counts.get_mut("asset.read") {
+        entry.output_bytes = Some(asset_read_bytes.report());
+        entry.wall_clock_ms = Some(asset_read_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("workspace.find") {
+        entry.scanned_files = Some(ws_find_files.report());
+        entry.scanned_text_bytes = Some(ws_find_bytes.report());
+        entry.matched_items = Some(ws_find_matches.report());
+        entry.wall_clock_ms = Some(ws_find_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("workspace.list") {
+        entry.entries_listed = Some(ws_list_entries.report());
+        entry.wall_clock_ms = Some(ws_list_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("web.search") {
+        entry.matched_items = Some(web_search_items.report());
+        entry.fetched_bytes = Some(web_search_bytes.report());
+        entry.wall_clock_ms = Some(web_search_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("web.browse") {
+        entry.fetched_bytes = Some(web_browse_bytes_m.report());
+        entry.matched_items = Some(web_browse_links.report());
+        entry.wall_clock_ms = Some(web_browse_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("web.fetch") {
+        entry.fetched_bytes = Some(web_fetch_bytes.report());
+        entry.wall_clock_ms = Some(web_fetch_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("command.local") {
+        entry.output_bytes = Some(local_cmd_bytes.report());
+        entry.wall_clock_ms = Some(local_cmd_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("command.run") {
+        entry.output_bytes = Some(portable_cmd_bytes.report());
+        entry.wall_clock_ms = Some(portable_cmd_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("geometry.render") {
+        entry.output_bytes = Some(geometry_bytes.report());
+        entry.wall_clock_ms = Some(geometry_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("document.print_html") {
+        entry.output_bytes = Some(print_html_bytes.report());
+        entry.wall_clock_ms = Some(print_html_ms.report());
+    }
+    if let Some(entry) = counts.get_mut("experience.search") {
+        entry.matched_items = Some(exp_search_items.report());
+        entry.scanned_text_bytes = Some(exp_search_bytes.report());
+        entry.wall_clock_ms = Some(exp_search_ms.report());
+    }
+    for (tool, measure) in generic_ms {
+        if let Some(entry) = counts.get_mut(&tool) {
+            entry.wall_clock_ms = Some(measure.report());
+        }
+    }
+    for (tool, measure) in generic_out {
+        if let Some(entry) = counts.get_mut(&tool) {
+            entry.output_bytes = Some(measure.report());
+        }
+    }
+    Ok(ToolAccounting {
+        by_tool: counts,
+        wall_clock_ms: all_tool_ms,
+        scanned_bytes: all_scanned_bytes,
+        fetched_bytes: all_fetched_bytes,
+        output_bytes: all_output_bytes,
+    })
 }
 
 /// Group actual accepted-call reports, not the personas' current settings. Calls
@@ -515,6 +925,35 @@ struct Supplied {
     coverage: BTreeMap<String, Coverage>,
     components: BTreeMap<String, u64>,
     image_bytes: u64,
+    lead_excerpt_bytes: u64,
+}
+
+fn measure_lead_excerpt_bytes(data: &Value) -> u64 {
+    let mut total = 0u64;
+    let mut add_str = |v: &Value| {
+        if let Some(s) = v.as_str() {
+            total = total.saturating_add(s.len() as u64);
+        }
+    };
+    for selected in tray::selected_resources(data) {
+        add_str(&selected["text_excerpt"]);
+        add_str(&selected["excerpt"]);
+    }
+    for event in tray::new_events(data) {
+        let Some(result) = event.get("supplied_result") else {
+            continue;
+        };
+        add_str(&result["text_excerpt"]);
+        add_str(&result["excerpt"]);
+        for stream in ["stdout", "stderr"] {
+            add_str(&result["result"][stream]["text_excerpt"]);
+            add_str(&result["result"][stream]["excerpt"]);
+        }
+        for m in result["matches"].as_array().into_iter().flatten() {
+            add_str(&m["excerpt"]);
+        }
+    }
+    total
 }
 
 /// Accumulate a call in isolation. A failed reconstruction must not contribute
@@ -569,6 +1008,85 @@ fn supplied(
         out.images
             .push(json!({"reference":format!("object:{digest}"),"mime":mime,"bytes":bytes}));
     }
+    out.lead_excerpt_bytes = measure_lead_excerpt_bytes(data);
+    if out.lead_excerpt_bytes > 0 {
+        out.components
+            .insert("lead_excerpt_bytes".to_owned(), out.lead_excerpt_bytes);
+    }
+    if let Some(prefix_bytes) = input
+        .developer_prefix_bytes
+        .or_else(|| tray::developer_prefix_bytes(data))
+    {
+        out.components
+            .insert("developer_prefix_bytes".to_owned(), prefix_bytes);
+    }
+    // Measure all 4 Recessed Trays directly when present, falling back to
+    // non-overlapping legacy snapshot keys for historical snapshots.
+    const TRAYS: &[(&str, &[&str])] = &[
+        (
+            "tray_1_compass",
+            &[
+                "baseline_character",
+                "last_contextual_evaluation",
+                "active_character_cue",
+                "character_compass",
+            ],
+        ),
+        (
+            "tray_2_commission",
+            &[
+                "work",
+                "participation",
+                "controls",
+                "outcomes",
+                "outcomes_summary",
+                "deliveries_summary",
+                "participants",
+                "peers",
+                "decision_continuity",
+            ],
+        ),
+        (
+            "tray_3_chosen_pages",
+            &[
+                "selected_resources",
+                "new_events",
+                "open_files",
+                "working_note",
+                "resources",
+            ],
+        ),
+        (
+            "tray_4_receipt",
+            &[
+                "available_tools",
+                "available_tool_names",
+                "context_accounting",
+                "supply_receipt",
+            ],
+        ),
+    ];
+    let mut counted_legacy_keys = std::collections::BTreeSet::<&str>::new();
+    for &(tray_name, fallback_keys) in TRAYS {
+        if let Some(value) = data.get(tray_name) {
+            out.components
+                .insert(tray_name.to_owned(), serde_json::to_vec(value)?.len() as u64);
+        } else {
+            let mut sum = 0u64;
+            let mut found = false;
+            for &legacy_key in fallback_keys {
+                if let Some(value) = data.get(legacy_key) {
+                    sum = sum.saturating_add(serde_json::to_vec(value)?.len() as u64);
+                    found = true;
+                    counted_legacy_keys.insert(legacy_key);
+                }
+            }
+            if found {
+                out.components.insert(tray_name.to_owned(), sum);
+            }
+        }
+    }
+    // Retain legacy per-key byte breakdowns only when not already folded into a tray fallback.
     for key in [
         "available_tools",
         "selected_resources",
@@ -577,9 +1095,11 @@ fn supplied(
         "last_contextual_evaluation",
         "resources",
     ] {
-        if let Some(value) = data.get(key) {
-            out.components
-                .insert(key.to_owned(), serde_json::to_vec(value)?.len() as u64);
+        if !counted_legacy_keys.contains(key) {
+            if let Some(value) = data.get(key) {
+                out.components
+                    .insert(key.to_owned(), serde_json::to_vec(value)?.len() as u64);
+            }
         }
     }
     Ok("verified_completed_input")
@@ -598,13 +1118,18 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
     ] {
         measures.insert(key, Measure::default());
     }
+    let mut failed_connect_measures = BTreeMap::<&str, Measure>::new();
+    for key in ["prompt_bytes", "request_bytes", "response_schema_bytes"] {
+        failed_connect_measures.insert(key, Measure::default());
+    }
     let mut calls = Vec::new();
     let mut states = BTreeMap::<String, usize>::new();
     let mut actors = BTreeMap::<String, usize>::new();
     let mut coverage = BTreeMap::<String, Coverage>::new();
     let mut component_bytes = BTreeMap::<String, u64>::new();
     let mut verified = 0;
-    let mut raw_image_bytes = 0u64;
+    let mut verified_image_bytes = Measure::default();
+    let mut lead_excerpt_bytes = Measure::default();
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
     for call in Call::list(db, Some(work))? {
@@ -618,9 +1143,10 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
         if row["usage"].is_object() {
             row["usage"] = normalize_receipt_usage_value(transport_profile, &row["usage"]);
         }
-        // Failed-connect attempts (e.g., outage retries that never received an
-        // HTTP status or stream byte) stay in `calls`, but do not inflate
-        // aggregate prompt/request/schema byte totals.
+        // Failed-connect attempts (e.g., outage retries or post-send timeouts that
+        // never received an HTTP status or stream byte) stay in `calls`: record
+        // `None` on confirmed byte measures so coverage reflects missing confirmation
+        // instead of silently claiming "complete", and track attempted bytes separately.
         let is_failed_connect = call.state == "provider_failed"
             && attempt["http_status"].is_null()
             && attempt["stream_bytes_observed"].as_u64().unwrap_or(0) == 0;
@@ -636,6 +1162,11 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
                     "prompt_bytes" | "request_bytes" | "response_schema_bytes"
                 )
             {
+                measures.get_mut(field).unwrap().observe(None);
+                failed_connect_measures
+                    .get_mut(field)
+                    .unwrap()
+                    .observe(source.as_u64());
                 continue;
             }
             measures.get_mut(field).unwrap().observe(source.as_u64());
@@ -674,7 +1205,8 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
         row["input_evidence"] = json!(evidence);
         if evidence == "verified_completed_input" {
             verified += 1;
-            raw_image_bytes += observed.image_bytes;
+            verified_image_bytes.observe(Some(observed.image_bytes));
+            lead_excerpt_bytes.observe(Some(observed.lead_excerpt_bytes));
             for (key, bytes) in observed.components {
                 *component_bytes.entry(key).or_default() += bytes;
             }
@@ -688,9 +1220,13 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
             }
             row["sources"] = json!(observed.sources);
             row["images"] = json!(observed.images);
+            row["lead_excerpt_bytes"] = json!(observed.lead_excerpt_bytes);
         } else {
+            verified_image_bytes.observe(None);
+            lead_excerpt_bytes.observe(None);
             row["sources"] = json!([]);
             row["images"] = json!([]);
+            row["lead_excerpt_bytes"] = Value::Null;
         }
         calls.push(row);
     }
@@ -710,17 +1246,96 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
         .into_iter()
         .map(|(key, value)| (key, value.report()))
         .collect::<BTreeMap<_, _>>();
+    let attempted_failed_bytes = failed_connect_measures
+        .into_iter()
+        .map(|(key, value)| (key, value.report()))
+        .collect::<BTreeMap<_, _>>();
     totals.extend(usage_totals(calls.iter().map(|c| &c["usage"])));
+    let tool_accounting = tool_results(db, work)?;
     let sources = coverage
         .into_iter()
         .map(|(reference, ranges)| ranges.report(reference))
         .collect::<Vec<_>>();
-    Ok(
-        json!({"work":work,"work_reference":activity.reference.handle(),"call_count":calls.len(),"states":states,"actors":actors,
-        "verified_completed_inputs":verified,"calls_without_verified_input":calls.len()-verified,
-        "first_call_created":first,"last_call_updated":last,"recorded_call_span_seconds":last.zip(first).map(|(b,a)|b-a),
-        "events_by_kind":events,"effects_by_state":effects,"decision_revisions_by_kind":revisions,
-        "totals":totals,"tool_results":tool_results(db,work)?,"verified_component_json_bytes":component_bytes,
-        "verified_image_bytes_with_repeats":raw_image_bytes,"text_sources":sources,"reasoning_receipts":reasoning_receipts(&calls),"calls":calls}),
-    )
+    let recorded_call_span_seconds = last
+        .zip(first)
+        .and_then(|(b, a)| b.checked_sub(a))
+        .filter(|&s| s >= 0);
+    let recorded_call_span_ms = recorded_call_span_seconds
+        .and_then(|s| u64::try_from(s).ok())
+        .and_then(|s| s.checked_mul(1000));
+    let verified_image_report = verified_image_bytes.report();
+    let lead_excerpt_report = lead_excerpt_bytes.report();
+    let verified_input_status = verified_image_bytes.status();
+    let cost_measure = &totals["actual_cost_microusd"];
+    let billed_cost_usd = json!({
+        "sum": cost_measure["sum"].as_u64().map(|micro| micro as f64 / 1_000_000.0),
+        "actual_cost_microusd": cost_measure,
+        "reported": &cost_measure["reported"],
+        "missing": &cost_measure["missing"],
+        "complete": &cost_measure["complete"],
+        "status": &cost_measure["status"],
+    });
+    let units = json!({
+        "raw_bytes": {
+            "prompt_bytes": &totals["prompt_bytes"],
+            "request_bytes": &totals["request_bytes"],
+            "response_schema_bytes": &totals["response_schema_bytes"],
+            "attempted_failed_bytes": &attempted_failed_bytes,
+            "verified_component_json_bytes": &component_bytes,
+            "verified_component_json_bytes_status": verified_input_status,
+            "verified_image_bytes_with_repeats": &verified_image_report,
+            "lead_excerpt_bytes": &lead_excerpt_report,
+            "tool_scanned_bytes": tool_accounting.scanned_bytes.report(),
+            "tool_fetched_bytes": tool_accounting.fetched_bytes.report(),
+            "tool_output_bytes": tool_accounting.output_bytes.report(),
+        },
+        "provider_tokens": {
+            "input_tokens": &totals["input_tokens"],
+            "cached_input_tokens": &totals["cached_input_tokens"],
+            "cache_write_input_tokens": &totals["cache_write_input_tokens"],
+            "cache_write_30m_input_tokens": &totals["cache_write_30m_input_tokens"],
+            "cache_write_12h_input_tokens": &totals["cache_write_12h_input_tokens"],
+            "output_tokens": &totals["output_tokens"],
+            "reasoning_tokens": &totals["reasoning_tokens"],
+            "total_tokens": &totals["total_tokens"],
+        },
+        "wall_clock_ms": {
+            "provider_calls": &totals["elapsed_ms"],
+            "tool_results": tool_accounting.wall_clock_ms.report(),
+            "recorded_call_span_ms": recorded_call_span_ms,
+        },
+        "billed_cost_usd": billed_cost_usd,
+    });
+    Ok(json!({
+        "work": work,
+        "work_reference": activity.reference.handle(),
+        "call_count": calls.len(),
+        "states": states,
+        "actors": actors,
+        "verified_completed_inputs": verified,
+        "calls_without_verified_input": calls.len() - verified,
+        "first_call_created": first,
+        "last_call_updated": last,
+        "recorded_call_span_seconds": recorded_call_span_seconds,
+        "events_by_kind": events,
+        "effects_by_state": effects,
+        "decision_revisions_by_kind": revisions,
+        "units": units,
+        "external_and_unmeasured": {
+            "tool_api_billing": "unknown",
+            "provider_session_storage": "unknown",
+        },
+        "totals": totals,
+        "attempted_failed_bytes": attempted_failed_bytes,
+        "tool_results": tool_accounting.by_tool,
+        "verified_component_json_bytes": component_bytes,
+        "verified_component_json_bytes_status": verified_input_status,
+        "verified_image_bytes_with_repeats": (verified_image_bytes.reported > 0).then_some(verified_image_bytes.sum),
+        "verified_image_bytes_with_repeats_status": verified_input_status,
+        "verified_image_bytes": verified_image_report,
+        "lead_excerpt_bytes": lead_excerpt_report,
+        "text_sources": sources,
+        "reasoning_receipts": reasoning_receipts(&calls),
+        "calls": calls,
+    }))
 }

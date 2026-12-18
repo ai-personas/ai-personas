@@ -59,7 +59,12 @@ impl ResumePlan {
                     "Participant identity does not match this activity.",
                 ));
             }
-            if resume_block(&part).is_some() || decision_in_flight(db, work, &part.persona)? {
+            let retired = store::head(db, "persona", &part.persona)?
+                .is_some_and(|p| p.body["lifecycle"].as_str() == Some("retired"));
+            if retired
+                || resume_block(&part).is_some()
+                || decision_in_flight(db, work, &part.persona)?
+            {
                 other_participants += 1;
             } else {
                 members.push(Member {

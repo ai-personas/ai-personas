@@ -17,7 +17,6 @@ pub mod colab_ui;
 mod local_llm_ui;
 mod providers;
 mod helpers;
-mod journal;
 pub(crate) mod mesh;
 mod theme;
 mod design;
@@ -44,8 +43,8 @@ fn parse_operator(value: &str) -> Result<String, String> {
 )]
 struct Options {
     /// Open this workspace folder instead of the library.
-    #[arg(long, visible_alias = "state-root", value_name = "DIR")]
-    progress: Option<PathBuf>,
+    #[arg(long = "state-root", visible_alias = "progress", value_name = "DIR")]
+    state_root: Option<PathBuf>,
     /// Local author name for numerical workspace actions in this window.
     #[arg(long, default_value = "user", value_parser = parse_operator)]
     operator: String,
@@ -58,23 +57,47 @@ struct Options {
 }
 pub fn run() -> eframe::Result {
     let mut options = Options::parse();
-    if options.progress.is_none() && options.files.is_empty() && options.paths.len() == 1 {
-        let candidate = journal::expand(&options.paths[0]);
+    if options.state_root.is_none() && options.files.is_empty() && options.paths.len() == 1 {
+        let candidate = helpers::expand(&options.paths[0]);
         if candidate.is_dir() && candidate.join("neural.sqlite").is_file() {
-            options.progress = Some(candidate);
+            options.state_root = Some(candidate);
             options.paths.clear();
         }
     }
-    options.progress = options.progress.map(|p| journal::expand(&p));
+    options.state_root = options.state_root.map(|p| helpers::expand(&p));
     options.files.append(&mut options.paths);
+    let inherited_inner_size = std::env::var("AI_PERSONAS_INHERIT_INNER_SIZE")
+        .ok()
+        .and_then(|raw| {
+            let (w, h) = raw.split_once('x')?;
+            let w = w.trim().parse::<f32>().ok()?;
+            let h = h.trim().parse::<f32>().ok()?;
+            (w.is_finite() && h.is_finite() && w >= 780.0_f32 && h >= 560.0_f32).then_some([w, h])
+        });
+    let inherited_maximized = std::env::var("AI_PERSONAS_INHERIT_MAXIMIZED")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let inherited_fullscreen = std::env::var("AI_PERSONAS_INHERIT_FULLSCREEN")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Persona Studio")
+        .with_icon(
+            eframe::icon_data::from_png_bytes(include_bytes!("art/studio-mark.png"))
+                .expect("embedded Studio icon"),
+        )
+        .with_inner_size(inherited_inner_size.unwrap_or([1440.0_f32, 900.0_f32]))
+        .with_min_inner_size([780.0_f32, 560.0_f32])
+        .with_app_id("org.ai-personas.desktop");
+    if inherited_maximized {
+        viewport = viewport.with_maximized(true);
+    }
+    if inherited_fullscreen {
+        viewport = viewport.with_fullscreen(true);
+    }
     let native = eframe::NativeOptions {
         depth_buffer: 24,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Persona Studio")
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("art/studio-mark.png")).expect("embedded Studio icon"))
-            .with_inner_size([1440.0_f32, 900.0_f32])
-            .with_min_inner_size([780.0_f32, 560.0_f32])
-            .with_app_id("org.ai-personas.desktop"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -82,8 +105,16 @@ pub fn run() -> eframe::Result {
         native,
         Box::new(move |cc| {
             design::init_gl_renderer(cc.gl.as_deref());
+            if inherited_maximized {
+                cc.egui_ctx
+                    .send_viewport_cmd(eframe::egui::ViewportCommand::Maximized(true));
+            }
+            if inherited_fullscreen {
+                cc.egui_ctx
+                    .send_viewport_cmd(eframe::egui::ViewportCommand::Fullscreen(true));
+            }
             let app: Box<dyn eframe::App> =
-                Box::new(start::App::new(cc, options.progress, options.operator));
+                Box::new(start::App::new(cc, options.state_root, options.operator));
             Ok(Box::new(file_desk::Host::new(app, cc, options.files)))
         }),
     )

@@ -232,7 +232,7 @@ fn looks_like_text_bytes(sample: &[u8]) -> bool {
     ctrl == 0 || (sample.len() >= 50 && ctrl * 50 < sample.len())
 }
 
-pub(crate) fn decode_latin1_fallback(bytes: &[u8]) -> String {
+fn decode_latin1_fallback(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         let ch = match b {
@@ -338,6 +338,15 @@ pub trait RenderedView: Send {
     fn find_next(&mut self) {}
     fn find_prev(&mut self) {}
     fn find_status(&self) -> Option<(usize, usize)> {
+        None
+    }
+    fn find_matches_capped(&self) -> bool {
+        false
+    }
+    /// Returns a concise notice when this view omits, truncates, downscales, or
+    /// partially parses content so hosting shells can display an always-visible
+    /// amber honesty banner.
+    fn truncation_notice(&self) -> Option<String> {
         None
     }
     fn set_hosted_chrome(&mut self, _hosted: bool) {}

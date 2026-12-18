@@ -299,21 +299,26 @@ impl Form {
         } else {
             app.work_name(&work)
         };
+        let paused_scopes = app.paused_controls_for_target(
+            &work,
+            targets.get(selected).map(|t| t.choice.person.as_str()),
+        );
         Self {
             title,
             targets,
             selected,
-            start_runner_now: true,
+            start_runner_now: paused_scopes.is_empty(),
         }
     }
 
     pub(super) fn review(app: &App, choice: Choice) -> Option<Self> {
         let record = choice.current(app)?;
+        let paused_scopes = app.paused_controls_for_target(&choice.work, Some(&choice.person));
         Some(Self {
             title: app.work_name(&choice.work),
             targets: vec![Target::new(app, record, choice)],
             selected: 0,
-            start_runner_now: true,
+            start_runner_now: paused_scopes.is_empty(),
         })
     }
 

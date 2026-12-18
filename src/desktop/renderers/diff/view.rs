@@ -494,6 +494,11 @@ impl DiffView {
             self.render_summary_strip(ui, p, dark, actions);
             ui.add_space(6.0_f32);
         }
+        if self.truncated && !shell::shell_truncation_banner_active(ui.ctx()) {
+            if let Some(msg) = self.truncation_notice() {
+                crate::desktop::renderers::chrome_kit::amber_notice_banner(ui, &msg);
+            }
+        }
 
         let find_top_inset = if !self.show_toolbar {
             shell::hud_safe_zones(ui.ctx()).top_right_inset
@@ -868,13 +873,25 @@ impl DiffView {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let copy_tip = if self.truncated {
+                            "Copy loaded diff (truncated at 16 MiB)"
+                        } else {
+                            "Copy complete unified diff"
+                        };
                         if ui
                             .small_button("Copy patch")
-                            .on_hover_text("Copy complete unified diff")
+                            .on_hover_text(copy_tip)
                             .clicked()
                         {
                             ui.ctx().copy_text(self.source.clone());
-                            actions.push(ShellAction::Toast("Copied diff to clipboard".into()));
+                            actions.push(ShellAction::Toast(
+                                if self.truncated {
+                                    "Copied loaded diff (truncated at 16 MiB) to clipboard"
+                                } else {
+                                    "Copied diff to clipboard"
+                                }
+                                .into(),
+                            ));
                         }
                     });
                 });
@@ -3383,6 +3400,21 @@ impl RenderedView for DiffView {
             Some((0, 0))
         } else {
             Some((self.active_match.saturating_add(1), self.matches.len()))
+        }
+    }
+
+    fn find_matches_capped(&self) -> bool {
+        self.matches_capped
+    }
+
+    fn truncation_notice(&self) -> Option<String> {
+        if self.truncated {
+            Some(
+                "Showing first 16 MiB of diff — file counts, hunks, and Copy patch reflect only the loaded prefix."
+                    .to_owned(),
+            )
+        } else {
+            None
         }
     }
 

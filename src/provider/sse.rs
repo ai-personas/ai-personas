@@ -63,7 +63,6 @@ struct FastOutputTextDelta<'a> {
     #[serde(default)]
     logprobs: Option<EmptyArray>,
     #[allow(dead_code)]
-    #[allow(dead_code)]
     #[serde(default)]
     obfuscation: Option<&'a str>,
 }
@@ -1697,9 +1696,8 @@ impl Collector {
             return;
         }
         if let Some(selected) = &self.response {
-            let clean = super::chat_completions::streaming_carrier_json_tail(selected)
-                .unwrap_or(selected);
-            carrier.projection.terminal(clean);
+            let clean = super::chat_completions::normalize_carrier_json(selected);
+            carrier.projection.terminal(&clean);
             return;
         }
         let Some(changed) = carrier.changed_item.take() else { return };
@@ -1996,7 +1994,7 @@ fn item_kind(value: &Value) -> Result<Kind> {
     }
 }
 fn decision_call_id(value: &Value) -> Result<&str> {
-    if string(value, "name")? != super::decision_grammar::TOOL {
+    if string(value, "name")? != super::DECISION_TOOL {
         return Err(protocol("unexpected_custom_tool"));
     }
     wire_id(value, "call_id")
@@ -2195,7 +2193,7 @@ fn usage(value: Option<&Value>, relax_openrouter: bool) -> Result<Usage> {
     if let (Some(cached), Some(input)) = (result.cached_input_tokens, result.input_tokens) {
         if cached > input {
             if relax_openrouter {
-                result.cached_input_tokens = Some(input);
+                result.cached_input_tokens = None;
             } else {
                 return Err(protocol("cached_tokens_exceed_input"));
             }

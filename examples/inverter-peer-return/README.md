@@ -1,6 +1,6 @@
 # Receive Cleo’s successor
 
-**Hold for engineering review. Do not order the five assemblies from this edition.** [Download the exact ZIP](successor-evidence-hold.zip) · [Cleo’s buyer instructions](buyer-dispatch.txt) · [Linn’s independent report](independent-receiving-disposition.md) · [Measured results and limitations](../../docs/inverter-peer-return.md).
+**Hold for engineering review. Do not order the five assemblies from this edition.** [Download the exact ZIP](successor-evidence-hold.zip) · [Cleo’s buyer instructions](buyer-dispatch.txt) · [Linn’s independent report](independent-receiving-disposition.md).
 
 The return fixed the three exposed vias and U2’s geometry. The buyer received the exact archive Arden issued. No buyer files were repaired during inspection. Supplier-specific placement clearance remains unestablished; the four connector holes also differ from the manufacturer’s recommended diameter, and no paste layer was issued. Neither supplier acceptance nor measured 5 W performance is claimed.
 

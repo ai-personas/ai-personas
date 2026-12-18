@@ -98,11 +98,12 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
         if to == actor
             || member.body["work"] != *work
             || member.body["persona"] != *to
+            || member.body["accepted"] != true
             || member.body["declined"] == true
             || member.body["departure"].is_string()
         {
             return Err(failure(
-                "Choose another invited participant who has not declined or departed",
+                "Choose another accepted participant who has not declined or departed",
             ));
         }
         if member.body["closed_by_activity"].is_string()
@@ -275,7 +276,7 @@ pub(super) fn ownership(
                 o.reference.handle(),
                 json!({
                     "state": "unowned",
-                    "follow_through_gap": false,
+                    "follow_through_gap": unfinished(b),
                     "responsible": null,
                     "original_author": b["original_author"],
                     "departure": b["released_by_departure"],

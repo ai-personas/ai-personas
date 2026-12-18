@@ -19,7 +19,7 @@ fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> CliResult<T> {
     about = "Explicit, transactional local AI Personas application"
 )]
 struct Cli {
-    /// State directory (required for neural subcommands). Relative paths and symlinks resolve to the actual directory.
+    /// State directory (required for neural subcommands; optional for manifest). Relative paths and symlinks resolve to the actual directory.
     #[arg(long, global = true)]
     state_root: Option<PathBuf>,
     /// Operator attribution, never persona authorship or proof of external authentication.
@@ -219,7 +219,10 @@ enum ColabCommand {
             value_parser = clap::value_parser!(u16).range(1..=65535)
         )]
         port: u16,
-        /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable.
+        /// Allow falling back from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable (default: false).
+        #[arg(long, conflicts_with = "strict_accelerator")]
+        allow_low_tier_fallback: bool,
+        /// Enforce strict high-end Colab accelerator selection without T4/CPU fallback (default; accepted for compatibility).
         #[arg(long)]
         strict_accelerator: bool,
     },
@@ -284,6 +287,8 @@ enum Command {
         #[arg(long, requires = "package")]
         compare: Option<PathBuf>,
     },
+    /// Emit the canonical Ten Studio Box Labels deployment manifest (optionally inspecting --state-root read-only).
+    Manifest,
     /// Forward-only editable persona networks with indexed state and direct inference.
     Neural {
         /// Stable identity for retrying an operator action with exactly the same content.
@@ -840,27 +845,25 @@ fn parse_colab_accelerator(
     }
     if let Some(raw) = tpu {
         let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
-            (format!(
-                "Unknown Colab TPU '{raw}'. Supported TPUs: v5e1, v6e1."
-            ))
+            format!("Unknown Colab TPU '{raw}'. Supported TPUs: v5e1, v6e1.")
         })?;
         if !accel.is_tpu() {
-            return Err((format!(
+            return Err(format!(
                 "'{raw}' is not a Google Colab TPU accelerator. Use --gpu for GPUs/CPU or pass v5e1 / v6e1 to --tpu."
-            )));
+            ));
         }
         return Ok(accel);
     }
     if let Some(raw) = gpu {
         let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
-            (format!(
+            format!(
                 "Unknown Colab GPU '{raw}'. Supported GPUs: t4, l4, g4, a100, h100 (or cpu)."
-            ))
+            )
         })?;
         if accel.is_tpu() {
-            return Err((format!(
+            return Err(format!(
                 "'{raw}' is a Google Colab TPU accelerator. Pass it via --tpu instead of --gpu."
-            )));
+            ));
         }
         return Ok(accel);
     }
@@ -874,9 +877,7 @@ fn parse_colab_auth_mode(
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(ColabAuthMode::OAuth2),
         Some(v) => ColabAuthMode::parse(v).ok_or_else(|| {
-            (format!(
-                "Unknown Colab auth mode '{v}'. Supported modes: oauth2, adc."
-            ))
+            format!("Unknown Colab auth mode '{v}'. Supported modes: oauth2, adc.")
         }),
     }
 }
@@ -888,9 +889,9 @@ fn parse_colab_engine(
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(ColabServingEngine::Auto),
         Some(v) => ColabServingEngine::parse(v).ok_or_else(|| {
-            (format!(
+            format!(
                 "Unknown Colab serving engine '{v}'. Supported engines: auto, llama_server, vllm, sglang, vllm_tpu, sglang_jax, ollama."
-            ))
+            )
         }),
     }
 }
@@ -1983,20 +1984,14 @@ where
     F: std::future::Future<Output = T>,
 {
     if let Some(sig) = ai_personas::process_control::signal() {
-        return Err((format!(
-            "Cancelled {action} ({sig})."
-        )));
+        return Err(format!("Cancelled {action} ({sig})."));
     }
     tokio::select! {
         biased;
-        sig = await_until_signal() => Err((format!(
-            "Cancelled {action} ({sig})."
-        ))),
+        sig = await_until_signal() => Err(format!("Cancelled {action} ({sig}).")),
         val = fut => {
             if let Some(sig) = ai_personas::process_control::signal() {
-                return Err((format!(
-                    "Cancelled {action} ({sig})."
-                )));
+                return Err(format!("Cancelled {action} ({sig})."));
             }
             Ok(val)
         }
@@ -2099,10 +2094,10 @@ async fn resolve_colab_start_model(
                                 .map(|s| s.quant.as_str())
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            (format!(
+                            format!(
                                 "Quantization '{}' not found in Hugging Face repo '{repo}'. Available quants: {available}.",
                                 requested_quant.unwrap_or("GGUF")
-                            ))
+                            )
                         })?;
                     let id = explicit_model
                         .filter(|m| !m.eq_ignore_ascii_case(repo))
@@ -2111,9 +2106,9 @@ async fn resolve_colab_start_model(
                     return Ok((id, Some(spec.hf_repo), Some(spec.hf_file)));
                 }
                 if engine == ColabServingEngine::LlamaServer || accel.is_cpu() {
-                    return Err((format!(
+                    return Err(format!(
                         "No single-file GGUF found in Hugging Face repo '{repo}'."
-                    )));
+                    ));
                 }
             }
         }
@@ -2148,10 +2143,10 @@ async fn resolve_colab_start_model(
                                                 .map(|s| s.quant.as_str())
                                                 .collect::<Vec<_>>()
                                                 .join(", ");
-                                            (format!(
+                                            format!(
                                                 "Quantization '{}' not found in Hugging Face repo '{repo}'. Available quants: {available}.",
                                                 requested_quant.unwrap_or("GGUF")
-                                            ))
+                                            )
                                         })?;
                                 let id = explicit_model
                                     .filter(|m| !m.eq_ignore_ascii_case(repo))
@@ -2161,7 +2156,7 @@ async fn resolve_colab_start_model(
                             }
                         }
                     }
-                    return Err((st_err));
+                    return Err(st_err);
                 }
             }
         }
@@ -2225,16 +2220,16 @@ async fn resolve_colab_start_model(
                         if engine == ColabServingEngine::Auto {
                             safetensors_err = Some(err);
                         } else {
-                            return Err((err));
+                            return Err(err);
                         }
                     }
                 }
             }
             if engine.is_vllm_or_sglang() {
-                return Err((format!(
+                return Err(format!(
                     "Engine '{}' requires a Hugging Face safetensors repo without a GGUF ':QUANT' suffix (got '{sel}').",
                     engine.label()
-                )));
+                ));
             }
             let found = race_with_signal(
                 local_llm::inspect_huggingface_repo(sel),
@@ -2250,10 +2245,10 @@ async fn resolve_colab_start_model(
                             .map(|s| s.quant.as_str())
                             .collect::<Vec<_>>()
                             .join(", ");
-                        (format!(
+                        format!(
                             "Quantization '{}' not found in Hugging Face repo '{repo_part}'. Available quants: {available}.",
                             requested_quant.unwrap_or("GGUF")
-                        ))
+                        )
                     })?;
                 return Ok((spec.model_id, Some(spec.hf_repo), Some(spec.hf_file)));
             }
@@ -2262,9 +2257,9 @@ async fn resolve_colab_start_model(
                     || engine.is_vllm_or_sglang())
             {
                 if let Some(err) = safetensors_err {
-                    return Err((format!(
+                    return Err(format!(
                         "No single-file GGUF or safetensors weights found in Hugging Face repo '{repo_part}': {err}"
-                    )));
+                    ));
                 }
                 local_llm::validate_hf_repo(repo_part).map_err(|e| e.to_string())?;
                 let spec = race_with_signal(
@@ -2276,13 +2271,13 @@ async fn resolve_colab_start_model(
                 let preset = preset_from_hf_safetensors(&spec);
                 return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
             }
-            return Err((format!(
+            return Err(format!(
                 "No single-file GGUF found in Hugging Face repo '{repo_part}'."
-            )));
+            ));
         }
-        return Err((format!(
+        return Err(format!(
             "Unknown Colab model '{sel}'. Run `ai-personas colab models` to list models, pass `auto`, or pass a Hugging Face owner/repo[:QUANT] or --hf-repo."
-        )));
+        ));
     }
     if engine == ColabServingEngine::Ollama {
         return Ok(("qwen2.5:7b".to_owned(), None, None));
@@ -2290,10 +2285,10 @@ async fn resolve_colab_start_model(
     if engine.auto_prefers_safetensors_preset(accel) {
         let chosen = colab_cli::default_preset_for_accelerator(accel, high_mem, engine)
             .ok_or_else(|| {
-                (format!(
+                format!(
                     "No curated vLLM/SGLang/TPU preset model is available for Google Colab {}.",
                     accel.display_label(high_mem)
-                ))
+                )
             })?;
         return Ok((chosen.model_id, Some(chosen.hf_repo), chosen.hf_file));
     }
@@ -2308,10 +2303,10 @@ async fn resolve_colab_start_model(
         .find(|m| m.is_suggested_best)
         .or_else(|| ranked.iter().find(|m| m.estimate.fit.runnable()))
         .ok_or_else(|| {
-            (format!(
+            format!(
                 "No runnable model fits Google Colab {}",
                 accel.display_label(high_mem)
-            ))
+            )
         })?;
     Ok((
         chosen.spec.model_id.clone(),
@@ -2544,9 +2539,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                             .await
                             .map_err(|e| e.to_string())?;
                         if found.is_empty() {
-                            return Err((format!(
+                            return Err(format!(
                                 "No single-file GGUF found in Hugging Face repo '{repo_part}'."
-                            )));
+                            ));
                         }
                         local_llm::catalog::select_repo_quant(&found, requested_quant).ok_or_else(
                             || {
@@ -2555,16 +2550,16 @@ async fn run(cli: Cli) -> CliResult<()> {
                                     .map(|s| s.quant.as_str())
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                (format!(
+                                format!(
                                     "Quantization '{}' not found in Hugging Face repo '{repo_part}'. Available quants: {available}.",
                                     requested_quant.unwrap_or("GGUF")
-                                ))
+                                )
                             },
                         )?
                     } else {
-                        return Err((format!(
+                        return Err(format!(
                             "Unknown local model '{sel}'. Run `ai-personas local-llm models` to list available models or pass a Hugging Face owner/repo[:QUANT]."
-                        )));
+                        ));
                     }
                 } else {
                     let ranked = local_llm::rank_models_for_hardware(&hw, &[], None);
@@ -2693,9 +2688,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     (auth, bin_path, ssh_available)
                 })
                 .await
-                .map_err(|e| {
-                    (format!("colab auth probe failed: {e}"))
-                })?;
+                .map_err(|e| format!("colab auth probe failed: {e}"))?;
                 if json {
                     return emit(&serde_json::json!({
                         "auth": auth,
@@ -2734,9 +2727,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     (status, bin_path, ssh_available)
                 })
                 .await
-                .map_err(|e| {
-                    (format!("colab login task failed: {e}"))
-                })?;
+                .map_err(|e| format!("colab login task failed: {e}"))?;
                 let status = status.map_err(|e| e.to_string())?;
                 if json {
                     return emit(&serde_json::json!({
@@ -2768,7 +2759,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let active_state = colab_cli::load_colab_state();
                 tokio::task::spawn_blocking(move || cli_bridge::logout(bin_override.as_deref()))
                     .await
-                    .map_err(|e| (format!("colab logout failed: {e}")))?
+                    .map_err(|e| format!("colab logout failed: {e}"))?
                     .map_err(|e| e.to_string())?;
                 let mut warnings = Vec::new();
                 if let Some(ref st) = active_state {
@@ -2811,9 +2802,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                         (installed, version, ssh_available)
                     })
                     .await
-                    .map_err(|e| {
-                        (format!("colab install task failed: {e}"))
-                    })?;
+                    .map_err(|e| format!("colab install task failed: {e}"))?;
                 let installed_path = installed.map_err(|e| e.to_string())?;
                 if json {
                     return emit(&serde_json::json!({
@@ -2854,9 +2843,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     cli_bridge::probe_usage(bin_override.as_deref(), auth_mode)
                 })
                 .await
-                .map_err(|e| {
-                    (format!("colab usage probe failed: {e}"))
-                })?
+                .map_err(|e| format!("colab usage probe failed: {e}"))?
                 .map_err(|e| e.to_string())?;
                 let estimated_hours_remaining = if usage.consumption_rate_hourly > 0.0 {
                     Some(usage.balance_compute_units / usage.consumption_rate_hourly)
@@ -2914,9 +2901,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     (bin_path, cli_version, ssh_available)
                 })
                 .await
-                .map_err(|e| {
-                    (format!("colab environment check failed: {e}"))
-                })?;
+                .map_err(|e| format!("colab environment check failed: {e}"))?;
                 if json {
                     let mut catalog_entries = Vec::new();
                     for accel in ColabAccelerator::ALL {
@@ -3008,11 +2993,11 @@ async fn run(cli: Cli) -> CliResult<()> {
                 }
                 let engine = parse_colab_engine(engine.as_deref())?;
                 if !engine.supports_accelerator(accel) {
-                    return Err((format!(
+                    return Err(format!(
                         "Serving engine '{}' does not support Google Colab {}.",
                         engine.label(),
                         accel.display_label(effective_high_mem)
-                    )));
+                    ));
                 }
                 let search_trimmed = search
                     .as_deref()
@@ -3073,7 +3058,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                                 ),
                             }
                         };
-                        return Err((err_msg));
+                        return Err(err_msg);
                     }
                     (gguf_vec, st_vec)
                 } else if let Some(q) = search_trimmed {
@@ -3102,7 +3087,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                             (Vec::new(), s.iter().map(preset_from_hf_safetensors).collect())
                         }
                         (Some(Err(e)), _) | (_, Some(Err(e))) => {
-                            return Err((e));
+                            return Err(e);
                         }
                         (None, None) => (Vec::new(), Vec::new()),
                     }
@@ -3134,7 +3119,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                             (Vec::new(), s.iter().map(preset_from_hf_safetensors).collect())
                         }
                         (Some(Err(e)), _) | (_, Some(Err(e))) => {
-                            return Err((e));
+                            return Err(e);
                         }
                         (None, None) => (Vec::new(), Vec::new()),
                     }
@@ -3275,9 +3260,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     )
                 })
                 .await
-                .map_err(|e| {
-                    (format!("colab sessions list failed: {e}"))
-                })?
+                .map_err(|e| format!("colab sessions list failed: {e}"))?
                 .map_err(|e| e.to_string())?;
                 let live = load_live_colab_state();
                 if json {
@@ -3303,6 +3286,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                 hf_repo,
                 hf_file,
                 port,
+                allow_low_tier_fallback,
                 strict_accelerator,
             } => {
                 let accel = parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?;
@@ -3320,11 +3304,11 @@ async fn run(cli: Cli) -> CliResult<()> {
                 }
                 let engine = parse_colab_engine(engine.as_deref())?;
                 if !engine.supports_accelerator(accel) {
-                    return Err((format!(
+                    return Err(format!(
                         "Serving engine '{}' does not support Google Colab {}.",
                         engine.label(),
                         accel.display_label(effective_high_mem)
-                    )));
+                    ));
                 }
                 let auth_mode = parse_colab_auth_mode(auth_mode.as_deref())?;
                 let session_name = session
@@ -3351,9 +3335,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     )
                     .await?;
                 if let Some(sig) = ai_personas::process_control::signal() {
-                    return Err((format!(
-                        "Cancelled starting Google Colab ({sig})."
-                    )));
+                    return Err(format!("Cancelled starting Google Colab ({sig})."));
                 }
                 let req = ColabStartRequest {
                     model_id: resolved_model_id,
@@ -3367,7 +3349,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     colab_binary,
                     port,
                     auto_stop_on_exit: false,
-                    allow_low_tier_fallback: !strict_accelerator,
+                    allow_low_tier_fallback: allow_low_tier_fallback && !strict_accelerator,
                 };
                 let (cancel, cancel_guard) = LocalLlmSignalCancelGuard::spawn();
                 let state = ensure_colab_running(
@@ -3468,9 +3450,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     colab_cli::probe_auth(bin_arg, effective_auth_mode)
                 })
                 .await
-                .map_err(|e| {
-                    (format!("colab auth probe failed: {e}"))
-                })?;
+                .map_err(|e| format!("colab auth probe failed: {e}"))?;
                 if json {
                     return emit(&serde_json::json!({
                         "endpoint": endpoint,
@@ -3487,9 +3467,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     stop_colab_session_detailed(stop_remote_vm)
                 })
                 .await
-                .map_err(|e| {
-                    (format!("colab stop task failed: {e}"))
-                })?
+                .map_err(|e| format!("colab stop task failed: {e}"))?
                 .map_err(|e| e.to_string())?;
                 if json {
                     return emit(&serde_json::json!({
@@ -3516,6 +3494,25 @@ async fn run(cli: Cli) -> CliResult<()> {
         Command::WasiWorker => {
             return ai_personas::neural::commands::wasi_worker().map_err(|e| e.to_string());
         }
+        Command::Manifest => {
+            let value = if let Some(root) = cli.state_root.as_deref() {
+                if root.join("neural.sqlite").is_file() {
+                    let resolved = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                    let db = ai_personas::neural::store::open_inspection(resolved.as_path())
+                        .map_err(|e| e.to_string())?;
+                    ai_personas::neural::manifest::build(Some(&db), Some(resolved.as_path()))
+                        .map_err(|e| e.to_string())?
+                } else {
+                    let resolved = root.canonicalize().ok();
+                    ai_personas::neural::manifest::build(None, resolved.as_deref().or(Some(root)))
+                        .map_err(|e| e.to_string())?
+                }
+            } else {
+                ai_personas::neural::manifest::build(None, None)
+                    .map_err(|e| e.to_string())?
+            };
+            return emit(&value);
+        }
         Command::Character { package, appraisal, compare } => {
             use ai_personas::persona_model::{Appraisal, FeatureContract, ModelPackage};
             let contract = FeatureContract::standard();
@@ -3537,7 +3534,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             if let Some(path) = compare {
                 let other: ModelPackage = read_json_file(path)?;
                 if other.persona != model.persona {
-                    return Err(("Comparison requires the same persona owner".into()));
+                    return Err("Comparison requires the same persona owner".into());
                 }
                 let comparison = inspect(&other)?;
                 let outputs = &inspected["evaluation"]["outputs"];
