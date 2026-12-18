@@ -87,7 +87,7 @@ Priority: optional
 Architecture: $deb_arch
 Installed-Size: $installed_kb
 Maintainer: AI Personas <5106694+ai-personas@users.noreply.github.com>
-Homepage: https://github.com/ai-personas/ai-personas-runtime
+Homepage: https://github.com/ai-personas/ai-personas
 Depends: libc6, libxkbcommon0, libwayland-client0 | libx11-6, libgl1, libpango-1.0-0, libpangoft2-1.0-0, libharfbuzz0b, libfontconfig1, libglib2.0-0t64 | libglib2.0-0
 Recommends: poppler-utils
 Description: Persona Studio and AI Personas local runtime

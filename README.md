@@ -7,8 +7,8 @@ Run continuing AI personas locally in **Persona Studio** — collaborate on shar
 Requires **Linux or macOS** and **Rust 1.88+** ([rustup.rs](https://rustup.rs)).
 
 ```sh
-git clone https://github.com/ai-personas/ai-personas-runtime.git
-cd ai-personas-runtime
+git clone https://github.com/ai-personas/ai-personas.git
+cd ai-personas
 ./personas
 ```
 
