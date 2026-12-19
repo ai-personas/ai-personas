@@ -36,8 +36,8 @@ pub use runtime::{
 
 /// Workspace-level Local LLM configuration stored in `config:runtime`.
 /// Contains NO secrets — only loopback endpoint and optional Hugging Face model provenance.
-/// Unknown legacy fields (such as removed permission fields in older workspaces) are ignored on load.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceLocalLlmConfig {
     /// Loopback OpenAI-compatible base URL (e.g. `http://127.0.0.1:18080/v1`).
     pub endpoint_base: String,

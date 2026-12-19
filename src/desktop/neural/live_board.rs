@@ -1080,20 +1080,6 @@ fn stance_whisper_drives(
             .rev()
             .find(|d| d["invocation"].as_str() == Some(invocation))
         {
-            let from_legacy: Vec<String> = d
-                .get("character_stance")
-                .and_then(|st| st.get("leading_drives"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(journal::clean_axis_label)
-                .filter(|s| !s.is_empty())
-                .take(3)
-                .collect();
-            if !from_legacy.is_empty() {
-                return from_legacy;
-            }
             let from_state: Vec<String> = d
                 .get("character_state")
                 .and_then(|st| st.get("dominant_poles"))

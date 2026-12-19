@@ -135,14 +135,13 @@ fn candidate(db: &Connection, who: Option<&str>, handle: &str) -> Result<Proposa
         ));
     }
     let fields = ["numerical", "prior_numerical", "numerical_change"];
-    if fields.iter().any(|key| body.get(key).is_some())
-        && (fields.iter().any(|key| body.get(key).is_none())
-            || body["numerical"] != numerical_digest
-            || body["prior_numerical"] != json!(prior_numerical_digest)
-            || body["numerical_change"]
-                != json!(prior_numerical_digest
-                    .as_ref()
-                    .map(|p| p != &numerical_digest)))
+    if fields.iter().any(|key| body.get(key).is_none())
+        || body["numerical"] != numerical_digest
+        || body["prior_numerical"] != json!(prior_numerical_digest)
+        || body["numerical_change"]
+            != json!(prior_numerical_digest
+                .as_ref()
+                .map(|p| p != &numerical_digest))
     {
         return Err(failure(
             "Candidate numerical fingerprints differ from its character packages",
@@ -432,7 +431,7 @@ pub(super) fn resolve(db: &Connection, who: Option<&str>, reference: &str) -> Re
     }
     let event: Value = store::object(db, &digest)?;
     let original = accepted(db, owner, call, true)?;
-    let observed = original.snapshot.observation_through.unwrap_or(original.snapshot.cursor);
+    let observed = original.snapshot.observation_through;
     if meta["work"] != original.snapshot.work || sequence <= observed {
         return Err(failure("The model switch must follow its authorizing input in the same activity"));
     }
@@ -477,7 +476,6 @@ pub(super) fn resolve(db: &Connection, who: Option<&str>, reference: &str) -> Re
         "prior_numerical",
         "numerical_change",
     ];
-    let has_fingerprints = fingerprint_keys.iter().any(|k| event.get(k).is_some());
     if writer != call
         || old.body["id"] != owner
         || next.body["id"] != owner
@@ -485,9 +483,8 @@ pub(super) fn resolve(db: &Connection, who: Option<&str>, reference: &str) -> Re
         || next.body["epoch"] != epoch
         || old.body["model"] != json!(snap.model)
         || old.body["epoch"] != snap.epoch
-        || (has_fingerprints && fingerprint_keys.iter().any(|k| event.get(k).is_none()))
-        || (event.get("previous_package").is_some()
-            && event["previous_package"] != json!(snap.model))
+        || fingerprint_keys.iter().any(|k| event.get(k).is_none())
+        || event["previous_package"] != json!(snap.model)
         || event["epoch"] != epoch
         || serde_json::to_value(&decision)? != serde_json::to_value(&recorded)?
     {
@@ -562,12 +559,9 @@ pub(super) fn resolve(db: &Connection, who: Option<&str>, reference: &str) -> Re
         .map(|p| p.numerical_digest(&contract).map_err(failure))
         .transpose()?;
     let numerical = after.numerical_digest(&contract).map_err(failure)?;
-    if (event.get("numerical").is_some()
-        || event.get("prior_numerical").is_some()
-        || event.get("numerical_change").is_some())
-        && (event["numerical"] != numerical
-            || event["prior_numerical"] != json!(previous)
-            || event["numerical_change"] != json!(previous.as_ref().map(|p| p != &numerical)))
+    if event["numerical"] != numerical
+        || event["prior_numerical"] != json!(previous)
+        || event["numerical_change"] != json!(previous.as_ref().map(|p| p != &numerical))
     {
         return Err(failure(
             "Model change numerical fingerprints differ from the retained packages",

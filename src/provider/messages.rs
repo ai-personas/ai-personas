@@ -215,7 +215,6 @@ pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &st
     Ok(body)
 }
 
-/// Older receipts keep the parsed tool input but cannot establish its original byte encoding.
 pub(super) fn retained_decision_matches(items: &Value, expected: &[u8]) -> Option<bool> {
     let Some(output) = items["terminal_output"].as_array() else { return Some(false) };
     let mut calls = output.iter().filter(|block| block["type"] == "tool_use");
@@ -230,7 +229,11 @@ pub(super) fn retained_decision_matches(items: &Value, expected: &[u8]) -> Optio
     {
         return Some(false);
     }
-    items.get("decision_input_sha256").map(|hash| *hash == digest(expected))
+    Some(
+        items
+            .get("decision_input_sha256")
+            .is_some_and(|hash| *hash == digest(expected)),
+    )
 }
 
 pub(super) enum Stream {

@@ -29,7 +29,7 @@ impl Transport for ReqwestTransport {
     ) -> BoxFuture<'_, Result<CatalogResponse, Failure>> {
         Box::pin(async move {
             use reqwest::header::{HeaderValue, CONTENT_ENCODING, CONTENT_TYPE};
-            if !secret_valid(&bearer, 16_384) {
+            if !secret_valid(&bearer) {
                 return Err(Failure::InvalidCredential);
             }
             let mut authorization = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))

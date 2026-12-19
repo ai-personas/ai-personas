@@ -189,7 +189,6 @@ impl Window {
                 }
             });
             let unverified = count("unverified_decisions");
-            let legacy = count("legacy_decisions");
             let incomplete = count("unverified_receipts");
             let unknown = count("unattributed_files");
             if incomplete > 0 || unknown > 0 {
@@ -215,19 +214,6 @@ impl Window {
                         ))
                         .size(theme::SMALL_TEXT)
                         .color(p.ink_on(theme::ACCENT, p.canvas)),
-                    )
-                    .wrap(),
-                );
-            }
-            if legacy > 0 {
-                ui.add_space(2.0_f32);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{legacy} earlier decisions have a matching input receipt and limited output history."
-                        ))
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted_subtle()),
                     )
                     .wrap(),
                 );

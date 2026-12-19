@@ -143,7 +143,7 @@ def session(root, operator):
 
 def main():
     parser = argparse.ArgumentParser(description="Open a numerical Personas Studio workspace.")
-    parser.add_argument("--state-root", "--progress", dest="root", type=Path)
+    parser.add_argument("--state-root", dest="root", type=Path)
     parser.add_argument("--operator", default="user")
     options = parser.parse_args()
     print("PERSONAS  /  STUDIO")

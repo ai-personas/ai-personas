@@ -473,8 +473,6 @@ impl Coverage {
 fn initial_call_mode(id: &str, state: &str) -> &'static str {
     if id.starts_with("probe-") || state.starts_with("probe_") {
         "blind_twin"
-    } else if id.starts_with("appr-") {
-        "legacy_pre_decision_appraisal"
     } else {
         "decision"
     }
@@ -509,7 +507,6 @@ fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
     let mut ordinary_turns = KindStats::default();
     let mut birth_init = KindStats::default();
     let mut blind_twin = KindStats::default();
-    let mut legacy_appraisals = KindStats::default();
 
     for c in calls {
         if !c.is_failed_connect {
@@ -543,7 +540,6 @@ fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
             CallKind::OrdinaryTurn => ordinary_turns.observe(c),
             CallKind::BirthInit => birth_init.observe(c),
             CallKind::BlindTwin => blind_twin.observe(c),
-            CallKind::LegacyPreDecision => legacy_appraisals.observe(c),
         }
     }
 
@@ -551,12 +547,6 @@ fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
     by_kind.insert("ordinary_turns".to_owned(), ordinary_turns.to_json());
     by_kind.insert("birth_init".to_owned(), birth_init.to_json());
     by_kind.insert("blind_twin".to_owned(), blind_twin.to_json());
-    if legacy_appraisals.count > 0 {
-        by_kind.insert(
-            "legacy_pre_decision_appraisals".to_owned(),
-            legacy_appraisals.to_json(),
-        );
-    }
 
     let mut totals = serde_json::Map::with_capacity(14);
     totals.insert("prompt_bytes".to_owned(), prompt_bytes.report());
@@ -1051,7 +1041,6 @@ pub(super) fn load_activity_2phase(
         "tool_results": {},
         "verified_component_json_bytes": {},
         "verified_tray_measures": {},
-        "verified_image_bytes_with_repeats": Value::Null,
         "verified_image_bytes": Measure::default().report(),
         "text_sources": [],
         "reasoning_receipts": phase1_receipts,
@@ -1448,8 +1437,6 @@ pub(super) fn load_activity_2phase(
                     Some("isolated_character_assessment" | "blind_twin" | "blind_twin_rehearsal")
                 ) {
                     c.mode = "blind_twin";
-                } else if purpose.as_deref() == Some("pre_decision_appraisal") {
-                    c.mode = "legacy_pre_decision_appraisal";
                 } else if matches!(model_type.as_deref(), None | Some("null")) {
                     c.mode = "initialization";
                 }
@@ -1487,7 +1474,7 @@ pub(super) fn load_activity_2phase(
 
     // 2d-2. Populate `verified_component_json_bytes` & per-tray `Measure`s from verified calls' snapshots:
     // prefer `tray_4_receipt.tray_bytes`, falling back to direct byte measurement of
-    // `$.data.tray_1_compass`..`$.data.tray_4_receipt`, and then legacy `context_accounting`.
+    // `$.data.tray_1_compass`..`$.data.tray_4_receipt`.
     const CANONICAL_TRAY_KEYS: [&str; 5] = [
         "tray_1_compass",
         "tray_2_commission",
@@ -1509,12 +1496,6 @@ pub(super) fn load_activity_2phase(
                  THEN json_extract(CAST(bytes AS TEXT), '$.data.tray_4_receipt.tray_bytes') END, \
                  CASE WHEN json_valid(CAST(bytes AS TEXT)) \
                  THEN json_extract(CAST(bytes AS TEXT), '$.data.tray_4_receipt.developer_prefix_bytes') END, \
-                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
-                 THEN json_extract(CAST(bytes AS TEXT), '$.data.developer_prefix_bytes') END, \
-                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
-                 THEN json_extract(CAST(bytes AS TEXT), '$.data.context_accounting.components_serialized_bytes') END, \
-                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
-                 THEN json_extract(CAST(bytes AS TEXT), '$.data.context_accounting.developer_prefix_bytes') END, \
                  CASE WHEN json_valid(CAST(bytes AS TEXT)) AND json_type(CAST(bytes AS TEXT), '$.data.tray_1_compass') IS NOT NULL \
                  THEN length(CAST(json_extract(CAST(bytes AS TEXT), '$.data.tray_1_compass') AS BLOB)) END, \
                  CASE WHEN json_valid(CAST(bytes AS TEXT)) AND json_type(CAST(bytes AS TEXT), '$.data.tray_2_commission') IS NOT NULL \
@@ -1540,9 +1521,6 @@ pub(super) fn load_activity_2phase(
                 if let Ok(Some((
                     tray_bytes_json,
                     tray_dev_prefix,
-                    data_dev_prefix,
-                    legacy_comp_json,
-                    legacy_dev_prefix,
                     t1_direct,
                     t2_direct,
                     t3_direct,
@@ -1554,13 +1532,10 @@ pub(super) fn load_activity_2phase(
                             r.get::<_, Option<String>>(0)?,
                             r.get::<_, Option<i64>>(1)?,
                             r.get::<_, Option<i64>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<i64>>(3)?,
                             r.get::<_, Option<i64>>(4)?,
                             r.get::<_, Option<i64>>(5)?,
-                            r.get::<_, Option<i64>>(6)?,
-                            r.get::<_, Option<i64>>(7)?,
-                            r.get::<_, Option<i64>>(8)?,
-                            r.get::<_, i64>(9)? != 0,
+                            r.get::<_, i64>(6)? != 0,
                         ))
                     })
                     .optional()
@@ -1582,8 +1557,7 @@ pub(super) fn load_activity_2phase(
                     // When `tray_4_receipt.tray_bytes` is absent (or omits any tray) and the
                     // snapshot has externalized `data_refs` written by `store::put`, rehydrate
                     // via `store::object` instead of measuring stripped inline JSON (which
-                    // returns NULL for externalized `context_accounting` and undercounts
-                    // `tray_2_commission` and `tray_3_chosen_pages`).
+                    // undercounts `tray_2_commission` and `tray_3_chosen_pages`).
                     let has_all_trays = [
                         "tray_1_compass",
                         "tray_2_commission",
@@ -1593,9 +1567,7 @@ pub(super) fn load_activity_2phase(
                     .iter()
                     .all(|k| map.contains_key(*k));
                     let needs_dev_prefix = !map.contains_key("developer_prefix_bytes")
-                        && tray_dev_prefix.is_none()
-                        && data_dev_prefix.is_none()
-                        && legacy_dev_prefix.is_none();
+                        && tray_dev_prefix.is_none();
                     if has_data_refs && (!has_all_trays || needs_dev_prefix) {
                         if let Ok(rehydrated) =
                             ai_personas::neural::store::object::<Value>(db, &c.snapshot_digest)
@@ -1633,33 +1605,11 @@ pub(super) fn load_activity_2phase(
                                         }
                                     }
                                 }
-                                if map.is_empty() {
-                                    if let Some(comp_obj) = data
-                                        .get("context_accounting")
-                                        .and_then(|v| v.get("components_serialized_bytes"))
-                                        .and_then(Value::as_object)
-                                    {
-                                        for (k, v) in comp_obj {
-                                            if let Some(n) = v.as_u64() {
-                                                map.insert(k.clone(), n);
-                                            }
-                                        }
-                                    }
-                                }
                                 if !map.contains_key("developer_prefix_bytes") {
                                     if let Some(prefix_bytes) = data
                                         .get("tray_4_receipt")
                                         .and_then(|v| v.get("developer_prefix_bytes"))
                                         .and_then(Value::as_u64)
-                                        .or_else(|| {
-                                            data.get("developer_prefix_bytes")
-                                                .and_then(Value::as_u64)
-                                        })
-                                        .or_else(|| {
-                                            data.get("context_accounting")
-                                                .and_then(|v| v.get("developer_prefix_bytes"))
-                                                .and_then(Value::as_u64)
-                                        })
                                     {
                                         map.insert(
                                             "developer_prefix_bytes".to_owned(),
@@ -1684,28 +1634,9 @@ pub(super) fn load_activity_2phase(
                             }
                         }
                     }
-                    if map.is_empty() {
-                        if let Some(raw_legacy) = legacy_comp_json.as_deref() {
-                            if let Ok(parsed) =
-                                serde_json::from_str::<BTreeMap<String, u64>>(raw_legacy)
-                            {
-                                map.extend(parsed);
-                            } else if let Ok(Value::Object(obj)) =
-                                serde_json::from_str::<Value>(raw_legacy)
-                            {
-                                for (k, v) in obj {
-                                    if let Some(n) = v.as_u64() {
-                                        map.insert(k, n);
-                                    }
-                                }
-                            }
-                        }
-                    }
                     if !map.contains_key("developer_prefix_bytes") {
-                        if let Some(prefix_bytes) = tray_dev_prefix
-                            .or(data_dev_prefix)
-                            .or(legacy_dev_prefix)
-                            .and_then(|n| u64::try_from(n).ok())
+                        if let Some(prefix_bytes) =
+                            tray_dev_prefix.and_then(|n| u64::try_from(n).ok())
                         {
                             map.insert("developer_prefix_bytes".to_owned(), prefix_bytes);
                         }
@@ -2210,7 +2141,6 @@ pub(super) fn load_activity_2phase(
         "tool_results": Value::Object(tool_results_map),
         "verified_component_json_bytes": verified_component_json_bytes,
         "verified_tray_measures": Value::Object(verified_tray_measures),
-        "verified_image_bytes_with_repeats": (verified_image_bytes.reported > 0).then_some(verified_image_bytes.sum),
         "verified_image_bytes": verified_image_bytes.report(),
         "text_sources": sources,
         "reasoning_receipts": final_receipts,

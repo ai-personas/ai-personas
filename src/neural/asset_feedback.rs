@@ -114,7 +114,6 @@ pub(super) fn publish(
     let source = asset(db, &feedback.reference)?;
     let owner = source.body["last_content_author"]
         .as_str()
-        .or(source.body["owner"].as_str())
         .ok_or_else(|| failure("The asset has no recorded content author"))?;
     super::operations::check_shared_evidence(db, invocation.map(|_| author), &feedback.evidence)?;
     let (recipient, recipient_kind) = if let Some(parent) = &feedback.reply_to {
@@ -430,7 +429,7 @@ pub fn history(db: &Connection, query: &History) -> Result<Value> {
     let warnings = active_warnings(db, &source.reference.id)?;
     let ancestor_warnings =
         ancestor_active_warnings_for_body(db, Some(&source.reference.id), &source.body)?;
-    let mut out = json!({"asset":source.reference.handle(),"path":source.body["path"],"content_author":source.body.get("last_content_author").or(source.body.get("owner")),
+    let mut out = json!({"asset":source.reference.handle(),"path":source.body["path"],"content_author":source.body["last_content_author"],
         "total":total,"offset":query.offset,"reports":reports,"active_warning_count":warnings.len(),"active_warnings":&warnings});
     if !ancestor_warnings.is_empty() {
         out["ancestor_active_warnings"] = json!(ancestor_warnings);

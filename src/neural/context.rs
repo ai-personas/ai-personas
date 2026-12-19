@@ -418,24 +418,17 @@ pub struct Snapshot {
     pub model: Option<String>,
     pub cursor: i64,
     /// Last global event committed when the input was prepared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observation_through: Option<i64>,
+    pub observation_through: i64,
     /// Latest `versions.rowid` among `delivery` versions belonging to this work
     /// when the snapshot was prepared (freshness fence for shared deliveries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_delivery_head: Option<i64>,
     pub data: Value,
     /// Retain the actual wire ordering, independently of later layout changes.
-    /// Empty identifies historical snapshots sent in canonical JSON key order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_order: Vec<String>,
-    /// Retain the actual wire ordering of nested tray/sub-objects so historical
-    /// snapshots replay byte-for-byte identically across layout changes.
-    /// Empty identifies older snapshots whose nested objects used canonical JSON order.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Retain the actual wire ordering of nested tray/sub-objects so snapshots
+    /// replay byte-for-byte identically across layout changes.
     pub nested_data_order: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    pub development_version: u32,
     pub supplied_references: Vec<String>,
     pub tool_names: Vec<String>,
     pub image_blobs: Vec<(String, String)>,
@@ -524,7 +517,6 @@ const TRAY_2_KEY_ORDER: &[&str] = &[
     "development",
     "your_relationship_notes",
     "followed_peer_choices",
-    "background_jobs",
     "decision_continuity",
     "working_note",
     "participation",
@@ -939,14 +931,6 @@ fn write_ordered_object(
 }
 
 fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
-    if snapshot.data_order.is_empty() {
-        // Reconstruct retained historical evidence using its original layout.
-        return Ok(RenderedData {
-            json: serde_json::to_string(&snapshot.data)?,
-            stable_split: None,
-            checkpoints: Vec::new(),
-        });
-    }
     let fields = snapshot
         .data
         .as_object()
@@ -999,175 +983,154 @@ fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
 
         let val = &fields[name];
         if name == "tray_3_chosen_pages" {
-            if let (Some(t3_order), Some(t3_obj)) = (
-                snapshot.nested_data_order.get("tray_3_chosen_pages"),
-                val.as_object(),
-            ) {
-                write_ordered_object(&mut out, t3_obj, t3_order, |buf, _before_key, key, sub| {
-                    if key == "selected_resources" {
-                        if let Some(arr) = sub.as_array() {
-                            buf.push(b'[');
-                            let mut chunk_start = buf.len();
-                            let mut immutable_prefix = true;
-                            for (i, item) in arr.iter().enumerate() {
-                                if i > 0 {
-                                    buf.push(b',');
-                                }
-                                serde_json::to_writer(&mut *buf, item)?;
-                                let item_immutable = item["stale_on_disk"] != true
-                                    && item["body_not_supplied"] != true
-                                    && item["uninspectable"] != true;
-                                if !item_immutable {
-                                    immutable_prefix = false;
-                                }
-                                // Checkpoint (2a): after every immutable `selected_resources` chunk >= 4096 B,
-                                // emitted before `,` or `]` so Turn N and Turn N+1 share identical prefix bytes.
-                                if immutable_prefix
-                                    && buf.len().saturating_sub(chunk_start) >= 4096
-                                {
-                                    checkpoints.push(buf.len());
-                                    chunk_start = buf.len();
-                                }
+            let t3_obj = val
+                .as_object()
+                .ok_or_else(|| failure("tray_3_chosen_pages is not an object"))?;
+            let t3_order = snapshot
+                .nested_data_order
+                .get("tray_3_chosen_pages")
+                .ok_or_else(|| failure("snapshot nested data order missing tray_3_chosen_pages"))?;
+            write_ordered_object(&mut out, t3_obj, t3_order, |buf, _before_key, key, sub| {
+                if key == "selected_resources" {
+                    if let Some(arr) = sub.as_array() {
+                        buf.push(b'[');
+                        let mut chunk_start = buf.len();
+                        let mut immutable_prefix = true;
+                        for (i, item) in arr.iter().enumerate() {
+                            if i > 0 {
+                                buf.push(b',');
                             }
-                            // Checkpoint (2b): right after the last `selected_resources` item (before `]`),
-                            // skipped when empty so `[]` never creates a tiny split.
-                            if !arr.is_empty() && checkpoints.last().copied() != Some(buf.len()) {
+                            serde_json::to_writer(&mut *buf, item)?;
+                            let item_immutable = item["stale_on_disk"] != true
+                                && item["body_not_supplied"] != true
+                                && item["uninspectable"] != true;
+                            if !item_immutable {
+                                immutable_prefix = false;
+                            }
+                            // Checkpoint (2a): after every immutable `selected_resources` chunk >= 4096 B,
+                            // emitted before `,` or `]` so Turn N and Turn N+1 share identical prefix bytes.
+                            if immutable_prefix
+                                && buf.len().saturating_sub(chunk_start) >= 4096
+                            {
                                 checkpoints.push(buf.len());
+                                chunk_start = buf.len();
                             }
-                            buf.push(b']');
-                            return Ok(());
                         }
+                        // Checkpoint (2b): right after the last `selected_resources` item (before `]`),
+                        // skipped when empty so `[]` never creates a tiny split.
+                        if !arr.is_empty() && checkpoints.last().copied() != Some(buf.len()) {
+                            checkpoints.push(buf.len());
+                        }
+                        buf.push(b']');
+                        return Ok(());
                     }
-                    serde_json::to_writer(&mut *buf, sub)?;
-                    Ok(())
-                })?;
-                continue;
-            }
+                }
+                serde_json::to_writer(&mut *buf, sub)?;
+                Ok(())
+            })?;
+            continue;
         } else if name == "tray_2_commission" {
-            if let (Some(t2_order), Some(t2_obj)) = (
-                snapshot.nested_data_order.get("tray_2_commission"),
-                val.as_object(),
-            ) {
-                let part_order = snapshot
-                    .nested_data_order
-                    .get("tray_2_commission.participation");
-                let dc_order = snapshot
-                    .nested_data_order
-                    .get("tray_2_commission.decision_continuity");
-                let part_pos = t2_order.iter().position(|k| k == "participation");
-                let slow_tail_pos = t2_order.iter().rposition(|k| {
-                    matches!(
-                        k.as_str(),
-                        "outcomes" | "deliveries" | "agreements" | "decision_continuity"
-                    )
-                });
-                let part_at_tail = part_pos > slow_tail_pos;
-                let mut t2_volatile_split_emitted = false;
-                write_ordered_object(&mut out, t2_obj, t2_order, |buf, before_key, key, sub| {
-                    if !t2_volatile_split_emitted
-                        && (key == "working_note" || (key == "participation" && part_at_tail))
+            let t2_obj = val
+                .as_object()
+                .ok_or_else(|| failure("tray_2_commission is not an object"))?;
+            let t2_order = snapshot
+                .nested_data_order
+                .get("tray_2_commission")
+                .ok_or_else(|| failure("snapshot nested data order missing tray_2_commission"))?;
+            let part_order = snapshot
+                .nested_data_order
+                .get("tray_2_commission.participation");
+            let dc_order = snapshot
+                .nested_data_order
+                .get("tray_2_commission.decision_continuity");
+            let mut t2_volatile_split_emitted = false;
+            write_ordered_object(&mut out, t2_obj, t2_order, |buf, before_key, key, sub| {
+                if !t2_volatile_split_emitted && matches!(key, "working_note" | "participation") {
+                    // Checkpoint (3b): right before the volatile tail (`working_note` /
+                    // `participation` -> `new_events` -> `peers`) protecting slow registers.
+                    t2_volatile_split_emitted = true;
+                    if before_key.saturating_sub(checkpoints.last().copied().unwrap_or(0)) >= 256
+                        || stable_split.is_none()
                     {
-                        // Checkpoint (3b): right before the volatile tail (`working_note` /
-                        // `participation` -> `new_events` -> `peers`) protecting slow registers.
-                        t2_volatile_split_emitted = true;
-                        if before_key.saturating_sub(checkpoints.last().copied().unwrap_or(0))
-                            >= 256
-                            || stable_split.is_none()
-                        {
-                            checkpoints.push(before_key);
-                        }
-                        if stable_split.is_none() {
-                            stable_split = Some(before_key);
-                        }
+                        checkpoints.push(before_key);
                     }
-                    if key == "participation" {
-                        if part_at_tail
-                            && before_key.saturating_sub(checkpoints.last().copied().unwrap_or(0))
-                                >= 256
+                    if stable_split.is_none() {
+                        stable_split = Some(before_key);
+                    }
+                }
+                if key == "participation" {
+                    if before_key.saturating_sub(checkpoints.last().copied().unwrap_or(0)) >= 256 {
+                        checkpoints.push(before_key);
+                    }
+                    let p_obj = sub.as_object().ok_or_else(|| {
+                        failure("tray_2_commission.participation is not an object")
+                    })?;
+                    let p_order = part_order.ok_or_else(|| {
+                        failure("snapshot nested data order missing tray_2_commission.participation")
+                    })?;
+                    write_ordered_object(buf, p_obj, p_order, |pbuf, _pbefore, _pkey, pval| {
+                        serde_json::to_writer(&mut *pbuf, pval)?;
+                        Ok(())
+                    })?;
+                    return Ok(());
+                } else if key == "decision_continuity" {
+                    let d_obj = sub.as_object().ok_or_else(|| {
+                        failure("tray_2_commission.decision_continuity is not an object")
+                    })?;
+                    let d_order = dc_order.ok_or_else(|| {
+                        failure(
+                            "snapshot nested data order missing tray_2_commission.decision_continuity",
+                        )
+                    })?;
+                    let mut dc_volatile_split = false;
+                    write_ordered_object(buf, d_obj, d_order, |dbuf, dbefore, dkey, dval| {
+                        // Checkpoint (3a): right before volatile per-turn continuity
+                        // counters, protecting slow-moving `outcomes`, `deliveries`,
+                        // `agreements`, `recent_web_evidence`, and `workspace_file_heads`.
+                        if !dc_volatile_split
+                            && matches!(
+                                dkey,
+                                "last_reply_to_user" | "same_tool_sequence" | "accepted_decisions"
+                            )
                         {
-                            checkpoints.push(before_key);
+                            dc_volatile_split = true;
+                            checkpoints.push(dbefore);
+                            if stable_split.is_none() {
+                                stable_split = Some(dbefore);
+                            }
                         }
-                        if let (Some(p_order), Some(p_obj)) = (part_order, sub.as_object()) {
-                            write_ordered_object(
-                                buf,
-                                p_obj,
-                                p_order,
-                                |pbuf, _pbefore, pkey, pval| {
-                                    serde_json::to_writer(&mut *pbuf, pval)?;
-                                    // Legacy fallback checkpoint after `participation.commitment`
-                                    // for older snapshots where `participation` preceded slow registers.
-                                    if pkey == "commitment" && !part_at_tail {
-                                        let split = pbuf.len();
-                                        checkpoints.push(split);
-                                        if stable_split.is_none() {
-                                            stable_split = Some(split);
-                                        }
-                                    }
-                                    Ok(())
-                                },
-                            )?;
-                            return Ok(());
+                        serde_json::to_writer(&mut *dbuf, dval)?;
+                        Ok(())
+                    })?;
+                    return Ok(());
+                } else if key == "new_events" {
+                    if let Some(arr) = sub.as_array() {
+                        buf.push(b'[');
+                        let last_non_rej = arr
+                            .iter()
+                            .rposition(|ev| ev["kind"].as_str() != Some("decision_rejected"));
+                        if last_non_rej.is_none() {
+                            // Checkpoint (4): before trailing `decision_rejected` events (or empty array).
+                            checkpoints.push(buf.len());
                         }
-                    } else if key == "decision_continuity" {
-                        if let (Some(d_order), Some(d_obj)) = (dc_order, sub.as_object()) {
-                            let mut dc_volatile_split = false;
-                            write_ordered_object(
-                                buf,
-                                d_obj,
-                                d_order,
-                                |dbuf, dbefore, dkey, dval| {
-                                    // Checkpoint (3a): right before volatile per-turn continuity
-                                    // counters, protecting slow-moving `outcomes`, `deliveries`,
-                                    // `agreements`, `recent_web_evidence`, and `workspace_file_heads`.
-                                    if !dc_volatile_split
-                                        && matches!(
-                                            dkey,
-                                            "last_reply_to_user"
-                                                | "same_tool_sequence"
-                                                | "accepted_decisions"
-                                        )
-                                    {
-                                        dc_volatile_split = true;
-                                        checkpoints.push(dbefore);
-                                        if stable_split.is_none() {
-                                            stable_split = Some(dbefore);
-                                        }
-                                    }
-                                    serde_json::to_writer(&mut *dbuf, dval)?;
-                                    Ok(())
-                                },
-                            )?;
-                            return Ok(());
-                        }
-                    } else if key == "new_events" {
-                        if let Some(arr) = sub.as_array() {
-                            buf.push(b'[');
-                            let last_non_rej = arr
-                                .iter()
-                                .rposition(|ev| ev["kind"].as_str() != Some("decision_rejected"));
-                            if last_non_rej.is_none() {
-                                // Checkpoint (4): before trailing `decision_rejected` events (or empty array).
+                        for (i, ev) in arr.iter().enumerate() {
+                            if i > 0 {
+                                buf.push(b',');
+                            }
+                            serde_json::to_writer(&mut *buf, ev)?;
+                            if Some(i) == last_non_rej {
+                                // Checkpoint (4): right after the last non-`decision_rejected` event.
                                 checkpoints.push(buf.len());
                             }
-                            for (i, ev) in arr.iter().enumerate() {
-                                if i > 0 {
-                                    buf.push(b',');
-                                }
-                                serde_json::to_writer(&mut *buf, ev)?;
-                                if Some(i) == last_non_rej {
-                                    // Checkpoint (4): right after the last non-`decision_rejected` event.
-                                    checkpoints.push(buf.len());
-                                }
-                            }
-                            buf.push(b']');
-                            return Ok(());
                         }
+                        buf.push(b']');
+                        return Ok(());
                     }
-                    serde_json::to_writer(&mut *buf, sub)?;
-                    Ok(())
-                })?;
-                continue;
-            }
+                }
+                serde_json::to_writer(&mut *buf, sub)?;
+                Ok(())
+            })?;
+            continue;
         }
         serde_json::to_writer(&mut out, val)?;
     }
@@ -2058,7 +2021,6 @@ pub fn execution_status(
     db: &rusqlite::Connection,
     work: &str,
     actor: &str,
-    background_jobs: &[Value],
 ) -> Result<Value> {
     let inference = {
         let mut statement = db.prepare_cached(
@@ -2155,25 +2117,22 @@ pub fn execution_status(
         "inference": inference,
         "inference_recovery": recovery::pending(db, actor)?,
         "unfinished_effects": effects,
-        "background_jobs": background_jobs.iter().filter(|job| job["owner"] == actor).collect::<Vec<_>>(),
         "persona_control": super::controls::for_activity(db, work, &format!("persona:{actor}"))?,
     }))
 }
 
 fn snapshot_has_context_recovery(data: &Value) -> bool {
-    !data["tray_4_receipt"]["context_recovery"].is_null() || !data["context_recovery"].is_null()
+    !data["tray_4_receipt"]["context_recovery"].is_null()
 }
 
 fn snapshot_has_output_recovery(data: &Value) -> bool {
-    !data["tray_4_receipt"]["output_recovery"].is_null() || !data["output_recovery"].is_null()
+    !data["tray_4_receipt"]["output_recovery"].is_null()
 }
 
 fn snapshot_active_recovery(data: &Value) -> Option<&Value> {
     for candidate in [
         &data["tray_4_receipt"]["context_recovery"],
-        &data["context_recovery"],
         &data["tray_4_receipt"]["output_recovery"],
-        &data["output_recovery"],
     ] {
         if !candidate.is_null() {
             return Some(candidate);
@@ -2836,9 +2795,7 @@ pub(super) fn supplied_resources<'a>(data: &'a Value) -> Vec<SuppliedResource<'a
             });
         }
     };
-    let selected_arr = data["tray_3_chosen_pages"]["selected_resources"]
-        .as_array()
-        .or_else(|| data["selected_resources"].as_array());
+    let selected_arr = data["tray_3_chosen_pages"]["selected_resources"].as_array();
     for selected in selected_arr.into_iter().flatten() {
         add(
             if selected.get("opened_from").is_some() {
@@ -2850,9 +2807,7 @@ pub(super) fn supplied_resources<'a>(data: &'a Value) -> Vec<SuppliedResource<'a
             None,
         );
     }
-    let events_arr = data["tray_2_commission"]["new_events"]
-        .as_array()
-        .or_else(|| data["new_events"].as_array());
+    let events_arr = data["tray_2_commission"]["new_events"].as_array();
     for event in events_arr.into_iter().flatten() {
         let Some(result) = event.get("supplied_result") else {
             continue;
@@ -2944,7 +2899,6 @@ pub(super) struct ByteResource {
 
 /// Search and publication consume actual bytes. Resolve the digest here so
 /// the permission check and the byte read cannot refer to different editions.
-/// An inspectable historical provider receipt is not a raw resource.
 pub(super) fn byte_resource_for(
     db: &rusqlite::Connection,
     actor: Option<&str>,
@@ -2965,7 +2919,7 @@ pub(super) fn byte_resource_for(
         return Err(failure("Choose an exact asset revision or byte object"));
     };
     read_scope::object(db, actor, &digest, reference)?;
-    let bytes = super::provider_evidence::resource_bytes(db, &digest)?;
+    let bytes = store::bytes(db, &digest)?;
     Ok(ByteResource {
         digest,
         asset,
@@ -3055,26 +3009,12 @@ fn read_resource(
                     if current.reference != record.reference {
                         observed["current_revision"] = json!(current.reference.handle());
                     }
-                    observed["applications_now"] = json!(super::development::applications(
-                        db,
-                        record.body["owner"].as_str(),
-                        Some(&record.reference.id)
-                    )?);
                 }
                 let cited = collect_cited_handles("development", &record.body);
                 let uninspectable = probe_uninspectable_evidence(db, &cited)?;
                 if !uninspectable.is_empty() {
                     observed["uninspectable_evidence"] = json!(uninspectable);
                 }
-            } else if record.reference.kind == "question_use" {
-                if actor.is_some_and(|a| record.body["owner"] != a) {
-                    return Err(failure(
-                        "Question applications belong to their own observer",
-                    ));
-                }
-                observed["linked_responses_now"] = json!(
-                    super::development::application_responses(db, reference, &record.body)?
-                );
             } else if record.reference.kind == "character_use" {
                 observed["related_development_now"] =
                     json!(super::development::related_to_use(db, &record.body)?);
@@ -3102,19 +3042,6 @@ fn read_resource(
         return Ok(stub);
     }
     let bytes = store::bytes_arc(db, &blob)?;
-    if let Some(public) = super::provider_evidence::historical_view(db, &blob, &bytes)? {
-        if start.is_some() || end.is_some() {
-            return Err(failure(
-                "Historical provider receipts are read as whole metadata records",
-            ));
-        }
-        return Ok(json!({
-            "reference": reference,
-            "source": format!("object:{blob}"),
-            "view": "provider_receipt_metadata",
-            "record": public,
-        }));
-    }
     let media: String = {
         let mut stmt = db.prepare_cached("SELECT media FROM objects WHERE digest=?1")?;
         stmt.query_row([&blob], |r| r.get(0))?
@@ -3259,14 +3186,13 @@ pub fn appraisal_provenance_through(
     let row: Option<(i64, String, String, i64, String, String, i64)> = {
         let mut stmt = db.prepare_cached(
             "SELECT e.seq,e.digest,e.invocation,e.created,i.snapshot,i.response,
-                coalesce(json_extract(CAST(input.bytes AS TEXT),'$.observation_through'),json_extract(CAST(input.bytes AS TEXT),'$.cursor'))
+                json_extract(CAST(input.bytes AS TEXT),'$.observation_through')
          FROM events e JOIN objects eo ON eo.digest=e.digest
          JOIN objects ro ON ro.digest=substr(json_extract(CAST(eo.bytes AS TEXT),'$.result'),8)
          JOIN invocations i ON i.id=e.invocation
          JOIN objects input ON input.digest=i.snapshot
          WHERE e.work=?1 AND e.actor=?2 AND e.target=?2
-           AND ((e.kind='tool_result' AND json_extract(CAST(eo.bytes AS TEXT),'$.tool')='persona.evaluate')
-             OR e.kind='appraisal_selected')
+           AND e.kind='appraisal_selected'
            AND json_extract(CAST(ro.bytes AS TEXT),'$.evaluation')=?3
            AND (?4 IS NULL OR e.seq <= ?4)
            AND i.state IN ('accepted','probe_complete') AND i.work=?1 AND i.actor=?2
@@ -3326,7 +3252,7 @@ pub fn appraisal_provenance_through(
         "event": event,
         "record": format!("object:{digest}"),
         "invocation": invocation,
-        "method": receipt.get("method").unwrap_or(&receipt["tool"]),
+        "method": receipt["method"],
         "operation": receipt["operation"],
         "request": format!("object:{snapshot}"),
         "response": format!("object:{response}"),
@@ -3352,7 +3278,7 @@ pub fn appraisal_correspondence(
 ) -> Result<Value> {
     let (digest, through): (String, i64) = {
         let mut stmt = db.prepare_cached(
-            "SELECT i.snapshot,coalesce(json_extract(CAST(o.bytes AS TEXT),'$.observation_through'),json_extract(CAST(o.bytes AS TEXT),'$.cursor'))
+            "SELECT i.snapshot,json_extract(CAST(o.bytes AS TEXT),'$.observation_through')
              FROM invocations i JOIN objects o ON o.digest=i.snapshot WHERE i.id=?1 AND i.work=?2 AND i.actor=?3 AND i.state IN ('accepted','probe_complete')",
         )?;
         stmt.query_row(params![selection.decision, work, actor], |r| {
@@ -3651,8 +3577,8 @@ fn scoped_max_version_rowid(
              WHERE (v.kind = 'participation' AND substr(v.id, 1, length(?1) + 1) = ?1 || '/')
                 OR (v.kind = 'work' AND v.id = ?1)
                 OR (v.kind = 'project_view' AND v.id = ?1 || '/' || ?2)
-                OR v.kind IN ('persona', 'config', 'control', 'asset', 'asset_feedback', 'candidate', 'development', 'relationship', 'assessment', 'adoption', 'job')
-                OR (v.kind NOT IN ('participation', 'work', 'project_view', 'provider_completion', 'character_use', 'decision_effects', 'question_use', 'run_finish')
+                OR v.kind IN ('persona', 'config', 'control', 'asset', 'asset_feedback', 'candidate', 'development', 'relationship', 'assessment', 'adoption')
+                OR (v.kind NOT IN ('participation', 'work', 'project_view', 'provider_completion', 'character_use', 'decision_effects', 'run_finish')
                     AND (i.work IS NULL OR i.work = ?1 OR i.actor = ?2))
              ORDER BY v.rowid DESC
              LIMIT 1
@@ -4057,8 +3983,7 @@ fn build_prepared_snapshot(
     )?;
     if recovering
         && evaluation["outputs"].is_object()
-        && (evaluation["provenance"]["method"].as_str() == Some("before_action")
-            || evaluation["provenance"]["choice"].as_str() == Some("refresh"))
+        && evaluation["provenance"]["choice"].as_str() == Some("refresh")
         && evaluation["selection"]["decision"] == evaluation["provenance"]["invocation"]
     {
         evaluation.as_object_mut().unwrap().remove("outputs");
@@ -4382,8 +4307,7 @@ fn build_prepared_snapshot(
 
     // Deduplicate freshly-supplied appraisal and `tools.describe` events against current trays.
     for event in &mut supplied_events {
-        let appraisal_event =
-            event["kind"] == "appraisal_selected" || event["body"]["tool"] == "persona.evaluate";
+        let appraisal_event = event["kind"] == "appraisal_selected";
         if appraisal_event && event["supplied_result"]["evaluation"].is_string() {
             let eval_ref = event["supplied_result"]["evaluation"].clone();
             if eval_ref == json!(participation.last_evaluation) && uses_contextual {
@@ -4464,30 +4388,28 @@ fn build_prepared_snapshot(
     if !bootstrap && participation.pending_resume.is_some() {
         participation_view["pending_resume"] = json!(participation.pending_resume);
     }
-    if !bootstrap
-        && supplied_events.is_empty()
-        && participation.pending_resume.is_none()
-        && matches!(participation.continuation, Continuation::Wait { .. })
-    {
-        if let Some(peer_ref) = super::peer_wait::publication_peer_stopped_ref(db, &participation)? {
-            participation_view["wait_wake_signal"] = json!({
-                "kind": "watched_peer_stopped",
-                "participation": peer_ref,
-            });
-        } else if !settled.is_empty() {
-            participation_view["wait_wake_signal"] = json!({
-                "kind": "watched_peer_stopped",
-                "choices": &settled,
-            });
-        } else if let Some(wake_ts) =
-            super::peer_wait::effective_wake_at_unix(db, &participation)?
-        {
-            if wake_ts <= observed_at {
+    if !bootstrap && supplied_events.is_empty() && participation.pending_resume.is_none() {
+        if let Continuation::Wait { wake_at_unix, .. } = &participation.continuation {
+            if let Some(peer_ref) =
+                super::peer_wait::publication_peer_stopped_ref(db, &participation)?
+            {
                 participation_view["wait_wake_signal"] = json!({
-                    "kind": "timer_expired",
-                    "wake_at_unix": wake_ts,
-                    "observed_at_unix": observed_at,
+                    "kind": "watched_peer_stopped",
+                    "participation": peer_ref,
                 });
+            } else if !settled.is_empty() {
+                participation_view["wait_wake_signal"] = json!({
+                    "kind": "watched_peer_stopped",
+                    "choices": &settled,
+                });
+            } else if let Some(wake_ts) = *wake_at_unix {
+                if wake_ts <= observed_at {
+                    participation_view["wait_wake_signal"] = json!({
+                        "kind": "timer_expired",
+                        "wake_at_unix": wake_ts,
+                        "observed_at_unix": observed_at,
+                    });
+                }
             }
         }
     }
@@ -4521,15 +4443,6 @@ fn build_prepared_snapshot(
         }
         if let Some(omitted_um) = omitted_older_user_messages {
             tray_2_commission.insert("omitted_older_user_messages".into(), omitted_um);
-        }
-
-        let background_jobs = store::job_index(db, true)?;
-        let own_jobs: Vec<&Value> = background_jobs
-            .iter()
-            .filter(|job| job["owner"] == actor)
-            .collect();
-        if !own_jobs.is_empty() {
-            tray_2_commission.insert("background_jobs".into(), json!(own_jobs));
         }
 
         // Outcomes: ALL outcomes (NO silent 5-closed cap; NO duplicate `your_outcomes`).
@@ -4803,11 +4716,7 @@ fn build_prepared_snapshot(
                 {
                     let mut stmt = db.prepare_cached(
                         "SELECT h.id, h.revision,
-                                COALESCE(
-                                    json_extract(CAST(o.bytes AS TEXT), '$.last_content_author'),
-                                    json_extract(CAST(o.bytes AS TEXT), '$.owner'),
-                                    json_extract(CAST(o.bytes AS TEXT), '$.created_by')
-                                ),
+                                json_extract(CAST(o.bytes AS TEXT), '$.last_content_author'),
                                 COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.path'), ''),
                                 COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.pegboard.purpose'), '')
                          FROM heads h
@@ -4894,8 +4803,7 @@ fn build_prepared_snapshot(
                     if let Some(comm) = commitment(db, work_id, peer_id)? {
                         entry["commitment"] = comm;
                     }
-                    entry["execution"] =
-                        execution_status(db, work_id, peer_id, &background_jobs)?;
+                    entry["execution"] = execution_status(db, work_id, peer_id)?;
                     if let Some(latest_comm) =
                         peer_latest_user_communication(db, work_id, peer_id)?
                     {
@@ -5158,7 +5066,7 @@ fn build_prepared_snapshot(
             .filter(|q| {
                 !matches!(
                     q["disposition"].as_str(),
-                    Some("closed_no_change" | "closed" | "no_change" | "rejected")
+                    Some("closed_no_change" | "rejected")
                 ) || q["observing_active_model"] == true
             })
             .collect();
@@ -5618,12 +5526,11 @@ fn build_prepared_snapshot(
         epoch: persona.epoch,
         model: persona.model,
         cursor,
-        observation_through: Some(observation_through),
+        observation_through,
         work_delivery_head,
         data,
         data_order: order,
         nested_data_order: nested_order,
-        development_version: 22,
         supplied_references: refs.into_iter().collect(),
         tool_names,
         image_blobs,
@@ -5768,7 +5675,6 @@ pub fn request_for_mode(
         let active = snapshot.model.is_some();
         let accepted = snapshot.data["tray_2_commission"]["participation"]["accepted"]
             .as_bool()
-            .or_else(|| snapshot.data["participation"]["accepted"].as_bool())
             .unwrap_or(false);
         let has_birth_candidate = !active
             && (snapshot

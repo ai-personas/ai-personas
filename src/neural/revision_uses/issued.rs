@@ -22,9 +22,9 @@ pub(super) fn receipt(
     let s = &source.snapshot;
     let wrapper_digest = proposed.digest().map_err(failure)?;
     let numerical_digest = proposed.numerical_digest(contract).map_err(failure)?;
-    let mut first = s.observation_through.unwrap_or(s.cursor);
+    let mut first = s.observation_through;
     let mut last = None;
-    if s.model.is_some() && store::head(db, "decision_effects", &s.invocation)?.is_some() {
+    if s.model.is_some() {
         let effects = store::exact(db, &format!("decision_effects:{}@1", s.invocation))?;
         let resp: String = db.query_row(
             "SELECT response FROM invocations WHERE id=?1",
@@ -34,10 +34,7 @@ pub(super) fn receipt(
         if !store::written_by(db, &effects, &s.invocation)?
             || effects.body["owner"] != s.actor
             || effects.body["work"] != s.work
-            || effects
-                .body
-                .get("model")
-                .is_none_or(|v| *v != json!(s.model))
+            || effects.body["model"] != json!(s.model)
             || effects.body["response"] != format!("object:{resp}")
         {
             return Err(failure(
@@ -85,22 +82,8 @@ pub(super) fn receipt(
             || result["model_object"] != format!("object:{wrapper_digest}")
             || result["probes"] != body["probes"]
             || result["numerical"] != body["numerical"]
-            || body
-                .get("numerical")
-                .is_some_and(|v| *v != numerical_digest)
+            || body["numerical"] != numerical_digest
             || result["numerical_change"] != body["numerical_change"]
-            || result
-                .get("wrapper_digest")
-                .is_some_and(|v| *v != wrapper_digest)
-            || body
-                .get("wrapper_digest")
-                .is_some_and(|v| *v != wrapper_digest)
-            || result
-                .get("numerical_digest")
-                .is_some_and(|v| *v != numerical_digest)
-            || body
-                .get("numerical_digest")
-                .is_some_and(|v| *v != numerical_digest)
         {
             return Err(failure(
                 "The candidate differs from its unique issuing receipt",

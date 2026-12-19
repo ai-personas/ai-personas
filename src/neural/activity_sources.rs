@@ -67,9 +67,7 @@ impl Moment<'_> {
     fn order(&self) -> (i64, i64, bool) {
         (
             self.created,
-            self.event
-                .or(self.snapshot.observation_through)
-                .unwrap_or(self.snapshot.cursor),
+            self.event.unwrap_or(self.snapshot.observation_through),
             self.event.is_none(),
         )
     }
@@ -88,7 +86,6 @@ struct Page<'a> {
     total: usize,
     ordinary: usize,
     verified: usize,
-    legacy: usize,
     unverified_receipts: usize,
 }
 
@@ -104,7 +101,6 @@ impl<'a> Page<'a> {
             total: 0,
             ordinary: 0,
             verified: 0,
-            legacy: 0,
             unverified_receipts: 0,
             kinds: [
                 "catalog",
@@ -140,8 +136,9 @@ impl<'a> Page<'a> {
             || asset.created > time.created
             || asset
                 .written_event
-                .zip(time.event.or(time.snapshot.observation_through))
-                .is_some_and(|(written, through)| written > through)
+                .is_some_and(|written| {
+                    written > time.event.unwrap_or(time.snapshot.observation_through)
+                })
         {
             return;
         }
@@ -209,7 +206,6 @@ fn report(
             continue;
         };
         page.verified += 1;
-        page.legacy += usize::from(accepted.binding == "accepted_record");
         let supplied = if reader.is_some() {
             decision(&call)
         } else {
@@ -233,7 +229,7 @@ fn report(
         "offset":query.offset,"page_size":query.page_size,"total":page.total,
         "next_offset":(next < page.total).then_some(next),"items":page.items,
         "coverage":{"ordinary_decisions":page.ordinary,"verified_decisions":page.verified,
-            "unverified_decisions":page.ordinary-page.verified,"legacy_decisions":page.legacy,
+            "unverified_decisions":page.ordinary-page.verified,
             "unverified_receipts":page.unverified_receipts,"unattributed_files":catalog.unattributed,
             "by_kind":page.kinds,"distinct_files":page.files.len(),"source_activities":page.works.len()}}),
     )

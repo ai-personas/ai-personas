@@ -1,36 +1,21 @@
 //! Show what the author declared, never today's classification of a historical tool.
 use super::*;
 
-fn resolve_slot<'a>(
-    row: &'a Value,
-    unified_key: &str,
-    legacy_key: &str,
-) -> Option<(&'a Value, &'a str)> {
+fn resolve_slot<'a>(row: &'a Value, slot_key: &str) -> Option<(&'a Value, &'a str)> {
     let unified = &row["maintenance"];
-    if !unified.is_null() {
-        if unified.as_str() == Some("no_change") || unified["kind"] == "no_change" {
-            return Some((unified, "no_change"));
+    match unified["kind"].as_str()? {
+        "no_change" => Some((unified, "no_change")),
+        "detailed" => {
+            let slot = &unified[slot_key];
+            slot["kind"].as_str().map(|k| (slot, k))
         }
-        if unified[unified_key].is_object() {
-            let slot = &unified[unified_key];
-            return slot["kind"].as_str().map(|k| (slot, k));
-        }
-        if unified["detailed"][unified_key].is_object() {
-            let slot = &unified["detailed"][unified_key];
-            return slot["kind"].as_str().map(|k| (slot, k));
-        }
-        if unified["kind"] == "detailed" {
-            return Some((unified, "no_change"));
-        }
-        return unified["kind"].as_str().map(|k| (unified, k));
+        _ => None,
     }
-    let legacy = &row[legacy_key];
-    legacy["kind"].as_str().map(|k| (legacy, k))
 }
 
 pub(super) fn show(ui: &mut Ui, row: &Value, invocation: &str) {
-    let char_slot = resolve_slot(row, "character", "persona_maintenance");
-    let arch_slot = resolve_slot(row, "archive", "asset_maintenance");
+    let char_slot = resolve_slot(row, "character");
+    let arch_slot = resolve_slot(row, "archive");
 
     if char_slot.is_none() && arch_slot.is_none() {
         muted_note(ui, "Character & archive maintenance declarations unavailable");
@@ -100,9 +85,7 @@ pub(super) fn show(ui: &mut Ui, row: &Value, invocation: &str) {
                     muted_note(ui, "No readable archive maintenance reason in this response.");
                 }
                 let Some(ids) = declaration["operations"].as_array() else {
-                    if declaration.get("operations").is_some()
-                        || (row["maintenance"].is_null() && kind == "change")
-                    {
+                    if declaration.get("operations").is_some() {
                         muted_note(ui, "Local operation ID list unavailable");
                     }
                     return;

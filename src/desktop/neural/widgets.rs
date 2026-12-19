@@ -532,14 +532,7 @@ pub(super) fn persona_live_eval<'a>(
             let prov = lookup_provenance(&app.snapshot.appraisal_provenance, work, person);
             if prov.and_then(|v| v["basis"].as_str()) == Some("contextual") {
                 if let Some(eval) = app.snapshot.evaluations.get(eval_ref) {
-                    let label = if prov.and_then(|v| v["method"].as_str())
-                        == Some("pre_decision_appraisal")
-                    {
-                        "Pre-decision appraisal"
-                    } else {
-                        "Contextual"
-                    };
-                    return (Some(eval), baseline, "contextual", label);
+                    return (Some(eval), baseline, "contextual", "Contextual");
                 }
             }
         }

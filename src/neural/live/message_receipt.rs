@@ -332,7 +332,7 @@ fn read_elsewhere(db: &Connection, update: &Event) -> Result<(Option<Value>, usi
         let s = &accepted.snapshot;
         if s.model.is_none()
             || tray::has_context_recovery(&s.data)
-            || s.observation_through.is_some_and(|n| n < update.seq)
+            || s.observation_through < update.seq
         {
             continue;
         }
@@ -460,7 +460,7 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
         let s = &accepted.snapshot;
         if s.model.is_none()
             || tray::has_context_recovery(&s.data)
-            || s.observation_through.is_some_and(|n| n < event)
+            || s.observation_through < event
         {
             continue;
         }
@@ -483,7 +483,7 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
             };
             let Some(via) = via else { continue };
             received = proof.clone();
-            if let Some(Ok(asking)) = asking.as_mut() { asking.received(s); }
+            if let Some(Ok(asking)) = asking.as_mut() { asking.received(); }
             mounts = command_inputs::inspect(db, &update, order, &addresses)?;
             received["via"] = json!(via);
             pages.after_message_receipt(order);

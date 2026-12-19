@@ -35,23 +35,24 @@ fn row(db: &Connection, scope: &str) -> Result<Option<Value>> {
         .optional()?)
 }
 
-/// A retained record is linked only when it still describes the actual row.
-/// An older, unjournaled value does not acquire invented authorship or history.
+/// Return the current execution control for `scope`, requiring a matching
+/// journaled `"control"` head record.
 pub fn current(db: &Connection, scope: &str) -> Result<Option<Value>> {
     let Some(mut value) = row(db, scope)? else {
         return Ok(None);
     };
-    value["record"] = Value::Null;
-    value["origin"] = Value::Null;
-    if let Some(record) = store::head(db, "control", scope)? {
-        if ["scope", "state", "revision", "reason", "updated"]
-            .iter()
-            .all(|field| record.body[*field] == value[*field])
-        {
-            value["record"] = json!(record.reference.handle());
-            value["origin"] = record.body["origin"].clone();
-        }
+    let record = store::required(db, "control", scope)?;
+    if !["scope", "state", "revision", "reason", "updated"]
+        .iter()
+        .all(|field| record.body[*field] == value[*field])
+    {
+        return Err(failure(format!(
+            "control row for {scope} differs from its journaled head {}",
+            record.reference.handle()
+        )));
     }
+    value["record"] = json!(record.reference.handle());
+    value["origin"] = record.body["origin"].clone();
     Ok(Some(value))
 }
 
@@ -70,25 +71,8 @@ pub fn relevant(db: &Connection, work: &str, actor: &str) -> Result<Vec<Value>> 
     Ok(values)
 }
 
-/// Older participant resumes also wrote a persona-wide running control.
-/// Its scheduling state applies everywhere. Its human message belongs only
-/// to the activity named in the original resume event.
-pub fn for_activity(db: &Connection, work: &str, scope: &str) -> Result<Option<Value>> {
-    let Some(mut control)=current(db,scope)? else {return Ok(None);};
-    if scope.starts_with("persona:") && control["state"]=="running" {
-        if let Some(reference)=control["record"].as_str() {
-            let origin:Option<String>=db.query_row(
-                "SELECT e.work FROM events e JOIN objects o ON o.digest=e.digest WHERE e.kind='explicit_resume'
-                 AND json_valid(CAST(o.bytes AS TEXT))
-                 AND json_extract(CAST(o.bytes AS TEXT),'$.control')=?1 ORDER BY e.seq LIMIT 1",
-                [reference], |row|row.get(0)).optional()?;
-            if origin.as_deref().is_some_and(|origin|origin!=work) {
-                control.as_object_mut().unwrap().remove("reason");
-                control["resume_message_belongs_to_work"]=json!(origin);
-            }
-        }
-    }
-    Ok(Some(control))
+pub fn for_activity(db: &Connection, _work: &str, scope: &str) -> Result<Option<Value>> {
+    current(db, scope)
 }
 
 fn recipients(db: &Connection, scope: &str) -> Result<Vec<(String, String)>> {
@@ -102,32 +86,27 @@ fn recipients(db: &Connection, scope: &str) -> Result<Vec<(String, String)>> {
     let (kind, key) = scope
         .split_once(':')
         .ok_or_else(|| failure("unknown control scope"))?;
-    let record = store::required(db, kind, key)?;
     match kind {
-        "work" => Ok(vec![(key.into(), "*".into())]),
-        "persona" => store::list(db, "participation")?
-            .into_iter()
-            .filter(|p| p.body["persona"] == key)
-            .map(|p| {
-                Ok((
-                    p.body["work"]
-                        .as_str()
-                        .ok_or_else(|| failure("participation work missing"))?
-                        .into(),
-                    key.into(),
-                ))
-            })
-            .collect(),
-        "job" => Ok(vec![(
-            record.body["work"]
-                .as_str()
-                .ok_or_else(|| failure("job work missing"))?
-                .into(),
-            record.body["owner"]
-                .as_str()
-                .ok_or_else(|| failure("job owner missing"))?
-                .into(),
-        )]),
+        "work" => {
+            store::required(db, kind, key)?;
+            Ok(vec![(key.into(), "*".into())])
+        }
+        "persona" => {
+            store::required(db, kind, key)?;
+            store::list(db, "participation")?
+                .into_iter()
+                .filter(|p| p.body["persona"] == key)
+                .map(|p| {
+                    Ok((
+                        p.body["work"]
+                            .as_str()
+                            .ok_or_else(|| failure("participation work missing"))?
+                            .into(),
+                        key.into(),
+                    ))
+                })
+                .collect()
+        }
         _ => Err(failure("unknown control scope")),
     }
 }

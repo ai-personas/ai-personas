@@ -208,20 +208,7 @@ pub fn action_at_right(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 pub fn file_stamp(ui: &Ui, rect: Rect, extension: &str) {
     let p = theme::palette(ui);
     let trimmed = extension.trim();
-    let mut pres = crate::desktop::renderers::probe_path(trimmed, None);
-    // Preserve backwards compatibility for callers passing a bare extension (e.g. `"rs"`, `"sqlite"`).
-    if pres.tag == "FILE"
-        && !trimmed.is_empty()
-        && !trimmed.contains('.')
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-    {
-        let dotted = format!("_.{trimmed}");
-        let probed_ext = crate::desktop::renderers::probe_path(&dotted, None);
-        if probed_ext.tag != "FILE" {
-            pres = probed_ext;
-        }
-    }
+    let pres = crate::desktop::renderers::probe_path(trimmed, None);
 
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let base_lower = base.to_ascii_lowercase();

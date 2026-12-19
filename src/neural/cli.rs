@@ -39,11 +39,8 @@ pub enum ZipInspection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeedOriginArg {
-    #[value(alias = "fresh_seed")]
     Fresh,
-    #[value(alias = "imported_prose")]
     ImportedProse,
-    #[value(alias = "imported_compass")]
     ImportedCompass,
 }
 
@@ -177,7 +174,7 @@ pub enum Command {
         #[arg(long)]
         provider_from: String,
     },
-    /// Seed a persona with an explicit origin (fresh, imported_prose, or imported_compass).
+    /// Seed a persona with an explicit origin (fresh, imported-prose, or imported-compass).
     Seed {
         #[arg(long)]
         id: Option<String>,
@@ -188,13 +185,13 @@ pub enum Command {
         /// Attributed author of the seed or imported compass (defaults to --operator).
         #[arg(long)]
         seed_author: Option<String>,
-        /// Persona origin: fresh (default), imported_prose, or imported_compass.
+        /// Persona origin: fresh (default), imported-prose, or imported-compass.
         #[arg(long, value_enum)]
         origin: Option<SeedOriginArg>,
-        /// Optional provenance source label for imported_prose or imported_compass.
+        /// Optional provenance source label for imported-prose or imported-compass.
         #[arg(long)]
         origin_source: Option<String>,
-        /// Path to an exported canonical ModelPackage JSON file (required for imported_compass).
+        /// Path to an exported canonical ModelPackage JSON file (required for imported-compass).
         #[arg(long)]
         compass_package: Option<PathBuf>,
         /// Copy provider connection settings from an existing persona ID (defaults to first non-retired persona).
@@ -710,7 +707,7 @@ pub enum Command {
     QuestionHistory { reference: String },
     /// Inspect the currently selected appraisal and incoming exchanges after its last selection.
     AppraisalContext { work:String, persona:String },
-    /// Controls: global/work:<id>/persona:<id>/job:<id> cancel active calls; admission drains them.
+    /// Controls: global/work:<id>/persona:<id> cancel active calls; admission drains them.
     Control {
         scope: String,
         #[arg(value_parser=["running","paused","canceled"])]
@@ -4736,8 +4733,8 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
         },
         Command::Control{scope,state,reason}=>{
             if scope!="global"&&scope!="admission" {
-                let (kind,key)=scope.split_once(':').ok_or_else(||failure("scope must be global, admission, work:<id>, persona:<id> or job:<id>"))?;
-                if !["work","persona","job"].contains(&kind){return Err(failure("unknown control scope"));}store::required(db,kind,key)?;
+                let (kind,key)=scope.split_once(':').ok_or_else(||failure("scope must be global, admission, work:<id> or persona:<id>"))?;
+                if !["work","persona"].contains(&kind){return Err(failure("unknown control scope"));}store::required(db,kind,key)?;
             }
             let record=super::controls::change(db,&scope,&state,&reason,super::controls::Origin::Operator(operator),None)?;Ok(json!({"scope":scope,"state":state,"reason":reason,"record":record.handle(),"stopped_participations_resumed":false}))
         },

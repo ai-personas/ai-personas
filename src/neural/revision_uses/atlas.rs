@@ -208,11 +208,6 @@ fn history(
     let origin = store::exact(db, &format!("persona:{owner}@1"))?;
     let now: Persona = serde_json::from_value(head.body)?;
     let seed: Persona = serde_json::from_value(origin.body)?;
-    let persona_origin = if matches!(now.origin, PersonaOrigin::FreshSeed) {
-        seed.origin.clone()
-    } else {
-        now.origin.clone()
-    };
     let imported_compass = match &seed.origin {
         PersonaOrigin::ImportedCompass {
             package_digest,
@@ -231,6 +226,7 @@ fn history(
     if store::exact(db, &identity)?.reference != head.reference
         || now.id != owner
         || seed.id != owner
+        || seed.origin != now.origin
         || !valid_seed_state
         || seed.seed != now.seed
         || seed.seed_author != now.seed_author
@@ -244,7 +240,7 @@ fn history(
         label: now.label,
         identity,
         origin: origin.reference.handle(),
-        persona_origin,
+        persona_origin: now.origin,
         compass_package,
         seed: seed.seed,
         seed_author: seed.seed_author,

@@ -1,6 +1,6 @@
 use super::{
     decode_fast_json, decode_verified_json, insert_capped, provider_failures, read_exact_record,
-    read_fast_json, read_verified_json, row_bytes,
+    read_verified_json, row_bytes,
     serde_meta::{CharacterUseMeta, ModelField, SnapPayloadMeta},
     tool_outcome::{outside_lookup_outcome_fast, print_outcome, print_outcome_fast, tool_outcome},
     AssetsSignature, CachedActiveSnapMeta, CachedAssetMeta, CachedCharacterEntry,
@@ -1829,7 +1829,7 @@ fn project_decision_row(
         _ => Vec::new(),
     };
 
-    let (character_use, basis, has_image_inputs, is_before_action) =
+    let (character_use, basis, has_image_inputs) =
         if let (Some(rev), Some(digest)) = (cu_rev, cu_digest) {
             let bytes = row_bytes(r, 11)?.ok_or_else(|| {
                 neural::failure(format!("Missing retained object: object:{digest}"))
@@ -1846,65 +1846,17 @@ fn project_decision_row(
                     "baseline"
                 }),
                 meta.has_image_inputs,
-                meta.is_before_action,
             )
         } else {
-            (None, None, false, false)
+            (None, None, false)
         };
 
-    // Screen on the cheap, already-loaded receipt. Do not identify a
-    // follow-up from this pointer alone or assume it is the next row.
-    // Skip expensive `provider_evidence::accepted(..., true)` on historical
-    // bulk backfill (unused by Stage).
-    let pre_action = if !fast && is_before_action {
-        match neural::character_paths::pre_action_source(db, &actor, &work, &invocation) {
-            Ok(Some(source)) => json!({"source":source}),
-            Ok(None) => Value::Null,
-            Err(error) => json!({"error":error.to_string()}),
-        }
-    } else {
-        Value::Null
-    };
     let (maintenance, archive_maintenance) = {
         let mut unified = decision["maintenance"].take();
-        if unified.is_null() {
-            (
-                decision["persona_maintenance"].take(),
-                decision["asset_maintenance"].take(),
-            )
-        } else if unified.as_str() == Some("no_change") {
-            let nc = json!({"kind": "no_change"});
-            (nc.clone(), nc)
-        } else if unified["kind"] == "no_change" {
-            (unified.clone(), unified)
+        if unified["kind"] == "detailed" {
+            (unified["character"].take(), unified["archive"].take())
         } else {
-            let char_m = if !unified["character"].is_null() {
-                unified["character"].take()
-            } else if !unified["persona"].is_null() {
-                unified["persona"].take()
-            } else if !unified["detailed"]["character"].is_null() {
-                unified["detailed"]["character"].take()
-            } else if !unified["detailed"]["persona"].is_null() {
-                unified["detailed"]["persona"].take()
-            } else if unified["kind"] == "detailed" {
-                json!({"kind": "no_change"})
-            } else {
-                unified.clone()
-            };
-            let arch_m = if !unified["archive"].is_null() {
-                unified["archive"].take()
-            } else if !unified["asset"].is_null() {
-                unified["asset"].take()
-            } else if !unified["detailed"]["archive"].is_null() {
-                unified["detailed"]["archive"].take()
-            } else if !unified["detailed"]["asset"].is_null() {
-                unified["detailed"]["asset"].take()
-            } else if unified["kind"] == "detailed" {
-                json!({"kind": "no_change"})
-            } else {
-                unified
-            };
-            (char_m, arch_m)
+            (unified.clone(), unified)
         }
     };
     let deferred_questions = if maintenance["kind"] == "defer" {
@@ -1912,32 +1864,8 @@ fn project_decision_row(
     } else {
         Vec::new()
     };
-    let trial: Option<Value> = if maintenance["kind"] == "trial" {
-        let mut stmt = db.prepare_cached(
-            "SELECT digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=actor AND kind='personal_trial_proposed'",
-        )?;
-        let digest: Option<String> = stmt
-            .query_row(rusqlite::params![invocation, work, actor], |r| r.get(0))
-            .optional()?;
-        digest
-            .map(|d| {
-                if fast {
-                    read_fast_json(db, &d)
-                } else {
-                    store::object(db, &d)
-                }
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let character_stance = match decision.get_mut("character_stance").map(Value::take) {
-        Some(v) if v.is_object() => v,
-        _ => Value::Null,
-    };
     let judgment = decision["work"].take();
     let continuation = decision["continuation"].take();
-    let behavior = decision["behavior"].take();
     let next_model = decision["next_model"].take();
     let next_appraisal = decision["next_context"]["appraisal"].take();
 
@@ -1946,7 +1874,6 @@ fn project_decision_row(
     map.insert("basis".into(), Value::from(basis));
     map.insert("has_image_inputs".into(), Value::from(has_image_inputs));
     map.insert("deferred_questions".into(), Value::Array(deferred_questions));
-    map.insert("trial".into(), trial.unwrap_or(Value::Null));
     map.insert("invocation".into(), Value::from(invocation));
     map.insert("actor".into(), Value::from(actor));
     map.insert("work".into(), Value::from(work));
@@ -1959,12 +1886,9 @@ fn project_decision_row(
     map.insert("continuation".into(), continuation);
     map.insert("maintenance".into(), maintenance);
     map.insert("archive_maintenance".into(), archive_maintenance);
-    map.insert("behavior".into(), behavior);
     map.insert("next_model".into(), next_model);
     map.insert("next_appraisal".into(), next_appraisal);
-    map.insert("pre_action".into(), pre_action);
     map.insert("operations".into(), Value::Array(operations));
-    map.insert("character_stance".into(), character_stance);
     Ok(Value::Object(map))
 }
 
@@ -2140,9 +2064,7 @@ pub(super) fn load_active_calls(
                 continue;
             };
             let meta = serde_json::from_slice::<SnapPayloadMeta>(&bytes).unwrap_or_default();
-            let base_stage = if meta.purpose.as_deref() == Some("pre_decision_appraisal") {
-                "appraisal"
-            } else if meta.source_invocation_is_str {
+            let base_stage = if meta.source_invocation_is_str {
                 "assessment"
             } else if meta.context_recovery_is_obj {
                 "context_recovery"
@@ -2182,9 +2104,7 @@ pub(super) fn load_active_calls(
         }
         active_snap_keys.insert(key.clone());
         let cached = cache.active_snap_meta.get_mut(&key).unwrap();
-        let stage = if cached.base_stage == "appraisal" {
-            "appraisal"
-        } else if state.starts_with("probe_") {
+        let stage = if state.starts_with("probe_") {
             "assessment"
         } else {
             cached.base_stage.as_str()
@@ -2240,7 +2160,7 @@ pub(super) fn load_active_calls(
     Ok((active, uncertain_calls))
 }
 
-pub(super) fn load_active_effects(db: &Connection, status: &Value) -> neural::Result<Vec<Value>> {
+pub(super) fn load_active_effects(db: &Connection, _status: &Value) -> neural::Result<Vec<Value>> {
     let mut q = db.prepare(
         "SELECT o.id,o.actor,o.work,o.state,o.operation,o.ordinal,o.invocation,i.id,i.updated FROM outbox o
          LEFT JOIN invocations i ON i.id=o.invocation AND i.actor=o.actor AND i.work=o.work AND i.state='accepted'
@@ -2299,42 +2219,6 @@ pub(super) fn load_active_effects(db: &Connection, status: &Value) -> neural::Re
                     "timeout_seconds": input["timeout_seconds"],
                 });
             }
-        }
-        active_effects.push(effect);
-    }
-    for job in status["jobs"].as_array().into_iter().flatten() {
-        let state = match job["state"].as_str() {
-            Some("submitted") => "pending",
-            Some("running") => "dispatched",
-            Some("uncertain") => "uncertain",
-            _ => continue,
-        };
-        let mut effect = json!({
-            "id": job["reference"],
-            "actor": job["owner"],
-            "work": job["work"],
-            "state": state,
-            "tool": "host.start (background)",
-            "operation": job["input"],
-            "job": job["reference"],
-            "started": job["started"],
-            "cancellation": job["cancellation"],
-        });
-        if let Some(inv) = job.get("invocation").filter(|v| !v.is_null()) {
-            effect["invocation"] = inv.clone();
-        }
-        let target = extract_effect_target("host.start", &job["input"])
-            .or_else(|| extract_effect_target("host.start", job));
-        if let Some(target) = target {
-            effect["target"] = json!(target);
-        }
-        if let Some(arguments) =
-            clip_arguments(&job["input"]).or_else(|| clip_arguments(job))
-        {
-            effect["arguments"] = json!(arguments);
-        }
-        if let Some(started) = job["started"].as_i64() {
-            effect["accepted_at"] = json!(started);
         }
         active_effects.push(effect);
     }

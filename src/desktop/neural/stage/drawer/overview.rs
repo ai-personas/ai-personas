@@ -86,10 +86,20 @@ fn cached_overview_scope(
     state: &mut State,
 ) -> Arc<OverviewScopeCache> {
     let model = view.model;
+    let scope_personas = view
+        .scope_work
+        .and_then(|wid| model.personas_by_work.get(wid))
+        .unwrap_or(&model.personas);
     if let Some(cached) = state.overview_scope_cache.as_ref() {
-        if cached.model_gen == model.generation
+        if cached.records_gen == model.records_generation
             && cached.timeline_gen == model.timeline_generation
             && cached.scope_work.as_deref() == view.scope_work
+            && cached.persona_states.len() == scope_personas.len()
+            && cached
+                .persona_states
+                .iter()
+                .zip(scope_personas)
+                .all(|(&(st, live), p)| p.state == st && p.live == live)
         {
             return Arc::clone(cached);
         }
@@ -415,8 +425,9 @@ fn cached_overview_scope(
     peer_dialogue_seqs.sort_unstable_by(|a, b| b.cmp(a));
 
     let built = Arc::new(OverviewScopeCache {
-        model_gen: model.generation,
+        records_gen: model.records_generation,
         timeline_gen: model.timeline_generation,
+        persona_states: scope_personas.iter().map(|p| (p.state, p.live)).collect(),
         scope_work: view.scope_work.map(str::to_owned),
         open_work_indices,
         dissolved_work_indices,

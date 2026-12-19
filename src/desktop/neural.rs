@@ -2558,7 +2558,7 @@ impl App {
         id: &str,
         work_filter: Option<&str>,
     ) -> design::PersonaSigilSpec {
-        if self.error.is_none() && self.stage.model.generation > 0 {
+        if self.error.is_none() && self.stage.model.records_generation > 0 {
             if let Some(person) = self.stage.model.persona(id) {
                 if work_filter.is_none() || person.work.as_deref() == work_filter {
                     return person.sigil;

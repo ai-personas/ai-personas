@@ -75,7 +75,7 @@ pub struct Image {
     pub image_count: usize,
     pub decision: String,
     pub work: String,
-    pub observation_through: Option<i64>,
+    pub observation_through: i64,
     pub sources_in_input: Vec<Source>,
 }
 

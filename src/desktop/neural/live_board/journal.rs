@@ -42,29 +42,17 @@ impl Journal {
         selected: &Value,
     ) -> Option<CharacterStance> {
         if let Some(parsed) = selected
-            .get("character_stance")
-            .filter(|v| v.is_object())
-            .and_then(parse_character_stance)
-        {
-            return Some(parsed);
-        }
-        if let Some(parsed) = selected
             .get("character_state")
             .filter(|v| v.is_object())
             .and_then(parse_character_state_as_stance)
         {
             return Some(parsed);
         }
-        let response_ref = selected["response"].as_str().filter(|r| !r.is_empty());
         let invocation = s(selected, "invocation");
-        let id_key = if let Some(reference) = response_ref {
-            reference.to_owned()
-        } else if !invocation.is_empty() {
-            format!("invocation:{invocation}")
-        } else {
+        if invocation.is_empty() {
             return None;
-        };
-        let key = (root.to_path_buf(), id_key);
+        }
+        let key = (root.to_path_buf(), format!("invocation:{invocation}"));
         if let Some(slot) = self.stances.get(&key) {
             return slot.get().and_then(|cached| cached.clone());
         }
@@ -79,11 +67,10 @@ impl Journal {
         let slot = Arc::new(OnceLock::new());
         let target = Arc::clone(&slot);
         let root = root.to_path_buf();
-        let response_ref = response_ref.map(str::to_owned);
         let invocation = invocation.to_owned();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let loaded = load_character_stance(&root, response_ref.as_deref(), &invocation);
+            let loaded = load_character_stance(&root, &invocation);
             let _ = target.set(loaded);
             ctx.request_repaint();
         });
@@ -91,40 +78,6 @@ impl Journal {
         self.stances.insert(key, slot);
         None
     }
-}
-
-fn parse_character_stance(value: &Value) -> Option<CharacterStance> {
-    let obj = value.as_object()?;
-    let clean_list = |key: &str| -> Vec<String> {
-        obj.get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|item| !clean_axis_label(item).is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    let leading_drives = clean_list("leading_drives");
-    let restrained_axes = clean_list("restrained_axes");
-    let discretionary_effect = obj
-        .get("discretionary_effect")
-        .and_then(Value::as_str)
-        .map(clean_effect)
-        .unwrap_or("")
-        .to_owned();
-    if leading_drives.is_empty()
-        && restrained_axes.is_empty()
-        && discretionary_effect.is_empty()
-    {
-        return None;
-    }
-    Some(CharacterStance {
-        leading_drives,
-        restrained_axes,
-        discretionary_effect,
-    })
 }
 
 fn clean_effect(raw: &str) -> &str {
@@ -187,41 +140,13 @@ fn parse_character_state_as_stance(state: &Value) -> Option<CharacterStance> {
     })
 }
 
-fn load_character_stance(
-    root: &Path,
-    response_ref: Option<&str>,
-    invocation: &str,
-) -> Option<CharacterStance> {
-    let db = store::open_inspection(root).ok()?;
-    let digest = response_ref
-        .and_then(|r| r.strip_prefix("object:"))
-        .filter(|d| !d.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            if invocation.is_empty() {
-                return None;
-            }
-            db.query_row(
-                "SELECT response FROM invocations WHERE id = ?1 AND state = 'accepted'",
-                [invocation],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .filter(|d| !d.is_empty())
-        });
-    if let Some(digest) = digest {
-        if let Ok(decision) = store::object::<Value>(&db, &digest) {
-            if let Some(stance) = parse_character_stance(&decision["character_stance"]) {
-                return Some(stance);
-            }
-        }
-    }
+fn load_character_stance(root: &Path, invocation: &str) -> Option<CharacterStance> {
     if invocation.is_empty() {
         return None;
     }
+    let db = store::open_inspection(root).ok()?;
     // DecisionV4: derive leading & restrained drives from `character_use.character_state`
-    // (or `compass`), falling back to the invocation snapshot's `data.tray_1_compass` / `data.character_state`.
+    // (or `compass`), falling back to the invocation snapshot's `data.tray_1_compass`.
     if let Some(usage_bytes) = db
         .query_row(
             "SELECT o.bytes FROM heads h JOIN objects o ON o.digest = h.digest WHERE h.kind = 'character_use' AND h.id = ?1",
@@ -250,17 +175,8 @@ fn load_character_stance(
     {
         if let Ok(snap) = store::object::<Value>(&db, &snap_digest) {
             if let Some(stance) = snap["data"]
-                .get("character_state")
+                .get("tray_1_compass")
                 .and_then(parse_character_state_as_stance)
-                .or_else(|| {
-                    snap["data"]
-                        .get("tray_1_compass")
-                        .and_then(parse_character_state_as_stance)
-                })
-                .or_else(|| {
-                    snap.get("tray_1_compass")
-                        .and_then(parse_character_state_as_stance)
-                })
             {
                 return Some(stance);
             }

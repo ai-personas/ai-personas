@@ -16,7 +16,7 @@ use super::{
     chip, clock,
     model::{
         clip, outcome_is_withdrawn, DeliveryArtifact, DeliveryNode, Entry, EntryKind, Node,
-        OutcomeNode, StageModel, WorkNode,
+        NowState, OutcomeNode, StageModel, WorkNode,
     },
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, Tool, View,
@@ -74,8 +74,9 @@ struct OverviewDeltasCache {
 }
 
 struct OverviewScopeCache {
-    model_gen: u64,
+    records_gen: u64,
     timeline_gen: u64,
+    persona_states: Vec<(NowState, bool)>,
     scope_work: Option<String>,
     open_work_indices: Vec<usize>,
     dissolved_work_indices: Vec<usize>,
@@ -117,7 +118,8 @@ struct DirectionalPeerRow {
 }
 
 struct MindPeersCache {
-    model_gen: u64,
+    records_gen: u64,
+    timeline_gen: u64,
     flow_gen: u64,
     persona_id: String,
     scope_work: Option<String>,
@@ -1991,7 +1993,7 @@ fn work_chip(ui: &mut Ui, model: &StageModel, id: &str, focus: &mut Focus) {
 }
 
 fn live_dock_action_label(stream: &StreamMonitorState) -> Option<(&'static str, &'static str)> {
-    if !stream.open || stream.size == stream::DockSize::Ticker {
+    if stream.size == stream::DockSize::Ticker {
         Some((
             "Expand Live Dock ↗",
             "Expand the Always-Live Bottom Dock",

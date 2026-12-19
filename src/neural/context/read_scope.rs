@@ -13,7 +13,6 @@ fn owner<'a>(kind: &str, body: &'a Value) -> Option<&'a str> {
         "persona" => body["id"].as_str(),
         "character_use"
         | "decision_effects"
-        | "question_use"
         | "relationship"
         | "candidate"
         | "development"
@@ -87,7 +86,7 @@ pub(super) fn lookup(db: &rusqlite::Connection, actor: Option<&str>, reference: 
     if !internal(kind)
         && !private_vault(kind)
         && !work_scoped(kind)
-        && !matches!(kind, "relationship" | "question_use")
+        && kind != "relationship"
     {
         return Ok(());
     }
@@ -136,7 +135,7 @@ pub(super) fn record(db: &rusqlite::Connection, actor: Option<&str>, record: &st
             Err(unavailable(&handle))
         };
     }
-    if !internal(kind) && !private_vault(kind) && !matches!(kind, "relationship" | "question_use") {
+    if !internal(kind) && !private_vault(kind) && kind != "relationship" {
         return Ok(());
     }
     let author = owner(kind, &record.body).ok_or_else(|| unavailable(&handle))?;
@@ -147,7 +146,6 @@ pub(super) fn record(db: &rusqlite::Connection, actor: Option<&str>, record: &st
         "relationship" => {
             super::super::relationships::disclosure(db, author, actor, &handle)?.is_some()
         }
-        "question_use" => false,
         k if private_vault(k) => false,
         _ => shared(db, author, actor, &handle, &record.reference.digest)?,
     };
@@ -340,7 +338,7 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
                  'config','operator_request','configuration_change','lane_c_reconciliation','restoration','persona_retirement',
                  'persona','candidate','development','assessment','adoption',
                  'project_view','command_run',
-                 'relationship','question_use','provider_completion','participation','character_use','decision_effects'
+                 'relationship','provider_completion','participation','character_use','decision_effects'
              )",
         )?;
         let rows = records
@@ -386,7 +384,6 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
             return Ok(None);
         }
         let allowed = match kind.as_str() {
-            "question_use" => false,
             k if private_vault(k) => false,
             "relationship" => {
                 super::super::relationships::disclosure(db, &author, actor, &handle)?.is_some()
@@ -405,28 +402,25 @@ pub(super) fn object(db: &rusqlite::Connection, actor: Option<&str>, digest: &st
     }
     // Primary indexed provenance lookup first (avoids unnecessary vault scans and
     // skips JSON parsing on non-JSON / oversized blobs).
-    let prov_rows: Vec<(String, String, String, Option<String>, String)> =
-        if store::has_table(db, "object_provenance")? {
-            let mut stmt = db.prepare_cached(
-                "SELECT work, actor, kind, tool, visibility
-                 FROM object_provenance
-                 WHERE digest = ?1",
-            )?;
-            let rows = stmt
-                .query_map([digest], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        } else {
-            Vec::new()
-        };
+    let prov_rows: Vec<(String, String, String, Option<String>, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT work, actor, kind, tool, visibility
+             FROM object_provenance
+             WHERE digest = ?1",
+        )?;
+        let rows = stmt
+            .query_map([digest], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
     // Protect raw ModelPackage and Evaluation JSON blobs referenced by any persona's private vault.
     // Only read & JSON-parse when objects.media starts with "application/json" and length <= 256 KiB.
     const MAX_VAULT_JSON_BYTES: i64 = 262_144;

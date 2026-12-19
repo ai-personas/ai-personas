@@ -1001,7 +1001,6 @@ pub enum Icon {
     Files,
     Questions,
     Activity,
-    Sessions,
     Refresh,
     Settings,
     Close,
@@ -1130,10 +1129,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 (0.8, 0.55),
                 (0.95, 0.55),
             ]);
-        }
-        Icon::Sessions => {
-            painter.circle_stroke(at(0.5, 0.5), rect.width() * 0.37, stroke);
-            line(&[(0.5, 0.23), (0.5, 0.5), (0.7, 0.62)]);
         }
         Icon::Refresh => {
             line(&[

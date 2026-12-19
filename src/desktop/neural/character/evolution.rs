@@ -106,8 +106,6 @@ fn archive_maintenance_of(d: &Value) -> Option<&Value> {
     let candidates = [
         d.get("archive_maintenance"),
         d["maintenance"].get("archive"),
-        d["maintenance"]["detailed"].get("archive"),
-        d.get("asset_maintenance"),
     ];
     for cand in candidates.into_iter().flatten() {
         if cand.is_object() && cand["kind"].as_str().is_some_and(|k| k != "no_change") {
@@ -123,11 +121,9 @@ fn has_archive_maintenance(d: &Value) -> bool {
     }
     d["operations"].as_array().is_some_and(|ops| {
         ops.iter().any(|op| {
-            op["tool"].as_str().is_some_and(|tool| {
-                tool.starts_with("archive.")
-                    || tool.starts_with("asset.")
-                    || tool.starts_with("memory.")
-            })
+            op["tool"]
+                .as_str()
+                .is_some_and(|tool| tool.starts_with("archive.") || tool.starts_with("asset."))
         })
     })
 }
@@ -434,42 +430,6 @@ fn paint_causal_evolution_arc(
         }
     }
     clicked_tab
-}
-
-fn format_action_summary(action: &Value) -> String {
-    match action["kind"].as_str() {
-        Some("reply") => "Reply in this decision".to_owned(),
-        Some("operation") => {
-            let tool = action["tool"].as_str().filter(|s| !s.is_empty());
-            let id = action["id"].as_str().filter(|s| !s.is_empty());
-            match (tool, id) {
-                (Some(t), Some(i)) => format!("Operation · {t} ({i})"),
-                (Some(t), None) => format!("Operation · {t}"),
-                (None, Some(i)) => format!("Operation ({i})"),
-                (None, None) => "Named operation".to_owned(),
-            }
-        }
-        Some(other) => title(other),
-        None => {
-            if let Some(obj) = action.as_object() {
-                let parts: Vec<String> = obj
-                    .iter()
-                    .take(4)
-                    .map(|(k, v)| match v.as_str() {
-                        Some(sv) => format!("{}: {}", title(k), excerpt(sv, 48)),
-                        None => format!("{}: {v}", title(k)),
-                    })
-                    .collect();
-                if parts.is_empty() {
-                    "Recorded action".to_owned()
-                } else {
-                    parts.join(" · ")
-                }
-            } else {
-                "Recorded action".to_owned()
-            }
-        }
-    }
 }
 
 impl App {
@@ -1253,18 +1213,7 @@ impl App {
             let detail = &body["interpretation"];
             let id = s(&question["reference"], "id");
             let reference = format!("development:{id}@{}", question["reference"]["revision"]);
-            let applications: Vec<_> = self
-                .records("question_applications")
-                .iter()
-                .filter(|r| r["question_id"] == id)
-                .cloned()
-                .collect();
             let text = s(detail, "question");
-            let pending = applications
-                .iter()
-                .flat_map(|a| a["linked_responses_now"].as_array().into_iter().flatten())
-                .filter(|r| r["interpretations"].as_array().is_some_and(Vec::is_empty))
-                .count();
             let closed = matches!(
                 detail["disposition"].as_str(),
                 Some("closed_no_change" | "closed" | "no_change")
@@ -1298,23 +1247,6 @@ impl App {
                                 ui,
                                 &counted(follow_ups as u64, "follow-up", "follow-ups"),
                                 PURPLE,
-                            );
-                        }
-                        if !applications.is_empty() {
-                            theme::badge(
-                                ui,
-                                &counted(applications.len() as u64, "application", "applications"),
-                                p.muted,
-                            );
-                        }
-                        if pending > 0 {
-                            theme::badge(
-                                ui,
-                                &format!(
-                                    "{} without finding",
-                                    counted(pending as u64, "return", "returns")
-                                ),
-                                theme::ACCENT,
                             );
                         }
                     });
@@ -1442,136 +1374,6 @@ impl App {
                                     );
                                 }
                             });
-                            for application in &applications {
-                                ui.add_space(6.0_f32);
-                                egui::Frame::new()
-                                    .fill(p.field)
-                                    .stroke(Stroke::new(1.0_f32, p.border))
-                                    .corner_radius(6)
-                                    .inner_margin(8)
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        let work = self
-                                            .records("work")
-                                            .iter()
-                                            .find(|w| w["body"]["id"] == application["work"])
-                                            .map(|w| activity_title(&w["body"]))
-                                            .unwrap_or("Activity");
-                                        let role = if application["action"].is_object() {
-                                            "Tried an action"
-                                        } else {
-                                            "Examined this question"
-                                        };
-                                        ui.horizontal_wrapped(|ui| {
-                                            if let Some(ep) = application["epoch"]
-                                                .as_u64()
-                                                .filter(|&ep| ep > 0)
-                                            {
-                                                theme::badge(
-                                                    ui,
-                                                    &format!("Epoch {ep}"),
-                                                    TEAL,
-                                                );
-                                            }
-                                            ui.label(
-                                                design::semibold(
-                                                    format!("{role} in {}", excerpt(work, 88)),
-                                                    14.0_f32,
-                                                )
-                                                .color(p.text),
-                                            );
-                                        });
-                                        let watch = s(application, "watch_for");
-                                        if !watch.is_empty() {
-                                            document::message_markdown(ui, watch);
-                                        }
-                                        if ui
-                                            .small_button("Application record ↗")
-                                            .on_hover_text(s(application, "reference"))
-                                            .clicked()
-                                        {
-                                            self.open_resource(
-                                                ui.ctx(),
-                                                s(application, "reference").into(),
-                                            );
-                                        }
-                                        for feedback in application["linked_responses_now"]
-                                            .as_array()
-                                            .into_iter()
-                                            .flatten()
-                                        {
-                                            let relation = title(s(feedback, "relation"));
-                                            ui.horizontal_wrapped(|ui| {
-                                                if ui
-                                                    .small_button(format!(
-                                                        "{relation} #{} from {} ↗",
-                                                        feedback["sequence"],
-                                                        self.label(s(feedback, "author"))
-                                                    ))
-                                                    .on_hover_text(s(feedback, "experience"))
-                                                    .clicked()
-                                                {
-                                                    self.open_resource(
-                                                        ui.ctx(),
-                                                        s(feedback, "experience").into(),
-                                                    );
-                                                }
-                                                if let Some(interpretations) =
-                                                    feedback["interpretations"].as_array()
-                                                {
-                                                    if interpretations.is_empty() {
-                                                        ui.weak("No recorded question finding");
-                                                    }
-                                                    for decision in interpretations
-                                                        .iter()
-                                                        .filter_map(Value::as_str)
-                                                    {
-                                                        if ui
-                                                            .small_button("Interpreted ↗")
-                                                            .on_hover_text(decision)
-                                                            .clicked()
-                                                        {
-                                                            self.open_resource(
-                                                                ui.ctx(),
-                                                                decision.into(),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        for item in body["question_observations"]
-                                            .as_array()
-                                            .into_iter()
-                                            .flatten()
-                                            .filter(|o| {
-                                                o["observation"]["application"]
-                                                    == application["reference"]
-                                            })
-                                        {
-                                            let note = &item["observation"];
-                                            let finding = s(note, "finding");
-                                            ui.add_space(4.0_f32);
-                                            ui.horizontal_wrapped(|ui| {
-                                                theme::badge(
-                                                    ui,
-                                                    &title(finding),
-                                                    disposition_color(finding, p),
-                                                );
-                                                if ui.small_button("Observed outcome ↗").clicked() {
-                                                    self.open_resource(
-                                                        ui.ctx(),
-                                                        s(note, "outcome").into(),
-                                                    );
-                                                }
-                                            });
-                                            let interpretation = s(note, "interpretation");
-                                            if !interpretation.trim().is_empty() {
-                                                document::message_markdown(ui, interpretation);
-                                            }
-                                        }
-                                    });
-                            }
                         });
                 });
                 let r = frame.response.rect.shrink(1.0_f32);
@@ -1632,20 +1434,11 @@ impl App {
             .iter()
             .filter(|d| has_archive_maintenance(d))
             .count();
-        let legacy_trials = decisions
+        let edits = decisions
             .iter()
-            .filter(|d| d["maintenance"]["kind"] == "trial")
+            .flat_map(|d| d["operations"].as_array().into_iter().flatten())
+            .filter(|op| op["tool"] == "persona.patch")
             .count();
-        let legacy_behavior = decisions.iter().any(|d| d["behavior"].is_object());
-        let legacy_before_action = decisions
-            .iter()
-            .any(|d| d["next_appraisal"]["kind"] == "before_action" || d["pre_action"].is_object());
-        let edits = legacy_trials
-            + decisions
-                .iter()
-                .flat_map(|d| d["operations"].as_array().into_iter().flatten())
-                .filter(|op| op["tool"] == "persona.patch")
-                .count();
         let bindings = decisions
             .iter()
             .filter(|d| matches!(d["next_model"]["kind"].as_str(), Some("activate" | "rollback")))
@@ -1705,7 +1498,7 @@ impl App {
             ui.weak("Includes initialization. Model switches are accepted activation or rollback choices. Counts describe decisions, not proven craft improvement; appraisals, parameter proposals, blind comparisons, and live outcomes remain distinct gates.");
         });
         ui.add_space(12.0_f32);
-        let mut filter_options: Vec<(usize, &'static str)> = vec![
+        let filter_options: [(usize, &'static str); 6] = [
             (0, "All choices"),
             (1, "No change"),
             (2, "Declared change"),
@@ -1713,15 +1506,6 @@ impl App {
             (7, "Weather refresh"),
             (8, "Archive maintenance"),
         ];
-        if legacy_trials > 0 {
-            filter_options.push((4, "Personal trials (legacy)"));
-        }
-        if legacy_behavior {
-            filter_options.push((5, "Behavior after a result (legacy)"));
-        }
-        if legacy_before_action {
-            filter_options.push((6, "Before acting (legacy)"));
-        }
         if !filter_options
             .iter()
             .any(|(idx, _)| *idx == self.development_filter)
@@ -1744,9 +1528,6 @@ impl App {
                 1 => d["maintenance"]["kind"] == "no_change",
                 2 => d["maintenance"]["kind"] == "change",
                 3 => d["maintenance"]["kind"] == "defer",
-                4 => d["maintenance"]["kind"] == "trial",
-                5 => d["behavior"].is_object(),
-                6 => d["next_appraisal"]["kind"] == "before_action" || d["pre_action"].is_object(),
                 7 => is_weather_refresh(d),
                 8 => has_archive_maintenance(d),
                 _ => true,
@@ -1853,136 +1634,6 @@ impl App {
                         } else {
                             document::message_markdown(ui, reason);
                         }
-                        let behavior = &decision["behavior"];
-                        if let Some(scope) = behavior["kind"].as_str() {
-                            ui.add_space(5.0_f32);
-                            let scope_label = match scope {
-                                "local" => "Kept this result local",
-                                "undecided" => "Reserved judgment",
-                                "next_time" => "Experiment for a later occasion",
-                                "practice" => "Tried an approach in this decision",
-                                _ => "Behavioral choice",
-                            };
-                            theme::badge(ui, scope_label, disposition_color(scope, p));
-                            if let Some(reason) = behavior["reason"]
-                                .as_str()
-                                .filter(|r| !r.trim().is_empty())
-                            {
-                                document::message_markdown(ui, reason);
-                            }
-                            let plan = &behavior["plan"];
-                            if plan.is_object() {
-                                for (label, key) in [
-                                    ("When", "when"),
-                                    ("Approach", "approach"),
-                                    ("Alternative", "alternative"),
-                                    ("Prediction", "watch_for"),
-                                    ("Worth preserving", "preserve"),
-                                ] {
-                                    if let Some(text) =
-                                        plan[key].as_str().filter(|t| !t.trim().is_empty())
-                                    {
-                                        ui.label(
-                                            design::semibold(label, theme::SMALL_TEXT)
-                                                .color(p.muted),
-                                        );
-                                        document::message_markdown(ui, text);
-                                    }
-                                }
-                                if let Some(r) = plan["outcome"].as_str() {
-                                    if ui
-                                        .small_button("Observed consequence →")
-                                        .on_hover_text(r)
-                                        .clicked()
-                                    {
-                                        self.open_resource(ui.ctx(), r.into());
-                                    }
-                                }
-                                if behavior["action"].is_object() {
-                                    let summary = format_action_summary(&behavior["action"]);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("Action tried: {summary}"))
-                                                .size(13.0_f32)
-                                                .color(p.text),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.collapsing("Raw action JSON", |ui| {
-                                        let pretty = serde_json::to_string_pretty(&behavior["action"])
-                                            .unwrap_or_else(|_| behavior["action"].to_string());
-                                        design::code_block(ui, Some("Action JSON"), &pretty, true);
-                                    });
-                                }
-                                ui.weak("A forecast, not a finding. Look for a later observation and the author’s interpretation.");
-                            }
-                        }
-                        if maintenance["kind"] == "trial" {
-                            ui.add_space(6.0_f32);
-                            egui::Frame::new()
-                                .fill(p.field)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(6)
-                                .inner_margin(8)
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    let q_text = s(maintenance, "question");
-                                    if !q_text.trim().is_empty() {
-                                        document::message_markdown(ui, q_text);
-                                    }
-                                    if maintenance.get("outcome").is_some_and(Value::is_null) {
-                                        ui.label("Based on the earlier choice itself; no outcome cited.");
-                                    }
-                                    for (label, key) in [
-                                        ("Prediction", "prediction"),
-                                        ("Worth preserving", "preserve"),
-                                        ("Other possible cause", "alternative_explanation"),
-                                    ] {
-                                        let val = s(maintenance, key);
-                                        if !val.trim().is_empty() {
-                                            ui.label(
-                                                design::semibold(label, theme::SMALL_TEXT)
-                                                    .color(p.muted),
-                                            );
-                                            document::message_markdown(ui, val);
-                                        }
-                                    }
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (label, key) in [
-                                            ("Earlier choice", "decision"),
-                                            ("Observed outcome", "outcome"),
-                                        ] {
-                                            if let Some(r) = maintenance[key].as_str() {
-                                                if ui
-                                                    .small_button(label)
-                                                    .on_hover_text(r)
-                                                    .clicked()
-                                                {
-                                                    self.open_resource(ui.ctx(), r.into());
-                                                }
-                                            }
-                                        }
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (label, key) in [
-                                            ("Candidate as proposed", "candidate"),
-                                            ("Personal question", "development"),
-                                            ("Before & after on recorded inputs", "result"),
-                                        ] {
-                                            if let Some(r) = decision["trial"][key].as_str() {
-                                                if ui
-                                                    .small_button(label)
-                                                    .on_hover_text(r)
-                                                    .clicked()
-                                                {
-                                                    self.open_resource(ui.ctx(), r.into());
-                                                }
-                                            }
-                                        }
-                                    });
-                                    ui.weak("Proposed numerical experiment. Comparison, adoption and benefit are separate observations.");
-                                });
-                        }
                         for version in decision["deferred_questions"]
                             .as_array()
                             .into_iter()
@@ -1997,26 +1648,6 @@ impl App {
                                     self.open_resource(ui.ctx(), reference.into());
                                 }
                             }
-                        }
-                        if let Some(source) = decision["pre_action"]["source"].as_str() {
-                            ui.label(
-                                design::semibold("Received the pre-action appraisal", 14.0_f32)
-                                    .color(p.text),
-                            );
-                            let judgment_reason = s(&decision["judgment"], "reason");
-                            if !judgment_reason.trim().is_empty() {
-                                document::message_markdown(ui, judgment_reason);
-                            }
-                            if ui
-                                .small_button("Open earlier pause →")
-                                .on_hover_text(source)
-                                .clicked()
-                            {
-                                self.open_resource(ui.ctx(), source.to_owned());
-                            }
-                            ui.weak("The numerical result and its grounds reached this choice. That does not show what the person would have chosen without them.");
-                        } else if let Some(error) = decision["pre_action"]["error"].as_str() {
-                            ui.label(format!("Pre-action link not verified: {error}"));
                         }
                         if let Some(arch) = archive_maintenance_of(decision) {
                             let arch_kind = s(arch, "kind");
@@ -2057,41 +1688,6 @@ impl App {
                                 .filter(|r| !r.trim().is_empty())
                             {
                                 document::message_markdown(ui, reason);
-                            }
-                        } else if decision["next_appraisal"]["kind"] == "before_action" {
-                            ui.label(
-                                design::semibold("Paused before choosing (legacy)", 14.0_f32)
-                                    .color(p.text),
-                            );
-                            for (index, option) in decision["next_appraisal"]["alternatives"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .enumerate()
-                            {
-                                if let Some(text) =
-                                    option.as_str().or(option["action"].as_str())
-                                {
-                                    ui.horizontal_top(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                        ui.label(
-                                            RichText::new(format!("{}.", index + 1))
-                                                .color(p.muted),
-                                        );
-                                        ui.vertical(|ui| {
-                                            ui.set_width(ui.available_width().max(1.0_f32));
-                                            document::message_markdown(ui, text);
-                                        });
-                                    });
-                                }
-                            }
-                            if decision["next_appraisal"]["alternatives"]
-                                .as_array()
-                                .is_none_or(Vec::is_empty)
-                            {
-                                ui.weak("No options named at the pause.");
-                            } else {
-                                ui.weak("These are the person's options, not actions performed by the pause.");
                             }
                         }
                         if let Some(choice) = decision["next_appraisal"]["kind"]

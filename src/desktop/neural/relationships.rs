@@ -1206,7 +1206,7 @@ impl App {
             let events = &self.events;
             let flow_ledger = &self.flow_ledger;
             let home_index = &self.home_index;
-            let stage_model = (self.error.is_none() && self.stage.model.generation > 0)
+            let stage_model = (self.error.is_none() && self.stage.model.records_generation > 0)
                 .then_some(self.stage.model.as_ref());
             let cache_key = (
                 self.home_index.generation,

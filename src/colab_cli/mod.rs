@@ -160,16 +160,6 @@ fn windows_local_app_data_base() -> Option<PathBuf> {
         .or_else(|| env_abs_path("APPDATA"))
 }
 
-#[cfg(target_os = "windows")]
-fn windows_colab_subdir(base: PathBuf, subdir: &str, legacy_markers: &[&str]) -> PathBuf {
-    let legacy = base.join("ai-personas").join("colab-cli");
-    let separated = legacy.join(subdir);
-    if !separated.exists() && legacy_markers.iter().any(|name| legacy.join(name).exists()) {
-        return legacy;
-    }
-    separated
-}
-
 pub fn data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -177,7 +167,7 @@ pub fn data_dir() -> Option<PathBuf> {
             return Some(xdg.join("ai-personas").join("colab-cli"));
         }
         windows_local_app_data_base()
-            .map(|b| windows_colab_subdir(b, "data", &["id_ed25519", "id_ed25519.pub"]))
+            .map(|b| b.join("ai-personas").join("colab-cli").join("data"))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -193,22 +183,8 @@ pub fn state_dir() -> Option<PathBuf> {
         if let Some(xdg) = env_abs_path("XDG_STATE_HOME") {
             return Some(xdg.join("ai-personas").join("colab-cli"));
         }
-        windows_local_app_data_base().map(|b| {
-            windows_colab_subdir(
-                b,
-                "state",
-                &[
-                    "colab-sessions.json",
-                    "session.json",
-                    "server.key",
-                    "public-api.json",
-                    "auth-cache.json",
-                    "benchmarks.json",
-                    "accel-cooldowns.json",
-                    "ssh-blacklist.json",
-                ],
-            )
-        })
+        windows_local_app_data_base()
+            .map(|b| b.join("ai-personas").join("colab-cli").join("state"))
     }
     #[cfg(not(target_os = "windows"))]
     {

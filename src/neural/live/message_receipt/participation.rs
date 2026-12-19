@@ -151,7 +151,7 @@ fn authored(
             if let Some(o) = offers.iter().find(|o| {
                 o.seq == seq
                     && seq <= s.cursor
-                    && seq <= s.observation_through.unwrap_or(s.cursor)
+                    && seq <= s.observation_through
                     && event["created"] == o.created
                     && o.incoming_matches(event)
             }) {

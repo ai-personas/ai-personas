@@ -62,20 +62,19 @@ setup_cargo_env() {
         xdg_data="$HOME/.local/share"
     fi
     if [ -n "$xdg_data" ]; then
-        for tc in "$xdg_data/ai-personas-toolchain" "$xdg_data/personas-toolchain"; do
-            if [ -x "$tc/cargo/bin/cargo" ]; then
-                CARGO_HOME="$tc/cargo"
-                export CARGO_HOME
-                if [ -d "$tc/rustup" ]; then
-                    RUSTUP_HOME="$tc/rustup"
-                    export RUSTUP_HOME
-                fi
-                PATH="$tc/cargo/bin:$PATH"
-                export PATH
-                cargo_bin="$tc/cargo/bin/cargo"
-                return 0
+        tc="$xdg_data/ai-personas-toolchain"
+        if [ -x "$tc/cargo/bin/cargo" ]; then
+            CARGO_HOME="$tc/cargo"
+            export CARGO_HOME
+            if [ -d "$tc/rustup" ]; then
+                RUSTUP_HOME="$tc/rustup"
+                export RUSTUP_HOME
             fi
-        done
+            PATH="$tc/cargo/bin:$PATH"
+            export PATH
+            cargo_bin="$tc/cargo/bin/cargo"
+            return 0
+        fi
     fi
     return 1
 }

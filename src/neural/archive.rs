@@ -419,11 +419,6 @@ fn scan_archive_for_secrets(
     Ok(scan)
 }
 
-#[allow(dead_code)]
-pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
-    backup_with_options(store, path, false)
-}
-
 pub fn backup_with_options(store: &Store, path: &Path, allow_secrets: bool) -> Result<Value> {
     let stage = tempfile::Builder::new()
         .prefix(".personas-archive-")
@@ -686,7 +681,7 @@ fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path
              OR EXISTS(SELECT 1 FROM outbox WHERE state IN ('pending','dispatched','uncertain'))",
             [], |r| r.get(0),
         )?;
-        if unsettled || !super::store::job_index(db, true)?.is_empty() {
+        if unsettled {
             return Err(failure("The archive has unsettled work. Restore its saved project folder or use a settled snapshot."));
         }
         cfg.working_directory = next.clone();

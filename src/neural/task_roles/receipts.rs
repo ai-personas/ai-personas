@@ -111,7 +111,7 @@ pub fn received(
                 || s.model.is_none()
                 || s.data["identity"]["id"] != actor
                 || s.data["identity"]["active_model"].as_str() != s.model.as_deref()
-                || s.observation_through.unwrap_or(s.cursor) < seq
+                || s.observation_through < seq
                 || !s.supplied_references.iter().any(|v| v == reference)
                 || task.reference.kind != "work"
                 || task.reference.id != work

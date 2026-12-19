@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 pub(in crate::neural) fn matches_base(
     record: &store::Record,
     base: &Value,
-    input_version: u32,
 ) -> bool {
     let r = &record.reference;
     let canonical = match r.revision {
@@ -19,23 +18,7 @@ pub(in crate::neural) fn matches_base(
         n if n > 1 => base == &format!("asset:{}@{}", r.id, n - 1),
         _ => false,
     };
-    canonical
-        && match record.body.get("previous_revision") {
-            Some(stored) => stored == base,
-            None => {
-                input_version < 3
-                    && ![
-                        "created_by",
-                        "last_content_author",
-                        "work",
-                        "origin_decision",
-                        "origin_operation",
-                        "resource",
-                    ]
-                    .iter()
-                    .any(|field| record.body.get(*field).is_some())
-            }
-        }
+    canonical && record.body.get("previous_revision") == Some(base)
 }
 
 // A content write creates a new library record, even if its bytes equal the
@@ -45,12 +28,11 @@ pub(in crate::neural) fn metadata(
     db: &Connection,
     source: &store::Record,
     op: &Operation,
-    input_version: u32,
 ) -> Result<bool> {
     let r = &source.reference;
     let body = &source.body;
     let base = op.input.get("base").unwrap_or(&Value::Null);
-    if !matches_base(source, base, input_version) {
+    if !matches_base(source, base) {
         return Ok(false);
     }
     let previous = base
@@ -103,11 +85,12 @@ pub(in crate::neural) fn metadata(
     if body.get("pegboard").unwrap_or(&Value::Null) != &expected_pegboard {
         return Ok(false);
     }
-    if let Some(creator) = body.get("created_by") {
-        let original = store::exact(db, &format!("asset:{}@1", r.id))?;
-        if creator != &original.body["owner"] {
-            return Ok(false);
-        }
+    let original = store::exact(db, &format!("asset:{}@1", r.id))?;
+    if body.get("created_by") != Some(&original.body["owner"])
+        || !body["last_content_author"].is_string()
+        || body["last_content_author"] != body["owner"]
+    {
+        return Ok(false);
     }
     Ok(true)
 }
@@ -148,8 +131,7 @@ pub(in crate::neural) fn verified_source(
         return Ok(false);
     }
     let Some(tool) = asset.write_tool.as_deref() else {
-        // Some early records bind only the writer of the version to the call.
-        return Ok(snapshot.development_version < 2);
+        return Ok(false);
     };
     if tool != "asset.import" {
         return Ok(write_result(db, choice, asset, size)?.is_some());
@@ -245,11 +227,11 @@ pub(in crate::neural) fn verified_source(
             && output["blob"] == asset.blob
             && output["bytes"] == size
             && output["source"].as_str().map(std::path::Path::new) == Some(source_path.as_path())
-            && metadata(db, &source, &authored, snapshot.development_version)?
+            && metadata(db, &source, &authored)?
             && b["path"] == parsed.path
             && b["cues"] == json!(parsed.cues)
             && b["qualifications"] == json!(parsed.qualifications)
-            && b.get("origin_operation")
-                .is_none_or(|id| id == &authored.id),
+            && b["last_content_author"] == snapshot.actor
+            && b["origin_operation"] == authored.id,
     )
 }

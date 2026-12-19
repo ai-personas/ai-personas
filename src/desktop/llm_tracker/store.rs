@@ -801,7 +801,6 @@ fn parse_invocation_row(
 
     let transport_profile = rec["audit"]["transport_profile"]
         .as_str()
-        .or_else(|| rec["transport_profile"].as_str())
         .map(ToOwned::to_owned)
         .or_else(|| heads.actor_profiles.get(&actor).cloned())
         .or_else(|| heads.default_profile.clone())
@@ -923,7 +922,6 @@ fn parse_invocation_row(
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| rec["requested_model"].as_str().filter(|s| !s.is_empty()))
-        .or_else(|| rec["model"].as_str().filter(|s| !s.is_empty()))
         .map(ToOwned::to_owned)
         .or_else(|| heads.actor_models.get(&actor).cloned())
         .or_else(|| heads.default_model.clone())
@@ -952,19 +950,9 @@ fn parse_invocation_row(
     let total_tokens = norm
         .total_tokens
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    let prompt_bytes = rec["audit"]["prompt_bytes"]
-        .as_u64()
-        .or_else(|| rec["prompt_bytes"].as_u64())
-        .unwrap_or(0);
-    let request_bytes = rec["audit"]["request_bytes"]
-        .as_u64()
-        .or_else(|| rec["request_bytes"].as_u64())
-        .unwrap_or(0);
-    let schema_bytes = rec["audit"]["schema_bytes"]
-        .as_u64()
-        .or_else(|| rec["audit"]["response_schema_bytes"].as_u64())
-        .or_else(|| rec["schema_bytes"].as_u64())
-        .unwrap_or(0);
+    let prompt_bytes = rec["audit"]["prompt_bytes"].as_u64().unwrap_or(0);
+    let request_bytes = rec["audit"]["request_bytes"].as_u64().unwrap_or(0);
+    let schema_bytes = rec["audit"]["schema_bytes"].as_u64().unwrap_or(0);
     let stream_bytes = rec["stream_bytes_observed"]
         .as_u64()
         .or_else(|| rec["stream_progress"]["bytes_received"].as_u64())
@@ -2620,7 +2608,6 @@ fn resolve_colab_email(
 
     plan_store
         .latest_for_account(account_sha256, "google_colab")
-        .or_else(|| plan_store.latest_for_account("", "google_colab"))
         .and_then(|s| s.account_identity.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -3634,17 +3621,13 @@ fn finalize_account_rows(
                         (pk == "google_colab")
                             .then(|| {
                                 plan_store
-                                    .for_account_month("", pk, &usage_month)
-                                    .or_else(|| {
-                                        plan_store
-                                            .monthly
-                                            .values()
-                                            .filter(|s| {
-                                                s.provider_kind == "google_colab"
-                                                    && s.billing_month == usage_month
-                                            })
-                                            .max_by_key(|s| s.retrieved_unix)
+                                    .monthly
+                                    .values()
+                                    .filter(|s| {
+                                        s.provider_kind == "google_colab"
+                                            && s.billing_month == usage_month
                                     })
+                                    .max_by_key(|s| s.retrieved_unix)
                             })
                             .flatten()
                     });
@@ -3653,13 +3636,11 @@ fn finalize_account_rows(
                     .or_else(|| {
                         (pk == "google_colab")
                             .then(|| {
-                                plan_store.latest_for_account("", pk).or_else(|| {
-                                    plan_store
-                                        .latest
-                                        .values()
-                                        .filter(|s| s.provider_kind == "google_colab")
-                                        .max_by_key(|s| s.retrieved_unix)
-                                })
+                                plan_store
+                                    .latest
+                                    .values()
+                                    .filter(|s| s.provider_kind == "google_colab")
+                                    .max_by_key(|s| s.retrieved_unix)
                             })
                             .flatten()
                     });
@@ -3682,10 +3663,7 @@ fn finalize_account_rows(
                     acc.row.verified_at_unix = Some(snap.retrieved_unix);
                     acc.row.verified_month_matches_usage = false;
                 }
-                let mut hist = plan_store.history_for_account(&acc.account_sha256, pk);
-                if hist.is_empty() && pk == "google_colab" {
-                    hist = plan_store.history_for_account("", pk);
-                }
+                let hist = plan_store.history_for_account(&acc.account_sha256, pk);
                 acc.row.plan_history = hist
                     .into_iter()
                     .map(|s| {
@@ -4653,14 +4631,10 @@ fn compute_actual_colab_usage(
     }
 
     let persisted_snap = plan_store
-        .latest_for_account("", "google_colab")
-        .or_else(|| {
-            plan_store
-                .latest
-                .values()
-                .filter(|s| s.provider_kind == "google_colab")
-                .max_by_key(|s| s.retrieved_unix)
-        })
+        .latest
+        .values()
+        .filter(|s| s.provider_kind == "google_colab")
+        .max_by_key(|s| s.retrieved_unix)
         .or_else(|| {
             plan_store
                 .monthly

@@ -1,5 +1,5 @@
 //! The requested experimental subject, not a policy for ordinary choices.
-use super::{arm::Condition, prepare_with_projection, Inputs, REPLAY_PROJECTION};
+use super::{arm::Condition, prepare, Inputs};
 use crate::neural::{
     character, character_paths, context, failure,
     protocol::Persona,
@@ -47,70 +47,56 @@ pub(super) fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
-/// Verify any frozen control descriptor fields (`tool_specs`, `tool_specs_digest`,
+/// Verify the frozen control descriptor fields (`tool_specs`, `tool_specs_digest`,
 /// `temperature`, `seed`, `configuration_sha256`) recorded on `fixed`.
-/// For blind-twin projections (`projection >= 18`), all five keys are required.
-pub(super) fn verify_fixed_control(
-    fixed: &Value,
-    persona: &Persona,
-    projection: u64,
-) -> Result<()> {
-    if projection >= 18 {
-        for key in [
-            "tool_specs",
-            "tool_specs_digest",
-            "temperature",
-            "seed",
-            "configuration_sha256",
-        ] {
-            if fixed.get(key).is_none() {
-                return Err(failure(format!(
-                    "Matched comparison is missing required frozen control field {key}"
-                )));
-            }
+pub(super) fn verify_fixed_control(fixed: &Value, persona: &Persona) -> Result<()> {
+    for key in [
+        "tool_specs",
+        "tool_specs_digest",
+        "temperature",
+        "seed",
+        "configuration_sha256",
+    ] {
+        if fixed.get(key).is_none() {
+            return Err(failure(format!(
+                "Matched comparison is missing required frozen control field {key}"
+            )));
         }
     }
     let expected = matched_control_params(persona)?;
-    if let Some(specs) = fixed.get("tool_specs") {
-        let Some(arr) = specs.as_array() else {
-            return Err(failure("Matched comparison tool_specs must be a JSON array"));
-        };
-        if !arr.is_empty() {
-            return Err(failure(
-                "Blind-twin assessment arms must remain read-only with empty tool_specs",
-            ));
-        }
+    let Some(arr) = fixed["tool_specs"].as_array() else {
+        return Err(failure("Matched comparison tool_specs must be a JSON array"));
+    };
+    if !arr.is_empty() {
+        return Err(failure(
+            "Blind-twin assessment arms must remain read-only with empty tool_specs",
+        ));
     }
-    if let Some(digest) = fixed.get("tool_specs_digest") {
-        let specs = fixed.get("tool_specs").unwrap_or(&expected["tool_specs"]);
-        let expected_digest = crate::store::sha256_bytes(&serde_json::to_vec(specs)?);
-        if digest.as_str() != Some(expected_digest.as_str()) {
-            return Err(failure(
-                "Matched comparison tool_specs_digest differs from its frozen tool_specs",
-            ));
-        }
+    let expected_digest = crate::store::sha256_bytes(&serde_json::to_vec(&fixed["tool_specs"])?);
+    if fixed["tool_specs_digest"].as_str() != Some(expected_digest.as_str()) {
+        return Err(failure(
+            "Matched comparison tool_specs_digest differs from its frozen tool_specs",
+        ));
     }
-    if let Some(temp) = fixed.get("temperature") {
-        if !temp.is_null() && temp.as_f64().is_none_or(|t| !t.is_finite()) {
-            return Err(failure("Matched comparison temperature must be null or a finite number"));
-        }
-        if !opt_f64_eq(temp.as_f64(), expected["temperature"].as_f64()) {
-            return Err(failure(
-                "Matched comparison temperature differs from the frozen provider configuration",
-            ));
-        }
+    let temp = &fixed["temperature"];
+    if !temp.is_null() && temp.as_f64().is_none_or(|t| !t.is_finite()) {
+        return Err(failure(
+            "Matched comparison temperature must be null or a finite number",
+        ));
     }
-    if let Some(seed) = fixed.get("seed") {
-        if !seed.is_null() && seed.as_i64().is_none() && seed.as_u64().is_none() {
-            return Err(failure("Matched comparison seed must be null or an integer"));
-        }
+    if !opt_f64_eq(temp.as_f64(), expected["temperature"].as_f64()) {
+        return Err(failure(
+            "Matched comparison temperature differs from the frozen provider configuration",
+        ));
     }
-    if let Some(cfg) = fixed.get("configuration_sha256") {
-        if cfg != &expected["configuration_sha256"] {
-            return Err(failure(
-                "Matched comparison configuration_sha256 differs from the frozen provider configuration",
-            ));
-        }
+    let seed = &fixed["seed"];
+    if !seed.is_null() && seed.as_i64().is_none() && seed.as_u64().is_none() {
+        return Err(failure("Matched comparison seed must be null or an integer"));
+    }
+    if fixed["configuration_sha256"] != expected["configuration_sha256"] {
+        return Err(failure(
+            "Matched comparison configuration_sha256 differs from the frozen provider configuration",
+        ));
     }
     Ok(())
 }
@@ -159,55 +145,39 @@ pub(in crate::neural) fn blind_arm_presentation(
     (assignments, unblinding)
 }
 
-/// Verify the presented arm order and any sealed `unblinding` map on a case record.
-/// For blind-twin projections (`projection >= 18`), a non-null `unblinding` map is required.
+/// Verify the presented arm order and required sealed `unblinding` map on a case record.
 pub(super) fn verify_arm_order(
     assessment_id: &str,
     case_index: usize,
     variants: &[Condition],
     case: &Value,
-    projection: u64,
 ) -> Result<Vec<Condition>> {
     let arms = case["arms"]
         .as_array()
         .filter(|a| a.len() == variants.len())
         .ok_or_else(|| failure("A requested comparison arm is missing"))?;
-    if let Some(unblinding) = case.get("unblinding").filter(|v| !v.is_null()) {
-        let (assignments, expected_map) =
-            blind_arm_presentation(assessment_id, case_index, variants);
-        if *unblinding != expected_map {
-            return Err(failure(
-                "Assessment unblinding map differs from the deterministic blind-twin shuffle for this assessment ID",
-            ));
-        }
-        for (arm, slot) in arms.iter().zip(&assignments) {
-            if arm["blind_label"].as_str() != Some(slot.label.as_str())
-                || arm["arm"].as_str() != Some(slot.condition.name())
-            {
-                return Err(failure(
-                    "Assessment arm presentation differs from its sealed unblinding map",
-                ));
-            }
-        }
-        return Ok(assignments.into_iter().map(|a| a.condition).collect());
-    }
-    if projection >= 18 {
+    let unblinding = case
+        .get("unblinding")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            failure("Blind-twin assessment case is missing its sealed unblinding map")
+        })?;
+    let (assignments, expected_map) = blind_arm_presentation(assessment_id, case_index, variants);
+    if *unblinding != expected_map {
         return Err(failure(
-            "Blind-twin assessment case is missing its sealed unblinding map",
+            "Assessment unblinding map differs from the deterministic blind-twin shuffle for this assessment ID",
         ));
     }
-    let mut remaining = variants.to_vec();
-    let mut ordered = Vec::with_capacity(arms.len());
-    for arm in arms {
-        let name = arm["arm"]
-            .as_str()
-            .ok_or_else(|| failure("Comparison arm lacks condition name"))?;
-        let pos = remaining.iter().position(|c| c.name() == name).ok_or_else(|| {
-            failure("Comparison arms must identify distinct calls and the corresponding packages")
-        })?;
-        ordered.push(remaining.remove(pos));
+    for (arm, slot) in arms.iter().zip(&assignments) {
+        if arm["blind_label"].as_str() != Some(slot.label.as_str())
+            || arm["arm"].as_str() != Some(slot.condition.name())
+        {
+            return Err(failure(
+                "Assessment arm presentation differs from its sealed unblinding map",
+            ));
+        }
     }
-    Ok(ordered)
+    Ok(assignments.into_iter().map(|a| a.condition).collect())
 }
 
 pub(in crate::neural) enum Subject {
@@ -222,7 +192,6 @@ impl Subject {
         db: &Connection,
         persona: &Persona,
         input: &AssessModel,
-        _version: u32,
     ) -> Result<Self> {
         let active = persona
             .model
@@ -292,20 +261,9 @@ impl Subject {
         persona: &Persona,
         probe: &Probe,
     ) -> Result<Inputs> {
-        self.project(db, persona, probe, REPLAY_PROJECTION)
-    }
-
-    pub(super) fn project(
-        &self,
-        db: &Connection,
-        persona: &Persona,
-        probe: &Probe,
-        projection: u64,
-    ) -> Result<Inputs> {
         self.arms(probe.include_no_character)?;
         let control = if matches!(self, Self::ContextualResponse) {
-            if projection < 9
-                || probe.replay_decision.is_none()
+            if probe.replay_decision.is_none()
                 || probe.appraisal.is_some()
                 || probe.reappraisal.is_some()
             {
@@ -315,7 +273,7 @@ impl Subject {
         } else {
             None
         };
-        prepare_with_projection(db, &persona.id, probe, projection, control)
+        prepare(db, &persona.id, probe, control)
     }
 }
 
@@ -333,7 +291,7 @@ fn appraisal_source(
         .ok_or_else(|| failure("Missing original appraisal decision"))?;
     let seq = origin["event"]
         .as_i64()
-        .filter(|n| *n <= s.observation_through.unwrap_or(s.cursor))
+        .filter(|n| *n <= s.observation_through)
         .ok_or_else(|| failure("Appraisal must have reached this choice"))?;
     let (kind, id): (String, String) = db.query_row(
         "SELECT kind,digest FROM events WHERE seq=?1 AND actor=?2 AND target=?2 AND work=?3 AND invocation=?4",
@@ -357,10 +315,6 @@ fn appraisal_source(
             let next = &reply["next_context"]["appraisal"];
             matches!(next["kind"].as_str(), Some("evaluate" | "refresh"))
                 .then(|| next["appraisal"].clone())
-        }
-        ("tool_result", Some("persona.evaluate")) if event["tool"] == "persona.evaluate" => {
-            let (op, _, _) = choice.at_result(db, "persona.evaluate", seq)?;
-            Some(op.input["appraisal"].clone())
         }
         _ => None,
     };
@@ -416,11 +370,6 @@ pub(super) fn sources(
             "Replay this control with the original owner and character package",
         ));
     }
-    if accepted.binding == "accepted_record" {
-        return Err(failure(
-            "This choice did not receive both a verified contextual response and its own baseline",
-        ));
-    }
     if then.provider.configuration_sha256()? != config
         || receipt["audit"]["configuration_sha256"] != config
     {
@@ -447,100 +396,60 @@ pub(super) fn sources(
     let package = character_paths::package(db, digest, &s.actor)?;
     let contract = FeatureContract::standard();
 
-    let compass = tray::compass(&s.data);
-
-    if let Some(compass) = compass {
-        if compass["basis"].as_str() != Some("contextual") {
-            return Err(failure(
-                "This choice did not receive both a verified contextual response and its own baseline",
-            ));
-        }
-        let ctx_ref = compass["weather"]["reference"]
-            .as_str()
-            .ok_or_else(|| failure("Contextual compass is missing weather reference"))?;
-        let ctx_digest = ctx_ref
-            .strip_prefix("object:")
-            .ok_or_else(|| failure("Invalid contextual compass reference"))?;
-        let retained_ctx: Evaluation = store::object(db, ctx_digest)?;
-        let expected_ctx = package
-            .evaluate(&contract, &retained_ctx.appraisal)
-            .map_err(failure)?;
-        let expected_ctx_id = crate::persona_model::digest(&expected_ctx).map_err(failure)?;
-        if expected_ctx_id != ctx_digest || retained_ctx != expected_ctx {
-            return Err(failure(
-                "The recorded contextual response differs from the original owned evaluation",
-            ));
-        }
-        let expected_base = package
-            .evaluate(&contract, &Appraisal::default())
-            .map_err(failure)?;
-        let base_id = crate::persona_model::digest(&expected_base).map_err(failure)?;
-        let base_ref = format!("object:{base_id}");
-        let part_rec = store::exact(
-            db,
-            &format!(
-                "participation:{}/{}@{}",
-                s.work, s.actor, s.participation_revision
-            ),
-        )?;
-        let turn = part_rec.body["turn"].as_u64().unwrap_or(0);
-        let origin = context::appraisal_provenance_through(
-            db,
-            &s.work,
-            &s.actor,
-            ctx_ref,
-            turn,
-            Some(s.observation_through.unwrap_or(s.cursor)),
-        )?
-        .ok_or_else(|| failure("Missing original appraisal provenance"))?;
-        let source = appraisal_source(db, s, &origin, ctx_ref, &retained_ctx.appraisal)?;
-        return Ok(json!({
-            "character_use": usage,
-            "appraisal_source": source,
-            "package": digest,
-            "configuration_sha256": config,
-            "contextual": ctx_ref,
-            "own_baseline": base_ref,
-            "scope": "common outputs only; option inclinations unchanged"
-        }));
-    }
-
-    // Historical pre-Tray-1 snapshot verification.
-    let c = &s.data["last_contextual_evaluation"];
-    let b = &s.data["baseline_character"];
-    if !c["outputs"].is_object() || !b["outputs"].is_object() {
+    let compass = tray::compass(&s.data).ok_or_else(|| {
+        failure("This choice did not receive both a verified contextual response and its own baseline")
+    })?;
+    if compass["basis"].as_str() != Some("contextual") {
         return Err(failure(
             "This choice did not receive both a verified contextual response and its own baseline",
         ));
     }
-    let ctx_appraisal: Appraisal = serde_json::from_value(c["appraisal"].clone())?;
-    for (view, appraisal) in [
-        (b, Appraisal::default()),
-        (c, ctx_appraisal.clone()),
-    ] {
-        let e = package.evaluate(&contract, &appraisal).map_err(failure)?;
-        let id = crate::persona_model::digest(&e).map_err(failure)?;
-        if view["reference"] != format!("object:{id}")
-            || view["full_forward_trace"] != view["reference"]
-            || view["model"] != digest
-            || view["contract"] != e.contract
-            || view["appraisal"] != json!(appraisal)
-            || view["outputs"] != json!(e.inclinations())
-            || store::object::<Value>(db, &id)? != json!(e)
-        {
-            return Err(failure("The recorded baseline or contextual response differs from the original owned evaluation"));
-        }
-    }
-    let ctx_ref = c["reference"]
+    let ctx_ref = compass["weather"]["reference"]
         .as_str()
-        .ok_or_else(|| failure("Missing contextual reference"))?;
+        .ok_or_else(|| failure("Contextual compass is missing weather reference"))?;
+    let ctx_digest = ctx_ref
+        .strip_prefix("object:")
+        .ok_or_else(|| failure("Invalid contextual compass reference"))?;
+    let retained_ctx: Evaluation = store::object(db, ctx_digest)?;
+    let expected_ctx = package
+        .evaluate(&contract, &retained_ctx.appraisal)
+        .map_err(failure)?;
+    let expected_ctx_id = crate::persona_model::digest(&expected_ctx).map_err(failure)?;
+    if expected_ctx_id != ctx_digest || retained_ctx != expected_ctx {
+        return Err(failure(
+            "The recorded contextual response differs from the original owned evaluation",
+        ));
+    }
+    let expected_base = package
+        .evaluate(&contract, &Appraisal::default())
+        .map_err(failure)?;
+    let base_id = crate::persona_model::digest(&expected_base).map_err(failure)?;
+    let base_ref = format!("object:{base_id}");
+    let part_rec = store::exact(
+        db,
+        &format!(
+            "participation:{}/{}@{}",
+            s.work, s.actor, s.participation_revision
+        ),
+    )?;
+    let turn = part_rec.body["turn"].as_u64().unwrap_or(0);
+    let origin = context::appraisal_provenance_through(
+        db,
+        &s.work,
+        &s.actor,
+        ctx_ref,
+        turn,
+        Some(s.observation_through),
+    )?
+    .ok_or_else(|| failure("Missing original appraisal provenance"))?;
+    let source = appraisal_source(db, s, &origin, ctx_ref, &retained_ctx.appraisal)?;
     Ok(json!({
         "character_use": usage,
-        "appraisal_source": appraisal_source(db, s, &c["provenance"], ctx_ref, &ctx_appraisal)?,
+        "appraisal_source": source,
         "package": digest,
         "configuration_sha256": config,
-        "contextual": c["reference"],
-        "own_baseline": b["reference"],
+        "contextual": ctx_ref,
+        "own_baseline": base_ref,
         "scope": "common outputs only; option inclinations unchanged"
     }))
 }

@@ -1,7 +1,6 @@
 //! Shared desktop runtime helpers: path expansion, cancellation, IDs, and Codex discovery.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
@@ -39,24 +38,6 @@ pub struct CodexPaths {
     pub executable: String,
     pub host_home: String,
     pub codex_home: String,
-}
-
-pub fn candidates() -> Vec<PathBuf> {
-    if let Some(path) = std::env::var_os("PERSONAS_LAUNCHER_HOME") {
-        return vec![expand(&PathBuf::from(path))];
-    }
-    let mut paths = vec![];
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|p| Path::new(p).is_absolute()) {
-        paths.push(PathBuf::from(xdg).join("ai-personas-launcher"));
-    }
-    if let Some(home) = ai_personas::platform::home_dir() {
-        paths.push(home.join(".local/state/ai-personas-launcher"));
-    }
-    let mut seen = BTreeSet::new();
-    paths.retain(|p| {
-        seen.insert(ai_personas::platform::canonicalize(p).unwrap_or_else(|_| p.clone()))
-    });
-    paths
 }
 
 pub fn expand(path: &Path) -> PathBuf {

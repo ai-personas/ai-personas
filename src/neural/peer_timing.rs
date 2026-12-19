@@ -33,13 +33,10 @@ pub(super) fn before_send(
     work: &str,
     sender: &str,
     recipient: &str,
-    through: Option<i64>,
+    input_through: i64,
     cursor: i64,
     sent: i64,
 ) -> Result<Option<Window>> {
-    let Some(input_through) = through else {
-        return Ok(None);
-    };
     if sender == recipient || recipient == "user" {
         return Ok(None);
     }
@@ -92,7 +89,7 @@ struct InputBoundary {
     work: String,
     invocation: String,
     cursor: i64,
-    observation_through: Option<i64>,
+    observation_through: i64,
 }
 
 const BOUNDARY_CACHE_CAPACITY: usize = 256;
@@ -192,9 +189,6 @@ pub(super) fn annotate_incoming(
     if boundary.actor != sender || boundary.work != work || boundary.invocation != call {
         return Err(failure("Peer message does not identify its sender’s input"));
     }
-    let Some(input_through) = boundary.observation_through else {
-        return Ok(());
-    };
     let (Some(response), Some(receipt)) = (response, receipt) else {
         return Ok(());
     };
@@ -213,7 +207,7 @@ pub(super) fn annotate_incoming(
         work,
         sender,
         reader,
-        Some(input_through),
+        boundary.observation_through,
         boundary.cursor,
         sent,
     )?

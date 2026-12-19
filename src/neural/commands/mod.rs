@@ -548,7 +548,7 @@ async fn run_worker_attempt(
             ]);
         }
         WorkerLaunch::Wasi => {
-            command.arg("wasi-worker");
+            command.arg("--wasi-worker");
         }
     }
     command.env_clear();

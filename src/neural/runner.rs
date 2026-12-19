@@ -4398,9 +4398,8 @@ fn continuation_admissible(db: &rusqlite::Connection, work: &str, actor: &str) -
         || match &part.continuation {
             Continuation::Ready { .. } => true,
             Continuation::Stop { .. } => false,
-            Continuation::Wait { .. } => {
-                let effective_wake = super::peer_wait::effective_wake_at_unix(db, &part)?;
-                effective_wake.is_some_and(|t| t <= current_unix)
+            Continuation::Wait { wake_at_unix, .. } => {
+                (*wake_at_unix).is_some_and(|t| t <= current_unix)
                     || store::waiting_arrival(db, &part)?
             }
         };
@@ -4647,7 +4646,7 @@ async fn assess(
     let input: tools::AssessModel = serde_json::from_value(op.input.clone())?;
     let operation = &op.id;
     let persona = source_persona(&store.db, &source)?;
-    let subject = super::assessment::Subject::resolve(&store.db, &persona, &input, source.development_version)?;
+    let subject = super::assessment::Subject::resolve(&store.db, &persona, &input)?;
     let old = context::model(&store.db, &persona)?;
     let new = subject.candidate().map(|record| {
         let digest = record.body["model"].as_str().ok_or_else(|| failure("Candidate missing model"))?;
@@ -4754,16 +4753,13 @@ async fn assess(
                 output_schema: schema.clone(),
                 invocation_id: call.clone(),
             };
-            let mut arm = json!({
+            let arm = json!({
                 "blind_label": blind_label,
                 "arm": name,
                 "model": model,
                 "evaluation": numbers.evaluation,
                 "invocation": call,
             });
-            if let Some(values) = numbers.option_inclinations {
-                arm["option_inclinations"] = values;
-            }
             prepared_metas.push(PreparedArmMeta {
                 call,
                 expected_prompt,
@@ -5576,9 +5572,6 @@ fn record_tool_result_provenance(
     value: &Value,
     source_event_seq: i64,
 ) -> Result<()> {
-    if !store::has_table(db, "object_provenance")? {
-        return Ok(());
-    }
     let visibility = if tool == "persona.assess" {
         "private"
     } else {
@@ -6956,15 +6949,14 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         || match &part.continuation {
                             Continuation::Ready { .. } => true,
                             Continuation::Stop { .. } => false,
-                            Continuation::Wait { .. } => {
-                                let effective_wake =
-                                    super::peer_wait::effective_wake_at_unix(&store.db, &part)?;
+                            Continuation::Wait { wake_at_unix, .. } => {
+                                let wake_at_unix = *wake_at_unix;
                                 let now_ts = now();
-                                if let Some(t) = effective_wake.filter(|t| *t > now_ts) {
+                                if let Some(t) = wake_at_unix.filter(|t| *t > now_ts) {
                                     scan_next_wake =
                                         Some(scan_next_wake.map_or(t, |prior| prior.min(t)));
                                 }
-                                effective_wake.is_some_and(|t| t <= now_ts)
+                                wake_at_unix.is_some_and(|t| t <= now_ts)
                                     || store::waiting_arrival(&store.db, &part)?
                             }
                         });

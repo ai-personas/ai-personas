@@ -1,7 +1,7 @@
 //! A file the operator supplied with a finding is not part of the reviewed
 //! package. The publication commits its manifest, not the truth of its contents.
 use super::{publication, typed};
-use crate::neural::{archive, failure, input_files::Material, provider_evidence, Result};
+use crate::neural::{archive, failure, input_files::Material, store, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -66,7 +66,7 @@ impl EvidenceFile {
             .into_iter()
             .find(|f| f.name == self.name && f.reference == self.object)
             .ok_or_else(|| failure("This finding did not publish that file under that name"))?;
-        let bytes = provider_evidence::resource_bytes(db, &file.sha256)?;
+        let bytes = store::bytes(db, &file.sha256)?;
         if bytes.len() as u64 != file.bytes {
             return Err(failure(
                 "Reviewer’s file length differs from the publication",

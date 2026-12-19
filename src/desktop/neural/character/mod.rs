@@ -380,14 +380,7 @@ pub(in crate::desktop::neural) fn paint_adoption_details(
 fn disposition_color(kind: &str, p: theme::Palette) -> Color32 {
     match kind {
         "supported" | "confirmed" | "adopted" | "change" | "activate" | "consistent" => TEAL,
-        "adopted_and_under_observation"
-        | "trial"
-        | "observed"
-        | "practice"
-        | "practice_observed"
-        | "assessed"
-        | "next_time"
-        | "revisit" => PURPLE,
+        "adopted_and_under_observation" | "observed" | "assessed" | "revisit" => PURPLE,
         "refuted" | "rejected" | "regressed" | "contrary" | "rollback" | "closed"
         | "closed_no_change" | "no_change" => theme::ACCENT,
         "defer" | "deferred" | "open" | "undecided" | "investigating" | "awaiting_evidence" => {

@@ -3,7 +3,7 @@
 //! complete file set from the named delivery, not the first request.
 use super::{correspondence, exact};
 use crate::neural::{
-    activity_sources::delivery, failure, issued_files::Edition, provider_evidence, store, Result,
+    activity_sources::delivery, failure, issued_files::Edition, store, Result,
 };
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -135,7 +135,7 @@ impl<'db> Materials<'db> {
         let (source, bytes) = match self.member(file)? {
             Member::Issued(issue) => issue.read(file, None)?,
             Member::Direct { db, path, digest } => {
-                let bytes = provider_evidence::resource_bytes(db, &digest)?;
+                let bytes = store::bytes(db, &digest)?;
                 return Ok(File {
                     path,
                     digest,

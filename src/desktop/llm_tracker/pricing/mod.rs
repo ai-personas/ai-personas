@@ -1002,12 +1002,11 @@ impl EconomicsConfig {
     }
 
     /// Look up user billing override keyed by `(provider_label, model)` first,
-    /// falling back to legacy bare `model` and then `provider_label`.
+    /// falling back to provider-wide `provider_label`.
     pub fn billing_override(&self, provider_label: &str, model: &str) -> Option<BillingMode> {
         let scoped = billing_override_key(provider_label, model);
         self.billing_overrides
             .get(&scoped)
-            .or_else(|| self.billing_overrides.get(model))
             .or_else(|| self.billing_overrides.get(provider_label))
             .copied()
     }
@@ -1020,7 +1019,6 @@ impl EconomicsConfig {
     pub fn clear_billing_override(&mut self, provider_label: &str, model: &str) {
         let scoped = billing_override_key(provider_label, model);
         self.billing_overrides.remove(&scoped);
-        self.billing_overrides.remove(model);
     }
 }
 

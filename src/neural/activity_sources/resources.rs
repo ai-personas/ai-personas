@@ -83,7 +83,7 @@ impl<'a> Catalog<'a> {
 
 // The version's writer is the authority for the write. asset.organize preserves
 // the previous revision's bytes and writer. Even an identical new save has its
-// own content provenance. Historical versions need no author/work JSON fields.
+// own content provenance.
 pub(in crate::neural) fn origin(db: &Connection, id: &str, revision: i64) -> Result<Option<Asset>> {
     let mut latest: Option<Asset> = None;
     for number in (1..=revision).rev() {
@@ -160,43 +160,26 @@ pub(in crate::neural) fn revision_step(
             ));
         }
     }
-    let previous = format!("asset:{id}@{}", rev - 1);
-    let write_tool = writer.as_ref().map(|(t, _, _)| t.clone());
-    let write_receipt = writer.as_ref().map(|(_, _, seq)| *seq);
-    if let Some((tool, result, seq)) = &writer {
-        if tool == "asset.organize" {
-            if rev == 1
-                || !verified_move(db, &written, &call, &author, &work, *seq)
-                    .unwrap_or(false)
-            {
-                return Ok(None);
-            }
-        } else if result["blob"] != content {
+    let Some((tool, result, seq)) = writer else {
+        return Ok(None);
+    };
+    if tool == "asset.organize" {
+        if rev == 1
+            || !verified_move(db, &written, &call, &author, &work, seq)
+                .unwrap_or(false)
+        {
             return Ok(None);
         }
-    } else if rev > 1
-        && store::exact(db, &previous)?.body["blob"] == content
-        && (body["origin_decision"] != call
-            || body["last_content_author"] != author
-            || body["work"] != work
-            || (body["organized_by"] == author
-                && body["organized_in_work"] == work
-                && body["previous_revision"] == previous))
-    {
-        return Ok(None);
-    }
-    if write_tool.as_deref() != Some("asset.organize")
-        && (body["owner"] != author
-            || body.get("origin_decision").is_some_and(|v| v != &call)
-            || body
-                .get("last_content_author")
-                .is_some_and(|v| v != &author)
-            || body.get("work").is_some_and(|v| v != &work))
+    } else if result["blob"] != content
+        || body["owner"] != author
+        || body["origin_decision"] != call
+        || body["last_content_author"] != author
+        || body["work"] != work
     {
         return Ok(None);
     }
     // An import's immutable version can be observed before its outbox receipt.
-    let written_event = write_receipt.filter(|_| write_tool.as_deref() != Some("asset.import"));
+    let written_event = (tool != "asset.import").then_some(seq);
     Ok(Some(Asset {
         reference: written.clone(),
         path: path.into(),
@@ -207,8 +190,8 @@ pub(in crate::neural) fn revision_step(
         content_revision: written,
         created,
         written_event,
-        write_tool,
-        write_receipt,
+        write_tool: Some(tool),
+        write_receipt: Some(seq),
     }))
 }
 

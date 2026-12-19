@@ -20,8 +20,7 @@ const USAGE: &[&str] = &[
 ];
 
 /// Canonical normalized token and charge counters extracted from a provider receipt's
-/// `usage` JSON object, unifying legacy `anthropic_messages_v1` handling across CLI,
-/// forensic usage inspection, and the Live LLM API Tracker.
+/// `usage` JSON object across CLI, forensic usage inspection, and the Live LLM API Tracker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NormalizedReceiptUsage {
     pub input_tokens: Option<u64>,
@@ -33,7 +32,6 @@ pub struct NormalizedReceiptUsage {
     pub reasoning_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
     pub actual_cost_microusd: Option<u64>,
-    pub is_legacy_anthropic: bool,
 }
 
 impl NormalizedReceiptUsage {
@@ -53,9 +51,6 @@ impl NormalizedReceiptUsage {
         self.input_tokens.is_some()
             || self.output_tokens.is_some()
             || self.total_tokens.is_some()
-            || (self.is_legacy_anthropic
-                && (self.cached_input_tokens.is_some()
-                    || self.cache_write_input_tokens.is_some()))
     }
 
     pub fn cache_reported(&self) -> bool {
@@ -67,53 +62,22 @@ impl NormalizedReceiptUsage {
 }
 
 /// Normalize a receipt `usage` JSON object under canonical transport rules.
-///
-/// Legacy `anthropic_messages_v1` additive input-token expansion is gated on
-/// `total_tokens.is_null() && output_tokens.is_u64()` so partial streams and
-/// already-normalized receipts are never double-counted.
 pub fn normalize_receipt_usage(
-    transport_profile: &str,
+    _transport_profile: &str,
     usage: &Value,
 ) -> NormalizedReceiptUsage {
     if !usage.is_object() {
         return NormalizedReceiptUsage::default();
     }
-    let raw_input = usage["input_tokens"].as_u64();
+    let input_tokens = usage["input_tokens"].as_u64();
     let raw_cached = usage["cached_input_tokens"].as_u64();
-    let raw_write = usage["cache_write_input_tokens"].as_u64();
-    let write_30m = usage["cache_write_30m_input_tokens"].as_u64();
-    let write_12h = usage["cache_write_12h_input_tokens"].as_u64();
+    let cache_write_input_tokens = usage["cache_write_input_tokens"].as_u64();
+    let cache_write_30m_input_tokens = usage["cache_write_30m_input_tokens"].as_u64();
+    let cache_write_12h_input_tokens = usage["cache_write_12h_input_tokens"].as_u64();
     let output_tokens = usage["output_tokens"].as_u64();
     let raw_reasoning = usage["reasoning_tokens"].as_u64();
-    let raw_total = usage["total_tokens"].as_u64();
+    let total_tokens = usage["total_tokens"].as_u64();
     let actual_cost_microusd = usage["actual_cost_microusd"].as_u64();
-
-    let ttl_sum = write_30m
-        .unwrap_or(0)
-        .saturating_add(write_12h.unwrap_or(0));
-    let effective_write = raw_write.map(|w| w.max(ttl_sum)).unwrap_or(ttl_sum);
-
-    let is_legacy_anthropic = transport_profile == "anthropic_messages_v1"
-        && usage["total_tokens"].is_null()
-        && usage["output_tokens"].is_u64();
-
-    let (input_tokens, total_tokens) = if is_legacy_anthropic {
-        let cached = raw_cached.unwrap_or(0);
-        let total_in = match raw_input {
-            Some(inp) => Some(inp.saturating_add(cached).saturating_add(effective_write)),
-            None if cached > 0 || effective_write > 0 => {
-                Some(cached.saturating_add(effective_write))
-            }
-            None => None,
-        };
-        let total = match (total_in, output_tokens) {
-            (Some(inp), Some(out)) => Some(inp.saturating_add(out)),
-            _ => raw_total,
-        };
-        (total_in, total)
-    } else {
-        (raw_input, raw_total)
-    };
 
     let cached_input_tokens = match (raw_cached, input_tokens) {
         (Some(c), Some(inp)) => Some(c.min(inp)),
@@ -127,14 +91,13 @@ pub fn normalize_receipt_usage(
     NormalizedReceiptUsage {
         input_tokens,
         cached_input_tokens,
-        cache_write_input_tokens: raw_write,
-        cache_write_30m_input_tokens: write_30m,
-        cache_write_12h_input_tokens: write_12h,
+        cache_write_input_tokens,
+        cache_write_30m_input_tokens,
+        cache_write_12h_input_tokens,
         output_tokens,
         reasoning_tokens,
         total_tokens,
         actual_cost_microusd,
-        is_legacy_anthropic,
     }
 }
 
@@ -284,19 +247,6 @@ fn frozen_input_mode(db: &Connection, call: &Call) -> Result<&'static str> {
         }
         return Ok("assessment");
     }
-    if header.purpose.as_deref() == Some("pre_decision_appraisal") {
-        if header.work.as_deref() != Some(call.work.as_str())
-            || header.actor.as_deref() != Some(call.actor.as_str())
-        {
-            return Err(failure(
-                "The indexed pre-decision appraisal belongs to another activity or persona",
-            ));
-        }
-        if header.prompt.is_none() {
-            return Err(failure("Pre-decision appraisal prompt is missing"));
-        }
-        return Ok("pre_decision_appraisal");
-    }
     if header.invocation.as_deref() != Some(call.id.as_str())
         || header.work.as_deref() != Some(call.work.as_str())
         || header.actor.as_deref() != Some(call.actor.as_str())
@@ -341,34 +291,6 @@ fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
             digest,
             images,
             mode: "assessment",
-            developer_prefix_bytes,
-        });
-    }
-    if value["purpose"] == "pre_decision_appraisal" {
-        if value["work"] != call.work || value["actor"] != call.actor {
-            return Err(failure(
-                "The indexed pre-decision appraisal belongs to another activity or persona",
-            ));
-        }
-        let prompt = value["prompt"]
-            .as_str()
-            .ok_or_else(|| failure("Pre-decision appraisal prompt is missing"))?;
-        let rendered = render_ordered_data(&value["data"], value.get("data_order"))?;
-        if !prompt.ends_with(&rendered) {
-            return Err(failure(
-                "Retained pre-decision appraisal data differs from its frozen prompt",
-            ));
-        }
-        let digest = crate::store::sha256_bytes(prompt.as_bytes());
-        let developer_prefix_bytes = prompt
-            .len()
-            .checked_sub(rendered.len())
-            .map(|n| n as u64);
-        return Ok(Input {
-            data: value["data"].take(),
-            digest,
-            images: vec![],
-            mode: "pre_decision_appraisal",
             developer_prefix_bytes,
         });
     }
@@ -1020,86 +942,15 @@ fn supplied(
         out.components
             .insert("developer_prefix_bytes".to_owned(), prefix_bytes);
     }
-    // Measure all 4 Recessed Trays directly when present, falling back to
-    // non-overlapping legacy snapshot keys for historical snapshots.
-    const TRAYS: &[(&str, &[&str])] = &[
-        (
-            "tray_1_compass",
-            &[
-                "baseline_character",
-                "last_contextual_evaluation",
-                "active_character_cue",
-                "character_compass",
-            ],
-        ),
-        (
-            "tray_2_commission",
-            &[
-                "work",
-                "participation",
-                "controls",
-                "outcomes",
-                "outcomes_summary",
-                "deliveries_summary",
-                "participants",
-                "peers",
-                "decision_continuity",
-            ],
-        ),
-        (
-            "tray_3_chosen_pages",
-            &[
-                "selected_resources",
-                "new_events",
-                "open_files",
-                "working_note",
-                "resources",
-            ],
-        ),
-        (
-            "tray_4_receipt",
-            &[
-                "available_tools",
-                "available_tool_names",
-                "context_accounting",
-                "supply_receipt",
-            ],
-        ),
-    ];
-    let mut counted_legacy_keys = std::collections::BTreeSet::<&str>::new();
-    for &(tray_name, fallback_keys) in TRAYS {
+    for tray_name in [
+        "tray_1_compass",
+        "tray_2_commission",
+        "tray_3_chosen_pages",
+        "tray_4_receipt",
+    ] {
         if let Some(value) = data.get(tray_name) {
             out.components
                 .insert(tray_name.to_owned(), serde_json::to_vec(value)?.len() as u64);
-        } else {
-            let mut sum = 0u64;
-            let mut found = false;
-            for &legacy_key in fallback_keys {
-                if let Some(value) = data.get(legacy_key) {
-                    sum = sum.saturating_add(serde_json::to_vec(value)?.len() as u64);
-                    found = true;
-                    counted_legacy_keys.insert(legacy_key);
-                }
-            }
-            if found {
-                out.components.insert(tray_name.to_owned(), sum);
-            }
-        }
-    }
-    // Retain legacy per-key byte breakdowns only when not already folded into a tray fallback.
-    for key in [
-        "available_tools",
-        "selected_resources",
-        "new_events",
-        "baseline_character",
-        "last_contextual_evaluation",
-        "resources",
-    ] {
-        if !counted_legacy_keys.contains(key) {
-            if let Some(value) = data.get(key) {
-                out.components
-                    .insert(key.to_owned(), serde_json::to_vec(value)?.len() as u64);
-            }
         }
     }
     Ok("verified_completed_input")

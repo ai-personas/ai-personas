@@ -2120,54 +2120,6 @@ fn before_choice(
                 });
             });
     }
-    if let Some(pause) = scenario.get("before_action") {
-        let p = theme::palette(ui);
-        ui.add_space(6.0_f32);
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .shadow(p.shadow())
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    design::semibold(
-                        if pause["alternatives"].as_array().is_some_and(Vec::is_empty) {
-                            "Appraisal before naming any options"
-                        } else {
-                            "Options the participant had already considered"
-                        },
-                        14.0_f32,
-                    )
-                    .color(p.text),
-                );
-                for (i, option) in pause["alternatives"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                {
-                    if let Some(text) = option
-                        .as_str()
-                        .or(option["action"].as_str())
-                        .filter(|t| !t.trim().is_empty())
-                    {
-                        ui.horizontal_top(|ui| {
-                            ui.label(
-                                design::mono_bold(format!("{}.", i + 1), 12.5_f32).color(p.muted),
-                            );
-                            ui.vertical(|ui| {
-                                ui.set_width(ui.available_width().max(1.0_f32));
-                                document::message_markdown(ui, text);
-                            });
-                        });
-                    }
-                }
-                ui.weak("Not a ranking or a required choice. Conditional inclinations, if any, are calculated separately for each numerical arm.");
-                details(ui, "Appraisals and evidence from the pause", pause);
-            });
-    }
     if prior["kind"] == "wait" {
         details(ui, "Recorded wait conditions", prior);
     }
@@ -3262,10 +3214,6 @@ impl App {
                 .find(|o| o.id == axis)
                 .map(|o| o.meaning.as_str())
         };
-        let explicit_stance = arm["response"]["character_stance"]
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
         let raw_judgment = arm["response"]["judgment"]
             .as_str()
             .map(str::trim)
@@ -3274,14 +3222,11 @@ impl App {
             .as_str()
             .map(str::trim)
             .filter(|text| !text.is_empty());
-        let (stance, stance_heading, judgment, proposed_action) = match explicit_stance {
-            Some(text) => (Some(text), "CHARACTER STANCE", raw_judgment, raw_proposed_action),
-            None => match raw_judgment {
-                Some(text) => (Some(text), "JUDGMENT · STANCE", None, raw_proposed_action),
-                None => match raw_proposed_action {
-                    Some(text) => (Some(text), "PROPOSED ACTION · STANCE", None, None),
-                    None => (None, "CHARACTER STANCE", None, None),
-                },
+        let (stance, stance_heading, proposed_action) = match raw_judgment {
+            Some(text) => (Some(text), "JUDGMENT · STANCE", raw_proposed_action),
+            None => match raw_proposed_action {
+                Some(text) => (Some(text), "PROPOSED ACTION · STANCE", None),
+                None => (None, "JUDGMENT · STANCE", None),
             },
         };
         let communication = arm["response"]["communication"]
@@ -3300,7 +3245,7 @@ impl App {
             .map(str::trim)
             .filter(|text| !text.is_empty());
 
-        let has_primary = stance.is_some() || judgment.is_some() || proposed_action.is_some();
+        let has_primary = stance.is_some() || proposed_action.is_some();
         let has_secondary = communication.is_some()
             || uncertainty.is_some()
             || options.is_some()
@@ -3416,22 +3361,12 @@ impl App {
                                 },
                                 tint,
                             );
-                            if judgment.is_some() || proposed_action.is_some() {
-                                paint_causal_connector(ui, tint);
-                            }
-                        }
-
-                        // Stage 2: Judgment
-                        if let Some(text) = judgment {
-                            eyebrow(ui, "Judgment");
-                            ui.add_space(2.0_f32);
-                            document::message_markdown(ui, text);
                             if proposed_action.is_some() {
                                 paint_causal_connector(ui, tint);
                             }
                         }
 
-                        // Stage 3: Proposed action elevated card
+                        // Stage 2: Proposed action elevated card
                         if let Some(text) = proposed_action {
                             let action_ink = p.ink_on(color, p.field);
                             egui::Frame::new()

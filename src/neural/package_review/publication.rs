@@ -2,7 +2,7 @@
 //! words and the basis of the publication, not just the review's handle.
 use super::{after_issue, members, target, version_order, Package, Review, Subject, Verdict};
 use crate::neural::{
-    accepted_choice::Choice, activity_sources::delivery::Edition, failure, store, tray, Result,
+    accepted_choice::Choice, activity_sources::delivery::Edition, failure, store, Result,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -181,11 +181,7 @@ pub(super) fn verify(
             .as_ref()
             .map(|(seq, _)| format!("experience:event-{seq}@1"));
         let snap_data = &choice.accepted.snapshot.data;
-        let snapshot_work_ref = snap_data["work"]["reference"]
-            .as_str()
-            .or_else(|| tray::commission_field(snap_data, "work")["reference"].as_str())
-            .or_else(|| snap_data["commission"]["work"]["reference"].as_str())
-            .or_else(|| snap_data["commission"]["reference"].as_str());
+        let snapshot_work_ref = snap_data["work"]["reference"].as_str();
         if !choice.contains(sequence)
             || !choice.contains(last)
             || last >= receipt_seq

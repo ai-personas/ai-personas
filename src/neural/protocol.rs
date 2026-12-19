@@ -1017,8 +1017,8 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext) -> Value {
 /// Static regex for retained exact handles (`object:<64hex>` or `<valid_kind>:<id>@<rev>`).
 /// 100% static so GBNF/llguidance caches once while physically preventing prose sentences
 /// or invented handle kinds (like `initial_seed:solis@1`) on 4B–14B local/Colab models.
-const STATIC_HANDLE_PATTERN: &str = r"^(object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|question_use|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption|job):[A-Za-z0-9_./-]+@[0-9]+)$";
-const STATIC_HANDLE_OR_ALIAS_PATTERN: &str = r"^(\$[A-Za-z0-9_-]+|object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|question_use|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption|job):[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_HANDLE_PATTERN: &str = r"^(object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption):[A-Za-z0-9_./-]+@[0-9]+)$";
+const STATIC_HANDLE_OR_ALIAS_PATTERN: &str = r"^(\$[A-Za-z0-9_-]+|object:[0-9a-f]{64}|(persona|work|asset|candidate|assessment|delivery|outcome|agreement|agreement_position|development|experience|package_review|human_request|human_task_role|departure|dissolution|character_use|decision_effects|relationship|command_run|asset_feedback|handoff|acceptance|responsibility_acceptance|installation|participation|project_view|adoption):[A-Za-z0-9_./-]+@[0-9]+)$";
 const STATIC_CANDIDATE_PATTERN: &str = r"^candidate:candidate-[0-9a-f]{12}@[0-9]+$";
 const STATIC_CANDIDATE_OR_ALIAS_PATTERN: &str =
     r"^(\$[A-Za-z0-9_-]+|candidate:candidate-[0-9a-f]{12}@[0-9]+)$";
@@ -2155,16 +2155,6 @@ pub enum MaintenanceSlot {
 }
 
 impl MaintenanceSlot {
-    pub fn is_no_change(&self) -> bool {
-        match self {
-            Self::NoChange { .. } => true,
-            Self::Detailed { character, archive } => {
-                matches!(character, PersonalMaintenance::NoChange { .. })
-                    && matches!(archive, ArchiveMaintenance::NoChange { .. })
-            }
-        }
-    }
-
     pub fn character(&self) -> PersonalMaintenance {
         match self {
             Self::NoChange { reason } => PersonalMaintenance::NoChange {
@@ -2537,7 +2527,6 @@ pub struct Persona {
     pub label: String,
     pub seed: String,
     pub seed_author: String,
-    #[serde(default)]
     pub origin: PersonaOrigin,
     pub model: Option<String>,
     pub epoch: u64,
@@ -2581,7 +2570,6 @@ pub struct Participation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Work {
     pub id: String,
-    #[serde(default)]
     pub kind: ActivityKind,
     pub original_need: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

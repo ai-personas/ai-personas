@@ -251,10 +251,7 @@ fn resolve_adapted_from_for(
             cycle_detected = true;
             break;
         }
-        let ancestor_author = record.body["last_content_author"]
-            .as_str()
-            .or_else(|| record.body["owner"].as_str())
-            .or_else(|| record.body["created_by"].as_str());
+        let ancestor_author = record.body["last_content_author"].as_str();
         let ancestor_bytes_available = blob_exists(db, &record.body)?;
         let ancestor_ending = classify_ending(db, &record.body, ancestor_bytes_available);
         let ancestor_title = record.body["pegboard"]["title"]

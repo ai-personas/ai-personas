@@ -29,7 +29,6 @@ pub(super) enum CallKind {
     OrdinaryTurn,
     BirthInit,
     BlindTwin,
-    LegacyPreDecision,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -140,7 +139,6 @@ pub(super) struct ActivityStats {
     pub(super) ordinary_turns: KindStats,
     pub(super) birth_init: KindStats,
     pub(super) blind_twin: KindStats,
-    pub(super) legacy_appraisals: KindStats,
     pub(super) abandoned_count: u64,
     pub(super) gaps: usize,
     pub(super) gap_indices: Vec<usize>,
@@ -184,12 +182,6 @@ pub(super) fn call_kind_from_data(c: &CallData) -> CallKind {
         || c.state.starts_with("probe_")
     {
         CallKind::BlindTwin
-    } else if c.mode == "legacy_pre_decision_appraisal"
-        || c.mode == "pre_decision_appraisal"
-        || c.mode == "appraisal"
-        || c.id.starts_with("appr-")
-    {
-        CallKind::LegacyPreDecision
     } else {
         CallKind::OrdinaryTurn
     }
@@ -217,7 +209,6 @@ impl ActivityStats {
         let mut ordinary_turns = KindStats::default();
         let mut birth_init = KindStats::default();
         let mut blind_twin = KindStats::default();
-        let mut legacy_appraisals = KindStats::default();
         let mut abandoned_count = 0_u64;
         let mut gap_indices: Vec<usize> = Vec::new();
         let mut max_tokens = 1_u64;
@@ -273,7 +264,6 @@ impl ActivityStats {
                 CallKind::OrdinaryTurn => &mut ordinary_turns,
                 CallKind::BirthInit => &mut birth_init,
                 CallKind::BlindTwin => &mut blind_twin,
-                CallKind::LegacyPreDecision => &mut legacy_appraisals,
             };
             bucket.observe(c);
 
@@ -292,7 +282,6 @@ impl ActivityStats {
             ordinary_turns,
             birth_init,
             blind_twin,
-            legacy_appraisals,
             abandoned_count,
             gaps,
             gap_indices,
@@ -887,12 +876,6 @@ pub(super) fn call_kind(call: &Value) -> CallKind {
         || s(call, "state").starts_with("probe_")
     {
         CallKind::BlindTwin
-    } else if mode == "legacy_pre_decision_appraisal"
-        || mode == "pre_decision_appraisal"
-        || mode == "appraisal"
-        || id.starts_with("appr-")
-    {
-        CallKind::LegacyPreDecision
     } else {
         CallKind::OrdinaryTurn
     }
@@ -903,7 +886,6 @@ pub(super) fn call_kind_pill_label(call: &Value) -> &'static str {
         CallKind::OrdinaryTurn => "Turn",
         CallKind::BirthInit => "Init",
         CallKind::BlindTwin => "Blind Twin",
-        CallKind::LegacyPreDecision => "Legacy",
     }
 }
 
@@ -912,6 +894,5 @@ pub(super) fn call_mode_label(call: &Value) -> String {
         CallKind::OrdinaryTurn => "Ordinary turn".into(),
         CallKind::BirthInit => "Birth initialization".into(),
         CallKind::BlindTwin => "Blind Twin rehearsal".into(),
-        CallKind::LegacyPreDecision => "Legacy pre-decision appraisal".into(),
     }
 }

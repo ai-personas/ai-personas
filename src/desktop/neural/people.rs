@@ -169,7 +169,6 @@ struct ActiveStanceData {
     epoch: Option<u64>,
     leading_drives: Vec<String>,
     restrained_axes: Vec<String>,
-    discretionary_effect: String,
 }
 
 #[derive(Clone)]
@@ -467,18 +466,6 @@ fn read_epoch_model_stats(
     Some(stats)
 }
 
-fn string_list(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 fn parse_poles(value: Option<&Value>) -> Vec<(String, f64)> {
     value
         .and_then(Value::as_array)
@@ -657,10 +644,9 @@ fn load_persona_intel(
         return intel;
     };
 
-    // 1. Latest accepted decision -> v1.0 character_stance & character_state,
+    // 1. Latest accepted decision -> v1.0 character_state & active stance,
     //    preferring the canonical selected activity so hero & stance share one scope.
     type IntelRow = (
-        String,
         String,
         String,
         String,
@@ -670,7 +656,7 @@ fn load_persona_intel(
     );
     let read_rows = |work_filter: Option<&str>| -> Vec<IntelRow> {
         let query = if work_filter.is_some() {
-            "SELECT i.id, i.work, i.response, i.snapshot, i.updated, \
+            "SELECT i.id, i.work, i.snapshot, i.updated, \
                     strftime('%Y-%m-%d %H:%M:%S UTC', i.updated, 'unixepoch'), \
                     CAST(u.bytes AS TEXT) \
              FROM invocations i \
@@ -680,7 +666,7 @@ fn load_persona_intel(
              ORDER BY i.updated DESC, i.rowid DESC \
              LIMIT 25"
         } else {
-            "SELECT i.id, i.work, i.response, i.snapshot, i.updated, \
+            "SELECT i.id, i.work, i.snapshot, i.updated, \
                     strftime('%Y-%m-%d %H:%M:%S UTC', i.updated, 'unixepoch'), \
                     CAST(u.bytes AS TEXT) \
              FROM invocations i \
@@ -698,10 +684,9 @@ fn load_persona_intel(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
             ))
         };
         if let Some(work) = work_filter {
@@ -733,46 +718,8 @@ fn load_persona_intel(
     {
         let mut captured_latest = false;
         let mut timeline_rev: Vec<DecisionShiftPoint> = Vec::new();
-        for (
-            invocation,
-            work,
-            response_digest,
-            snapshot_digest,
-            updated,
-            accepted_utc,
-            usage_text,
-        ) in rows
-        {
+        for (invocation, work, snapshot_digest, updated, accepted_utc, usage_text) in rows {
             let accepted_label = accepted_utc.unwrap_or_else(|| time_label(updated));
-
-            let parsed_stance = if !captured_latest {
-                let Some(decision) = read_json_object(&mut obj_stmt, &response_digest) else {
-                    continue;
-                };
-                decision
-                    .get("character_stance")
-                    .and_then(Value::as_object)
-                    .and_then(|stance_obj| {
-                        let leading_drives = string_list(stance_obj.get("leading_drives"));
-                        let restrained_axes = string_list(stance_obj.get("restrained_axes"));
-                        let discretionary_effect = stance_obj
-                            .get("discretionary_effect")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or_default()
-                            .to_owned();
-                        if !discretionary_effect.is_empty()
-                            || !leading_drives.is_empty()
-                            || !restrained_axes.is_empty()
-                        {
-                            Some((leading_drives, restrained_axes, discretionary_effect))
-                        } else {
-                            None
-                        }
-                    })
-            } else {
-                None
-            };
 
             let usage = usage_text
                 .as_deref()
@@ -793,16 +740,10 @@ fn load_persona_intel(
                     let purpose = snap.get("purpose").and_then(Value::as_str);
                     let is_auxiliary_snapshot = matches!(
                         purpose,
-                        Some(
-                            "context_recovery"
-                                | "pre_decision_appraisal"
-                                | "isolated_character_assessment"
-                        )
+                        Some("context_recovery" | "isolated_character_assessment")
                     ) || snap["data"]["tray_4_receipt"]["context_recovery"].is_object()
-                        || snap["tray_4_receipt"]["context_recovery"].is_object()
-                        || snap["data"]["context_recovery"].is_object()
                         || snap["source_invocation"].is_string();
-                    if parsed_stance.is_none() && is_auxiliary_snapshot {
+                    if is_auxiliary_snapshot {
                         continue;
                     }
                     if snap["model"].is_string() {
@@ -813,23 +754,14 @@ fn load_persona_intel(
                     }
                     if state_value.is_none() {
                         state_value = snap["data"]
-                            .get("character_state")
+                            .get("tray_1_compass")
                             .filter(|v| v.is_object())
-                            .or_else(|| {
-                                snap["data"]
-                                    .get("tray_1_compass")
-                                    .filter(|v| v.is_object())
-                            })
-                            .or_else(|| {
-                                snap.get("tray_1_compass")
-                                    .filter(|v| v.is_object())
-                            })
                             .cloned();
                     }
                 }
             }
 
-            let has_active_signal = is_active_decision || parsed_stance.is_some();
+            let has_active_signal = is_active_decision;
             if !captured_latest {
                 if intel.state.is_none() {
                     if let Some(raw_state) = state_value.as_ref() {
@@ -841,19 +773,7 @@ fn load_persona_intel(
                 }
 
                 if intel.stance.is_none() {
-                    if let Some((leading_drives, restrained_axes, discretionary_effect)) =
-                        parsed_stance
-                    {
-                        intel.stance = Some(ActiveStanceData {
-                            invocation: invocation.clone(),
-                            work: work.clone(),
-                            accepted_utc: accepted_label.clone(),
-                            epoch: decision_epoch,
-                            leading_drives,
-                            restrained_axes,
-                            discretionary_effect,
-                        });
-                    } else if let Some(ref st) = intel.state {
+                    if let Some(ref st) = intel.state {
                         let leading_drives: Vec<String> = st
                             .dominant_poles
                             .iter()
@@ -872,7 +792,6 @@ fn load_persona_intel(
                                 epoch: decision_epoch,
                                 leading_drives,
                                 restrained_axes,
-                                discretionary_effect: String::new(),
                             });
                         }
                     }
@@ -2799,32 +2718,11 @@ impl App {
                     ui.add_space(2.0_f32);
                     ui.label(
                         RichText::new(
-                            "This turn evaluated at Baseline (see Baseline → Contextual Shift above for the activity's latest pre-decision appraisal).",
+                            "This turn evaluated at Baseline (see Baseline → Contextual Shift above for the activity's latest contextual appraisal).",
                         )
                         .size(11.0_f32)
                         .color(p.muted),
                     );
-                }
-
-                // Discretionary effect callout quote
-                if let Some(st) = stance.filter(|st| !st.discretionary_effect.is_empty()) {
-                    let effect_clean = document::excerpt(&st.discretionary_effect, 320);
-                    if !effect_clean.is_empty() {
-                        ui.add_space(3.0_f32);
-                        let mut job = egui::WidgetText::from(
-                            RichText::new(&effect_clean)
-                                .size(13.5_f32)
-                                .color(p.text),
-                        )
-                        .into_layout_job(
-                            ui.style(),
-                            egui::FontSelection::Default,
-                            egui::Align::Min,
-                        );
-                        Arc::make_mut(&mut job).wrap.max_rows = 3;
-                        ui.add(egui::Label::new(job).wrap())
-                            .on_hover_text(document::excerpt(&st.discretionary_effect, 600));
-                    }
                 }
 
                 // Clean 2-column labeled grid: Leading / Restrained (max 3 per column)

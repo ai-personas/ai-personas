@@ -220,11 +220,8 @@ enum ColabCommand {
         )]
         port: u16,
         /// Allow falling back from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable (default: false).
-        #[arg(long, conflicts_with = "strict_accelerator")]
-        allow_low_tier_fallback: bool,
-        /// Enforce strict high-end Colab accelerator selection without T4/CPU fallback (default; accepted for compatibility).
         #[arg(long)]
-        strict_accelerator: bool,
+        allow_low_tier_fallback: bool,
     },
     /// Check Google Colab bridge health, active model, accelerator, and auth status.
     Status {
@@ -272,11 +269,6 @@ enum Command {
         #[command(subcommand)]
         command: ColabCommand,
     },
-    /// Internal portable computation worker.
-    #[command(hide = true)]
-    ComputeWorker,
-    #[command(hide = true)]
-    WasiWorker,
     /// Inspect an owned character package, or show the shared contract when no file is given.
     Character {
         package: Option<PathBuf>,
@@ -2326,6 +2318,25 @@ fn cli_wants_json(cli: &Cli) -> bool {
 
 #[tokio::main]
 async fn main() {
+    let mut args = std::env::args_os();
+    let _ = args.next();
+    if let (Some(arg), None) = (args.next(), args.next()) {
+        let arg_os = arg.as_os_str();
+        if arg_os == std::ffi::OsStr::new("--wasi-worker") {
+            if let Err(error) = ai_personas::neural::commands::wasi_worker() {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if arg_os == std::ffi::OsStr::new("--compute-worker") {
+            if let Err(error) = ai_personas::neural::workspace::compute_worker() {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     let cli = Cli::parse();
     let json_output = cli_wants_json(&cli);
     match run(cli).await {
@@ -3287,7 +3298,6 @@ async fn run(cli: Cli) -> CliResult<()> {
                 hf_file,
                 port,
                 allow_low_tier_fallback,
-                strict_accelerator,
             } => {
                 let accel = parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?;
                 let effective_high_mem = high_mem && accel.supports_high_mem();
@@ -3349,7 +3359,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     colab_binary,
                     port,
                     auto_stop_on_exit: false,
-                    allow_low_tier_fallback: allow_low_tier_fallback && !strict_accelerator,
+                    allow_low_tier_fallback,
                 };
                 let (cancel, cancel_guard) = LocalLlmSignalCancelGuard::spawn();
                 let state = ensure_colab_running(
@@ -3488,12 +3498,6 @@ async fn run(cli: Cli) -> CliResult<()> {
         return emit(&result);
     }
     match &cli.command {
-        Command::ComputeWorker => {
-            return ai_personas::neural::workspace::compute_worker().map_err(|e| e.to_string());
-        }
-        Command::WasiWorker => {
-            return ai_personas::neural::commands::wasi_worker().map_err(|e| e.to_string());
-        }
         Command::Manifest => {
             let value = if let Some(root) = cli.state_root.as_deref() {
                 if root.join("neural.sqlite").is_file() {

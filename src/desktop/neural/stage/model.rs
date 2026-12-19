@@ -750,8 +750,6 @@ pub(crate) struct Pulse {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StageModel {
-    /// Bumps on every rebuild; kept for backwards compatibility with existing caches.
-    pub generation: u64,
     /// Bumps ONLY when new events are appended or prepended to `timeline`.
     pub timeline_generation: u64,
     /// Bumps ONLY when a fresh DB snapshot is ingested.
@@ -791,8 +789,6 @@ pub(crate) struct StageModel {
     pub pulse: Pulse,
     /// Active workspace connection route label when unanimous or primary (e.g. `"Local LLM"`).
     pub workspace_route_label: Option<String>,
-    /// Most recently exchanged peer-dialogue `(from_id, to_id, created_unix)`.
-    pub hottest_peer_edge: Option<(String, String, i64)>,
     persona_idx: BTreeMap<String, usize>,
     persona_work_idx: BTreeMap<String, BTreeMap<String, usize>>,
     work_idx: Arc<BTreeMap<String, usize>>,
@@ -2486,7 +2482,6 @@ struct PackageReviewRecord {
 #[derive(Clone, Debug)]
 struct PendingPackageReviewEvent {
     seq: i64,
-    created: i64,
     work: String,
     actor: String,
     is_persona_actor: bool,
@@ -2517,7 +2512,6 @@ struct PersonaBaseCache {
 /// `Arc<StageModel>` in O(1).
 #[derive(Default)]
 pub(crate) struct Builder {
-    generation: u64,
     timeline_generation: u64,
     records_generation: u64,
     hydration: HydrationState,
@@ -2529,7 +2523,7 @@ pub(crate) struct Builder {
     work_social: BTreeMap<String, WorkSocialAcc>,
     decline_reasons: BTreeMap<(String, String), (i64, String)>,
     inviter_by_work_persona: BTreeMap<(String, String), (i64, String)>,
-    pending_invitation_responses: BTreeMap<(String, String), Vec<(i64, i64, String)>>,
+    pending_invitation_responses: BTreeMap<(String, String), Vec<(i64, String)>>,
     package_reviews: BTreeMap<String, PackageReviewRecord>,
     delivery_owners: BTreeMap<String, String>,
     pending_package_review_events: BTreeMap<String, Vec<PendingPackageReviewEvent>>,
@@ -2552,7 +2546,6 @@ pub(crate) struct Builder {
     last_snapshot_cursor: i64,
     recent_tools: BTreeMap<String, Vec<(i64, String)>>,
     recent_tools_by_work: BTreeMap<(String, String), Vec<(i64, String)>>,
-    hottest_peer_edge: Option<(String, String, i64, i64)>,
     // Precomputed O(1) recent-event indices (newest seq first).
     recent_dialogue_acc: Vec<i64>,
     recent_dialogue: Arc<Vec<i64>>,
@@ -2669,7 +2662,6 @@ impl Builder {
         } else {
             self.last_model = None;
         }
-        self.generation = self.generation.wrapping_add(1);
         let (personas, personas_by_work, persona_work_idx) = self.personas_all(runner, streams);
         let mut pulse = Pulse {
             runner: matches!(runner, RunnerObservation::Observed { .. }),
@@ -2739,7 +2731,6 @@ impl Builder {
             (self.needs.clone(), Arc::clone(&self.need_idx))
         };
         let model = Arc::new(StageModel {
-            generation: self.generation,
             timeline_generation: self.timeline_generation,
             records_generation: self.records_generation,
             hydration: self.hydration.clone(),
@@ -2762,10 +2753,6 @@ impl Builder {
             recent_by_outcome: Arc::clone(&self.recent_by_outcome),
             pulse,
             workspace_route_label,
-            hottest_peer_edge: self
-                .hottest_peer_edge
-                .as_ref()
-                .map(|(from, to, created, _)| (from.clone(), to.clone(), *created)),
             persona_idx,
             persona_work_idx,
             work_idx: Arc::clone(&self.work_idx),
@@ -2842,22 +2829,8 @@ impl Builder {
         from: Node,
         to: Node,
         seq: i64,
-        created: i64,
-        update_hottest: bool,
         snippet: Option<&str>,
     ) {
-        if update_hottest {
-            if let (Node::Persona(a), Node::Persona(b)) = (&from, &to) {
-                if a != b
-                    && self
-                        .hottest_peer_edge
-                        .as_ref()
-                        .is_none_or(|(_, _, _, prev_seq)| seq >= *prev_seq)
-                {
-                    self.hottest_peer_edge = Some((a.clone(), b.clone(), created, seq));
-                }
-            }
-        }
         let key = (from.clone(), to.clone());
         let t = self.talk.entry(key.clone()).or_insert((0, seq));
         t.0 = t.0.saturating_add(1);
@@ -3125,7 +3098,7 @@ impl Builder {
         }
         let mut recent_by_delivery_dirty = false;
         let mut timeline_dirty = false;
-        let mut newly_counted_talk: Vec<(String, String, String, i64, i64, String)> = Vec::new();
+        let mut newly_counted_talk: Vec<(String, String, String, i64, String)> = Vec::new();
         let mut pending_map = std::mem::take(&mut self.pending_package_review_events);
 
         for (review_ref, events) in &mut pending_map {
@@ -3204,7 +3177,6 @@ impl Builder {
                                     ev.actor.clone(),
                                     owner.to_owned(),
                                     ev.seq,
-                                    ev.created,
                                     talk_summary.clone(),
                                 ));
                             }
@@ -3222,14 +3194,12 @@ impl Builder {
         pending_map.retain(|_, events| !events.is_empty());
         self.pending_package_review_events = pending_map;
 
-        for (work_id, from_id, to_id, seq, created, summary) in newly_counted_talk {
+        for (work_id, from_id, to_id, seq, summary) in newly_counted_talk {
             self.record_peer_talk(
                 &work_id,
                 Node::Persona(from_id),
                 Node::Persona(to_id),
                 seq,
-                created,
-                true,
                 Some(summary.as_str()),
             );
         }
@@ -3384,14 +3354,12 @@ impl Builder {
                     .insert(inv_key.clone(), (seq, actor.to_owned()));
             }
             if let Some(pending) = self.pending_invitation_responses.remove(&inv_key) {
-                for (resp_seq, resp_created, resp_summary) in pending {
+                for (resp_seq, resp_summary) in pending {
                     self.record_peer_talk(
                         work,
                         Node::Persona(target.to_owned()),
                         Node::Persona(actor.to_owned()),
                         resp_seq,
-                        resp_created,
-                        true,
                         Some(resp_summary.as_str()),
                     );
                 }
@@ -3626,7 +3594,7 @@ impl Builder {
                 self.pending_invitation_responses
                     .entry(inv_key)
                     .or_default()
-                    .push((seq, created, entry.summary.clone()));
+                    .push((seq, entry.summary.clone()));
             }
         }
         if kind == "package_review" {
@@ -3682,7 +3650,6 @@ impl Builder {
                         .or_default()
                         .push(PendingPackageReviewEvent {
                             seq,
-                            created,
                             work: work.to_owned(),
                             actor: actor.to_owned(),
                             is_persona_actor,
@@ -3706,16 +3673,6 @@ impl Builder {
                 | "package_review"
         ) {
             if let (Some(from), Some(to)) = (from, to) {
-                let update_hottest = matches!(
-                    kind,
-                    "message"
-                        | "reply"
-                        | "invitation"
-                        | "invitation_response"
-                        | "contribution_proposal"
-                        | "asset_feedback"
-                        | "package_review"
-                );
                 let snippet = matches!(
                     kind,
                     "message"
@@ -3726,7 +3683,7 @@ impl Builder {
                         | "package_review"
                 )
                 .then_some(entry.summary.as_str());
-                self.record_peer_talk(work, from, to, seq, created, update_hottest, snippet);
+                self.record_peer_talk(work, from, to, seq, snippet);
             }
         }
         if kind == "delivery_check" {

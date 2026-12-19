@@ -97,12 +97,7 @@ pub(in crate::neural) fn previous_observation(input: &Snapshot, event: &str) -> 
         );
     }
     if let Some(record) = crate::neural::context::reconsideration::operator_observation(input, event) {
-        let via = if tray::decision_continuity(&input.data)["unfinished_choice"].is_object() {
-            "unfinished_choice"
-        } else {
-            "wait_reconsideration"
-        };
-        return Some(json!({"via":via,"at_decision":input.invocation,"record":record}));
+        return Some(json!({"via":"wait_reconsideration","at_decision":input.invocation,"record":record}));
     }
     if let Some(record) = whole_read(input, event) {
         // An experience read may have supplied only the event envelope, not the
@@ -116,50 +111,6 @@ pub(in crate::neural) fn previous_observation(input: &Snapshot, event: &str) -> 
         .find(|v| authentic_selection(input, v) && v["considered"] == event)
         .and_then(|v| v.get("observation_then"))
         .cloned()
-}
-
-/// Did this input actually contain this particular event envelope? A reference
-/// on an application is not its outcome. Reading an envelope is not reading
-/// every file or command stream it names.
-pub(in crate::neural) fn contains_event(s: &Snapshot, record: &Value) -> bool {
-    let Some(reference) = record["reference"].as_str() else { return false };
-    if tray::has_context_recovery(&s.data) {
-        return false;
-    }
-    previous_observation(s, reference).is_some_and(|obs| matches_event(&obs, record))
-}
-
-pub(in crate::neural) fn matches_event(observed: &Value, record: &Value) -> bool {
-    let Some(reference) = record["reference"].as_str() else { return false };
-    if let Some(read) = observed.get("record") {
-        const CANONICAL_KEYS: [&str; 9] = [
-            "reference",
-            "source",
-            "work",
-            "actor",
-            "target",
-            "kind",
-            "time",
-            "invocation",
-            "body",
-        ];
-        return read.as_object().is_some_and(|obj| {
-            obj.keys().all(|k| {
-                CANONICAL_KEYS.contains(&k.as_str())
-                    || matches!(
-                        k.as_str(),
-                        "already_replied_by_you" | "epistemic_source" | "testimony_origin"
-                    )
-            })
-        }) && CANONICAL_KEYS.iter().all(|k| read[k] == record[k]);
-    }
-    let e = &observed["event"];
-    observed["work"] == record["work"]
-        && e["experience"] == reference
-        && e["event"].as_i64().is_some_and(|n| reference == format!("experience:event-{n}@1"))
-        && e["created"] == record["time"]
-        && e["digest"].as_str().is_some_and(|d| record["source"] == format!("object:{d}"))
-        && ["kind", "actor", "target", "invocation", "body"].iter().all(|k| e[*k] == record[*k])
 }
 
 /// The record supplied to this input, not a discovery pointer, excerpt or

@@ -82,7 +82,7 @@ pub(in crate::neural) fn observed(
         if e["digest"] != digest
             || e["invocation"] != call
             || e["experience"] != format!("experience:event-{seq}@1")
-            || seq > seen.observation_through.unwrap_or(seen.cursor)
+            || seq > seen.observation_through
             || body != &store::object::<Value>(db, &digest)?
             || body["result"] != format!("object:{result}")
             || command["tool"] != *tool
@@ -140,7 +140,6 @@ fn previous_command(
     reference: &str,
 ) -> Result<Option<Value>> {
     let continuity = tray::decision_continuity(&current.data);
-    let prior = &continuity["previous_work_decision"];
     let Some(cues) =
         continuity["same_tool_sequence"]["results_available_to_previous_decision"].as_array()
     else {
@@ -152,23 +151,17 @@ fn previous_command(
     {
         return Ok(None);
     }
-    let row: Option<(String, String, String)> = db
+    let call: Option<String> = db
         .query_row(
-            "SELECT id,snapshot,response FROM invocations WHERE actor=?1 AND work=?2 AND state='accepted'
+            "SELECT id FROM invocations WHERE actor=?1 AND work=?2 AND state='accepted'
          AND rowid < (SELECT rowid FROM invocations WHERE id=?3 AND actor=?1 AND work=?2) ORDER BY rowid DESC LIMIT 1",
             params![current.actor, current.work, current.invocation],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.get(0),
         )
         .optional()?;
-    let Some((call, input, response)) = row else {
+    let Some(call) = call else {
         return Ok(None);
     };
-    if prior["invocation"] != call
-        || prior["request"] != format!("object:{input}")
-        || prior["response"] != format!("object:{response}")
-    {
-        return Ok(None);
-    }
     let accepted = provider_evidence::accepted(db, &current.actor, &call, true)?;
     observed(db, &accepted.snapshot, reference, Some(cues))
 }
@@ -196,10 +189,8 @@ fn recorded_tool_capture(
     else {
         return Ok(None);
     };
-    let own_cutoff = current
-        .observation_through
-        .map_or(current.cursor, |through| current.cursor.min(through));
-    let peer_cutoff = current.observation_through.unwrap_or(current.cursor);
+    let own_cutoff = current.cursor.min(current.observation_through);
+    let peer_cutoff = current.observation_through;
     let allow_shared_web = tray::participation(&current.data)["accepted"] == true
         || store::is_accepted_participant(db, &current.work, &current.actor)?;
     let mut stmt = db.prepare(

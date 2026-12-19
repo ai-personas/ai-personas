@@ -20,7 +20,6 @@ mod arm;
 pub(super) mod control;
 pub(super) use control::Subject;
 mod encounter;
-mod questions;
 
 pub(super) const REPLAY_PROJECTION: u64 = 18;
 
@@ -35,7 +34,6 @@ pub(crate) fn arm_data_order(data: &Value) -> Vec<String> {
         "resources",
         "character",
         "compass",
-        "option_inclinations",
     ];
     let Some(fields) = data.as_object() else {
         return Vec::new();
@@ -232,7 +230,7 @@ fn authorized_comparison(
         }
     }
     let input: AssessModel = serde_json::from_value(resolved_op.input)?;
-    let subject = Subject::resolve(db, &persona, &input, snapshot.development_version)?;
+    let subject = Subject::resolve(db, &persona, &input)?;
     if decision["invocation"] != source
         || snapshot.work != work
         || snapshot.actor != actor
@@ -271,7 +269,6 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         || reference.starts_with("development:")
         || reference.starts_with("character_use:")
         || reference.starts_with("persona:")
-        || reference.starts_with("question_use:")
         || reference.starts_with("adoption:")
     {
         return Ok(true);
@@ -291,7 +288,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             return Ok(true);
         }
         let versioned_leak: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1 AND kind IN ('candidate','assessment','development','character_use','persona','question_use','adoption'))",
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1 AND kind IN ('candidate','assessment','development','character_use','persona','adoption'))",
             [digest],
             |r| r.get(0),
         )?;
@@ -300,10 +297,10 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         }
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed','tool_result')
+             WHERE e.kind IN ('appraisal_selected','model_changed','tool_result')
                AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
-               AND (e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index','development.search')))",
+               AND (e.kind IN ('appraisal_selected','model_changed')
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search')))",
             rusqlite::params![digest, reference],
             |r| r.get(0),
         )?;
@@ -316,9 +313,9 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
     {
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.seq=?1 AND e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed','tool_result')
-               AND (e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index','development.search')))",
+             WHERE e.seq=?1 AND e.kind IN ('appraisal_selected','model_changed','tool_result')
+               AND (e.kind IN ('appraisal_selected','model_changed')
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search')))",
             [seq],
             |r| r.get(0),
         )?;
@@ -337,16 +334,13 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             .optional()?;
         if let Some(digest) = decision_digest {
             if let Ok(decision) = store::object::<Value>(db, &digest) {
-                if matches!(
-                    decision["persona_maintenance"]["kind"].as_str(),
-                    Some("trial" | "defer")
-                ) || (decision["maintenance"]["kind"] == "detailed"
+                if (decision["maintenance"]["kind"] == "detailed"
                     && decision["maintenance"]["character"]["kind"]
                         .as_str()
                         .is_some_and(|k| k != "no_change"))
                     || decision["next_model"]["kind"]
-                    .as_str()
-                    .is_some_and(|k| k != "preserve")
+                        .as_str()
+                        .is_some_and(|k| k != "preserve")
                     || decision["operations"].as_array().is_some_and(|ops| {
                         ops.iter().any(|op| {
                             matches!(
@@ -355,14 +349,12 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
                                     "persona.assess"
                                         | "persona.patch"
                                         | "persona.initialize"
-                                        | "persona.evaluate"
                                         | "persona.read"
                                         | "persona.paths"
                                         | "persona.revision_uses"
                                         | "persona.replay_input"
                                         | "development.update"
                                         | "development.close"
-                                        | "development.index"
                                         | "development.search"
                                 )
                             )
@@ -427,24 +419,19 @@ fn verify_case(
         .iter()
         .map(crate::provider::ImageInput::audit)
         .collect();
-    let projection = match fixed.get("replay_projection") {
-        None => 1,
-        Some(value) => value
-            .as_u64()
-            .filter(|n| (2..=REPLAY_PROJECTION).contains(n))
-            .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
-    };
-    control::verify_fixed_control(fixed, &request.persona, projection)?;
+    if fixed.get("replay_projection").and_then(Value::as_u64) != Some(REPLAY_PROJECTION) {
+        return Err(failure("Unknown frozen encounter projection"));
+    }
+    control::verify_fixed_control(fixed, &request.persona)?;
     // Matching each other is not sufficient: neither arm may get an extra
     // common role, proposed answer, or instruction outside the authorised case.
     let common_fields = ["situation", "resources", "output_meanings"];
     if !fixed["data"].as_object().is_some_and(|data|
         data.len() == common_fields.len() && common_fields.iter().all(|k| data.contains_key(*k)))
-        || (projection >= 18
-            && (fixed["data"]["situation"].get("personal_questions_then").is_some()
-                || fixed["data"]["situation"]
-                    .get("persona_appraisal_at_decision")
-                    .is_some()))
+        || fixed["data"]["situation"].get("personal_questions_then").is_some()
+        || fixed["data"]["situation"]
+            .get("persona_appraisal_at_decision")
+            .is_some()
         || case["probe"] != json!(probe)
         || case["image_count"] != images.len()
         || fixed["image_audit"] != json!(image_audit)
@@ -459,7 +446,7 @@ fn verify_case(
         ));
     }
     if probe.replay_decision.is_some() || matches!(request.subject, Subject::ContextualResponse) {
-        let original = request.subject.project(db, &request.persona, probe, projection)?;
+        let original = request.subject.prepare(db, &request.persona, probe)?;
         if matches!(request.subject, Subject::ContextualResponse) && original.origin["common_response_control"]["configuration_sha256"] != request.configuration {
             return Err(failure("Comparison configuration differs from the original contextual choice"));
         }
@@ -474,15 +461,11 @@ fn verify_case(
             ));
         }
     } else {
-        if projection >= 12 {
-            for r in &probe.references {
-                check_isolated_reference(db, r)?;
-            }
+        for r in &probe.references {
+            check_isolated_reference(db, r)?;
         }
-        if projection >= 18 {
-            if let Some(app) = &probe.appraisal {
-                check_appraisal_leaks(db, app)?;
-            }
+        if let Some(app) = &probe.appraisal {
+            check_appraisal_leaks(db, app)?;
         }
         let resources = fixed["data"]["resources"]
             .as_array()
@@ -528,76 +511,35 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
         .as_array()
         .filter(|a| !a.is_empty())
         .ok_or_else(|| failure("Assessment has no observed cases"))?;
-    let authorization = match body["format"].as_str() {
-        Some("matched-behavior-v3") => Some(authorized_comparison(db, &source, body)?),
-        None | Some("matched-behavior-v1" | "matched-behavior-v2") => None,
-        _ => return Err(failure("Unknown assessment format")),
-    };
-    let legacy;
-    let subject = if let Some(request) = &authorization {
-        if !body["interruption"].is_null() {
-            return Err(failure(
-                "Completed assessment cannot carry an interruption",
-            ));
-        }
-        if cases.len() != request.input.probes.len() {
-            return Err(failure(
-                "Assessment case count differs from the accepted operation",
-            ));
-        }
-        &request.subject
-    } else {
-        if body["comparison_kind"] == "contextual_response" { return Err(failure("Contextual control requires its authorizing operation")); }
-        let reference = body["candidate"]
-            .as_str()
-            .ok_or_else(|| failure("Missing assessed candidate"))?;
-        let candidate = store::exact(db, reference)?;
-        if candidate.reference.kind != "candidate"
-            || candidate.reference.handle() != reference
-            || candidate.body["owner"] != body["owner"]
-            || candidate.body["predecessor"] != body["predecessor"]
-        {
-            return Err(failure(
-                "Assessment owner or predecessor differs from the candidate",
-            ));
-        }
-        legacy = Subject::Candidate(candidate);
-        &legacy
-    };
+    if body["format"].as_str() != Some("matched-behavior-v3") {
+        return Err(failure("Unknown assessment format"));
+    }
+    let request = authorized_comparison(db, &source, body)?;
+    if !body["interruption"].is_null() {
+        return Err(failure(
+            "Completed assessment cannot carry an interruption",
+        ));
+    }
+    if cases.len() != request.input.probes.len() {
+        return Err(failure(
+            "Assessment case count differs from the accepted operation",
+        ));
+    }
+    let subject = &request.subject;
     let mut calls = BTreeSet::new();
     let mut matched_outputs = 0usize;
     let contract = FeatureContract::standard();
     for (index, case) in cases.iter().enumerate() {
-        let fixed = if authorization.is_some() || body["format"] == "matched-behavior-v2" {
-            let reference = case["matched_input"]
-                .as_str()
-                .and_then(|r| r.strip_prefix("object:"))
-                .ok_or_else(|| failure("Missing shared input"))?;
-            let fixed: Value = store::object(db, reference)?;
-            if let Some(request) = &authorization {
-                verify_case(db, request, index, case, &fixed)?;
-            }
-            Some(fixed)
-        } else {
-            None
-        };
-        let appraisal: Appraisal = serde_json::from_value(
-            fixed
-                .as_ref()
-                .map(|r| &r["appraisal"])
-                .unwrap_or(&case["probe"]["appraisal"])
-                .clone(),
-        )?;
-        let projection = match fixed.as_ref().and_then(|f| f.get("replay_projection")) {
-            None => 1,
-            Some(value) => value
-                .as_u64()
-                .filter(|n| (2..=REPLAY_PROJECTION).contains(n))
-                .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
-        };
+        let reference = case["matched_input"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("object:"))
+            .ok_or_else(|| failure("Missing shared input"))?;
+        let fixed: Value = store::object(db, reference)?;
+        verify_case(db, &request, index, case, &fixed)?;
+        let appraisal: Appraisal = serde_json::from_value(fixed["appraisal"].clone())?;
         let variants = subject.arms(case["probe"]["include_no_character"] == true)?;
         let ordered_conditions =
-            control::verify_arm_order(&record.reference.id, index, variants, case, projection)?;
+            control::verify_arm_order(&record.reference.id, index, variants, case)?;
         let arms = case["arms"]
             .as_array()
             .filter(|a| a.len() == ordered_conditions.len())
@@ -645,43 +587,37 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                     case_instructions_sha256 = Some(instr_hash.to_owned());
                 }
             }
-            if let Some(fixed) = &fixed {
-                if let Some(fixed_temp) = fixed.get("temperature") {
-                    if !control::opt_f64_eq(fixed_temp.as_f64(), arm_temp) {
-                        return Err(failure(
-                            "Comparison arm provider temperature differs from the frozen control descriptor",
-                        ));
-                    }
-                }
+            if !control::opt_f64_eq(fixed["temperature"].as_f64(), arm_temp) {
+                return Err(failure(
+                    "Comparison arm provider temperature differs from the frozen control descriptor",
+                ));
             }
-            if let Some(request) = &authorization {
-                store::verify_completion(
-                    db,
-                    call,
-                    &actor,
-                    &work,
-                    &snapshot,
-                    &output,
-                    &receipt,
-                    "probe_complete",
-                )?;
-                if work != request.work
-                    || input["purpose"] != "isolated_character_assessment"
-                    || audit["configuration_sha256"] != request.configuration
-                    || input["origin"] != case["origin"]
-                    || input["source_operation"] != body["source_operation"]
-                    || input["active_model"] != body["active_model"]
-                    || input["comparison_kind"] != body["comparison_kind"]
-                    || arm["state"] != "probe_complete"
-                    || arm.get("error").is_some()
-                    || arm["wire_sha256"] != audit["request_sha256"]
-                    || arm["reported_model"] != attempt["reported_model"]
-                    || (name == "no_character" && !arm["evaluation"].is_null())
-                {
-                    return Err(failure(
-                        "Comparison arm differs from its source operation or provider receipt",
-                    ));
-                }
+            store::verify_completion(
+                db,
+                call,
+                &actor,
+                &work,
+                &snapshot,
+                &output,
+                &receipt,
+                "probe_complete",
+            )?;
+            if work != request.work
+                || input["purpose"] != "isolated_character_assessment"
+                || audit["configuration_sha256"] != request.configuration
+                || input["origin"] != case["origin"]
+                || input["source_operation"] != body["source_operation"]
+                || input["active_model"] != body["active_model"]
+                || input["comparison_kind"] != body["comparison_kind"]
+                || arm["state"] != "probe_complete"
+                || arm.get("error").is_some()
+                || arm["wire_sha256"] != audit["request_sha256"]
+                || arm["reported_model"] != attempt["reported_model"]
+                || (name == "no_character" && !arm["evaluation"].is_null())
+            {
+                return Err(failure(
+                    "Comparison arm differs from its source operation or provider receipt",
+                ));
             }
             let bytes = store::bytes(db, &output)?;
             if body["owner"] != actor
@@ -709,85 +645,51 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 package.as_ref(),
                 &appraisal,
             )?;
-            numbers.verify(model, &input["data"], arm, projection)?;
-            if let Some(fixed) = &fixed {
-                let prefix = fixed["instructions"]
-                    .as_str()
-                    .ok_or_else(|| failure("Missing common instructions"))?;
-                let format = fixed["output_schema"]
-                    .as_str()
-                    .and_then(|r| r.strip_prefix("object:"))
-                    .ok_or_else(|| failure("Missing schema reference"))?;
-                let rendered_data = if projection >= 16 {
-                    if let Some(raw_order) = input.get("data_order").filter(|v| !v.is_null()) {
-                        let order: Vec<String> = serde_json::from_value(raw_order.clone())?;
-                        if !order.is_empty() && order != arm_data_order(&input["data"]) {
-                            return Err(failure(
-                                "Comparison arm data_order differs from the canonical arm layout",
-                            ));
-                        }
-                        render_arm_data(&input["data"], &order)?
-                    } else {
-                        serde_json::to_string(&input["data"])?
-                    }
-                } else {
-                    if input.get("data_order").is_some_and(|v| !v.is_null()) {
-                        return Err(failure(
-                            "Historical comparison arm unexpectedly declared data_order",
-                        ));
-                    }
-                    serde_json::to_string(&input["data"])?
-                };
-                let expected_data = numbers.data(&fixed["data"]);
-                let data_matches = if projection >= 18 {
-                    input["data"] == expected_data
-                } else {
-                    let mut actual_norm = input["data"].clone();
-                    let mut expected_norm = expected_data;
-                    if let Some(obj) = actual_norm.as_object_mut() {
-                        obj.remove("compass");
-                        obj.remove("option_inclinations");
-                    }
-                    if let Some(obj) = expected_norm.as_object_mut() {
-                        obj.remove("compass");
-                        obj.remove("option_inclinations");
-                    }
-                    actual_norm == expected_norm
-                };
-                if fixed["data"].get("character").is_some()
-                    || fixed["data"].get("compass").is_some()
-                    || fixed["data"].get("character_state").is_some()
-                    || fixed["data"].get("active_character_cue").is_some()
-                    || fixed["data"].get("option_inclinations").is_some()
-                    || fixed["data"].get("unblinding").is_some()
-                    || (projection >= 18
-                        && (input["data"]["situation"].get("personal_questions_then").is_some()
-                            || input["data"]["situation"]
-                                .get("persona_appraisal_at_decision")
-                                .is_some()))
-                    || !data_matches
-                    || input["matched_input"] != case["matched_input"]
-                    || prompt != format!("{prefix}{rendered_data}")
-                    || audit["schema_sha256"] != format
-                    || input["image_blobs"] != fixed["image_blobs"]
-                    || audit
-                        .get("image_inputs")
-                        .cloned()
-                        .unwrap_or_else(|| json!([]))
-                        != fixed["image_audit"]
-                    || arm["receipt"] != format!("object:{receipt}")
-                    || arm["returned_bytes"] != format!("object:{output}")
-                {
-                    return Err(failure(
-                        "Comparison arms do not match their shared inputs and retained receipts",
-                    ));
-                }
+            numbers.verify(model, &input["data"], arm)?;
+            let prefix = fixed["instructions"]
+                .as_str()
+                .ok_or_else(|| failure("Missing common instructions"))?;
+            let format = fixed["output_schema"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+                .ok_or_else(|| failure("Missing schema reference"))?;
+            let order: Vec<String> = serde_json::from_value(input["data_order"].clone())?;
+            if order != arm_data_order(&input["data"]) {
+                return Err(failure(
+                    "Comparison arm data_order differs from the canonical arm layout",
+                ));
+            }
+            let rendered_data = render_arm_data(&input["data"], &order)?;
+            let expected_data = numbers.data(&fixed["data"]);
+            if fixed["data"].get("character").is_some()
+                || fixed["data"].get("compass").is_some()
+                || fixed["data"].get("unblinding").is_some()
+                || input["data"]["situation"].get("personal_questions_then").is_some()
+                || input["data"]["situation"]
+                    .get("persona_appraisal_at_decision")
+                    .is_some()
+                || input["data"] != expected_data
+                || input["matched_input"] != case["matched_input"]
+                || prompt != format!("{prefix}{rendered_data}")
+                || audit["schema_sha256"] != format
+                || input["image_blobs"] != fixed["image_blobs"]
+                || audit
+                    .get("image_inputs")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+                    != fixed["image_audit"]
+                || arm["receipt"] != format!("object:{receipt}")
+                || arm["returned_bytes"] != format!("object:{output}")
+            {
+                return Err(failure(
+                    "Comparison arms do not match their shared inputs and retained receipts",
+                ));
             }
         }
     }
     Ok(
         json!({"assessment":record.reference.handle(),"verified":true,"cases":cases.len(),"completed_arms":calls.len(),
-            "provider_outputs":{"authorizing_choice_matched":authorization.as_ref().map(|r|r.author_output_matched),
+            "provider_outputs":{"authorizing_choice_matched":request.author_output_matched,
                 "arms_matched":matched_outputs,"arms_without_final_binding":calls.len()-matched_outputs}}),
     )
 }
@@ -836,7 +738,7 @@ pub fn inspect(db: &Connection, actor: &str, query: super::tools::ReplayInput) -
         }
         (case, Some(pair))
     } else {
-        (prepare_with_projection(db, actor, &probe, REPLAY_PROJECTION, None)?, None)
+        (prepare(db, actor, &probe, None)?, None)
     };
     let mut view = json!({
         "replay_projection": REPLAY_PROJECTION,
@@ -866,19 +768,18 @@ fn is_exchange(kind: &Value) -> bool {
 fn encounter_exchanges(
     snapshot: &Snapshot,
     supplied: &[context::SuppliedResource<'_>],
-    projection: u64,
 ) -> Vec<Value> {
     // These are decisions or reviews communicated by other people. A tool
     // result, a later linked reply or another persona's model is a different
     // source and cannot become a shared fact through this projection.
     let received = |event: &Value| {
         is_exchange(&event["kind"])
-            || (projection >= 3
-                && event["actor"] != snapshot.actor
+            || (event["actor"] != snapshot.actor
                 && matches!(
                     event["kind"].as_str(),
                     Some(
-                        "asset_feedback" | "user_acceptance"
+                        "asset_feedback"
+                            | "user_acceptance"
                             | "contribution_proposal"
                             | "invitation_response"
                             | "commitment_changed"
@@ -897,17 +798,13 @@ fn encounter_exchanges(
         if let Some(reference) = e["experience"].as_str() {
             seen.insert(reference);
         }
-        let mut entry = json!({"from":e["actor"],"to":e["target"],"kind":e["kind"],"time":e["created"],
-            "experience":e["experience"],"record":e["body"]});
-        if projection >= 7 { entry["via"] = json!("inbox"); }
-        exchanges.push(entry);
+        exchanges.push(json!({"from":e["actor"],"to":e["target"],"kind":e["kind"],"time":e["created"],
+            "experience":e["experience"],"record":e["body"],"via":"inbox"}));
     }
-    if projection >= 7 {
-        for (address, record) in context::reconsideration::operator_messages(snapshot) {
-            if seen.insert(address) {
-                exchanges.push(json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
-                    "time":record["time"],"experience":address,"record":record["body"],"via":"earlier_operator_turn"}));
-            }
+    for (address, record) in context::reconsideration::operator_messages(snapshot) {
+        if seen.insert(address) {
+            exchanges.push(json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
+                "time":record["time"],"experience":address,"record":record["body"],"via":"earlier_operator_turn"}));
         }
     }
     for item in supplied {
@@ -925,10 +822,8 @@ fn encounter_exchanges(
             && record["body"].is_object()
             && seen.insert(address)
         {
-            let mut entry = json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
-                "time":record["time"],"experience":address,"record":record["body"]});
-            if projection >= 7 { entry["via"] = json!("supplied_resource"); }
-            exchanges.push(entry);
+            exchanges.push(json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
+                "time":record["time"],"experience":address,"record":record["body"],"via":"supplied_resource"}));
         }
     }
     exchanges.sort_by_key(|e| {
@@ -942,20 +837,17 @@ fn encounter_exchanges(
     exchanges
 }
 
-fn prepare_with_projection(
+fn prepare(
     db: &Connection,
     actor: &str,
     probe: &Probe,
-    projection: u64,
     baseline_control: Option<&Persona>,
 ) -> Result<Inputs> {
-    if projection >= 18 {
-        if let Some(app) = &probe.appraisal {
-            check_appraisal_leaks(db, app)?;
-        }
-        if let Some(reapp) = &probe.reappraisal {
-            check_appraisal_leaks(db, reapp)?;
-        }
+    if let Some(app) = &probe.appraisal {
+        check_appraisal_leaks(db, app)?;
+    }
+    if let Some(reapp) = &probe.reappraisal {
+        check_appraisal_leaks(db, reapp)?;
     }
     let mut available_resources = Vec::new();
     let (scenario, resources, appraisal, origin) = if let Some(reference) = &probe.replay_decision {
@@ -981,43 +873,32 @@ fn prepare_with_projection(
         let data = &snapshot.data;
         let attempt: Value = store::object(db, receipt)?;
         let audit = &attempt["audit"];
-        let compass = tray::compass(data);
-        let (appraisal, supplied_evaluation_ref, is_contextual) = if let Some(compass) = compass {
-            if compass["basis"].as_str() == Some("contextual") {
-                let weather_ref = compass["weather"]["reference"]
-                    .as_str()
-                    .ok_or_else(|| failure("Contextual compass missing weather reference"))?;
-                let digest = weather_ref
-                    .strip_prefix("object:")
-                    .ok_or_else(|| failure("Invalid contextual weather reference"))?;
-                let retained: Evaluation = store::object(db, digest)?;
-                (retained.appraisal, json!(weather_ref), true)
-            } else {
-                let model = snapshot
-                    .model
-                    .as_deref()
-                    .ok_or_else(|| failure("Missing active model on replay snapshot"))?;
-                let package = super::character_paths::package(db, model, &snapshot.actor)?;
-                let base_eval = package
-                    .evaluate(&FeatureContract::standard(), &Appraisal::default())
-                    .map_err(failure)?;
-                let base_digest = crate::persona_model::digest(&base_eval).map_err(failure)?;
-                (
-                    Appraisal::default(),
-                    json!(format!("object:{base_digest}")),
-                    false,
-                )
-            }
+        let compass = tray::compass(data).ok_or_else(|| {
+            failure("Replay requires a decision made with a canonical Tray 1 compass")
+        })?;
+        let (appraisal, supplied_evaluation_ref) = if compass["basis"].as_str() == Some("contextual") {
+            let weather_ref = compass["weather"]["reference"]
+                .as_str()
+                .ok_or_else(|| failure("Contextual compass missing weather reference"))?;
+            let digest = weather_ref
+                .strip_prefix("object:")
+                .ok_or_else(|| failure("Invalid contextual weather reference"))?;
+            let retained: Evaluation = store::object(db, digest)?;
+            (retained.appraisal, json!(weather_ref))
         } else {
-            let contextual = &data["last_contextual_evaluation"];
-            let is_ctx = contextual["outputs"].is_object();
-            let evaluation = if is_ctx {
-                contextual
-            } else {
-                &data["baseline_character"]
-            };
-            let appraisal: Appraisal = serde_json::from_value(evaluation["appraisal"].clone())?;
-            (appraisal, evaluation["reference"].clone(), is_ctx)
+            let model = snapshot
+                .model
+                .as_deref()
+                .ok_or_else(|| failure("Missing active model on replay snapshot"))?;
+            let package = super::character_paths::package(db, model, &snapshot.actor)?;
+            let base_eval = package
+                .evaluate(&FeatureContract::standard(), &Appraisal::default())
+                .map_err(failure)?;
+            let base_digest = crate::persona_model::digest(&base_eval).map_err(failure)?;
+            (
+                Appraisal::default(),
+                json!(format!("object:{base_digest}")),
+            )
         };
         if probe
             .appraisal
@@ -1028,106 +909,52 @@ fn prepare_with_projection(
                 "Replay preserves the original appraisal by default. Choose reappraisal for an explicitly retrospective comparison",
             ));
         }
-        let work_view = if data["work"].is_object() {
-            &data["work"]
-        } else if tray::commission_field(data, "work").is_object() {
-            tray::commission_field(data, "work")
-        } else {
-            &data["commission"]["work"]
-        };
+        let work_view = &data["work"];
         let brief = &work_view["record"];
         let mut available = context::supplied_resources(data);
-        if projection >= 7 { available.extend(encounter::peer_reports(snapshot)); }
-        let events: Vec<_> = if projection == 1 {
-            tray::new_events(data)
-                .iter()
-                .filter(|e| is_exchange(&e["kind"]))
-                .map(|e| {
-                    json!({"from":e["actor"],"to":e["target"],"kind":e["kind"],
-                    "experience":e["experience"],"record":e["body"]})
-                })
-                .collect()
-        } else {
-            encounter_exchanges(snapshot, &available, projection)
-        };
+        available.extend(encounter::peer_reports(snapshot));
+        let events = encounter_exchanges(snapshot, &available);
         let mut scenario = json!({"activity":brief["kind"],"original_need":brief["original_need"],"amendments":brief["amendments"],
             "incoming_exchanges":events});
         if let Some(materials) = brief.get("materials") {
             scenario["materials"] = materials.clone();
         }
         let continuity = tray::decision_continuity(data);
-        let preceding = &continuity["previous_work_decision"];
-        if let (Some(invocation), Some(note)) = (
-            preceding["invocation"].as_str(),
-            preceding["working_note"]
-                .as_str()
-                .filter(|text| !text.is_empty()),
-        ) {
-            scenario["prior_working_note"] = json!({"author":actor,
-                "decision":format!("experience:{invocation}@1"),"text":note});
-            if projection >= 2 {
-                scenario["prior_working_note"]["time"] = preceding["completed"].clone();
-            }
-        } else if let Some(note) = tray::working_note(data) {
+        if let Some(note) = tray::working_note(data) {
             scenario["prior_working_note"] = json!({"author": actor, "text": note});
         }
-        let latest_comm = tray::commission_field(data, "latest_user_communication");
-        if latest_comm.is_object() {
-            scenario["previous_message_to_user"] = latest_comm.clone();
-        } else if continuity["last_reply_to_user"].is_object() {
+        if continuity["last_reply_to_user"].is_object() {
             scenario["previous_message_to_user"] = continuity["last_reply_to_user"].clone();
         }
         let user_msgs = tray::user_messages(data);
-        if projection >= 18 && !user_msgs.is_empty() {
+        if !user_msgs.is_empty() {
             scenario["user_messages"] = json!(user_msgs);
         }
-        // Strip persona_appraisal_at_decision from blind twin replay scenarios (projection >= 18)
-        // so arms cannot see the author's contextual appraisal metadata inside the shared situation.
-        if is_contextual && projection < 18 {
-            scenario["persona_appraisal_at_decision"] = json!(&appraisal);
+        encounter::decision_position(snapshot, &mut scenario)?;
+        let results = encounter::command_results(snapshot);
+        if !results.is_empty() {
+            scenario["local_command_results"] = json!(results);
         }
-        if projection >= 7 {
-            encounter::decision_position(snapshot, &mut scenario)?;
-        } else if projection >= 2 {
-            if let Some(purpose) = tray::participation(data)["continuation"]["purpose"].as_str() {
-                scenario["purpose_at_decision"] = json!(purpose);
+        available_resources = encounter::resource_choices(&available);
+        let mut filtered = Vec::with_capacity(available_resources.len());
+        for item in available_resources {
+            let leaked = item["reference"]
+                .as_str()
+                .map(|r| is_isolated_leak_reference(db, r))
+                .transpose()?
+                .unwrap_or(false);
+            if !leaked {
+                filtered.push(item);
             }
         }
-        // Strip personal_questions_then from blind twin replay scenarios (projection >= 18)
-        // so arms cannot read the author's personal questions or self-coaching prompts.
-        if (9..18).contains(&projection) {
-            if let Some(view) = questions::project(db, snapshot)? {
-                scenario["personal_questions_then"] = view;
-            }
-        }
-        if projection >= 5 {
-            let results = encounter::command_results(snapshot, projection);
-            if !results.is_empty() { scenario["local_command_results"] = json!(results); }
-            available_resources = encounter::resource_choices(&available);
-            if projection >= 12 {
-                let mut filtered = Vec::with_capacity(available_resources.len());
-                for item in available_resources {
-                    let leaked = item["reference"]
-                        .as_str()
-                        .map(|r| is_isolated_leak_reference(db, r))
-                        .transpose()?
-                        .unwrap_or(false);
-                    if !leaked {
-                        filtered.push(item);
-                    }
-                }
-                available_resources = filtered;
-            }
-        }
-        if projection >= 6 {
-            let observations = encounter::edition_feedback(snapshot)?;
-            if !observations.is_empty() { scenario["edition_feedback"] = json!(observations); }
+        available_resources = filtered;
+        let observations = encounter::edition_feedback(snapshot)?;
+        if !observations.is_empty() {
+            scenario["edition_feedback"] = json!(observations);
         }
         let mut resources = Vec::new();
         for r in &probe.references {
-            if projection >= 12 {
-                check_isolated_reference(db, r)?;
-            }
+            check_isolated_reference(db, r)?;
             let supplied = available
                 .iter()
                 .filter(|source| source.value["reference"] == *r)
@@ -1168,7 +995,7 @@ fn prepare_with_projection(
             origin["common_response_control"] = control::sources(db, persona, &accepted, &attempt)?;
         }
         let appraisal = if let Some(alternate) = &probe.reappraisal {
-            if projection < 4 || probe.appraisal.is_some() || alternate.reconsideration.is_some() {
+            if probe.appraisal.is_some() || alternate.reconsideration.is_some() {
                 return Err(failure("For a retrospective comparison choose reappraisal alone; there is no live expiry or later selection"));
             }
             // Do not turn pointers, later diagnoses or candidate intent into facts of the original encounter.
@@ -1180,9 +1007,7 @@ fn prepare_with_projection(
                     .map(|e| e["experience"].as_str()),
             );
             sources.extend(available.iter().map(|s| s.value["reference"].as_str()));
-            if projection >= 7 {
-                sources.extend(context::reconsideration::operator_messages(snapshot).map(|(r, _)| Some(r)));
-            }
+            sources.extend(context::reconsideration::operator_messages(snapshot).map(|(r, _)| Some(r)));
             for feature in alternate.features.values() {
                 let grounded = |r: &String| sources.contains(&Some(r.as_str()));
                 if feature.value.is_some() && feature.evidence.is_empty() || !feature.evidence.iter().all(grounded) {
@@ -1206,10 +1031,8 @@ fn prepare_with_projection(
             .appraisal
             .clone()
             .ok_or_else(|| failure("A hypothetical probe requires its own appraisal"))?;
-        if projection >= 12 {
-            for r in &probe.references {
-                check_isolated_reference(db, r)?;
-            }
+        for r in &probe.references {
+            check_isolated_reference(db, r)?;
         }
         let resources = probe
             .references

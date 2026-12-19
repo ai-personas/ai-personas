@@ -84,7 +84,7 @@ fn file_contents(db: &Connection, materials: &Materials<'_>, (path, reference): 
     let bytes = file.bytes;
     let entry = SheetFile {
         path, reference, sha256: file.digest, bytes: bytes.len() as u64,
-        author: asset["last_content_author"].as_str().or_else(|| asset["owner"].as_str()).map(str::to_owned),
+        author: asset["last_content_author"].as_str().map(str::to_owned),
         qualifications: asset.get("qualifications").filter(|v| !v.is_null())
             .map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default(),
     };

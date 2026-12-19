@@ -11,7 +11,6 @@ pub(super) enum ModelField {
 
 #[derive(Default)]
 pub(super) struct SnapPayloadMeta {
-    pub(super) purpose: Option<String>,
     pub(super) source_invocation_is_str: bool,
     pub(super) context_recovery_is_obj: bool,
     pub(super) model: ModelField,
@@ -310,9 +309,7 @@ impl<'de> serde::Deserialize<'de> for DataMeta {
             ) -> Result<Self::Value, A::Error> {
                 let mut found = false;
                 while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
-                    if key.as_ref() == "context_recovery" {
-                        found |= map.next_value::<IsObj>()?.0;
-                    } else if key.as_ref() == "tray_4_receipt" {
+                    if key.as_ref() == "tray_4_receipt" {
                         found |= map.next_value::<Tray4ReceiptMeta>()?.0;
                     } else {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
@@ -410,7 +407,6 @@ impl<'de> serde::Deserialize<'de> for SnapPayloadMeta {
                 let mut meta = SnapPayloadMeta::default();
                 while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
                     match key.as_ref() {
-                        "purpose" => meta.purpose = map.next_value::<OptStr>()?.0,
                         "source_invocation" => {
                             meta.source_invocation_is_str = map.next_value::<IsStr>()?.0;
                         }
@@ -514,122 +510,11 @@ impl<'de> serde::Deserialize<'de> for NonEmptySeq {
     }
 }
 
-struct IsBeforeAction(bool);
-
-impl<'de> serde::Deserialize<'de> for IsBeforeAction {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = IsBeforeAction;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(v == "before_action"))
-            }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(v == "before_action"))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(false))
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(false))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(false))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(false))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(false))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(IsBeforeAction(false))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                drain_seq(seq)?;
-                Ok(IsBeforeAction(false))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                drain_map(map)?;
-                Ok(IsBeforeAction(false))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct ProvenanceMethodMeta(bool);
-
-impl<'de> serde::Deserialize<'de> for ProvenanceMethodMeta {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = ProvenanceMethodMeta;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut before_action = false;
-                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
-                    if key.as_ref() == "method" {
-                        before_action = map.next_value::<IsBeforeAction>()?.0;
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(ProvenanceMethodMeta(before_action))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(ProvenanceMethodMeta(false))
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(ProvenanceMethodMeta(false))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(ProvenanceMethodMeta(false))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(ProvenanceMethodMeta(false))
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(ProvenanceMethodMeta(false))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(ProvenanceMethodMeta(false))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(ProvenanceMethodMeta(false))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                drain_seq(seq)?;
-                Ok(ProvenanceMethodMeta(false))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
 #[derive(Default)]
 struct ContextualMeta {
     is_object: bool,
     has_outputs: bool,
     outputs_supplied_false: bool,
-    is_before_action: bool,
 }
 
 impl<'de> serde::Deserialize<'de> for ContextualMeta {
@@ -644,14 +529,10 @@ impl<'de> serde::Deserialize<'de> for ContextualMeta {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut is_before_action = false;
                 let mut has_outputs = false;
                 let mut outputs_supplied_false = false;
                 while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
                     match key.as_ref() {
-                        "provenance" => {
-                            is_before_action = map.next_value::<ProvenanceMethodMeta>()?.0;
-                        }
                         "outputs" => {
                             has_outputs = map.next_value::<IsObj>()?.0;
                         }
@@ -667,7 +548,6 @@ impl<'de> serde::Deserialize<'de> for ContextualMeta {
                     is_object: true,
                     has_outputs,
                     outputs_supplied_false,
-                    is_before_action,
                 })
             }
             fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
@@ -708,7 +588,6 @@ impl<'de> serde::Deserialize<'de> for ContextualMeta {
 #[derive(Default)]
 pub(super) struct CharacterUseMeta {
     pub(super) contextual_has_outputs: bool,
-    pub(super) is_before_action: bool,
     pub(super) has_image_inputs: bool,
 }
 
@@ -731,7 +610,6 @@ impl<'de> serde::Deserialize<'de> for CharacterUseMeta {
                             let ctx = map.next_value::<ContextualMeta>()?;
                             meta.contextual_has_outputs =
                                 ctx.is_object && ctx.has_outputs && !ctx.outputs_supplied_false;
-                            meta.is_before_action = ctx.is_before_action;
                         }
                         "image_inputs" => {
                             meta.has_image_inputs = map.next_value::<NonEmptySeq>()?.0;

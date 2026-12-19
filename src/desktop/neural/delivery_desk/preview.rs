@@ -3088,11 +3088,6 @@ fn fetch_blob(db: &rusqlite::Connection, digest: &str) -> ai_personas::neural::R
             "retained object digest mismatch",
         ));
     }
-    if ai_personas::neural::provider_evidence::historical_view(db, digest, &raw)?.is_some() {
-        return Err(ai_personas::neural::failure(
-            "Use asset.read to inspect the public metadata of this historical provider receipt",
-        ));
-    }
     Ok(Arc::from(raw))
 }
 

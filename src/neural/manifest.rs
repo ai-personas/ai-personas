@@ -147,7 +147,7 @@ pub fn build(db: Option<&Connection>, root: Option<&Path>) -> Result<Value> {
         "stale_os_pids_trusted_post_reboot": false,
         "background_job_tracking": "Retained job records verify process identity rather than trusting stale OS PIDs across reboots.",
         "live_control_states": ["running", "paused", "canceled"],
-        "live_control_scopes": ["global", "admission", "work:<id>", "persona:<id>", "job:<id>"],
+        "live_control_scopes": ["global", "admission", "work:<id>", "persona:<id>"],
         "instant_pause_cancel_stop": true,
         "control_changes_wake_sleeping_stops": false,
         "host_tool_catalog_count": tools::NAMES.len(),
@@ -531,16 +531,6 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
         rows
     };
 
-    // Background jobs by state.
-    let job_counts = {
-        let mut counts = BTreeMap::<String, u64>::new();
-        for job in store::job_index(db, false)? {
-            let state = job["state"].as_str().unwrap_or("unknown").to_owned();
-            *counts.entry(state).or_insert(0) += 1;
-        }
-        counts
-    };
-
     // Participation sleeping stops count.
     let mut sleeping_stops = 0usize;
     let mut total_participations = 0usize;
@@ -558,13 +548,8 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
     let mut open_development_items = 0usize;
     let mut closed_development_items = 0usize;
     for dev in store::list(db, "development")? {
-        let disposition = dev.body["interpretation"]["disposition"]
-            .as_str()
-            .or_else(|| dev.body["disposition"].as_str());
-        if matches!(
-            disposition,
-            Some("closed_no_change" | "closed" | "no_change" | "rejected")
-        ) {
+        let disposition = dev.body["interpretation"]["disposition"].as_str();
+        if matches!(disposition, Some("closed_no_change" | "rejected")) {
             closed_development_items += 1;
         } else {
             open_development_items += 1;
@@ -578,11 +563,8 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
 
     // Character use & provider output records.
     let character_use_count = count_heads(db, "character_use")?;
-    let provider_output_count: i64 = if table_exists(db, "provider_outputs")? {
-        db.query_row("SELECT COUNT(*) FROM provider_outputs", [], |r| r.get(0))?
-    } else {
-        0
-    };
+    let provider_output_count: i64 =
+        db.query_row("SELECT COUNT(*) FROM provider_outputs", [], |r| r.get(0))?;
 
     // Active Pegboard warnings & deliveries.
     let (active_pegboard_warnings, resolved_pegboard_warnings) = count_pegboard_warnings(db)?;
@@ -618,7 +600,6 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
         execution_summary: json!({
             "working_directory": working_directory,
             "controls": controls,
-            "jobs_by_state": job_counts,
         }),
         experience_summary: json!({
             "events_total": event_count,
@@ -711,14 +692,6 @@ fn count_heads(db: &Connection, kind: &str) -> Result<i64> {
     Ok(db.query_row(
         "SELECT COUNT(*) FROM heads WHERE kind=?1",
         [kind],
-        |r| r.get(0),
-    )?)
-}
-
-fn table_exists(db: &Connection, name: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [name],
         |r| r.get(0),
     )?)
 }

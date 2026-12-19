@@ -1781,7 +1781,7 @@ pub(super) async fn compute(
         command.env("PATH", path);
     }
     let mut child = command
-        .arg("compute-worker")
+        .arg("--compute-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

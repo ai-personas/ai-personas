@@ -200,8 +200,6 @@ struct CachedStatusParts {
     human_requests_key: Option<(Vec<(String, i64, String)>, i64, i64)>,
     human_requests: Value,
     unavailable_human_requests: Option<Value>,
-    question_apps_key: Option<(i64, Vec<(String, i64, String)>, i64)>,
-    question_applications: Value,
 }
 
 #[derive(Default)]

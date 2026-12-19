@@ -170,7 +170,6 @@ fn members(db: &Connection, artifacts: &[String]) -> Result<Members> {
                 .ok_or_else(|| failure("Package asset is missing its content reference"))?;
             let author = asset.body["last_content_author"]
                 .as_str()
-                .or(asset.body["owner"].as_str())
                 .map(str::to_owned);
             Ok((
                 path.to_string_lossy().into_owned(),

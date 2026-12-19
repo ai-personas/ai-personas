@@ -274,10 +274,7 @@ impl App {
         for d in &self.character_decisions {
             if d["actor"] == id {
                 decisions_count += 1;
-                if matches!(
-                    d["maintenance"]["kind"].as_str(),
-                    Some("change" | "update" | "trial")
-                ) {
+                if d["maintenance"]["kind"].as_str() == Some("change") {
                     trials_count += 1;
                 }
             }

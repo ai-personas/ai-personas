@@ -51,7 +51,7 @@ static VERIFIED_STORE_SCHEMAS: std::sync::OnceLock<
 
 /// Evict any cached schema verification entries for `path` (accepting either a
 /// workspace root directory or a direct `neural.sqlite` path) so external
-/// replacements such as `archive::restore` always re-verify and re-migrate.
+/// replacements such as `archive::restore` always re-verify format and WAL mode.
 pub fn invalidate_verified_schema(path: &Path) {
     let Some(cache) = VERIFIED_STORE_SCHEMAS.get() else {
         return;
@@ -69,112 +69,6 @@ pub fn invalidate_verified_schema(path: &Path) {
     }
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|k| !targets.iter().any(|t| t == &k.path));
-}
-
-struct SchemaMigrationState {
-    indexed: i64,
-    required_tables: i64,
-    required_new_indexes: i64,
-    has_redundant_indexes: bool,
-    has_source_event_id: bool,
-    has_source_dedup_index: bool,
-    workspace_file_pending_cols: i64,
-}
-
-impl SchemaMigrationState {
-    fn check(db: &Connection) -> Result<Self> {
-        let indexed: i64 = db.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
-                'invocation_actor_state',
-                'event_invocation_kind',
-                'invocation_state_updated',
-                'version_kind_invocation',
-                'events_kind_seq',
-                'invocations_updated',
-                'invocations_actor_updated',
-                'versions_kind_created',
-                'events_work_actor_kind_seq',
-                'events_work_kind_seq',
-                'events_digest',
-                'versions_invocation_kind',
-                'versions_digest',
-                'outbox_actor_state_work',
-                'outbox_work_state',
-                'invocations_snapshot',
-                'invocations_response',
-                'invocations_receipt'
-            )",
-            [],
-            |r| r.get(0),
-        )?;
-        let required_tables: i64 = db.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN (
-                'provider_outputs',
-                'workspace_files',
-                'web_cache',
-                'object_provenance',
-                'deletion_tombstone'
-            )",
-            [],
-            |r| r.get(0),
-        )?;
-        let required_new_indexes: i64 = db.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
-                'idx_workspace_files_work',
-                'idx_workspace_files_outbox',
-                'idx_web_cache_stored_at'
-            )",
-            [],
-            |r| r.get(0),
-        )?;
-        let has_redundant_indexes: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name IN (
-                'outbox_invocation',
-                'idx_object_provenance_digest'
-            ))",
-            [],
-            |r| r.get(0),
-        )?;
-        let has_source_event_id: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'source_event_id')",
-            [],
-            |r| r.get(0),
-        )?;
-        let has_source_dedup_index: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_source_dedup')",
-            [],
-            |r| r.get(0),
-        )?;
-        let workspace_file_pending_cols: i64 = db.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('workspace_files') WHERE name IN (
-                'pending_author',
-                'pending_work',
-                'pending_invocation',
-                'pending_operation'
-            )",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(Self {
-            indexed,
-            required_tables,
-            required_new_indexes,
-            has_redundant_indexes,
-            has_source_event_id,
-            has_source_dedup_index,
-            workspace_file_pending_cols,
-        })
-    }
-
-    fn needs_migration(&self) -> bool {
-        self.indexed < 18
-            || self.required_tables < 5
-            || self.required_new_indexes < 3
-            || self.has_redundant_indexes
-            || !self.has_source_event_id
-            || !self.has_source_dedup_index
-            || self.workspace_file_pending_cols < 4
-    }
 }
 
 pub struct Store {
@@ -260,7 +154,7 @@ impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         let db_path = root.join("neural.sqlite");
-        let mut db = Connection::open_with_flags(
+        let db = Connection::open_with_flags(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
@@ -293,120 +187,6 @@ impl Store {
                 return Err(failure(format!(
                     "SQLite WAL journal mode is required, but database reported '{journal_mode}'"
                 )));
-            }
-            if SchemaMigrationState::check(&db)?.needs_migration() {
-                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let state = SchemaMigrationState::check(&tx)?;
-                if state.needs_migration() {
-                    if state.required_tables < 5 || state.required_new_indexes < 3 {
-                        tx.execute_batch(
-                            "CREATE TABLE IF NOT EXISTS provider_outputs(
-                                receipt TEXT PRIMARY KEY REFERENCES objects(digest),
-                                digest TEXT NOT NULL,
-                                bytes BLOB NOT NULL
-                            );
-                            CREATE TABLE IF NOT EXISTS workspace_files(
-                                path TEXT PRIMARY KEY,
-                                sha256 TEXT NOT NULL,
-                                bytes INTEGER NOT NULL,
-                                author TEXT NOT NULL,
-                                work TEXT NOT NULL,
-                                invocation TEXT NOT NULL,
-                                operation TEXT NOT NULL,
-                                outbox_id TEXT,
-                                updated INTEGER NOT NULL,
-                                pending_author TEXT,
-                                pending_work TEXT,
-                                pending_invocation TEXT,
-                                pending_operation TEXT
-                            );
-                            CREATE INDEX IF NOT EXISTS idx_workspace_files_work ON workspace_files(work, updated DESC);
-                            CREATE INDEX IF NOT EXISTS idx_workspace_files_outbox ON workspace_files(outbox_id) WHERE outbox_id IS NOT NULL;
-                            CREATE TABLE IF NOT EXISTS web_cache(
-                                work TEXT NOT NULL,
-                                kind TEXT NOT NULL,
-                                cache_key TEXT NOT NULL,
-                                receipt_digest TEXT NOT NULL,
-                                actor TEXT NOT NULL,
-                                stored_at INTEGER NOT NULL,
-                                PRIMARY KEY(work, kind, cache_key)
-                            );
-                            CREATE INDEX IF NOT EXISTS idx_web_cache_stored_at ON web_cache(work, kind, stored_at DESC);
-                            CREATE TABLE IF NOT EXISTS object_provenance(
-                                digest TEXT NOT NULL,
-                                work TEXT NOT NULL,
-                                actor TEXT NOT NULL,
-                                kind TEXT NOT NULL,
-                                tool TEXT,
-                                visibility TEXT NOT NULL,
-                                source_event_seq INTEGER NOT NULL,
-                                PRIMARY KEY(digest, source_event_seq)
-                            );
-                            CREATE TABLE IF NOT EXISTS deletion_tombstone(
-                                digest TEXT PRIMARY KEY,
-                                reason TEXT NOT NULL,
-                                actor TEXT NOT NULL,
-                                deleted_at INTEGER NOT NULL
-                            );",
-                        )?;
-                    }
-                    if !state.has_source_event_id {
-                        tx.execute_batch("ALTER TABLE events ADD COLUMN source_event_id TEXT;")?;
-                    }
-                    if state.workspace_file_pending_cols < 4 {
-                        for col in [
-                            "pending_author",
-                            "pending_work",
-                            "pending_invocation",
-                            "pending_operation",
-                        ] {
-                            let has_col: bool = tx.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspace_files') WHERE name = ?1)",
-                                [col],
-                                |r| r.get(0),
-                            )?;
-                            if !has_col {
-                                tx.execute_batch(&format!(
-                                    "ALTER TABLE workspace_files ADD COLUMN {col} TEXT;"
-                                ))?;
-                            }
-                        }
-                    }
-                    if state.indexed < 18 {
-                        tx.execute_batch(
-                            "CREATE INDEX IF NOT EXISTS invocation_actor_state ON invocations(actor,state,updated);
-                             CREATE INDEX IF NOT EXISTS event_invocation_kind ON events(invocation,kind);
-                             CREATE INDEX IF NOT EXISTS invocation_state_updated ON invocations(state,updated);
-                             CREATE INDEX IF NOT EXISTS version_kind_invocation ON versions(kind,invocation);
-                             CREATE INDEX IF NOT EXISTS events_kind_seq ON events(kind, seq);
-                             CREATE INDEX IF NOT EXISTS invocations_updated ON invocations(updated);
-                             CREATE INDEX IF NOT EXISTS invocations_actor_updated ON invocations(actor, updated DESC);
-                             CREATE INDEX IF NOT EXISTS versions_kind_created ON versions(kind, created DESC);
-                             CREATE INDEX IF NOT EXISTS events_work_actor_kind_seq ON events(work, actor, kind, seq);
-                             CREATE INDEX IF NOT EXISTS events_work_kind_seq ON events(work, kind, seq);
-                             CREATE INDEX IF NOT EXISTS events_digest ON events(digest);
-                             CREATE INDEX IF NOT EXISTS versions_invocation_kind ON versions(invocation, kind);
-                             CREATE INDEX IF NOT EXISTS versions_digest ON versions(digest);
-                             CREATE INDEX IF NOT EXISTS outbox_actor_state_work ON outbox(actor, state, work);
-                             CREATE INDEX IF NOT EXISTS outbox_work_state ON outbox(work, state);
-                             CREATE INDEX IF NOT EXISTS invocations_snapshot ON invocations(snapshot);
-                             CREATE INDEX IF NOT EXISTS invocations_response ON invocations(response);
-                             CREATE INDEX IF NOT EXISTS invocations_receipt ON invocations(receipt);",
-                        )?;
-                    }
-                    if !state.has_source_dedup_index {
-                        tx.execute_batch(
-                            "CREATE UNIQUE INDEX IF NOT EXISTS events_source_dedup ON events(work, kind, source_event_id) WHERE source_event_id IS NOT NULL;",
-                        )?;
-                    }
-                    if state.has_redundant_indexes {
-                        tx.execute_batch(
-                            "DROP INDEX IF EXISTS outbox_invocation;
-                             DROP INDEX IF EXISTS idx_object_provenance_digest;",
-                        )?;
-                    }
-                }
-                tx.commit()?;
             }
             if let Some(final_key) = verified_schema_key(&db_path) {
                 let cache = VERIFIED_STORE_SCHEMAS
@@ -496,11 +276,10 @@ pub fn status(db: &Connection) -> Result<Value> {
         "work":list(db,"work")?,"participation":list(db,"participation")?,
         "human_task_roles":list(db,"human_task_role")?,
         "installations":list(db,"installation")?,
-        "development":list(db,"development")?,"question_applications":super::development::applications(db,None,None)?,
+        "development":list(db,"development")?,
         "acceptances":list(db,"acceptance")?,"delivery_reviews":delivery_reviews(db)?,"delivery_package_reviews":delivery_package_reviews(db)?,"delivery_mandates":delivery_mandates(db,None)?,
         "agreements":list(db,"agreement")?,"agreement_positions":list(db,"agreement_position")?,
         "outcomes":outcomes,"outcome_ownership":ownership,"handoffs":super::handoff::offers(db,None)?,"deliveries":list(db,"delivery")?,"human_requests":requests,
-        "jobs":job_index(db,false)?,
         "invocations":counts,"operations":effect_counts,"controls":controls,
         "meaning":"Stored activity, authored judgments and retained deliveries; not an independent quality verdict."});
     if !unavailable.is_empty() {
@@ -1021,7 +800,6 @@ pub fn put<T: Serialize>(db: &Connection, value: &T) -> Result<String> {
         if let Ok(mut root) = serde_json::from_slice::<Value>(&raw) {
             if is_snapshot_json(&root) {
                 let mut data_refs = serde_json::Map::new();
-                let mut keys_to_remove: Vec<String> = Vec::new();
                 let mut stubs: Vec<(String, Value)> = Vec::new();
                 let mut nested_removals: Vec<(String, String)> = Vec::new();
                 if let Some(data_map) = root.get("data").and_then(Value::as_object) {
@@ -1089,27 +867,14 @@ pub fn put<T: Serialize>(db: &Connection, value: &T) -> Result<String> {
                             }
                             _ => {}
                         }
-                        let inline_stub = match k.as_str() {
-                            "work" => Some(json!({
+                        let stub = match k.as_str() {
+                            "work" => json!({
                                 "reference": v.get("reference").cloned().unwrap_or(Value::Null)
-                            })),
-                            "identity" => Some(json!({
+                            }),
+                            "identity" => json!({
                                 "id": v.get("id").cloned().unwrap_or(Value::Null),
                                 "active_model": v.get("active_model").cloned().unwrap_or(Value::Null)
-                            })),
-                            "baseline_character" => Some(json!({
-                                "reference": v.get("reference").cloned().unwrap_or(Value::Null)
-                            })),
-                            "available_tools"
-                            | "available_tool_names"
-                            | "workspace_installed_tools"
-                            | "workspace_recent_files"
-                            | "peers"
-                            | "context_accounting"
-                            | "active_character_cue"
-                            | "outcomes"
-                            | "outcomes_summary"
-                            | "deliveries_summary" => None,
+                            }),
                             _ => continue,
                         };
                         let field_bytes = serde_json::to_vec(v)?;
@@ -1122,18 +887,11 @@ pub fn put<T: Serialize>(db: &Connection, value: &T) -> Result<String> {
                             &field_bytes,
                         )?;
                         data_refs.insert(k.clone(), Value::String(ref_digest));
-                        if let Some(stub) = inline_stub {
-                            stubs.push((k.clone(), stub));
-                        } else {
-                            keys_to_remove.push(k.clone());
-                        }
+                        stubs.push((k.clone(), stub));
                     }
                 }
                 if !data_refs.is_empty() {
                     if let Some(data_map) = root.get_mut("data").and_then(Value::as_object_mut) {
-                        for k in keys_to_remove {
-                            data_map.remove(&k);
-                        }
                         for (k, stub) in stubs {
                             data_map.insert(k, stub);
                         }
@@ -1411,106 +1169,16 @@ pub fn event<T: Serialize>(
     Ok(db.last_insert_rowid())
 }
 
-/// Insert an event idempotently keyed by `(work, kind, source_event_id)`.
-/// Returns the existing `seq` when the exact payload digest and envelope match;
-/// returns an explicit conflict error if the same `source_event_id` is retried
-/// with altered bytes, actor, or target.
-pub fn event_idempotent<T: Serialize>(
-    db: &Connection,
-    work: &str,
-    actor: &str,
-    target: &str,
-    kind: &str,
-    value: &T,
-    invocation: Option<&str>,
-    source_event_id: Option<&str>,
-) -> Result<i64> {
-    let Some(source_id) = source_event_id else {
-        return event(db, work, actor, target, kind, value, invocation);
-    };
-    let source_id = source_id.trim();
-    if source_id.is_empty() {
-        return Err(failure("source_event_id must be non-empty when supplied"));
-    }
-    let raw = serde_json::to_vec(value)?;
-    let candidate_digest = crate::store::sha256_bytes(&raw);
-    let existing: Option<(i64, String, String, String)> = db
-        .query_row(
-            "SELECT seq, digest, actor, target
-             FROM events
-             WHERE work = ?1 AND kind = ?2 AND source_event_id = ?3",
-            params![work, kind, source_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    if let Some((existing_seq, existing_digest, existing_actor, existing_target)) = existing {
-        if existing_digest == candidate_digest
-            && existing_actor == actor
-            && existing_target == target
-        {
-            return Ok(existing_seq);
-        }
-        return Err(failure(format!(
-            "Idempotency conflict for event ({work}, {kind}, source_event_id={source_id:?}): existing event seq {existing_seq} differs (existing digest={existing_digest}, incoming digest={candidate_digest})"
-        )));
-    }
-    let digest = put(db, value)?;
-    db.execute(
-        "INSERT INTO events(work,actor,target,kind,digest,invocation,created,source_event_id)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![work, actor, target, kind, digest, invocation, now(), source_id],
-    )?;
-    Ok(db.last_insert_rowid())
-}
-
-/// Record an explicit deletion tombstone for a content-addressed object digest so
-/// readers cleanly distinguish intentional deletion from accidental source loss.
-pub fn record_deletion_tombstone(
-    db: &Connection,
-    digest: &str,
-    reason: &str,
-    actor: &str,
-) -> Result<()> {
-    let digest = digest.strip_prefix("object:").unwrap_or(digest).trim();
-    if digest.is_empty() {
-        return Err(failure("Deletion tombstone requires a non-empty digest"));
-    }
-    if reason.trim().is_empty() || actor.trim().is_empty() {
-        return Err(failure("Deletion tombstone requires a nonblank reason and actor"));
-    }
-    db.execute(
-        "INSERT INTO deletion_tombstone(digest, reason, actor, deleted_at)
-         VALUES(?1, ?2, ?3, ?4)
-         ON CONFLICT(digest) DO UPDATE SET
-             reason = excluded.reason,
-             actor = excluded.actor,
-             deleted_at = excluded.deleted_at",
-        params![digest, reason.trim(), actor.trim(), now()],
-    )?;
-    Ok(())
-}
-
 /// Return `true` iff `digest` has an explicit deletion tombstone recorded.
 pub fn is_explicitly_deleted(db: &Connection, digest: &str) -> Result<bool> {
     let digest = digest.strip_prefix("object:").unwrap_or(digest).trim();
     if digest.is_empty() {
         return Ok(false);
     }
-    if has_table(db, "deletion_tombstone")? {
-        let mut stmt = db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM deletion_tombstone WHERE digest = ?1)",
-        )?;
-        if stmt.query_row([digest], |r| r.get::<_, bool>(0))? {
-            return Ok(true);
-        }
-    }
-    let mut rec_stmt = db.prepare_cached(
-        "SELECT EXISTS(
-             SELECT 1 FROM heads
-             WHERE kind IN ('explicit_deletion', 'deletion_tombstone') AND id = ?1
-         )",
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM deletion_tombstone WHERE digest = ?1)",
     )?;
-    Ok(rec_stmt.query_row([digest], |r| r.get::<_, bool>(0))?)
+    Ok(stmt.query_row([digest], |r| r.get::<_, bool>(0))?)
 }
 /// Return the sequence number of `actor`'s active acceptance in `work`, if and
 /// only if `actor` has accepted an invitation in the current participation cycle
@@ -1855,24 +1523,6 @@ pub fn control_versions(db: &Connection, work: &str, actor: &str) -> Result<Valu
 }
 
 
-/// Historical job records remain available when inspecting an existing workspace.
-pub fn job_index(db: &Connection, unfinished_only: bool) -> Result<Vec<Value>> {
-    Ok(list(db, "job")?.into_iter().filter(|record| {
-        !unfinished_only || matches!(record.body["state"].as_str(), Some("running" | "submitted" | "uncertain"))
-    }).map(|record| {
-        let mut body = record.body;
-        body["reference"] = json!(record.reference.handle());
-        body
-    }).collect())
-}
-
-pub(super) fn has_table(db: &Connection, name: &str) -> Result<bool> {
-    let mut stmt = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-    )?;
-    Ok(stmt.query_row([name], |r| r.get(0))?)
-}
-
 /// Current indexed head of a workspace file tracked for optimistic concurrency
 /// and in-flight outbox claim coordination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1889,9 +1539,6 @@ pub struct WorkspaceFileHead {
 }
 
 pub fn get_workspace_file(db: &Connection, path: &str) -> Result<Option<WorkspaceFileHead>> {
-    if !has_table(db, "workspace_files")? {
-        return Ok(None);
-    }
     let mut stmt = db.prepare_cached(
         "SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated
          FROM workspace_files
@@ -1930,68 +1577,25 @@ pub fn get_workspace_file(db: &Connection, path: &str) -> Result<Option<Workspac
     .transpose()
 }
 
-fn has_workspace_file_pending_columns(db: &Connection) -> Result<bool> {
-    let mut stmt = db.prepare_cached(
-        "SELECT COUNT(*) = 4 FROM pragma_table_info('workspace_files')
-         WHERE name IN ('pending_author', 'pending_work', 'pending_invocation', 'pending_operation')",
-    )?;
-    Ok(stmt.query_row([], |r| r.get(0))?)
-}
-
 pub fn upsert_workspace_file(db: &Connection, head: &WorkspaceFileHead) -> Result<()> {
     let bytes = i64::try_from(head.bytes)?;
-    if has_workspace_file_pending_columns(db)? {
-        let (pending_author, pending_work, pending_invocation, pending_operation) =
-            if head.outbox_id.is_some() {
-                (
-                    Some(head.author.as_str()),
-                    Some(head.work.as_str()),
-                    Some(head.invocation.as_str()),
-                    Some(head.operation.as_str()),
-                )
-            } else {
-                (None, None, None, None)
-            };
-        let mut stmt = db.prepare_cached(
-            "INSERT INTO workspace_files(
-                 path, sha256, bytes, author, work, invocation, operation, outbox_id, updated,
-                 pending_author, pending_work, pending_invocation, pending_operation
-             )
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(path) DO UPDATE SET
-                 sha256 = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.sha256 ELSE excluded.sha256 END,
-                 bytes = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.bytes ELSE excluded.bytes END,
-                 author = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.author ELSE excluded.author END,
-                 work = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.work ELSE excluded.work END,
-                 invocation = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.invocation ELSE excluded.invocation END,
-                 operation = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.operation ELSE excluded.operation END,
-                 outbox_id = excluded.outbox_id,
-                 updated = excluded.updated,
-                 pending_author = excluded.pending_author,
-                 pending_work = excluded.pending_work,
-                 pending_invocation = excluded.pending_invocation,
-                 pending_operation = excluded.pending_operation",
-        )?;
-        stmt.execute(params![
-            head.path,
-            head.sha256,
-            bytes,
-            head.author,
-            head.work,
-            head.invocation,
-            head.operation,
-            head.outbox_id,
-            head.updated,
-            pending_author,
-            pending_work,
-            pending_invocation,
-            pending_operation,
-        ])?;
-        return Ok(());
-    }
+    let (pending_author, pending_work, pending_invocation, pending_operation) =
+        if head.outbox_id.is_some() {
+            (
+                Some(head.author.as_str()),
+                Some(head.work.as_str()),
+                Some(head.invocation.as_str()),
+                Some(head.operation.as_str()),
+            )
+        } else {
+            (None, None, None, None)
+        };
     let mut stmt = db.prepare_cached(
-        "INSERT INTO workspace_files(path, sha256, bytes, author, work, invocation, operation, outbox_id, updated)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO workspace_files(
+             path, sha256, bytes, author, work, invocation, operation, outbox_id, updated,
+             pending_author, pending_work, pending_invocation, pending_operation
+         )
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(path) DO UPDATE SET
              sha256 = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.sha256 ELSE excluded.sha256 END,
              bytes = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.bytes ELSE excluded.bytes END,
@@ -2000,7 +1604,11 @@ pub fn upsert_workspace_file(db: &Connection, head: &WorkspaceFileHead) -> Resul
              invocation = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.invocation ELSE excluded.invocation END,
              operation = CASE WHEN workspace_files.sha256 != '' AND excluded.outbox_id IS NOT NULL THEN workspace_files.operation ELSE excluded.operation END,
              outbox_id = excluded.outbox_id,
-             updated = excluded.updated",
+             updated = excluded.updated,
+             pending_author = excluded.pending_author,
+             pending_work = excluded.pending_work,
+             pending_invocation = excluded.pending_invocation,
+             pending_operation = excluded.pending_operation",
     )?;
     stmt.execute(params![
         head.path,
@@ -2012,6 +1620,10 @@ pub fn upsert_workspace_file(db: &Connection, head: &WorkspaceFileHead) -> Resul
         head.operation,
         head.outbox_id,
         head.updated,
+        pending_author,
+        pending_work,
+        pending_invocation,
+        pending_operation,
     ])?;
     Ok(())
 }
@@ -2023,37 +1635,25 @@ pub fn clear_workspace_file_outbox(
     final_sha256: Option<(&str, usize)>,
     now: i64,
 ) -> Result<()> {
-    if !has_table(db, "workspace_files")? {
-        return Ok(());
-    }
-    let has_pending = has_workspace_file_pending_columns(db)?;
     match final_sha256 {
         Some((sha256, bytes)) => {
             let bytes = i64::try_from(bytes)?;
-            let mut stmt = if has_pending {
-                db.prepare_cached(
-                    "UPDATE workspace_files
-                     SET sha256 = ?3,
-                         bytes = ?4,
-                         author = COALESCE(pending_author, author),
-                         work = COALESCE(pending_work, work),
-                         invocation = COALESCE(pending_invocation, invocation),
-                         operation = COALESCE(pending_operation, operation),
-                         pending_author = NULL,
-                         pending_work = NULL,
-                         pending_invocation = NULL,
-                         pending_operation = NULL,
-                         outbox_id = NULL,
-                         updated = ?5
-                     WHERE path = ?1 AND outbox_id = ?2",
-                )?
-            } else {
-                db.prepare_cached(
-                    "UPDATE workspace_files
-                     SET sha256 = ?3, bytes = ?4, outbox_id = NULL, updated = ?5
-                     WHERE path = ?1 AND outbox_id = ?2",
-                )?
-            };
+            let mut stmt = db.prepare_cached(
+                "UPDATE workspace_files
+                 SET sha256 = ?3,
+                     bytes = ?4,
+                     author = COALESCE(pending_author, author),
+                     work = COALESCE(pending_work, work),
+                     invocation = COALESCE(pending_invocation, invocation),
+                     operation = COALESCE(pending_operation, operation),
+                     pending_author = NULL,
+                     pending_work = NULL,
+                     pending_invocation = NULL,
+                     pending_operation = NULL,
+                     outbox_id = NULL,
+                     updated = ?5
+                 WHERE path = ?1 AND outbox_id = ?2",
+            )?;
             stmt.execute(params![path, outbox_id, sha256, bytes, now])?;
         }
         None => {
@@ -2062,24 +1662,16 @@ pub fn clear_workspace_file_outbox(
                  WHERE path = ?1 AND outbox_id = ?2 AND sha256 = ''",
             )?;
             del.execute(params![path, outbox_id])?;
-            let mut stmt = if has_pending {
-                db.prepare_cached(
-                    "UPDATE workspace_files
-                     SET outbox_id = NULL,
-                         pending_author = NULL,
-                         pending_work = NULL,
-                         pending_invocation = NULL,
-                         pending_operation = NULL,
-                         updated = ?3
-                     WHERE path = ?1 AND outbox_id = ?2",
-                )?
-            } else {
-                db.prepare_cached(
-                    "UPDATE workspace_files
-                     SET outbox_id = NULL, updated = ?3
-                     WHERE path = ?1 AND outbox_id = ?2",
-                )?
-            };
+            let mut stmt = db.prepare_cached(
+                "UPDATE workspace_files
+                 SET outbox_id = NULL,
+                     pending_author = NULL,
+                     pending_work = NULL,
+                     pending_invocation = NULL,
+                     pending_operation = NULL,
+                     updated = ?3
+                 WHERE path = ?1 AND outbox_id = ?2",
+            )?;
             stmt.execute(params![path, outbox_id, now])?;
         }
     }
@@ -2087,27 +1679,19 @@ pub fn clear_workspace_file_outbox(
 }
 
 pub fn clear_outbox_claims_for(db: &Connection, outbox_id: &str) -> Result<()> {
-    if !has_table(db, "workspace_files")? {
-        return Ok(());
-    }
-    let has_pending = has_workspace_file_pending_columns(db)?;
     let mut del = db.prepare_cached(
         "DELETE FROM workspace_files WHERE outbox_id = ?1 AND sha256 = ''",
     )?;
     del.execute([outbox_id])?;
-    let mut stmt = if has_pending {
-        db.prepare_cached(
-            "UPDATE workspace_files
-             SET outbox_id = NULL,
-                 pending_author = NULL,
-                 pending_work = NULL,
-                 pending_invocation = NULL,
-                 pending_operation = NULL
-             WHERE outbox_id = ?1",
-        )?
-    } else {
-        db.prepare_cached("UPDATE workspace_files SET outbox_id = NULL WHERE outbox_id = ?1")?
-    };
+    let mut stmt = db.prepare_cached(
+        "UPDATE workspace_files
+         SET outbox_id = NULL,
+             pending_author = NULL,
+             pending_work = NULL,
+             pending_invocation = NULL,
+             pending_operation = NULL
+         WHERE outbox_id = ?1",
+    )?;
     stmt.execute([outbox_id])?;
     Ok(())
 }
@@ -2144,40 +1728,9 @@ fn collect_workspace_file_heads(
         .collect()
 }
 
-pub fn list_workspace_files(db: &Connection, work: &str) -> Result<Vec<WorkspaceFileHead>> {
-    if !has_table(db, "workspace_files")? {
-        return Ok(Vec::new());
-    }
-    let mut stmt = db.prepare_cached(
-        "SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated
-         FROM workspace_files
-         WHERE work = ?1
-         ORDER BY updated DESC, path ASC",
-    )?;
-    let rows = stmt
-        .query_map([work], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, i64>(8)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    collect_workspace_file_heads(rows)
-}
-
 /// List all tracked workspace files across all works sharing this workspace store,
 /// so `workspace_file_heads` never hides an existing file written by an earlier work.
 pub fn list_all_workspace_files(db: &Connection) -> Result<Vec<WorkspaceFileHead>> {
-    if !has_table(db, "workspace_files")? {
-        return Ok(Vec::new());
-    }
     let mut stmt = db.prepare_cached(
         "SELECT path, sha256, bytes, author, work, invocation, operation, outbox_id, updated
          FROM workspace_files
@@ -2219,9 +1772,6 @@ pub fn get_web_cache(
     cache_key: &str,
     min_stored_at: i64,
 ) -> Result<Option<WebCacheEntry>> {
-    if !has_table(db, "web_cache")? {
-        return Ok(None);
-    }
     let mut stmt = db.prepare_cached(
         "SELECT work, kind, cache_key, receipt_digest, actor, stored_at
          FROM web_cache

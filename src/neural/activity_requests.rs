@@ -380,13 +380,10 @@ fn crossing_returns_before_send(
     db: &Connection,
     origin: &Origin,
     recipient: &str,
-    through: Option<i64>,
+    input_through: i64,
     cursor: i64,
     sent: i64,
 ) -> Result<Option<Value>> {
-    let Some(input_through) = through else {
-        return Ok(None);
-    };
     if origin.requester == recipient {
         return Ok(None);
     }

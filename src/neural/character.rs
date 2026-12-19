@@ -103,12 +103,7 @@ pub(super) fn observed_input(
 }
 
 fn snapshot_work_version(db: &Connection, snapshot: &Snapshot) -> Result<String> {
-    if let Some(work_ref) = snapshot.data["work"]["reference"]
-        .as_str()
-        .or_else(|| tray::commission_field(&snapshot.data, "work")["reference"].as_str())
-        .or_else(|| snapshot.data["commission"]["work"]["reference"].as_str())
-        .or_else(|| snapshot.data["commission"]["reference"].as_str())
-    {
+    if let Some(work_ref) = snapshot.data["work"]["reference"].as_str() {
         return Ok(work_ref.to_owned());
     }
     Ok(store::required(db, "work", &snapshot.work)?
@@ -137,15 +132,9 @@ pub(super) fn select_appraisal(
             let compass = tray::compass(&snapshot.data);
             let stale_weather = compass
                 .and_then(|c| c["weather"]["status"].as_str())
-                .is_some_and(|s| matches!(s, "refresh_appraisal" | "reconsideration_due"))
-                || matches!(
-                    snapshot.data["last_contextual_evaluation"]["status"].as_str(),
-                    Some("refresh_appraisal" | "reconsideration_due")
-                );
+                .is_some_and(|s| matches!(s, "refresh_appraisal" | "reconsideration_due"));
             let supplied_contextual = tray::is_contextual_basis(&snapshot.data);
-            let supplied_ref = compass
-                .and_then(|c| c["weather"]["reference"].as_str())
-                .or_else(|| snapshot.data["last_contextual_evaluation"]["reference"].as_str());
+            let supplied_ref = compass.and_then(|c| c["weather"]["reference"].as_str());
 
             if !stale_weather && supplied_contextual {
                 if let Some(existing) = &part.appraisal_use {
@@ -490,22 +479,6 @@ fn f64_close(a: f64, b: f64, tol: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= tol
 }
 
-fn inclinations_match(expected: &BTreeMap<String, f64>, actual: &Value, rounded: bool) -> bool {
-    let Some(map) = actual.as_object() else {
-        return false;
-    };
-    if map.len() != expected.len() {
-        return false;
-    }
-    let tol = if rounded { 1e-9 } else { 1e-12 };
-    expected.iter().all(|(axis, val)| {
-        let target = if rounded { round3(*val) } else { *val };
-        map.get(axis)
-            .and_then(Value::as_f64)
-            .is_some_and(|v| f64_close(v, target, tol))
-    })
-}
-
 fn verify_tray_1_compass(
     db: &Connection,
     snapshot: &Snapshot,
@@ -649,41 +622,6 @@ fn verify_tray_1_compass(
     Ok(())
 }
 
-fn verify_legacy_character_state(data: &Value, source: &str) -> Result<()> {
-    let Some(raw_state) = data.get("character_state").filter(|v| !v.is_null()) else {
-        return Ok(());
-    };
-    let Some(state) = raw_state.as_object() else {
-        return Err(failure("Supplied character_state must be a JSON object"));
-    };
-    let contextual = source == "last_contextual_evaluation";
-    let expected_basis = if contextual { "contextual" } else { "baseline" };
-    if state.get("basis").and_then(Value::as_str) != Some(expected_basis) {
-        return Err(failure(
-            "Supplied character_state basis differs from the active model evaluation",
-        ));
-    }
-    let outputs_map = data[source]["outputs"]
-        .as_object()
-        .ok_or_else(|| failure("Active model evaluation is missing outputs"))?;
-    let mut expected_outputs = BTreeMap::new();
-    for (axis, val) in outputs_map {
-        let Some(num) = val.as_f64().filter(|v| v.is_finite()) else {
-            return Err(failure("Active model evaluation contains nonfinite output"));
-        };
-        expected_outputs.insert(axis.clone(), num);
-    }
-    let Some(state_inclinations) = state.get("inclinations") else {
-        return Err(failure("Supplied character_state is missing inclinations"));
-    };
-    if !inclinations_match(&expected_outputs, state_inclinations, true) {
-        return Err(failure(
-            "Supplied character_state inclinations differ from the active model evaluation",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn verify_input(
     db: &Connection,
     snapshot: &Snapshot,
@@ -711,73 +649,21 @@ pub(super) fn verify_input(
                 "Active character input cannot supply retired initial_seed prose",
             ));
         }
-        if let Some(compass) = tray::compass(data) {
-            verify_tray_1_compass(
-                db,
-                snapshot,
-                model,
-                &package,
-                &contract,
-                &expected_numerical,
-                compass,
-            )?;
-        } else if data["baseline_character"].is_object() {
-            // Historical pre-Tray-1 snapshot verification.
-            if data["identity"]["id"] != snapshot.actor
-                || data["identity"]["active_model"] != model.as_str()
-                || data["identity"]["numerical"] != expected_numerical.as_str()
-            {
-                return Err(failure(
-                    "Supplied identity metadata differs from the active owned character package",
-                ));
-            }
-            let source = if data["last_contextual_evaluation"]["outputs"].is_object() {
-                "last_contextual_evaluation"
-            } else {
-                "baseline_character"
-            };
-            if data["baseline_character"]["model"] != model.as_str()
-                || data["baseline_character"]["contract"] != package.contract.as_str()
-                || !data["baseline_character"]["outputs"].is_object()
-                || data[source]["model"] != model.as_str()
-                || !data[source]["outputs"].is_object()
-                || data[source]["contract"] != data["baseline_character"]["contract"]
-            {
-                return Err(failure(
-                    "Current inclination source differs from the supplied model evaluation",
-                ));
-            }
-            if let Some(digest) = data[source]["reference"]
-                .as_str()
-                .and_then(|r| r.strip_prefix("object:"))
-            {
-                let retained: Evaluation = store::object(db, digest)?;
-                let supplied_appraisal: Appraisal =
-                    serde_json::from_value(data[source]["appraisal"].clone())?;
-                if retained.model != model.as_str()
-                    || data[source]["contract"] != retained.contract.as_str()
-                    || retained.appraisal != supplied_appraisal
-                    || !inclinations_match(&retained.inclinations(), &data[source]["outputs"], false)
-                {
-                    return Err(failure(
-                        "Supplied model evaluation differs from its retained forward trace",
-                    ));
-                }
-            }
-            verify_legacy_character_state(data, source)?;
-        } else {
-            return Err(failure(
-                "Active character input is missing canonical Tray 1 compass",
-            ));
-        }
-    } else if tray::compass(data).is_some()
-        || data.get("character_state").is_some_and(|v| !v.is_null())
-        || data
-            .get("active_character_cue")
-            .is_some_and(|v| !v.is_null())
-    {
+        let compass = tray::compass(data).ok_or_else(|| {
+            failure("Active character input is missing canonical Tray 1 compass")
+        })?;
+        verify_tray_1_compass(
+            db,
+            snapshot,
+            model,
+            &package,
+            &contract,
+            &expected_numerical,
+            compass,
+        )?;
+    } else if tray::compass(data).is_some() {
         return Err(failure(
-            "Pending character input cannot supply compass, character_state, or active_character_cue",
+            "Pending character input cannot supply canonical Tray 1 compass",
         ));
     }
 
@@ -833,9 +719,9 @@ pub(super) fn supply_body_with_db(
     attempt: &Value,
 ) -> Result<Value> {
     let data = &snapshot.data;
-    let Some(compass) = tray::compass(data) else {
-        return Ok(supply_body(snapshot, source, receipt, response, attempt));
-    };
+    let compass = tray::compass(data).ok_or_else(|| {
+        failure("Active character receipt requires canonical Tray 1 compass")
+    })?;
     let model = snapshot
         .model
         .as_deref()
@@ -969,52 +855,6 @@ pub(super) fn supply_body_with_db(
     }))
 }
 
-/// Describe a frozen, verified input independently of current identity or library heads
-/// (legacy pre-Tray-1 fallback when `db` is not supplied).
-pub(super) fn supply_body(
-    snapshot: &Snapshot,
-    source: &str,
-    receipt: &str,
-    response: &str,
-    attempt: &Value,
-) -> Value {
-    let data = &snapshot.data;
-    let contextual = &data["last_contextual_evaluation"];
-    let audit = &attempt["audit"];
-    let mut body = json!({
-        "invocation": snapshot.invocation,
-        "owner": snapshot.actor,
-        "work": snapshot.work,
-        "epoch": snapshot.epoch,
-        "package": snapshot.model,
-        "numerical": data["identity"]["numerical"],
-        "contract": data["baseline_character"]["contract"],
-        "configuration": format!("persona:{}@{}", snapshot.actor, snapshot.persona_revision),
-        "baseline": data["baseline_character"],
-        "contextual": contextual,
-        "provider_model": attempt["reported_model"],
-        "reasoning_effort": attempt["reported_effort"],
-        "prompt_sha256": audit["prompt_sha256"],
-        "wire_sha256": audit["request_sha256"],
-        "image_inputs": snapshot.image_blobs,
-        "provider_image_audit": audit.get("image_inputs").cloned().unwrap_or_else(|| json!([])),
-        "snapshot": format!("object:{source}"),
-        "provider_receipt": format!("object:{receipt}"),
-        "response": format!("object:{response}"),
-        "observation": "supplied"
-    });
-    if let Some(compass) = tray::compass(data) {
-        body["compass"] = compass.clone();
-    }
-    if let Some(state) = data.get("character_state").filter(|v| v.is_object()) {
-        body["character_state"] = state.clone();
-    }
-    if let Some(cue) = data.get("active_character_cue").filter(|v| v.is_object()) {
-        body["active_character_cue"] = cue.clone();
-    }
-    body
-}
-
 /// A use is written once, on provider return. Its library head is not the
 /// authority for an older input. Only link the original first edition if the
 /// writer, identity, projection and all claims it contains match that call.
@@ -1030,34 +870,10 @@ pub(super) fn original_use(db: &Connection, call: &str, supplied: &Value) -> Res
         return Ok(None);
     };
     let body: Value = store::object(db, &digest)?;
-    let image_fields = ["image_inputs", "provider_image_audit"];
-    let no_images_declared = image_fields.iter().all(|&k| {
-        body.get(k).is_none() && supplied[k].as_array().is_some_and(Vec::is_empty)
-    });
-    let omitted_projection = |fields: &serde_json::Map<String, Value>, key: &str| -> bool {
-        match key {
-            "active_character_cue" => fields.get("active_character_cue").is_none(),
-            "compass" => fields.get("compass").is_none(),
-            "character_state" => {
-                fields.get("character_state").is_none()
-                    && fields.get("active_character_cue").is_none()
-            }
-            _ => false,
-        }
-    };
     let expected = supplied
         .as_object()
         .ok_or_else(|| failure("Missing verified character input"))?;
-    if writer.as_deref() != Some(call)
-        || !body.as_object().is_some_and(|fields| {
-            fields.keys().all(|k| expected.contains_key(k))
-                && expected.iter().all(|(k, value)| {
-                    fields.get(k) == Some(value)
-                        || (no_images_declared && image_fields.contains(&k.as_str()))
-                        || omitted_projection(fields, k.as_str())
-                })
-        })
-    {
+    if writer.as_deref() != Some(call) || body.as_object() != Some(expected) {
         return Err(failure(
             "The original character-use record differs from the completed input or its writer",
         ));

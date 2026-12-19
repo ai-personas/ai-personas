@@ -43,7 +43,7 @@ fn parse_operator(value: &str) -> Result<String, String> {
 )]
 struct Options {
     /// Open this workspace folder instead of the library.
-    #[arg(long = "state-root", visible_alias = "progress", value_name = "DIR")]
+    #[arg(long = "state-root", value_name = "DIR")]
     state_root: Option<PathBuf>,
     /// Local author name for numerical workspace actions in this window.
     #[arg(long, default_value = "user", value_parser = parse_operator)]

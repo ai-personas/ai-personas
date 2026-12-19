@@ -36,20 +36,14 @@ impl Source {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpenedFile {
     pub path: String,
     pub reference: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
+    pub sha256: String,
     pub bytes: usize,
     pub start: usize,
     pub end: usize,
-    #[serde(default = "default_true")]
     pub ranged: bool,
 }
 
@@ -112,7 +106,7 @@ pub(crate) fn capture(
                 OpenedFile {
                     path: path.clone(),
                     reference: format!("object:{sha256}"),
-                    sha256: Some(sha256),
+                    sha256,
                     bytes: captured[path].len(),
                     start: *start,
                     end: *end,
@@ -303,11 +297,7 @@ pub(crate) fn supply_with_freshness(
     let mut missing_object_count = 0usize;
     let mut read_error_count = 0usize;
     for f in &files {
-        let opened_sha256 = f
-            .sha256
-            .as_deref()
-            .or_else(|| f.reference.strip_prefix("object:"))
-            .unwrap_or("");
+        let opened_sha256 = f.sha256.as_str();
         let freshness = if let Some(dir) = live_dir {
             match hash_file_streaming(dir, &f.path) {
                 Ok((current_sha, current_len)) => {

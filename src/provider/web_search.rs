@@ -2,7 +2,7 @@
 //! not native work operations, adopted decisions or verified engineering claims.
 use serde_json::{json, Value};
 
-pub(super) fn enabled(profile: &str, _schema: &Value) -> bool {
+pub(super) fn enabled(profile: &str) -> bool {
     profile == super::AccessMode::PlatformApiKey.profile()
         && std::env::var("AI_PERSONAS_PROVIDER_WEB_SEARCH").is_ok_and(|v| {
             matches!(

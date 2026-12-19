@@ -267,21 +267,6 @@ pub(in crate::neural) fn origin(
     Ok(Some(view))
 }
 
-pub(in crate::neural) fn observed(s: &Snapshot, reference: &str) -> bool {
-    if s.model.is_none() || tray::has_context_recovery(&s.data) {
-        return false;
-    }
-    tray::development_view(&s.data)["action_results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|v| {
-            v["owner"] == s.actor
-                && v["work"] == s.work
-                && v["decision"] == reference
-                && v["performed"].is_object()
-                && tray::new_events(&s.data)
-                    .iter()
-                    .any(|e| e["experience"] == v["outcome"])
-        })
+pub(in crate::neural) fn observed(_s: &Snapshot, _reference: &str) -> bool {
+    false
 }

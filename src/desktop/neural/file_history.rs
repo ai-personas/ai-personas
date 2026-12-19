@@ -250,13 +250,10 @@ impl<'a> PageResolver<'a> {
         let snapshot = self.snapshots.get(call)?.as_ref()?;
         if snapshot["model"].is_null()
             || !snapshot["data"]["tray_4_receipt"]["context_recovery"].is_null()
-            || !snapshot["data"]["context_recovery"].is_null()
         {
             return None;
         }
-        let new_events = snapshot["data"]["tray_2_commission"]["new_events"]
-            .as_array()
-            .or_else(|| snapshot["data"]["new_events"].as_array());
+        let new_events = snapshot["data"]["tray_2_commission"]["new_events"].as_array();
         for e in new_events.into_iter().flatten() {
             let body = &e["body"];
             let tool = body["tool"].as_str();

@@ -250,7 +250,7 @@ enum ResultMatch<'a> {
 pub(super) struct Choice {
     pub accepted: provider_evidence::Accepted,
     first: i64,
-    last: Option<i64>,
+    last: i64,
 }
 
 impl Choice {
@@ -274,34 +274,28 @@ impl Choice {
     pub(super) fn from_accepted(db: &Connection, accepted: provider_evidence::Accepted) -> Result<Self> {
         let s = &accepted.snapshot;
         let (owner, work, call) = (s.actor.as_str(), s.work.as_str(), s.invocation.as_str());
-        let mut first = s.observation_through.unwrap_or(s.cursor);
-        let mut last = None;
-        if s.development_version >= 2 || store::head(db, "decision_effects", call)?.is_some() {
-            let effects = store::exact(db, &format!("decision_effects:{call}@1"))?;
-            let source: String = db.query_row(
-                "SELECT response FROM invocations WHERE id=?1",
-                [call],
-                |r| r.get(0),
-            )?;
-            if !store::written_by(db, &effects, call)?
-                || effects.body["owner"] != owner
-                || effects.body["work"] != work
-                || effects.body.get("model").is_none_or(|v| *v != serde_json::json!(s.model))
-                || effects.body["response"] != format!("object:{source}")
-            {
-                return Err(failure(
-                    "The original decision’s effects have different attribution",
-                ));
-            }
-            first = effects.body["first_event_exclusive"]
-                .as_i64()
-                .ok_or_else(|| failure("Missing decision event boundary"))?;
-            last = Some(
-                effects.body["last_event"]
-                    .as_i64()
-                    .ok_or_else(|| failure("Missing decision event boundary"))?,
-            );
+        let effects = store::exact(db, &format!("decision_effects:{call}@1"))?;
+        let source: String = db.query_row(
+            "SELECT response FROM invocations WHERE id=?1",
+            [call],
+            |r| r.get(0),
+        )?;
+        if !store::written_by(db, &effects, call)?
+            || effects.body["owner"] != owner
+            || effects.body["work"] != work
+            || effects.body.get("model").is_none_or(|v| *v != serde_json::json!(s.model))
+            || effects.body["response"] != format!("object:{source}")
+        {
+            return Err(failure(
+                "The original decision’s effects have different attribution",
+            ));
         }
+        let first = effects.body["first_event_exclusive"]
+            .as_i64()
+            .ok_or_else(|| failure("Missing decision event boundary"))?;
+        let last = effects.body["last_event"]
+            .as_i64()
+            .ok_or_else(|| failure("Missing decision event boundary"))?;
         Ok(Self {
             accepted,
             first,
@@ -310,11 +304,11 @@ impl Choice {
     }
 
     pub(super) fn contains(&self, sequence: i64) -> bool {
-        sequence > self.first && self.last.is_none_or(|last| sequence <= last)
+        sequence > self.first && sequence <= self.last
     }
 
     pub(super) fn finished_before(&self, sequence: i64) -> bool {
-        self.last.is_some_and(|last| last < sequence)
+        self.last < sequence
     }
 
     /// Resolve issued handles in the accepted operation order. Each result
@@ -520,12 +514,7 @@ impl Choice {
                     && result["blob"] == blob
                     && result["bytes"].as_u64()
                         == Some(store::file_size(db, b["path"].as_str().unwrap_or("this file"), &blob)?)
-                    && super::asset_history::proof::metadata(
-                        db,
-                        record,
-                        op,
-                        snapshot.development_version,
-                    )?
+                    && super::asset_history::proof::metadata(db, record, op)?
             }
             "asset.organize" => {
                 let r = &record.reference;
@@ -563,8 +552,6 @@ impl Choice {
                     }
                     let adapted_from_author = ancestor.body["last_content_author"]
                         .as_str()
-                        .or_else(|| ancestor.body["owner"].as_str())
-                        .or_else(|| ancestor.body["created_by"].as_str())
                         .unwrap_or("unknown");
                     expected["pegboard_lineage"] = json!({
                         "adapted_from": adapted,
@@ -582,13 +569,7 @@ impl Choice {
             "result.deliver" => {
                 let declared: tools::Deliver = serde_json::from_value(op.input.clone())?;
                 declared.validate_dispatches()?;
-                let mut expected = operations::delivery_body(&declared, snapshot)?;
-                // Recording the governing brief began during snapshot format
-                // 4. All later formats include it; a missing field on a new
-                // issue is not evidence that it was issued without a brief.
-                if snapshot.development_version <= 4 && b.get("mandate").is_none() {
-                    expected.as_object_mut().unwrap().remove("mandate");
-                }
+                let expected = operations::delivery_body(&declared, snapshot)?;
                 // `operations.rs` records candid, non-vetoing verification
                 // metadata on the stored delivery body when unresolved peer
                 // concerns or failed receiving checks exist; strip those

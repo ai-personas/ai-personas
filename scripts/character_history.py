@@ -47,16 +47,6 @@ def coordinates(pack):
     return values
 
 
-def normalize_next_model(value):
-    if not isinstance(value, dict) or value.get("kind") != "activate":
-        return value
-    normalized = dict(value)
-    for key in ("current_development", "follow_up"):
-        if normalized.get(key) is None:
-            normalized.pop(key, None)
-    return normalized
-
-
 def census_source(db, cutoff):
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
@@ -65,9 +55,9 @@ def census_source(db, cutoff):
         e = db.execute("SELECT coalesce(max(seq),0) FROM events WHERE kind='model_changed'").fetchone()[0]
     else:
         v, e = cutoff
-    previous, pairs, initial, starts, changes = {}, {}, set(), set(), {}
+    previous, pairs, initial, changes = {}, {}, set(), {}
     ledger = hashlib.sha256()
-    versions = unknown = same_epoch_config = 0
+    versions = same_epoch_config = 0
     active = False
     for owner, rev, call, digest in db.execute(
         "SELECT id,revision,invocation,digest FROM versions WHERE kind='persona' AND rowid<=? "
@@ -79,11 +69,8 @@ def census_source(db, cutoff):
         ep, model = person.get("epoch"), person.get("model")
         old = previous.get(owner)
         previous[owner] = (rev, ep, model)
-        if ep is None:
-            require(model is None and (not old or old[2] is None), "missing epoch on active character")
-            unknown += 1
-            continue
-        require(isinstance(ep, int) and ep >= 0 and bool(ep) == bool(model), "inconsistent active epoch")
+        require(isinstance(ep, int) and not isinstance(ep, bool) and ep >= 0 and bool(ep) == bool(model),
+                "inconsistent active epoch")
         if ep:
             active = True
         if ep == 1:
@@ -111,7 +98,6 @@ def census_source(db, cutoff):
         require(isinstance(ep, int) and ep > 0, f"invalid model change at event {seq}")
         if ep == 1:
             require((owner, model) in initial, f"missing initial character version: {owner}")
-            starts.add((owner, model))
             continue
         rev, before, after = pairs.pop((owner, ep, call))
         require(after == model, f"event and persona disagree: {call}")
@@ -124,7 +110,7 @@ def census_source(db, cutoff):
         require((s["invocation"], s["work"], s["actor"], s["epoch"], s["model"]) ==
                 (call, work, owner, ep - 1, before), f"pre-change input mismatch: {call}")
         require(y["invocation"] == call and
-                normalize_next_model(y["next_model"]) == normalize_next_model(choice) and
+                y["next_model"] == choice and
                 choice["expected_model"] == before, f"decision and event disagree: {call}")
         a, b = (json.loads(blob(db, h)) for h in (before, after))
         require(a["persona"] == b["persona"] == owner, f"package owner mismatch: {call}")
@@ -157,11 +143,9 @@ def census_source(db, cutoff):
                     (change["owner"], change["before"], change["after"]), f"wrong candidate: {call}")
         else:
             require(change["choice"] == "rollback", f"unknown transition: {call}")
-    category = ("active" if active else "no_persona_records" if not versions else
-                "no_numerical_records" if unknown == versions else "not_activated")
+    category = "active" if active else "no_persona_records" if not versions else "not_activated"
     return dict(cutoff=[v, e], history_sha256=ledger.hexdigest(), category=category,
-                persona_versions=versions, records_without_epoch=unknown,
-                epoch_one_without_start_event=len(initial - starts), unchanged_later_configuration=same_epoch_config,
+                persona_versions=versions, unchanged_later_configuration=same_epoch_config,
                 changes=sorted(changes), revision_candidates=sorted(candidates)), changes, candidates
 
 

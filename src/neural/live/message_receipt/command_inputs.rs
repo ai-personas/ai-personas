@@ -54,7 +54,7 @@ impl Mounts {
             let stream = &result["result"]["stdout"];
             if !event.incoming_matches(incoming)
                 || event.invocation.as_deref() == Some(s.invocation.as_str())
-                || !s.observation_through.is_some_and(|through| through >= seq)
+                || s.observation_through < seq
                 || result["receipt"] != *receipt
                 || stream["reference"] != format!("object:{digest}")
                 || !stream["text"].is_string()
@@ -152,9 +152,7 @@ pub(super) fn inspect(
                 || event.body["result"] != format!("object:{result}")
                 || event.body["effect"] != effect
                 || !choice.finished_before(seq)
-                || !snap
-                    .observation_through
-                    .is_some_and(|n| n >= message.seq && n < seq)
+                || !(snap.observation_through >= message.seq && snap.observation_through < seq)
                 || choice.accepted.response["operations"].get(ordinal) != Some(&queued)
             {
                 return Err(failure("Command differs from its choice or execution"));

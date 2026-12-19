@@ -45,7 +45,6 @@ impl Condition {
 pub(in crate::neural) struct Numerics {
     pub(in crate::neural) evaluation: Option<Evaluation>,
     pub(in crate::neural) compass: Option<Value>,
-    pub(in crate::neural) option_inclinations: Option<Value>,
 }
 
 fn compass_has_leaked_fields(compass: &Value) -> bool {
@@ -83,7 +82,6 @@ impl Numerics {
             return Ok(Self {
                 evaluation: None,
                 compass: None,
-                option_inclinations: None,
             });
         };
         let baseline = Appraisal::default();
@@ -109,7 +107,6 @@ impl Numerics {
         Ok(Self {
             evaluation: Some(evaluation),
             compass: Some(compass),
-            option_inclinations: None,
         })
     }
 
@@ -121,21 +118,12 @@ impl Numerics {
         if let Some(e) = &self.evaluation {
             data["character"] = json!(e.inclinations());
         }
-        if let Some(values) = &self.option_inclinations {
-            data["option_inclinations"] = values.clone();
-        }
         data
     }
 
     /// Check the retained data and assessment summary, including *absence*,
     /// not merely agreement between the two recorded copies of a wrong vector.
-    pub(super) fn verify(
-        &self,
-        model: &Value,
-        input: &Value,
-        arm: &Value,
-        projection: u64,
-    ) -> Result<()> {
+    pub(super) fn verify(&self, model: &Value, input: &Value, arm: &Value) -> Result<()> {
         if input.get("unblinding").is_some() || input.get("blind_label").is_some() {
             return Err(failure(
                 "Blind comparison arm input must not carry unblinding metadata or arm labels",
@@ -152,47 +140,23 @@ impl Numerics {
             }
         } else if input.get("character").is_some()
             || input.get("compass").is_some()
-            || input.get("character_state").is_some()
-            || input.get("active_character_cue").is_some()
             || !arm["evaluation"].is_null()
         {
             return Err(failure(
                 "Omitted-character arm contains a numerical evaluation",
             ));
         }
-        if projection >= 18 {
-            if input.get("compass") != self.compass.as_ref() {
-                return Err(failure(
-                    "Recorded behavior comparison differs from the blinded twin compass projection",
-                ));
-            }
-            if let Some(compass) = input.get("compass") {
-                if compass_has_leaked_fields(compass) {
-                    return Err(failure(
-                        "Blind comparison arm compass leaks package, weight_digest, epoch, wired_inputs, or evidence",
-                    ));
-                }
-            }
-        } else if let (Some(expected), Some(actual)) = (self.compass.as_ref(), input.get("compass"))
-        {
-            // Historical pre-v18 assessments may have serialized `tray_1_compass`
-            // with matching `basis` and `inclinations`.
-            if actual != expected
-                && (actual["basis"] != expected["basis"]
-                    || actual["inclinations"] != expected["inclinations"])
-            {
-                return Err(failure(
-                    "Recorded behavior comparison differs from the canonical compass projection",
-                ));
-            }
-        }
-        if projection >= 18
-            && (input.get("option_inclinations").is_some()
-                || arm.get("option_inclinations").is_some())
-        {
+        if input.get("compass") != self.compass.as_ref() {
             return Err(failure(
-                "Unexpected option_inclinations on blind comparison arm",
+                "Recorded behavior comparison differs from the blinded twin compass projection",
             ));
+        }
+        if let Some(compass) = input.get("compass") {
+            if compass_has_leaked_fields(compass) {
+                return Err(failure(
+                    "Blind comparison arm compass leaks package, weight_digest, epoch, wired_inputs, or evidence",
+                ));
+            }
         }
         Ok(())
     }

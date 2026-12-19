@@ -50,8 +50,10 @@ fn provider_http_runtime() -> Result<&'static tokio::runtime::Runtime> {
 /// Name only a recognized transport profile, not a credential file or account.
 /// Unknown or historical profiles can still be inspected on the exact receipt.
 pub(super) fn transport_label(profile: &str) -> Option<&'static str> {
-    if let Some(mode) = AccessMode::ALL.into_iter().find(|mode| mode.profile() == profile) {
-        return Some(match mode {
+    AccessMode::ALL
+        .into_iter()
+        .find(|mode| mode.profile() == profile)
+        .map(|mode| match mode {
             AccessMode::ChatgptOAuth => "ChatGPT OAuth",
             AccessMode::SiwcOAuth => "OpenAI OAuth",
             AccessMode::PlatformApiKey => "OpenAI API key",
@@ -60,14 +62,7 @@ pub(super) fn transport_label(profile: &str) -> Option<&'static str> {
             AccessMode::OpenCodeApiKey => "OpenCode API key",
             AccessMode::LocalLlm => "Local LLM",
             AccessMode::ColabCli => "Google Colab CLI",
-        });
-    }
-    match profile {
-        "anthropic_messages_v1" | "anthropic_messages_v2" => Some("Anthropic"),
-        "local_llm_chat_v1" | "local_llm_chat_v2" => Some("Local LLM"),
-        "colab_cli_chat_v1" => Some("Google Colab CLI"),
-        _ => None,
-    }
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

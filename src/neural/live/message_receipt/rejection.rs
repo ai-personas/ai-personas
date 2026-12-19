@@ -39,7 +39,7 @@ impl Refused {
         if input.actor != event.target
             || input.work != event.work
             || input.invocation != call
-            || input.observation_through.unwrap_or(input.cursor) >= event.seq
+            || input.observation_through >= event.seq
             || event.body["rejected_response"] != format!("object:{reply}")
         {
             return Err(failure("Rejection notice differs from its completed call"));
@@ -70,7 +70,7 @@ fn proposal(r: &Value) -> Value {
     });
     json!({"named_invocation":r["invocation"].as_str(),"status":r["work"]["status"].as_str(),"continuation":r["continuation"]["kind"].as_str(),
         "next_step":r["continuation"]["purpose"].as_str().or(r["continuation"]["reason"].as_str()),"operations":operations,
-        "maintenance":r.get("maintenance"),"persona_maintenance":r.get("persona_maintenance"),"asset_maintenance":r.get("asset_maintenance")})
+        "maintenance":r.get("maintenance")})
 }
 
 fn received(input: &Snapshot, event: &Event) -> Result<bool> {
@@ -89,7 +89,7 @@ fn received(input: &Snapshot, event: &Event) -> Result<bool> {
     let Some(entry) = named.next() else {
         return Ok(false);
     };
-    if input.observation_through.unwrap_or(input.cursor) < event.seq
+    if input.observation_through < event.seq
         || named.next().is_some()
         || !event.incoming_matches(entry)
     {
@@ -152,9 +152,6 @@ fn report(db: &Connection, seq: i64) -> Result<Value> {
     let e = Event::get(db, seq)?.ok_or_else(|| failure("Missing rejection notice"))?;
     let a = Refused::load(db, &e)?;
     let s = &a.input;
-    let prior_evidence =
-        tray::decision_continuity(&s.data)["previous_work_decision"]["judgment"]["evidence"]
-            .as_array();
     let citations = a
         .response
         .as_ref()
@@ -164,7 +161,6 @@ fn report(db: &Connection, seq: i64) -> Result<Value> {
                 || tray::decision_character_maintenance(r)
                     .get("considered_experience")
                     .is_some_and(Value::is_array)
-                || r.get("considered_experience").is_some_and(Value::is_array)
                 || r.get("maintenance").is_some_and(Value::is_object);
             has_field.then_some(considered)
         })
@@ -172,13 +168,11 @@ fn report(db: &Connection, seq: i64) -> Result<Value> {
             rs.iter()
                 .map(|v| {
                     let reference = v.as_str();
-                    json!({"reference":reference,"observation":reference.and_then(|r| development::experience_basis(s,r)),
-                        "in_previous_judgment":reference.is_some() && prior_evidence.is_some_and(|items| items.contains(v))})
+                    json!({"reference":reference,"observation":reference.and_then(|r| development::experience_basis(s,r))})
                 })
                 .collect::<Vec<_>>()
         });
-    let has_selected = s.data["tray_3_chosen_pages"]["selected_resources"].is_array()
-        || s.data["selected_resources"].is_array();
+    let has_selected = s.data["tray_3_chosen_pages"]["selected_resources"].is_array();
     let in_recovery = tray::has_context_recovery(&s.data);
     let selected = has_selected.then(|| {
         tray::selected_resources(&s.data)

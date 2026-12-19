@@ -80,7 +80,7 @@ pub(super) fn peer_reports(snapshot: &Snapshot) -> impl Iterator<Item = Supplied
         let author = participant["persona"].as_str()?;
         let seq = note["event"].as_i64()?;
         (author != snapshot.actor && note["author"] == author
-            && seq > 0 && seq <= snapshot.observation_through.unwrap_or(snapshot.cursor)
+            && seq > 0 && seq <= snapshot.observation_through
             && matches!(note["kind"].as_str(), Some("reply" | "message"))
             && note["reference"].as_str()?.starts_with("object:")
             && note["record"]["text"].is_string() && note["body_not_supplied"] != true)
@@ -99,7 +99,7 @@ pub(super) fn attribute_view(item: &SuppliedResource<'_>, view: &mut Value) {
 /// An observed exit and its streams can be the evidence on which the historical
 /// choice turned. Preserve an excerpt as an excerpt. In particular, never open a
 /// stream handle here: a source can be binary, partial or reference-only.
-pub(super) fn command_results(snapshot: &Snapshot, projection: u64) -> Vec<Value> {
+pub(super) fn command_results(snapshot: &Snapshot) -> Vec<Value> {
     tray::new_events(&snapshot.data)
         .iter()
         .filter_map(|event| {
@@ -130,7 +130,7 @@ pub(super) fn command_results(snapshot: &Snapshot, projection: u64) -> Vec<Value
                     entry[field] = value.clone();
                 }
             }
-            if projection >= 6 && run["receiving"].is_object() {
+            if run["receiving"].is_object() {
                 entry["receiving"] = run["receiving"].clone();
                 entry["checking_work"] = run["work"].clone();
                 if let Some(files) = run["files_supplied"].as_object() {

@@ -652,12 +652,11 @@ pub(super) fn tool_outcome(
     }
     Ok(projection)
 }
-pub(in crate::desktop::neural) fn preview_bytes(db:&Connection,digest:&str)->neural::Result<(Vec<u8>,bool)> {
-    let bytes=store::bytes(db,digest)?;
-    match neural::provider_evidence::historical_view(db,digest,&bytes)? {
-        Some(metadata)=>Ok((serde_json::to_vec_pretty(&metadata)?,true)),
-        None=>Ok((bytes,false)),
-    }
+pub(in crate::desktop::neural) fn preview_bytes(
+    db: &Connection,
+    digest: &str,
+) -> neural::Result<(Vec<u8>, bool)> {
+    Ok((store::bytes(db, digest)?, false))
 }
 
 fn verify_source_file(db: &Connection, source: &str, name: &str, object: &str, length: usize) -> neural::Result<()> {
@@ -694,7 +693,7 @@ fn verify_source_file(db: &Connection, source: &str, name: &str, object: &str, l
 pub(in crate::desktop::neural) fn preview_output(root: &Path, reference: &str, output: Option<&(String,String)>) -> neural::Result<Preview> {
     let db = open(root)?;
     let (bytes, name, mut metadata) = if let Some(digest) = reference.strip_prefix("object:") {
-        let (bytes, projected) = preview_bytes(&db, digest)?;
+        let bytes = store::bytes(&db, digest)?;
         let media:String=db.query_row("SELECT media FROM objects WHERE digest=?1",[digest],|row|row.get(0))?;
         let declared = media.split(';').next().unwrap_or_default();
         let format = if declared == "application/octet-stream" {
@@ -715,12 +714,8 @@ pub(in crate::desktop::neural) fn preview_output(root: &Path, reference: &str, o
             _=>"bin",
         };
         let mut metadata=json!({"reference":reference,"media":media,"format":suffix});
-        if projected {metadata["view"]=json!("provider_receipt_metadata");}
         let name=if let Some((source,path))=output.filter(|(r,_)|
             r.starts_with("work:") || r.starts_with("experience:") || r.starts_with("human_request:") || r.starts_with("project_view:")) {
-            if projected {
-                return Err(neural::failure("This file is available only as a provider receipt metadata view"));
-            }
             verify_source_file(&db, source, path, reference, bytes.len())?;
             metadata["path"]=json!(path);
             metadata["source_record"]=json!(source);
@@ -751,8 +746,6 @@ pub(in crate::desktop::neural) fn preview_output(root: &Path, reference: &str, o
             metadata["command_run"]=json!(receipt);
             Path::new(path).file_name().and_then(|part|part.to_str())
                 .ok_or_else(||neural::failure("Command output has no filename"))?.to_owned()
-        } else if projected {
-            format!("receipt-{}-metadata.json", &digest[..12])
         } else {
             let name = format!("object-{}.{}",digest.chars().take(12).collect::<String>(),suffix);
             if matches!(suffix, "pdf" | "html") {
@@ -778,18 +771,19 @@ pub(in crate::desktop::neural) fn preview_output(root: &Path, reference: &str, o
                 .to_string_lossy()
                 .into_owned();
             let issued = output.filter(|(source, _)| source.starts_with("delivery:") || source.starts_with("human_request:"));
-            let (bytes, projected) = if let Some((edition, path)) = issued {
+            let bytes = if let Some((edition, path)) = issued {
                 let file = neural::human_requests::Materials::open(&db, edition)?.read(reference)?;
                 if file.path != *path || file.digest != digest {
                     return Err(neural::failure("The file differs from the selected package attachment."));
                 }
-                (file.bytes, false)
-            } else { preview_bytes(&db, digest)? };
+                file.bytes
+            } else {
+                store::bytes(&db, digest)?
+            };
             let media: String = db.query_row("SELECT media FROM objects WHERE digest=?1", [digest], |r| r.get(0))?;
             let mut metadata=record.body;
             if let Some((edition, _)) = issued { metadata["package_edition"] = json!(edition); }
             metadata["media"] = json!(media);
-            if projected { metadata["view"]=json!("provider_receipt_metadata"); }
             (bytes, name, metadata)
         } else {
             let mut metadata = json!({"reference":reference,"kind":record.reference.kind,

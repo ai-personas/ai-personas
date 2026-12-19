@@ -345,13 +345,6 @@ fn unique_workspace_folder_name(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LibraryKind {
-    All,
-    Studios,
-    Archives,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LibrarySort {
     Recent,
     NeedsYou,
@@ -376,8 +369,6 @@ pub(super) struct LibraryTotals {
     pub(super) total_personas: usize,
     pub(super) total_works: usize,
     pub(super) total_deliveries: usize,
-    pub(super) editable_count: usize,
-    pub(super) archive_count: usize,
     pub(super) needs_you_count: usize,
 }
 
@@ -391,11 +382,6 @@ impl LibraryTotals {
             totals.total_personas += entry.people.len();
             totals.total_works += entry.tasks;
             totals.total_deliveries += entry.deliveries;
-            if entry.editable {
-                totals.editable_count += 1;
-            } else {
-                totals.archive_count += 1;
-            }
             if entry.open_human_requests > 0 {
                 totals.needs_you_count += 1;
             }
@@ -407,7 +393,6 @@ impl LibraryTotals {
 #[derive(Default)]
 pub(super) struct LibraryFilterCache {
     pub(super) filter: String,
-    pub(super) kind: Option<LibraryKind>,
     pub(super) needs_you: bool,
     pub(super) sort: Option<LibrarySort>,
     pub(super) generation: u64,
@@ -522,7 +507,6 @@ pub struct App {
     scroll_to_step: Option<usize>,
     restore_desk: Option<restore::Form>,
     library_filter: String,
-    library_kind: LibraryKind,
     library_needs_you: bool,
     library_sort: LibrarySort,
     library_hovered_studio: Option<usize>,
@@ -843,7 +827,6 @@ pub(super) struct SavedWorkspace {
     pub(super) path: PathBuf,
     pub(super) opened: Option<std::time::SystemTime>,
     pub(super) last_activity: Option<std::time::SystemTime>,
-    pub(super) editable: bool,
     pub(super) people: Vec<SavedPersona>,
     pub(super) interaction_edges: Vec<(usize, usize, u64)>,
     pub(super) tasks: usize,
@@ -1215,26 +1198,19 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
     })
 }
 
-fn db_cache_stamp(
-    root: &Path,
-    editable: bool,
-) -> Option<(std::time::SystemTime, u64)> {
-    if editable {
-        let db_meta = std::fs::metadata(root.join("neural.sqlite")).ok()?;
-        let mut mtime = db_meta.modified().ok()?;
-        let mut size = db_meta.len();
-        if let Ok(wal_meta) = std::fs::metadata(root.join("neural.sqlite-wal")) {
-            if let Ok(wal_mtime) = wal_meta.modified() {
-                if wal_mtime > mtime {
-                    mtime = wal_mtime;
-                }
+fn db_cache_stamp(root: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let db_meta = std::fs::metadata(root.join("neural.sqlite")).ok()?;
+    let mut mtime = db_meta.modified().ok()?;
+    let mut size = db_meta.len();
+    if let Ok(wal_meta) = std::fs::metadata(root.join("neural.sqlite-wal")) {
+        if let Ok(wal_mtime) = wal_meta.modified() {
+            if wal_mtime > mtime {
+                mtime = wal_mtime;
             }
-            size = size.saturating_add(wal_meta.len());
         }
-        Some((mtime, size))
-    } else {
-        None
+        size = size.saturating_add(wal_meta.len());
     }
+    Some((mtime, size))
 }
 
 fn build_search_haystack(
@@ -1269,7 +1245,6 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .chain(helpers::candidates())
     {
         if root.join("neural.sqlite").is_file() {
             let modified = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
@@ -1307,8 +1282,7 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
         .into_iter()
         .map(|(path, (modified, opened))| {
             let database = path.join("neural.sqlite");
-            let editable = database.is_file();
-            let stamp = db_cache_stamp(&path, editable);
+            let stamp = db_cache_stamp(&path);
             let db_mtime = stamp.map(|(m, _)| m);
             let cache_key = stamp.map(|(mtime, size)| (path.clone(), mtime, size));
 
@@ -1324,11 +1298,7 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
                 }
             }
 
-            let summary = if editable {
-                saved_summary(&database).unwrap_or_default()
-            } else {
-                SavedSummaryData::default()
-            };
+            let summary = saved_summary(&database).unwrap_or_default();
             let last_activity = [summary.last_activity, opened, db_mtime, modified]
                 .into_iter()
                 .flatten()
@@ -1348,7 +1318,6 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
                 path,
                 opened,
                 last_activity,
-                editable,
                 people: summary.people,
                 interaction_edges: summary.interaction_edges,
                 tasks: summary.tasks,
@@ -1544,7 +1513,6 @@ impl App {
             initial_brief: String::new(),
             auto_run_brief: true,
             library_filter: String::new(),
-            library_kind: LibraryKind::All,
             library_needs_you: false,
             library_sort: LibrarySort::Recent,
             library_hovered_studio: None,

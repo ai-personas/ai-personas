@@ -309,17 +309,7 @@ pub(in crate::neural) fn experience_basis(
     if !reference.starts_with("experience:") || tray::has_context_recovery(&snapshot.data) {
         return None;
     }
-    let continuity = tray::decision_continuity(&snapshot.data);
-    let latest_comm = tray::commission_field(&snapshot.data, "latest_user_communication");
-    let previous = &continuity["previous_work_decision"];
-    if snapshot.model.is_some()
-        && previous["experience"] == reference
-        && previous["invocation"]
-            .as_str()
-            .is_some_and(|id| reference == format!("experience:{id}@1"))
-    {
-        Some("previous_choice")
-    } else if observed_record(snapshot, reference).is_some() {
+    if observed_record(snapshot, reference).is_some() {
         Some("record")
     } else if tray::new_events(&snapshot.data)
         .iter()
@@ -332,20 +322,6 @@ pub(in crate::neural) fn experience_basis(
         Some("recalled_pair")
     } else if experience::action::observed(snapshot, reference) {
         Some("action_with_return")
-    } else if snapshot.model.is_some()
-        && !reference.starts_with("experience:event-")
-        && (continuity["recent_work_decisions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|d| {
-                d["decision"] == reference && d["status"].is_string() && d["continuation"].is_string()
-            })
-            || (latest_comm["decision"] == reference
-                && latest_comm["author"] == snapshot.actor
-                && latest_comm["record"].is_object()))
-    {
-        Some("previous_choice")
     } else {
         None
     }
@@ -382,30 +358,15 @@ pub(in crate::neural) fn examination_source(
 ) -> Option<&'static str> {
     let handle = question.reference.handle();
     let agenda = tray::development_view(&snapshot.data);
-    let listed = |field: &str| {
-        agenda[field]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|r| r["reference"] == handle)
-    };
     if observed_record(snapshot, &handle) == Some(&question.body) {
         Some("full_record")
-    } else if listed("items") {
-        Some("development_index")
-    } else if listed("personal_reminders")
-        || agenda["recent_personal_reminder"]["reference"] == handle
-    {
-        Some("personal_reminder")
-    } else if listed("revisit_cues") {
-        Some("revisit_cue")
-    } else if agenda["later_feedback"]
+    } else if agenda["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|r| r["question"] == handle)
+        .any(|r| r["reference"] == handle)
     {
-        Some("later_feedback")
+        Some("development_index")
     } else {
         None
     }
@@ -418,10 +379,7 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     let character_maint = decision.maintenance.character();
     let evidence = decision.maintenance.considered_experience();
     let base_ref = match &character_maint {
-        PersonalMaintenance::Defer { question, base, .. } => base.as_deref().or_else(|| {
-            let trimmed = question.trim();
-            trimmed.starts_with("development:").then_some(trimmed)
-        }),
+        PersonalMaintenance::Defer { base, .. } => base.as_deref(),
         _ => None,
     };
     let base_record = base_ref
@@ -449,12 +407,7 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
         return Ok(());
     };
     let normalized_revisit = normalize_revisit(db, &snapshot.actor, &revisit)?;
-    let legacy_reference = {
-        let trimmed = question.trim();
-        trimmed.starts_with("development:").then_some(trimmed)
-    };
-    let base_reference = base.as_deref().or(legacy_reference);
-    let (key, revision, mut body) = match base_reference {
+    let (key, revision, mut body) = match base.as_deref() {
         Some(reference) => {
             let current = owned(db, &snapshot.actor, reference)?;
             if !observed_development_input(db, snapshot, reference, &current.body)?
@@ -495,11 +448,10 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     };
     if let Some(fields) = body.as_object_mut() {
         fields.remove("closure");
-        fields.remove("disposition_subject");
     }
-    if base_reference.is_some() {
+    if base.is_some() {
         let trimmed = question.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("development:") {
+        if !trimmed.is_empty() {
             body["interpretation"]["question"] = json!(trimmed);
         }
     }
@@ -531,7 +483,7 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
         "reason": deferral_reason,
         "considered_experience": considered_experience
     });
-    body["revisit_after_event"] = json!(snapshot.observation_through.unwrap_or(snapshot.cursor));
+    body["revisit_after_event"] = json!(snapshot.observation_through);
     store::write(
         db,
         "development",
@@ -556,10 +508,7 @@ pub(super) fn close(db: &Connection, snapshot: &Snapshot, choice: Close) -> Resu
             choice.base
         )));
     }
-    if matches!(
-        current.body["interpretation"]["disposition"].as_str(),
-        Some("closed_no_change" | "closed" | "no_change")
-    ) {
+    if current.body["interpretation"]["disposition"].as_str() == Some("closed_no_change") {
         return Err(failure("This question is already closed"));
     }
     for reference in &choice.evidence {
@@ -575,11 +524,8 @@ pub(super) fn close(db: &Connection, snapshot: &Snapshot, choice: Close) -> Resu
         "reason": choice.reason,
         "evidence": choice.evidence
     });
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("disposition_subject");
-    }
     body["interpretation"]["disposition"] = json!("closed_no_change");
-    body["revisit_after_event"] = json!(snapshot.observation_through.unwrap_or(snapshot.cursor));
+    body["revisit_after_event"] = json!(snapshot.observation_through);
     let saved = store::write(
         db,
         "development",
@@ -819,11 +765,8 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
     if !update.protected_non_goals.is_empty() {
         body["protected_non_goals"] = json!(update.protected_non_goals);
     }
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("disposition_subject");
-    }
     body["interpretation"] = serde_json::to_value(&update)?;
-    body["revisit_after_event"] = json!(snapshot.observation_through.unwrap_or(snapshot.cursor));
+    body["revisit_after_event"] = json!(snapshot.observation_through);
     body["model_at_interpretation"] = json!(snapshot.model);
     let r = store::write(
         db,
@@ -906,7 +849,7 @@ pub(super) fn follow_up_record(
         || !observed(snapshot, &follow_up.character_use)
     {
         return Err(failure(format!(
-            "Read the exact character-use record {} (together with base and outcome — see follow_up_ready.read_together in revisit_cues) with next_context.references or asset.read before filing a follow_up",
+            "Read the exact character-use record {} (together with base and outcome — see follow_up_ready.read_together in development.items) with next_context.references or asset.read before filing a follow_up",
             follow_up.character_use
         )));
     }
@@ -1010,67 +953,6 @@ pub fn deferred_revisions(db: &Connection, call: &str) -> Result<Vec<Value>> {
         }))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Read-only inspection of any historical `question_use` records.
-pub(super) fn applications(
-    db: &Connection,
-    actor: Option<&str>,
-    question: Option<&str>,
-) -> Result<Vec<Value>> {
-    let mut statement = db.prepare(
-        "SELECT v.id,v.revision,v.digest FROM versions v JOIN objects b ON b.digest=v.digest
-        WHERE v.kind='question_use' AND (?1 IS NULL OR json_extract(CAST(b.bytes AS TEXT),'$.owner')=?1)
-        AND (?2 IS NULL OR json_extract(CAST(b.bytes AS TEXT),'$.question_id')=?2) ORDER BY v.rowid DESC",
-    )?;
-    let mut items = Vec::new();
-    for r in statement.query_map(params![actor, question], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })? {
-        let (id, revision, digest) = r?;
-        let mut body: Value = store::object(db, &digest)?;
-        let reference = format!("question_use:{id}@{revision}");
-        body["linked_responses_now"] = json!(application_responses(db, &reference, &body)?);
-        body["reference"] = json!(reference);
-        items.push(body);
-    }
-    Ok(items)
-}
-
-pub(super) fn application_responses(
-    db: &Connection,
-    application: &str,
-    body: &Value,
-) -> Result<Vec<Value>> {
-    let (Some(owner), Some(work), Some(call), Some(question_id)) = (
-        body["owner"].as_str(),
-        body["work"].as_str(),
-        body["decision"].as_str(),
-        body["question_id"].as_str(),
-    ) else {
-        return Err(failure("Incomplete question application"));
-    };
-    let question = store::required(db, "development", question_id)?;
-    let observations = question.body["question_observations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["observation"]["application"] == application);
-    let mut responses = experience::responses_to_call(db, owner, work, call)?;
-    for response in &mut responses {
-        let interpretations: Vec<_> = observations
-            .clone()
-            .filter(|item| item["observation"]["outcome"] == response["experience"])
-            .filter_map(|item| item["interpretation_decision"].as_str())
-            .map(|decision| format!("experience:{decision}@1"))
-            .collect();
-        response["interpretations"] = json!(interpretations);
-    }
-    Ok(responses)
 }
 
 /// Compact cues only. Real arrivals use the actual event sequence. Listing a
@@ -1368,10 +1250,7 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         if let Some(goals) = non_goals.filter(|g| !g.is_empty()) {
             entry["protected_non_goals"] = json!(goals);
         }
-        if !matches!(
-            detail["disposition"].as_str(),
-            Some("closed_no_change" | "closed" | "no_change")
-        ) {
+        if detail["disposition"].as_str() != Some("closed_no_change") {
             let reviews = record.body["candidate_reviews"].as_array();
             let candidates: Vec<Value> = candidates_by_question
                 .get(&key)

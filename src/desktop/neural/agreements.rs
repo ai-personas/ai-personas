@@ -1450,36 +1450,7 @@ fn parse_stance_cue(
     evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
     characters: &BTreeMap<String, data::Character>,
 ) -> Option<StanceCue> {
-    if let Some(stance) = decision.get("character_stance").and_then(Value::as_object) {
-        let leading: Vec<String> = stance
-            .get("leading_drives")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(clean_stance_axis)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let effect = stance
-            .get("discretionary_effect")
-            .and_then(Value::as_str)
-            .map(clean_stance_effect)
-            .unwrap_or_default();
-        if !leading.is_empty() || !effect.is_empty() {
-            let leading_tip = if leading.is_empty() {
-                String::new()
-            } else {
-                format!("\nStance: ↑ {}", leading.join(" · ↑ "))
-            };
-            return Some(StanceCue {
-                leading,
-                leading_tip,
-                effect,
-            });
-        }
-    }
-
-    // DecisionV4 fallback: synthesize a concise stance cue from `character_state`,
+    // Synthesize a concise DecisionV4 stance cue from `character_state`,
     // inline or cached `evaluations` / baseline `characters`, and `judgment.reason`.
     let mut leading = decision
         .get("character_state")

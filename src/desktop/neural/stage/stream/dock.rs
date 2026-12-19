@@ -58,7 +58,6 @@ pub(crate) fn show_live_dock(
     focus: &mut Focus,
     actions: &mut Actions,
 ) -> DockOutput {
-    state.sync_from_legacy_flags();
     let dark = ctx.style().visuals.dark_mode;
     let p = theme::Palette::new(dark);
     let scoped = scoped_personas(view);

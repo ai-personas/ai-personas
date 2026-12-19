@@ -419,7 +419,6 @@ pub(super) struct LatestStance {
     pub(super) judgment_reason: String,
     pub(super) response_ref: String,
     pub(super) has_character_use: bool,
-    pub(super) synthesized: bool,
     pub(super) decision: Value,
 }
 
@@ -574,11 +573,7 @@ fn paint_stance_causal_strip(
             } else if let Some(r) = first_restraint {
                 format!("↓ {}", title(&r))
             } else if !latest.stance.discretionary_effect.is_empty() {
-                if latest.synthesized {
-                    excerpt(&latest.stance.discretionary_effect, 26)
-                } else {
-                    "Voice recorded".to_owned()
-                }
+                excerpt(&latest.stance.discretionary_effect, 26)
             } else {
                 "Recorded".to_owned()
             };
@@ -598,13 +593,9 @@ fn paint_stance_causal_strip(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut tip = if latest.synthesized {
-                String::from(
-                    "03 Stance · Synthesized from DecisionV4 judgment/reply/operations and active compass poles",
-                )
-            } else {
-                String::from("03 Stance · Latest recorded behavioral stance")
-            };
+            let mut tip = String::from(
+                "03 Stance · Derived from DecisionV4 judgment/reply/operations and active compass poles",
+            );
             if !drives_str.is_empty() {
                 tip.push_str(&format!("\nDrives: ↑ {drives_str}"));
             }
@@ -1030,9 +1021,7 @@ fn enrich_synthesized_stance(
     evaluation: &Evaluation,
     contract: &FeatureContract,
 ) -> LatestStance {
-    if !latest.synthesized
-        || (!latest.stance.leading_drives.is_empty() || !latest.stance.restrained_axes.is_empty())
-    {
+    if !latest.stance.leading_drives.is_empty() || !latest.stance.restrained_axes.is_empty() {
         return latest.clone();
     }
     let mut enriched = latest.clone();
@@ -1081,44 +1070,6 @@ fn enrich_synthesized_stance(
     enriched
 }
 
-pub(super) fn parse_behavioral_stance(value: &Value) -> Option<BehavioralStance> {
-    let obj = value.as_object()?;
-    let list = |key: &str| -> Vec<String> {
-        obj.get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|raw| !clean_stance_axis(raw).is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    let leading_drives = list("leading_drives");
-    let restrained_axes = list("restrained_axes");
-    let discretionary_effect = obj
-        .get("discretionary_effect")
-        .and_then(Value::as_str)
-        .map(|raw| {
-            raw.trim()
-                .trim_matches(|c| matches!(c, '"' | '“' | '”'))
-                .trim()
-                .to_owned()
-        })
-        .unwrap_or_default();
-    if leading_drives.is_empty()
-        && restrained_axes.is_empty()
-        && discretionary_effect.is_empty()
-    {
-        return None;
-    }
-    Some(BehavioralStance {
-        leading_drives,
-        restrained_axes,
-        discretionary_effect,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn show_latest_stance_card(
     ui: &mut Ui,
@@ -1149,25 +1100,13 @@ fn show_latest_stance_card(
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                ui.label(
-                    design::semibold(
-                        if latest.synthesized {
-                            "Latest decision stance"
-                        } else {
-                            "Latest behavioral stance"
-                        },
-                        15.0_f32,
-                    )
-                    .color(p.text),
+                ui.label(design::semibold("Latest decision stance", 15.0_f32).color(p.text));
+                tip_badge(
+                    ui,
+                    "DecisionV4",
+                    PURPLE,
+                    Some("Derived from DecisionV4 work.reason, reply/operations, and dominant compass poles."),
                 );
-                if latest.synthesized {
-                    tip_badge(
-                        ui,
-                        "DecisionV4",
-                        PURPLE,
-                        Some("Synthesized from DecisionV4 work.reason, reply/operations, and dominant compass poles (no legacy character_stance field)."),
-                    );
-                }
                 ui.label(
                     RichText::new(&subtitle)
                         .size(theme::SMALL_TEXT)
@@ -1504,7 +1443,7 @@ impl App {
                     &self.work,
                 ));
 
-                // Resolve DecisionV4 synthesized stance with active character_state poles when legacy character_stance is absent
+                // Resolve DecisionV4 stance with active character_state poles
                 let resolved_stance_owned = latest_stance
                     .map(|l| enrich_synthesized_stance(l, character_state, evaluation, contract));
                 let effective_stance = resolved_stance_owned.as_ref();

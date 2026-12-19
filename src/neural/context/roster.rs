@@ -30,7 +30,7 @@ pub(in crate::neural) fn shown<'a>(
             || note_author != Some(author)
             || note["reference"] != reference
             || seq <= 0
-            || seq > input.observation_through.unwrap_or(input.cursor)
+            || seq > input.observation_through
         {
             continue;
         }
@@ -38,15 +38,6 @@ pub(in crate::neural) fn shown<'a>(
         let has_preview = note["preview"].is_string();
         if !has_record && !has_preview {
             continue;
-        }
-        // Fast path for legacy full-record snapshots whose `note["record"]` matches `e.body` verbatim.
-        if has_record
-            && crate::neural::live::roster_publication(db, seq, &input.work, author, note)
-                .unwrap_or(false)
-        {
-            let basis = json!({"event":seq,"author":author,"target":"user","kind":note["kind"],"work":input.work,
-                "shown_to":input.actor,"input_call":input.invocation});
-            return Some((basis, &note["record"]));
         }
         // Sanitized records (with `"operational_persona"` stripped) and bounded `<= 240 B`
         // previews still name the exact outgoing publication `object:<digest>`; verify the
@@ -65,9 +56,7 @@ pub(in crate::neural) fn shown<'a>(
             note["record"] == stripped
         } else if let Some(preview) = note["preview"].as_str() {
             let (expected_bytes_preview, _) = super::single_line_preview_bytes(raw_text, 240);
-            let (expected_char_preview, _) = super::single_line_preview(raw_text, 160);
             preview == expected_bytes_preview
-                || preview == expected_char_preview
                 || raw_text.starts_with(preview.trim_end_matches("..."))
         } else {
             false

@@ -66,7 +66,7 @@ fn input(
     if part["pending_resume"] != reg.first.body["pending_resume"]
         || part["continuation"] != reg.first.body["continuation"]
         || s.cursor < e.seq
-        || s.observation_through.unwrap_or(s.cursor) < e.seq
+        || s.observation_through < e.seq
     {
         return Err(failure(
             "Missing request or preserved choice in frozen input",
@@ -270,7 +270,7 @@ pub(super) fn report(db: &Connection, e: &Event) -> Result<Value> {
     let sql = format!(
         "SELECT i.id,i.state,i.snapshot,i.response,i.receipt,v.rowid,
         CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN CASE
-          WHEN json_extract(CAST(s.bytes AS TEXT),'$.purpose') IN ('isolated_character_assessment','pre_decision_appraisal') THEN 0
+          WHEN json_extract(CAST(s.bytes AS TEXT),'$.purpose')='isolated_character_assessment' THEN 0
           WHEN json_type(CAST(s.bytes AS TEXT),'$.participation_revision')='integer' THEN
             json_extract(CAST(s.bytes AS TEXT),'$.participation_revision') BETWEEN ?3 AND ?4 OR
             coalesce({}=?5,0)

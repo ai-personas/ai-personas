@@ -1,7 +1,7 @@
 //! Recipient reads are about a file *as issued*, not just an object with the
 //! expected name or bytes. Reuse one issuing decision and inspection snapshot
 //! for a slip, print job or entire package; check every byte-producing write.
-use super::{activity_sources::delivery, failure, provider_evidence, store, tools, Result};
+use super::{activity_sources::delivery, failure, store, tools, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -19,12 +19,6 @@ impl<'db> Edition<'db> {
 
     pub fn members(&self) -> &[String] {
         &self.verified.members
-    }
-
-    /// Logical paths on this verified edition, not authorization to open a
-    /// local path. Reading even a listed target still requires `Edition::read`.
-    pub fn into_paths(self) -> std::collections::BTreeMap<std::path::PathBuf, String> {
-        self.verified.paths
     }
 
     pub(in crate::neural) fn source(&self, file: &str) -> Result<Source> {
@@ -111,7 +105,7 @@ pub struct Source {
 
 impl Source {
     pub(in crate::neural) fn read_bytes(&self, db: &Connection) -> Result<Vec<u8>> {
-        provider_evidence::resource_bytes(db, &self.sha256).map_err(|e| {
+        store::bytes(db, &self.sha256).map_err(|e| {
             failure(format!(
                 "Cannot read {} from {}: {e}",
                 self.path, self.edition

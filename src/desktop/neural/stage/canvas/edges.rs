@@ -515,7 +515,7 @@ pub(super) fn paint_peer_arcs(
     let mut placed_pills: Vec<Rect> = Vec::new();
     let mut pill_specs: Vec<(usize, [Pos2; 4], Color32, bool)> = Vec::new();
     let mut hottest_pill_spec: Option<(usize, [Pos2; 4], &HottestHandoff, bool, Color32, Color32, bool, f32)> = None;
-    let mut hottest_spark: Option<([Pos2; 4], Color32, bool, bool)> = None;
+    let mut hottest_spark: Option<([Pos2; 4], Color32, bool)> = None;
 
     for idx in draw_order {
         let arc = &arcs[idx];
@@ -597,33 +597,17 @@ pub(super) fn paint_peer_arcs(
                 );
 
                 if !dimmed {
-                    hottest_spark = Some((ctrl, handoff_col, forward, true));
+                    hottest_spark = Some((ctrl, handoff_col, forward));
                 }
                 hottest_pill_spec = Some((idx, ctrl, h, forward, from_base, handoff_col, endpoint_lit, stroke_w));
                 continue;
             }
         }
 
-        let legacy_hottest_dir = if flow_hottest.is_none() && view.scope_work.is_none() {
-            model.hottest_peer_edge.as_ref().and_then(|(from, to, _ts)| {
-                if from.as_str() == arc.id_a && to.as_str() == arc.id_b {
-                    Some(true)
-                } else if from.as_str() == arc.id_b && to.as_str() == arc.id_a {
-                    Some(false)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-
         let alpha = if endpoint_lit {
             0.85_f32
         } else if dimmed {
             if dark { 0.10_f32 } else { 0.18_f32 }
-        } else if legacy_hottest_dir.is_some() {
-            if dark { 0.52_f32 } else { 0.60_f32 }
         } else if dark {
             0.28_f32
         } else {
@@ -636,20 +620,8 @@ pub(super) fn paint_peer_arcs(
         painter.circle_filled(p3, 2.2_f32, blended.gamma_multiply(alpha.max(0.25_f32)));
         // Directional chevron along standard peer arcs so collaboration direction reads clearly
         let chev_col = blended.gamma_multiply((alpha * 1.25_f32).clamp(0.28_f32, 0.92_f32));
-        if let Some(forward) = legacy_hottest_dir {
-            let target = if forward { p3 } else { p0 };
-            paint_right_arrowhead(painter, pos2(target.x - 0.5_f32, target.y), 4.8_f32, 2.1_f32, chev_col);
-        } else {
-            paint_right_arrowhead(painter, pos2(p0.x - 0.5_f32, p0.y), 4.0_f32, 1.8_f32, chev_col);
-            paint_right_arrowhead(painter, pos2(p3.x - 0.5_f32, p3.y), 4.0_f32, 1.8_f32, chev_col);
-        }
-
-        if let Some(forward) = legacy_hottest_dir {
-            if !dimmed {
-                let spark_col = if forward { col_a } else { col_b }.lerp_to_gamma(p.ink(TEAL), 0.35_f32);
-                hottest_spark = Some((ctrl, spark_col, forward, false));
-            }
-        }
+        paint_right_arrowhead(painter, pos2(p0.x - 0.5_f32, p0.y), 4.0_f32, 1.8_f32, chev_col);
+        paint_right_arrowhead(painter, pos2(p3.x - 0.5_f32, p3.y), 4.0_f32, 1.8_f32, chev_col);
 
         if is_slim_rail || top_pill_indices.contains(&idx) {
             pill_specs.push((idx, ctrl, blended, endpoint_lit));
@@ -671,8 +643,8 @@ pub(super) fn paint_peer_arcs(
     );
 
     // Live directional conversation spark along the hottest peer arc (kinetic ONLY when animating; 0.0 Hz idle!)
-    if let Some((ctrl, spark_col, forward, has_flow_arrow)) = hottest_spark {
-        if animating {
+    if animating {
+        if let Some((ctrl, spark_col, forward)) = hottest_spark {
             let u = ((time * 0.36_f64) % 1.0_f64) as f32;
             let t = if forward { u } else { 1.0_f32 - u };
             let env = (u / 0.10_f32).min(1.0_f32) * ((1.0_f32 - u) / 0.10_f32).min(1.0_f32);
@@ -699,11 +671,6 @@ pub(super) fn paint_peer_arcs(
                 1.2_f32,
                 Color32::from_rgba_unmultiplied(255, 255, 255, (215.0_f32 * env) as u8),
             );
-        } else if !has_flow_arrow {
-            // Calm static marker when workspace is completely idle (0.0 Hz) and no flow arrow is shown
-            let pt = cubic_bezier_point(ctrl, if forward { 0.56_f32 } else { 0.44_f32 });
-            painter.circle_filled(pt, 4.2_f32, spark_col.gamma_multiply(0.18_f32));
-            painter.circle_filled(pt, 2.1_f32, spark_col.gamma_multiply(0.75_f32));
         }
     }
 

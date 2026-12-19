@@ -421,16 +421,8 @@ fn paint_audit_integrity_strip(
             } else {
                 String::new()
             };
-            let legacy_suffix = if stats.legacy_appraisals.count > 0 {
-                format!(
-                    " · Legacy pre-decision appraisals {}",
-                    number(stats.legacy_appraisals.count)
-                )
-            } else {
-                String::new()
-            };
             let kinds_str = format!(
-                "Turns {} · Init {} · Blind Twin {}{legacy_suffix}{ab_suffix}",
+                "Turns {} · Init {} · Blind Twin {}{ab_suffix}",
                 number(stats.ordinary_turns.count),
                 number(stats.birth_init.count),
                 number(stats.blind_twin.count),
@@ -552,12 +544,6 @@ fn paint_audit_integrity_strip(
                         kind_line("Birth init", &stats.birth_init),
                         kind_line("Blind Twin", &stats.blind_twin),
                     ];
-                    if stats.legacy_appraisals.count > 0 {
-                        lines.push(kind_line(
-                            "Legacy pre-decision appraisals",
-                            &stats.legacy_appraisals,
-                        ));
-                    }
                     if stats.abandoned_count > 0 {
                         lines.push(format!(
                             "Abandoned / incomplete calls: {}",
@@ -701,19 +687,11 @@ fn paint_four_unit_meter(ui: &mut Ui, report: &Value, stats: &ActivityStats, ver
     }
 
     ui.add_space(8.0_f32);
-    let mut rows: Vec<(&str, &str, Color32, &KindStats)> = vec![
+    let rows: [(&str, &str, Color32, &KindStats); 3] = [
         ("Turn", "Ordinary turns", TEAL, &stats.ordinary_turns),
         ("Init", "Birth init", theme::BLUE, &stats.birth_init),
         ("Blind Twin", "Blind Twin", PURPLE, &stats.blind_twin),
     ];
-    if stats.legacy_appraisals.count > 0 {
-        rows.push((
-            "Legacy",
-            "Legacy pre-decision appraisals",
-            p.muted,
-            &stats.legacy_appraisals,
-        ));
-    }
 
     let attr_card = card(ui)
         .corner_radius(8)
@@ -768,7 +746,7 @@ fn paint_four_unit_meter(ui: &mut Ui, report: &Value, stats: &ActivityStats, ver
     );
 }
 
-fn paint_four_tray_card(ui: &mut Ui, report: &Value, verifying: bool, work: &str) {
+fn paint_four_tray_card(ui: &mut Ui, report: &Value, verifying: bool) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let verified_opt = report["verified_completed_inputs"].as_u64();
@@ -796,18 +774,6 @@ fn paint_four_tray_card(ui: &mut Ui, report: &Value, verifying: bool, work: &str
         row_sums.push(sum);
     }
     let max_bytes = row_sums.iter().flatten().copied().max().unwrap_or(0);
-
-    let extra_legacy: Vec<(&str, u64)> = components
-        .map(|obj| {
-            let mut extras: Vec<(&str, u64)> = obj
-                .iter()
-                .filter(|(k, _)| !CANONICAL.iter().any(|(ck, _)| ck == &k.as_str()))
-                .filter_map(|(k, v)| v.as_u64().map(|b| (k.as_str(), b)))
-                .collect();
-            extras.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            extras
-        })
-        .unwrap_or_default();
 
     let comp_card = card(ui)
         .corner_radius(8)
@@ -876,38 +842,6 @@ fn paint_four_tray_card(ui: &mut Ui, report: &Value, verifying: bool, work: &str
                         p.ink(tone).gamma_multiply(0.84_f32),
                     );
                 }
-            }
-            if !extra_legacy.is_empty() {
-                ui.add_space(6.0_f32);
-                egui::CollapsingHeader::new(
-                    RichText::new(format!(
-                        "Additional legacy snapshot keys ({})",
-                        extra_legacy.len()
-                    ))
-                    .size(12.0_f32)
-                    .color(p.muted),
-                )
-                .id_salt(("usage-verified-legacy-components", work))
-                .show(ui, |ui| {
-                    for (idx, &(component, bytes)) in extra_legacy.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(3.0_f32);
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            design::pill_tag(ui, component, p.muted, true, false);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} ({})",
-                                    human_bytes(bytes),
-                                    counted(bytes, "byte", "bytes")
-                                ))
-                                .monospace()
-                                .size(11.5_f32)
-                                .color(p.muted),
-                            );
-                        });
-                    }
-                });
             }
         });
     design::specimen_card_chrome(
@@ -979,7 +913,6 @@ pub(super) fn activity_view(
     let img_measure = &report["verified_image_bytes"];
     let img_reported = img_measure["reported"].as_u64().unwrap_or(0);
     let img_missing = img_measure["missing"].as_u64().unwrap_or(0);
-    let legacy_images = report["verified_image_bytes_with_repeats"].as_u64();
     let sources_card = card(ui)
         .corner_radius(8)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -1086,25 +1019,16 @@ pub(super) fn activity_view(
                         }
                     });
             }
-            if img_reported > 0 || img_missing > 0 || legacy_images.is_some_and(|n| n > 0) {
+            if img_reported > 0 || img_missing > 0 {
                 ui.add_space(6.0_f32);
                 design::divider_h(ui);
                 ui.add_space(4.0_f32);
-                let img_label = if img_reported > 0 || img_missing > 0 {
-                    format!(
-                        "Image bytes supplied: {}",
-                        format_measure_json(img_measure, |b| {
-                            format!("{} ({})", human_bytes(b), counted(b, "byte", "bytes"))
-                        })
-                    )
-                } else {
-                    let b = legacy_images.unwrap_or(0);
-                    format!(
-                        "Image bytes supplied: {} ({})",
-                        human_bytes(b),
-                        counted(b, "byte", "bytes")
-                    )
-                };
+                let img_label = format!(
+                    "Image bytes supplied: {}",
+                    format_measure_json(img_measure, |b| {
+                        format!("{} ({})", human_bytes(b), counted(b, "byte", "bytes"))
+                    })
+                );
                 ui.label(RichText::new(img_label).size(12.0_f32).color(p.muted));
             }
         });
@@ -1118,7 +1042,7 @@ pub(super) fn activity_view(
     );
 
     ui.add_space(10.0_f32);
-    paint_four_tray_card(ui, report, verifying, work);
+    paint_four_tray_card(ui, report, verifying);
 
     if let Some(tools) = report["tool_results"].as_object().filter(|o| !o.is_empty()) {
         ui.add_space(10.0_f32);

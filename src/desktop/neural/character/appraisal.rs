@@ -181,9 +181,7 @@ pub(super) fn panel(
         .inner_margin(if compact { 9 } else { 12 })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let pre_decision = origin["method"] == "pre_decision_appraisal";
             let (text, color) = match basis {
-                Basis::Contextual if pre_decision => ("Pre-decision appraisal", TEAL),
                 Basis::Contextual => ("Selected appraisal", TEAL),
                 Basis::Baseline => ("Baseline", theme::ACCENT),
                 Basis::Pending => ("Model pending", p.muted),
@@ -256,34 +254,21 @@ pub(super) fn panel(
                     });
             }
             let correspondence = &origin["correspondence"];
-            let authored = if pre_decision {
-                origin["response"].as_str().map(str::to_owned)
-            } else {
-                decision(
-                    reconsider["origin_decision"]
-                        .as_str()
-                        .or_else(|| origin["origin_decision"].as_str()),
-                    origin["invocation"].as_str(),
-                )
-                .or_else(|| origin["response"].as_str().map(str::to_owned))
-            };
-            let selected = if pre_decision {
-                None
-            } else {
-                decision(
-                    correspondence["selection_decision"].as_str(),
-                    used["decision"].as_str(),
-                )
-            };
+            let authored = decision(
+                reconsider["origin_decision"]
+                    .as_str()
+                    .or_else(|| origin["origin_decision"].as_str()),
+                origin["invocation"].as_str(),
+            )
+            .or_else(|| origin["response"].as_str().map(str::to_owned));
+            let selected = decision(
+                correspondence["selection_decision"].as_str(),
+                used["decision"].as_str(),
+            );
             if authored.is_some() || selected.is_some() {
                 let show = |ui: &mut Ui| {
                     if let Some(reference) = &authored {
-                        let label = if pre_decision {
-                            "Pre-decision appraisal"
-                        } else {
-                            "Appraisal decision"
-                        };
-                        resource(ui, label, reference, &mut opened);
+                        resource(ui, "Appraisal decision", reference, &mut opened);
                     }
                     if let Some(reference) =
                         selected.as_ref().filter(|r| Some(*r) != authored.as_ref())

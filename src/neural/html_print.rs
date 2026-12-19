@@ -39,7 +39,7 @@ impl PrintHtml {
 
 fn read(db: &Connection, reference: &str) -> Result<(String, Vec<u8>)> {
     let digest = workspace::byte_digest(db, reference)?;
-    let bytes = provider_evidence::resource_bytes(db, &digest)?;
+    let bytes = store::bytes(db, &digest)?;
     Ok((format!("object:{digest}"), bytes))
 }
 

@@ -313,13 +313,6 @@ pub(super) fn assume(
     Ok(json!({"reference":proof,"outcome":next.handle(),"responsible":snapshot.actor}))
 }
 
-fn open_jobs(db: &Connection, work: &str) -> Result<Vec<Value>> {
-    Ok(store::job_index(db, true)?
-        .into_iter()
-        .filter(|job| job["work"] == work)
-        .collect())
-}
-
 fn unsettled_inference(db: &Connection, work: &str) -> Result<Vec<Value>> {
     let mut query=db.prepare("SELECT id,actor,state,receipt FROM invocations WHERE work=?1 AND state IN
         ('prepared','dispatched','responded','probe_prepared','probe_dispatched','uncertain') ORDER BY rowid")?;
@@ -478,7 +471,7 @@ pub(super) fn change_activity(
     let outside = super::human_requests::register::observations(db, work)?;
     let body = json!({"work":work,"operator":operator,"reason":reason,"at_unix":super::now(),"prior_brief":prior,
         "brief":next.handle(),"human_roles_at_closure":human_roles,"outside_steps_at_closure":outside,"members":members,"released_outcomes":outcomes,"unfinished_outcomes":unfinished,
-        "closed_offers":offers,"effect_observations":effects,"open_jobs_observed":open_jobs(db,work)?,"inference_observations":unsettled_inference(db,work)?,
+        "closed_offers":offers,"effect_observations":effects,"inference_observations":unsettled_inference(db,work)?,
         "retention_scope":"immutable_sqlite_history_retained","local_only_not_deleted":true});
     store::write(db, "dissolution", &key, 0, &body, None)?;
     let change = json!({"work":work,"dissolution":proof,"operator":operator,"reason":reason,"brief":next.handle(),
@@ -528,14 +521,14 @@ pub fn responsibilities(db: &Connection, work: &str) -> Result<Value> {
         "brief_requester":activity.body["requester"],"outside_steps":outside_steps,"dissolutions":closures,"members":members,"outcomes":outcomes,"ownership":ownership,
         "offers":handoff::offers(db,Some(work))?,"departures":departures,
         "responsibility_acceptances":store::in_work(db,"responsibility_acceptance",work)?,
-        "unsettled_effects":unsettled(db,work,None)?,"open_jobs":open_jobs(db,work)?,"unsettled_inference":unsettled_inference(db,work)?}),
+        "unsettled_effects":unsettled(db,work,None)?,"unsettled_inference":unsettled_inference(db,work)?}),
     )
 }
 
 /// Collect blocking duties that must be resolved before retiring a persona:
 /// active participations in open activities, unfinished owned outcomes,
-/// unsettled outbox effects, in-flight decision invocations, open jobs,
-/// and open human requests.
+/// unsettled outbox effects, in-flight decision invocations, and open human
+/// requests.
 pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<Value>> {
     let mut blockers = Vec::new();
     for part_rec in store::list(db, "participation")? {
@@ -599,21 +592,6 @@ pub(super) fn retirement_blockers(db: &Connection, persona: &str) -> Result<Vec<
             "state": state,
             "reason": "in-flight decision invocation requires completion or cancellation before retirement",
         }));
-    }
-    for job in store::job_index(db, true)? {
-        if job["owner"]
-            .as_str()
-            .or_else(|| job["actor"].as_str())
-            == Some(persona)
-        {
-            blockers.push(json!({
-                "kind": "open_job",
-                "work": job["work"],
-                "job": job["reference"],
-                "state": job["state"],
-                "reason": "open job requires completion or reconciliation before retirement",
-            }));
-        }
     }
     for req in store::list(db, "human_request")? {
         if req.body["requester"].as_str() == Some(persona)

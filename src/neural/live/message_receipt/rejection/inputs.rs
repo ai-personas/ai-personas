@@ -16,7 +16,7 @@ fn inbox(input: &Snapshot) -> Result<BTreeMap<i64, &Value>, &'static str> {
             .as_i64()
             .ok_or("Inbox entry has no event number")?;
         if seq <= 0
-            || seq > input.observation_through.unwrap_or(input.cursor)
+            || seq > input.observation_through
             || e.get("experience")
                 .is_some_and(|r| *r != format!("experience:event-{seq}@1"))
             || numbered.insert(seq, e).is_some()
@@ -79,12 +79,6 @@ fn note(input: &Snapshot) -> Option<Option<&str>> {
     }
     if let Some(text) = tray::commission_field(&input.data, "working_note").as_str() {
         return Some(Some(text));
-    }
-    if let Some(previous) = tray::decision_continuity(&input.data).get("previous_work_decision") {
-        return match previous {
-            Value::Null => Some(None),
-            choice => choice["working_note"].as_str().map(Some),
-        };
     }
     tray::commission(&input.data).map(|_| None)
 }

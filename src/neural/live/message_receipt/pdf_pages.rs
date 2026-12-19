@@ -62,10 +62,8 @@ impl Pages {
             // to a render requested from this incoming file.
             if accepted.snapshot.model.is_none()
                 || tray::has_context_recovery(&accepted.snapshot.data)
-                || !accepted
-                    .snapshot
-                    .observation_through
-                    .is_some_and(|n| message.seq <= n && n < seq)
+                || !(message.seq <= accepted.snapshot.observation_through
+                    && accepted.snapshot.observation_through < seq)
                 || event.body["context"] != "complete"
             {
                 continue;
@@ -209,7 +207,7 @@ impl Render {
     ) {
         if self.supplied.is_some()
             || order <= self.producer_order
-            || !s.observation_through.is_some_and(|n| n >= self.event.seq)
+            || s.observation_through < self.event.seq
             || self.result["image_blob"]
                 .as_str()
                 .is_none_or(|h| !images.contains(h))

@@ -1,6 +1,5 @@
 use super::*;
 use eframe::egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use theme::Icon;
 
 impl App {
     pub(super) fn library(&mut self, ctx: &egui::Context) {
@@ -739,13 +738,7 @@ impl App {
         let total_personas = totals.total_personas;
         let total_works = totals.total_works;
         let total_deliveries = totals.total_deliveries;
-        let editable_count = totals.editable_count;
-        let archive_count = totals.archive_count;
         let needs_you_count = totals.needs_you_count;
-        let has_both_kinds = editable_count > 0 && archive_count > 0;
-        if !has_both_kinds {
-            self.library_kind = LibraryKind::All;
-        }
 
         let spotlight_idx = self
             .library_hovered_studio
@@ -762,8 +755,7 @@ impl App {
         let hero_resp = {
             let spotlight = &self.saved[spotlight_idx];
             let latest = &self.saved[0];
-            let latest_recency =
-                format_relative_recency(latest.last_activity.or(latest.opened), latest.editable);
+            let latest_recency = format_relative_recency(latest.last_activity.or(latest.opened));
             let latest_hue = latest
                 .people
                 .first()
@@ -1083,9 +1075,7 @@ impl App {
         }
 
         self.refresh_library_filter_cache();
-        let has_active_filter = !self.library_filter.trim().is_empty()
-            || self.library_kind != LibraryKind::All
-            || self.library_needs_you;
+        let has_active_filter = !self.library_filter.trim().is_empty() || self.library_needs_you;
         let count_detail = if !has_active_filter {
             format!(
                 "{} {}",
@@ -1193,32 +1183,14 @@ impl App {
         if ui.available_width() >= 780.0_f32 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
-                if has_both_kinds {
-                    let tabs = [
-                        (LibraryKind::All, "All", Some(self.saved.len())),
-                        (LibraryKind::Studios, "Studios", Some(editable_count)),
-                        (LibraryKind::Archives, "Archives", Some(archive_count)),
-                    ];
-                    if design::segmented_tabs(
-                        ui,
-                        "library-kind-filter",
-                        &mut self.library_kind,
-                        &tabs,
-                        None,
-                    ) {
-                        filter_changed = true;
-                    }
-                }
                 if show_needs_you_chip(ui, &mut self.library_needs_you) {
                     filter_changed = true;
                 }
-                if has_active_filter || !has_both_kinds {
-                    ui.label(
-                        RichText::new(&count_detail)
-                            .size(12.0_f32)
-                            .color(p.muted),
-                    );
-                }
+                ui.label(
+                    RichText::new(&count_detail)
+                        .size(12.0_f32)
+                        .color(p.muted),
+                );
                 design::action_at_right(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
                     if show_sort_control(ui, &mut self.library_sort, "library-sort-wide") {
@@ -1238,22 +1210,6 @@ impl App {
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 6.0_f32);
-                if has_both_kinds {
-                    let tabs = [
-                        (LibraryKind::All, "All", Some(self.saved.len())),
-                        (LibraryKind::Studios, "Studios", Some(editable_count)),
-                        (LibraryKind::Archives, "Archives", Some(archive_count)),
-                    ];
-                    if design::segmented_tabs(
-                        ui,
-                        "library-kind-filter-compact",
-                        &mut self.library_kind,
-                        &tabs,
-                        None,
-                    ) {
-                        filter_changed = true;
-                    }
-                }
                 if show_needs_you_chip(ui, &mut self.library_needs_you) {
                     filter_changed = true;
                 }
@@ -1452,7 +1408,6 @@ impl App {
         }
         if clear_filter {
             self.library_filter.clear();
-            self.library_kind = LibraryKind::All;
             self.library_needs_you = false;
         }
         ui.add_space(10.0_f32);
@@ -1466,7 +1421,6 @@ impl App {
     fn refresh_library_filter_cache(&mut self) {
         let cache = &mut self.library_filter_cache;
         let dirty = cache.generation != self.library_gen
-            || cache.kind != Some(self.library_kind)
             || cache.needs_you != self.library_needs_you
             || cache.sort != Some(self.library_sort)
             || cache.filter != self.library_filter;
@@ -1475,7 +1429,6 @@ impl App {
         }
         cache.filter.clear();
         cache.filter.push_str(&self.library_filter);
-        cache.kind = Some(self.library_kind);
         cache.needs_you = self.library_needs_you;
         cache.sort = Some(self.library_sort);
         cache.generation = self.library_gen;
@@ -1483,14 +1436,6 @@ impl App {
         let query = self.library_filter.trim().to_lowercase();
         cache.indices.clear();
         for (idx, entry) in self.saved.iter().enumerate() {
-            let kind_ok = match self.library_kind {
-                LibraryKind::All => true,
-                LibraryKind::Studios => entry.editable,
-                LibraryKind::Archives => !entry.editable,
-            };
-            if !kind_ok {
-                continue;
-            }
             if self.library_needs_you && entry.open_human_requests == 0 {
                 continue;
             }
@@ -1713,13 +1658,9 @@ fn fit_inline_slug_galley(
     fit_slug_galley(ui, name, max_width, |s| design::semibold(s, size).color(color))
 }
 
-fn format_relative_recency(time: Option<std::time::SystemTime>, editable: bool) -> String {
+fn format_relative_recency(time: Option<std::time::SystemTime>) -> String {
     let Some(secs) = time.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()) else {
-        return if editable {
-            "Saved studio".to_owned()
-        } else {
-            "Archived session".to_owned()
-        };
+        return "Saved studio".to_owned();
     };
     if secs < 60 {
         "Just now".to_owned()
@@ -2253,7 +2194,7 @@ fn paint_studio_spotlight(
             if total_turns == 1 { "turn" } else { "turns" }
         )
     } else {
-        format_relative_recency(studio.last_activity.or(studio.opened), studio.editable)
+        format_relative_recency(studio.last_activity.or(studio.opened))
     };
     let right_caption_col = if plinth_hovered {
         p.ink_on(lead_col, well_bg)
@@ -2300,13 +2241,8 @@ fn paint_studio_spotlight(
 
     // 4. Real persona crystals + subtle connecting arcs ONLY for real inter-persona edges.
     if nodes.is_empty() {
-        let empty_label = if studio.editable {
-            "No personas seeded yet"
-        } else {
-            "Archived session"
-        };
         let empty_g = painter.layout_no_wrap(
-            empty_label.to_owned(),
+            "No personas seeded yet".to_owned(),
             FontId::proportional(12.0_f32),
             well_muted,
         );
@@ -3034,9 +2970,6 @@ fn resolve_workspace_pause_detail(
     if entry.paused_controls == 0 && entry.canceled_controls == 0 {
         return WorkspacePauseDetail::default();
     }
-    if !entry.editable {
-        return WorkspacePauseDetail::fallback(entry.paused_controls, entry.canceled_controls);
-    }
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<
             std::collections::HashMap<(PathBuf, u64, usize, usize), WorkspacePauseDetail>,
@@ -3248,8 +3181,8 @@ fn workspace_tile(
         )
     };
 
-    // Row 1: Quiet recency/route (only show `Archive` badge when `!editable`), split status pills,
-    // and hover-revealed `Open ↗` affordance (zero static `[↗]` or `[📁] Studio` repetition).
+    // Row 1: Quiet recency/route, split status pills,
+    // and hover-revealed `Open ↗` affordance.
     let row1_cy = r.top() + 21.0_f32;
     let mut right_edge = inner_right;
 
@@ -3437,58 +3370,13 @@ fn workspace_tile(
         }
     }
 
-    let recent = format_relative_recency(entry.last_activity.or(entry.opened), entry.editable);
+    let recent = format_relative_recency(entry.last_activity.or(entry.opened));
     let recency_line = if let Some(tag) = entry.route_tag.as_deref() {
         format!("{recent} · {tag}")
     } else {
         recent
     };
-    let mut meta_x = inner_left;
-    if !entry.editable {
-        // Show `Archive` badge only for read-only archives (never repeat `[📁] Studio` on editable studios).
-        let badge_fill = p
-            .panel
-            .lerp_to_gamma(surface_hue, if dark { 0.18_f32 } else { 0.09_f32 });
-        let badge_ink = p.ink_on(accent, badge_fill);
-        let badge_g = egui::WidgetText::from(
-            design::semibold("Archive", 10.5_f32).color(badge_ink),
-        )
-        .into_galley(
-            ui_ref,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Body,
-        );
-        let bw = (badge_g.size().x + 24.0_f32).ceil();
-        let badge_rect = Rect::from_min_size(
-            Pos2::new(meta_x, row1_cy - 9.5_f32),
-            egui::vec2(bw, 19.0_f32),
-        );
-        let badge_stroke = if dark {
-            accent.gamma_multiply(0.36_f32)
-        } else {
-            badge_ink.gamma_multiply(0.38_f32)
-        };
-        painter.rect(
-            badge_rect,
-            6,
-            badge_fill,
-            Stroke::new(0.85_f32, badge_stroke),
-            egui::StrokeKind::Inside,
-        );
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(badge_rect.left() + 10.0_f32, badge_rect.center().y),
-            Vec2::splat(11.0_f32),
-        );
-        theme::paint_icon(painter, icon_rect, Icon::Sessions, badge_ink);
-        let bh = badge_g.size().y;
-        painter.galley(
-            Pos2::new(badge_rect.left() + 18.0_f32, badge_rect.center().y - bh * 0.5_f32),
-            badge_g,
-            badge_ink,
-        );
-        meta_x = badge_rect.right() + 7.0_f32;
-    }
+    let meta_x = inner_left;
 
     let meta_w = (right_edge - meta_x).max(1.0_f32);
     let recency_g = galley(
@@ -3590,32 +3478,28 @@ fn workspace_tile(
                 },
             );
         };
-    if entry.editable {
-        let p_n = entry.people.len();
-        let p_lbl = format!("{p_n} {}", if p_n == 1 { "persona" } else { "personas" });
-        append_metric(&mut row4_job, 0, &p_lbl, accent, p_n > 0);
-        let w_lbl = if entry.open_works > 0 {
-            format!("{} open", entry.open_works)
-        } else {
-            let w_n = entry.tasks;
-            format!("{w_n} {}", if w_n == 1 { "work" } else { "works" })
-        };
-        append_metric(
-            &mut row4_job,
-            1,
-            &w_lbl,
-            p.blue,
-            entry.open_works > 0 || entry.tasks > 0,
-        );
-        let d_n = entry.deliveries;
-        let d_lbl = format!(
-            "{d_n} {}",
-            if d_n == 1 { "delivery" } else { "deliveries" }
-        );
-        append_metric(&mut row4_job, 2, &d_lbl, p.green, d_n > 0);
+    let p_n = entry.people.len();
+    let p_lbl = format!("{p_n} {}", if p_n == 1 { "persona" } else { "personas" });
+    append_metric(&mut row4_job, 0, &p_lbl, accent, p_n > 0);
+    let w_lbl = if entry.open_works > 0 {
+        format!("{} open", entry.open_works)
     } else {
-        append_metric(&mut row4_job, 0, "Read-only archive", accent, true);
-    }
+        let w_n = entry.tasks;
+        format!("{w_n} {}", if w_n == 1 { "work" } else { "works" })
+    };
+    append_metric(
+        &mut row4_job,
+        1,
+        &w_lbl,
+        p.blue,
+        entry.open_works > 0 || entry.tasks > 0,
+    );
+    let d_n = entry.deliveries;
+    let d_lbl = format!(
+        "{d_n} {}",
+        if d_n == 1 { "delivery" } else { "deliveries" }
+    );
+    append_metric(&mut row4_job, 2, &d_lbl, p.green, d_n > 0);
     let row4_galley = painter.layout_job(row4_job);
     body_clip.galley(
         Pos2::new(inner_left, telemetry_cy - row4_galley.size().y * 0.5_f32),
@@ -3637,13 +3521,8 @@ fn workspace_tile(
     let chip_h = 26.0_f32;
     let crystal_d = 20.0_f32;
     if entry.people.is_empty() {
-        let empty_label = if entry.editable {
-            "Ready for personas"
-        } else {
-            "Historical session record"
-        };
         let empty_galley = galley(
-            RichText::new(empty_label).size(12.0_f32).color(p.muted),
+            RichText::new("Ready for personas").size(12.0_f32).color(p.muted),
             inner_w,
         );
         painter.galley(
@@ -3853,11 +3732,6 @@ fn workspace_tile(
         }
     }
 
-    let kind = if entry.editable {
-        "Studio"
-    } else {
-        "Archive"
-    };
     let response = response
         .on_hover_ui(|ui| {
             let tip_p = theme::palette(ui);
@@ -3866,7 +3740,7 @@ fn workspace_tile(
             ui.horizontal_wrapped(|ui| {
                 ui.label(design::semibold(name, 14.5_f32).color(tip_p.text));
                 ui.label(
-                    RichText::new(format!("·  {kind}"))
+                    RichText::new("·  Studio")
                         .size(12.0_f32)
                         .color(tip_p.muted),
                 );
@@ -3900,48 +3774,46 @@ fn workspace_tile(
                         .wrap(),
                     );
                 });
-            if entry.editable {
-                let mut status_parts = Vec::new();
-                if entry.open_human_requests > 0 {
-                    status_parts.push(format!("{} awaiting you", entry.open_human_requests));
-                }
-                if let Some(ref label) = canceled_text {
-                    status_parts.push(label.clone());
-                }
-                if let Some(ref label) = paused_text {
-                    status_parts.push(label.clone());
-                }
-                let status_suffix = if status_parts.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ·  {}", status_parts.join("  ·  "))
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{} {}  ·  {} {}  ·  {} {}{status_suffix}",
-                        entry.people.len(),
-                        if entry.people.len() == 1 {
-                            "persona"
-                        } else {
-                            "personas"
-                        },
-                        entry.tasks,
-                        if entry.tasks == 1 {
-                            "work"
-                        } else {
-                            "works"
-                        },
-                        entry.deliveries,
-                        if entry.deliveries == 1 {
-                            "delivery"
-                        } else {
-                            "deliveries"
-                        },
-                    ))
-                    .size(12.0_f32)
-                    .color(tip_p.muted),
-                );
+            let mut status_parts = Vec::new();
+            if entry.open_human_requests > 0 {
+                status_parts.push(format!("{} awaiting you", entry.open_human_requests));
             }
+            if let Some(ref label) = canceled_text {
+                status_parts.push(label.clone());
+            }
+            if let Some(ref label) = paused_text {
+                status_parts.push(label.clone());
+            }
+            let status_suffix = if status_parts.is_empty() {
+                String::new()
+            } else {
+                format!("  ·  {}", status_parts.join("  ·  "))
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{} {}  ·  {} {}  ·  {} {}{status_suffix}",
+                    entry.people.len(),
+                    if entry.people.len() == 1 {
+                        "persona"
+                    } else {
+                        "personas"
+                    },
+                    entry.tasks,
+                    if entry.tasks == 1 {
+                        "work"
+                    } else {
+                        "works"
+                    },
+                    entry.deliveries,
+                    if entry.deliveries == 1 {
+                        "delivery"
+                    } else {
+                        "deliveries"
+                    },
+                ))
+                .size(12.0_f32)
+                .color(tip_p.muted),
+            );
             if !entry.people.is_empty() {
                 let roster = entry
                     .people
@@ -3992,8 +3864,7 @@ fn workspace_tile(
             action.open = true;
             ui.close();
         }
-        if entry.editable
-            && !entry.people.is_empty()
+        if !entry.people.is_empty()
             && ui.button("Clone ensemble into new workspace…").clicked()
         {
             action.clone_ensemble = true;

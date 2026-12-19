@@ -78,7 +78,7 @@ struct FastSnap {
     actor: String,
     work: String,
     #[serde(default)]
-    observation_through: Option<i64>,
+    observation_through: i64,
     #[serde(default)]
     image_blobs: Vec<(String, String)>,
     #[serde(default)]
@@ -113,14 +113,6 @@ struct FastSnapData {
     tray_3_chosen_pages: Option<FastTray3ChosenPages>,
     #[serde(default)]
     tray_4_receipt: Option<FastTray4Receipt>,
-    #[serde(default)]
-    context_recovery: Value,
-    #[serde(default)]
-    context_accounting: FastAccounting,
-    #[serde(default)]
-    new_events: Vec<Value>,
-    #[serde(default)]
-    selected_resources: Vec<Value>,
 }
 
 impl FastSnapData {
@@ -128,39 +120,25 @@ impl FastSnapData {
         self.tray_4_receipt
             .as_ref()
             .is_some_and(|t| !t.context_recovery.is_null())
-            || !self.context_recovery.is_null()
     }
 
     fn effective_new_events(&self) -> &[Value] {
         self.tray_2_commission
             .as_ref()
-            .filter(|t| !t.new_events.is_empty())
-            .map_or(self.new_events.as_slice(), |t| t.new_events.as_slice())
+            .map_or(&[], |t| t.new_events.as_slice())
     }
 
     fn effective_selected_resources(&self) -> &[Value] {
         self.tray_3_chosen_pages
             .as_ref()
-            .filter(|t| !t.selected_resources.is_empty())
-            .map_or(self.selected_resources.as_slice(), |t| {
-                t.selected_resources.as_slice()
-            })
+            .map_or(&[], |t| t.selected_resources.as_slice())
     }
 
     fn effective_images(&self) -> &[Value] {
         self.tray_4_receipt
             .as_ref()
-            .filter(|t| !t.images.is_empty())
-            .map_or(self.context_accounting.images.as_slice(), |t| {
-                t.images.as_slice()
-            })
+            .map_or(&[], |t| t.images.as_slice())
     }
-}
-
-#[derive(Default, Deserialize)]
-struct FastAccounting {
-    #[serde(default)]
-    images: Vec<Value>,
 }
 
 fn compile_visual_pattern(q: &Query) -> Result<Regex, String> {
@@ -806,24 +784,21 @@ fn contact_sheet_card(
     }
 
     // Quiet 1-line monospace metadata footer (#1/4 · 142 KB · Event #88)
-    let mut footer_bits = vec![
-        format!("#{}/{}", item.position, item.image_count),
+    let footer_text = format!(
+        "#{}/{} · {} · Event #{}",
+        item.position,
+        item.image_count,
         human_bytes(item.bytes),
-    ];
-    if let Some(n) = item.observation_through {
-        footer_bits.push(format!("Event #{n}"));
-    }
-    let footer_text = footer_bits.join(" · ");
-    let mut footer_tip = format!(
-        "Image {} of {} · {} · {} bytes",
+        item.observation_through,
+    );
+    let footer_tip = format!(
+        "Image {} of {} · {} · {} bytes\nDecision input observed through event #{}",
         item.position,
         item.image_count,
         item.mime,
-        number(item.bytes)
+        number(item.bytes),
+        item.observation_through,
     );
-    if let Some(n) = item.observation_through {
-        footer_tip.push_str(&format!("\nDecision input observed through event #{n}"));
-    }
     ui.add(
         egui::Label::new(
             RichText::new(footer_text)

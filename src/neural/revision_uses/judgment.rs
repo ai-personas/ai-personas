@@ -49,7 +49,7 @@ fn outcome(db: &Connection, snapshot: &Snapshot, reference: &str) -> Result<Valu
         crate::neural::context::reconsideration::operator_observation(snapshot, reference)
             == Some(event);
     if event["reference"] != reference
-        || snapshot.observation_through.is_some_and(|last| seq > last)
+        || seq > snapshot.observation_through
         || !(incoming || supplied_record(snapshot, reference, event) || reconsidered)
     {
         return Err(failure(
@@ -91,7 +91,7 @@ fn confirm_result(
         || actor != snapshot.actor
         || target != actor
         || work != snapshot.work
-        || seq <= snapshot.observation_through.unwrap_or(snapshot.cursor)
+        || seq <= snapshot.observation_through
         || !window.is_some_and(|(first, last)| first < seq && seq <= last)
         || !store::written_by(db, &effects, &snapshot.invocation)?
         || effects.body["work"] != work
@@ -237,40 +237,15 @@ pub fn inspect_follow_up(
     let event = outcome(db, snapshot, &interpretation.outcome)?;
     let mut reconstructed =
         development::follow_up_record(db, snapshot, &previous.body, interpretation)?;
-    let mut comparison = reconstructed
-        .as_object_mut()
-        .and_then(|v| v.remove("numerical_comparison"))
-        .ok_or_else(|| failure("The reconstructed observation has no numerical comparison"))?;
-    let mut stored = entry["observation"]
-        .as_object()
-        .ok_or_else(|| failure("Missing original follow-up observation"))?
-        .clone();
-    let comparison_mismatch = if let Some(stored_comp) = stored.remove("numerical_comparison") {
-        let mut expected_comp = comparison.clone();
-        if let (Some(stored_obj), Some(expected_obj)) =
-            (stored_comp.as_object(), expected_comp.as_object_mut())
-        {
-            for key in [
-                "wrapper_digest",
-                "numerical_digest",
-                "prior_wrapper_digest",
-                "prior_numerical_digest",
-                "numerical_change",
-            ] {
-                if !stored_obj.contains_key(key) {
-                    expected_obj.remove(key);
-                }
-            }
-        }
-        stored_comp != expected_comp
-    } else {
-        true
-    };
-    if comparison_mismatch || Value::Object(stored) != reconstructed {
+    if entry["observation"] != reconstructed {
         return Err(failure(
             "The original observation differs from its reconstructed evidence",
         ));
     }
+    let mut comparison = reconstructed
+        .as_object_mut()
+        .and_then(|v| v.remove("numerical_comparison"))
+        .ok_or_else(|| failure("The reconstructed observation has no numerical comparison"))?;
     comparison["question_revision"] = json!(written.reference.handle());
     comparison["judgment_binding"] = json!(author.binding);
     comparison["outcome_kind"] = event["kind"].clone();

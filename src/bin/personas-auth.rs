@@ -11,8 +11,7 @@
 
 use ai_personas::auth::{
     AuthError, AuthFlow, Clock, CredentialRecord, Entropy, IdTokenVerifier, LockedVault, OsEntropy,
-    PendingAuthorization, PendingRegistration, SystemClock, TokenRequest, TokenResponse,
-    TokenTransport, Vault,
+    PendingAuthorization, SystemClock, TokenRequest, TokenResponse, TokenTransport, Vault,
 };
 use clap::{error::ErrorKind, Parser, Subcommand};
 use futures_util::StreamExt;
@@ -46,7 +45,7 @@ const CONFIGURATION_NOTICE: &str = "Refresh does not update saved runtime config
     about = "Explicit host-side Personas SIWC sign-in, refresh, and status",
     after_help = "Select an explicit --vault path. Relative paths and existing aliases resolve to the same account location and lock. No credential discovery occurs. Open the authorization URL in a browser on the same host as this helper. Authentication establishes a grant, not model capability; no inference is performed by sign-in, refresh, or status. Capability digests are structural checks, not proof of actual capability. Refresh does not modify saved workspace configuration; re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-local-llm`/`connect-colab` or `ai-personas neural configure` when saved expiry, model, or account bindings differ."
 )]
-pub(crate) struct Cli {
+struct Cli {
     /// Selected credential file; relative paths and existing aliases are accepted.
     #[arg(long, global = true)]
     vault: Option<PathBuf>,
@@ -144,7 +143,7 @@ fn error_code(error: &AuthError) -> &'static str {
     }
 }
 
-pub(crate) async fn run(cli: Cli) -> Result<i32> {
+async fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Status => {
             let vault = cli.vault.ok_or(AuthError::Vault)?;
@@ -225,13 +224,13 @@ async fn open_locked(path: &Path, create_parent: bool) -> Result<LockedVault> {
     task.await.map_err(|_| AuthError::Vault)?
 }
 
-pub(crate) struct SignInAttempt {
+struct SignInAttempt {
     host_id: String,
     pending: PendingAuthorization,
 }
 
 impl SignInAttempt {
-    pub(crate) fn begin(
+    fn begin(
         guard: &LockedVault,
         redirect_uri: String,
         entropy: &mut dyn Entropy,
@@ -255,46 +254,24 @@ impl SignInAttempt {
         Ok(Self { host_id, pending })
     }
 
-    pub(crate) fn authorization_url(&self) -> &str {
+    fn authorization_url(&self) -> &str {
         self.pending.authorization_url()
     }
 
-    pub(crate) async fn complete(
+    async fn complete(
         self,
         guard: &LockedVault,
         callback: &str,
         transport: &dyn TokenTransport,
         verifier: &IdTokenVerifier,
         clock: &dyn Clock,
-    ) -> Result<CredentialRecord> {
-        self.complete_with_retention(
-            guard,
-            callback,
-            transport,
-            verifier,
-            clock,
-            |registration| guard.retain_pending_registration(registration),
-        )
-        .await
-    }
-
-    // Production always enters through complete with the locked vault writer.
-    // This shared ordering seam also permits offline storage-failure injection.
-    pub(crate) async fn complete_with_retention(
-        self,
-        guard: &LockedVault,
-        callback: &str,
-        transport: &dyn TokenTransport,
-        verifier: &IdTokenVerifier,
-        clock: &dyn Clock,
-        retain: impl FnOnce(&PendingRegistration) -> Result<()>,
     ) -> Result<CredentialRecord> {
         let registration = self
             .pending
             .validate_callback_registration(callback, clock)?;
         // This receipt contains no authorization secrets. Any retention error,
         // including uncertain durability, stops before constructing an exchange.
-        retain(&registration)?;
+        guard.retain_pending_registration(&registration)?;
         let record = self
             .pending
             .exchange(callback, transport, verifier, clock)
@@ -371,7 +348,7 @@ fn emit_record(record: &CredentialRecord) -> Result<()> {
     emit(record_status(record, &SystemClock))
 }
 
-pub(crate) fn record_status(record: &CredentialRecord, clock: &dyn Clock) -> serde_json::Value {
+fn record_status(record: &CredentialRecord, clock: &dyn Clock) -> serde_json::Value {
     let metadata = record.metadata();
     // Handoff checks refresh fences and stale handles as well as expiry.
     let current = record.handoff(clock).is_ok();
@@ -408,12 +385,12 @@ fn emit(value: serde_json::Value) -> Result<()> {
     output.flush().map_err(|_| AuthError::Protocol)
 }
 
-pub(crate) struct HttpsTransport {
+struct HttpsTransport {
     client: reqwest::Client,
 }
 
 impl HttpsTransport {
-    pub(crate) fn new() -> Result<Self> {
+    fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
             .https_only(true)
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -430,7 +407,7 @@ impl HttpsTransport {
         Ok(Self { client })
     }
 
-    pub(crate) fn build_token_request(&self, request: TokenRequest) -> Result<reqwest::Request> {
+    fn build_token_request(&self, request: TokenRequest) -> Result<reqwest::Request> {
         if request.endpoint != TOKEN_ENDPOINT {
             return Err(AuthError::Protocol);
         }
@@ -526,7 +503,7 @@ fn http_error(error: reqwest::Error) -> AuthError {
     }
 }
 
-pub(crate) fn jwks_url(configuration: &[u8]) -> Result<Url> {
+fn jwks_url(configuration: &[u8]) -> Result<Url> {
     #[derive(Deserialize)]
     struct Configuration {
         issuer: String,
@@ -580,7 +557,7 @@ fn valid_percent_encoding(bytes: &[u8]) -> bool {
     true
 }
 
-pub(crate) fn parse_callback_request(bytes: &[u8], port: u16) -> Result<String> {
+fn parse_callback_request(bytes: &[u8], port: u16) -> Result<String> {
     if port == 0
         || bytes.len() > MAX_CALLBACK_HEADER_BYTES
         || !bytes.is_ascii()

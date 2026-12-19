@@ -1,5 +1,4 @@
 //! Read-only operator view of a question in actual accepted calls.
-mod trail;
 use super::{
     character, context::Snapshot, failure, provider_evidence, revision_uses, store, tray, Result,
 };
@@ -20,29 +19,8 @@ fn supplies(
             seen.insert((reference.to_owned(), source));
         }
     };
-    let agenda = tray::development_view(data);
-    add(&agenda["recent_personal_reminder"]["reference"], "reminder");
-    for item in agenda["personal_reminders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        add(&item["reference"], "reminder");
-        if item["after_your_observation"]["prediction"].is_string() {
-            add(&item["reference"], "interpreted_prediction");
-        }
-    }
-    for item in agenda["revisit_cues"].as_array().into_iter().flatten() {
-        add(&item["reference"], "revisit_cue");
-        if item["after_your_observation"]["prediction"].is_string() {
-            add(&item["reference"], "interpreted_prediction");
-        }
-    }
-    for item in agenda["later_feedback"].as_array().into_iter().flatten() {
-        add(&item["question"], "activity_feedback");
-    }
-    // Only these envelopes can supply a question body. A search hit, forecast
-    // or later-feedback pointer may quote its text without supplying the edition.
+    // Only these envelopes can supply a question body. A search hit
+    // may quote its text without supplying the edition.
     let mut records = Vec::new();
     for item in tray::selected_resources(data) {
         records.push((item, "selected_record"));
@@ -93,7 +71,7 @@ fn supplies(
 }
 
 /// Follow one logical question across all of its immutable revisions. A supplied
-/// pointer, a full read, a recorded application and a revision have separate evidence.
+/// pointer, a full read, and a revision have separate evidence.
 pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
     let question = store::exact(db, reference)?;
     if question.reference.kind != "development" || question.reference.handle() != reference {
@@ -103,7 +81,6 @@ pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
     let owner = question.body["owner"]
         .as_str()
         .ok_or_else(|| failure("Question has no owner"))?;
-    let trail = trail::Trail::load(db, owner, id)?;
     let prefix = format!("development:{id}@");
     let mut versions = BTreeSet::new();
     let mut writes: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -142,12 +119,9 @@ pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
         let accepted = provider_evidence::accepted(db, owner, &call, true)?;
         let (supplied, full_question) = supplies(db, &accepted.snapshot, &prefix, &versions)?;
         let revised = writes.remove(&call).unwrap_or_default();
-        let application = trail.at(id, &call);
-        let reads = trail.reads(&accepted.snapshot)?;
-        if supplied.is_empty() && revised.is_empty() && application.is_none() && reads.is_empty() {
+        if supplied.is_empty() && revised.is_empty() {
             continue;
         }
-        let findings: Vec<Value> = Vec::new();
         let s = &accepted.snapshot;
         let identity = &s.data["identity"];
         if identity["id"] != owner || identity["epoch"] != s.epoch || identity["active_model"] != json!(s.model) {
@@ -168,9 +142,7 @@ pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
         let considered = tray::decision_considered_experience(&decision);
         decisions.push(json!({"decision":format!("experience:{call}@1"),"work":work,"accepted_at":time,"accepted_utc":utc,
             "input":format!("object:{input}"),"response":format!("object:{response}"),"provider_receipt":format!("object:{receipt}"),
-            "supplied":supplied,"full_question_supplied":full_question,"revisions_written":revised,"application":application.map(|u|&u.reference),
-            "application_detail":application.map(|u|json!({"action":u.body["action"],"watch_for":u.body["watch_for"],"question_input":u.body["question_input"]})),
-            "application_reads":reads,"findings_recorded":findings,
+            "supplied":supplied,"full_question_supplied":full_question,"revisions_written":revised,
             "epoch":s.model.as_ref().map(|_|s.epoch),"input_package":s.model.as_ref().map(|p|format!("object:{p}")),
             "character_use":usage.as_ref().ok().and_then(Option::as_ref),"character_use_error":usage.as_ref().err().map(ToString::to_string),
             "next_model_choice":next,"next_model_reason":decision["next_model"]["reason"],
@@ -184,12 +156,8 @@ pub fn inspect(db: &Connection, reference: &str) -> Result<Value> {
         .filter(|d| d["supplied"].as_array().is_some_and(|v| !v.is_empty()))
         .count();
     let full = decisions.iter().filter(|d| d["full_question_supplied"] == true).count();
-    let applied = decisions
-        .iter()
-        .filter(|d| d["application"].is_string())
-        .count();
     Ok(
         json!({"question":reference,"owner":owner,"scope":"All revisions of this question in accepted decisions",
-        "decisions_supplied":supplied,"decisions_with_full_question":full,"decisions_applied":applied,"decisions":decisions}),
+        "decisions_supplied":supplied,"decisions_with_full_question":full,"decisions":decisions}),
     )
 }

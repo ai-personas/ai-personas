@@ -856,7 +856,7 @@ impl fmt::Display for ColabServingEngine {
 #[serde(rename_all = "snake_case")]
 pub enum ColabAuthMode {
     #[default]
-    #[serde(rename = "oauth2", alias = "o_auth2")]
+    #[serde(rename = "oauth2")]
     OAuth2,
     Adc,
 }
@@ -865,7 +865,7 @@ impl ColabAuthMode {
     pub fn parse(raw: &str) -> Option<Self> {
         let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         match norm.as_str() {
-            "oauth2" | "oauth" | "o_auth2" | "colab" | "default" => Some(Self::OAuth2),
+            "oauth2" | "oauth" | "colab" | "default" => Some(Self::OAuth2),
             "adc" | "gcloud" | "application_default" => Some(Self::Adc),
             _ => None,
         }

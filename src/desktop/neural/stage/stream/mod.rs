@@ -611,10 +611,6 @@ pub(super) struct TermRowsCache {
 
 /// Persistent Stage state for the Always-Live Real-Time Streaming & Visual Delta Dock.
 pub(crate) struct StreamMonitorState {
-    /// Whether the docked live band is open (defaults to `true` — open on launch).
-    pub(crate) open: bool,
-    /// Kept synced with `size == DockSize::Expanded` so existing callers never break.
-    pub(crate) theater_expanded: bool,
     /// Optionally restrict the Live Minds gallery to actively working personas.
     pub(crate) filter_live_only: bool,
     /// Active dock tab (`LiveAndChanges`, `FlowAndOutputs`, `DeltaSequence`, `RawLog`).
@@ -647,7 +643,7 @@ pub(crate) struct StreamMonitorState {
     selected_delta_rev: Option<u64>,
     /// One-shot scroll target inside `DeltaSequence` filmstrip (triggered by density rail or Prev/Next).
     pub(super) pending_delta_scroll_rev: Option<u64>,
-    last_generation: u64,
+    last_records_generation: u64,
     personas: BTreeMap<String, PersonaStreamTrace>,
     flow_counts_cache: Option<FlowCountsCache>,
     flow_relays_cache: Option<FlowRelaysCache>,
@@ -659,8 +655,6 @@ pub(crate) struct StreamMonitorState {
 impl Default for StreamMonitorState {
     fn default() -> Self {
         Self {
-            open: true,
-            theater_expanded: false,
             filter_live_only: false,
             mode: DockMode::LiveAndChanges,
             size: DockSize::Docked,
@@ -677,7 +671,7 @@ impl Default for StreamMonitorState {
             delta_newest_first: true,
             selected_delta_rev: None,
             pending_delta_scroll_rev: None,
-            last_generation: 0,
+            last_records_generation: 0,
             personas: BTreeMap::new(),
             flow_counts_cache: None,
             flow_relays_cache: None,
@@ -689,11 +683,9 @@ impl Default for StreamMonitorState {
 }
 
 impl StreamMonitorState {
-    /// Transition dock size while keeping legacy `open` and `theater_expanded` flags in sync.
+    /// Transition dock size (`Ticker`, `Docked`, or `Expanded`).
     pub(crate) fn set_size(&mut self, size: DockSize) {
         self.size = size;
-        self.open = size != DockSize::Ticker;
-        self.theater_expanded = size == DockSize::Expanded;
     }
 
     /// Select a specific flow relay inside `FlowAndOutputs`, optionally expanding in-place.
@@ -711,25 +703,13 @@ impl StreamMonitorState {
         }
     }
 
-    fn sync_from_legacy_flags(&mut self) {
-        if !self.open && self.size != DockSize::Ticker {
-            self.size = DockSize::Ticker;
-            self.theater_expanded = false;
-        } else if self.open && self.size == DockSize::Ticker {
-            self.size = DockSize::Docked;
-            self.theater_expanded = false;
-        } else {
-            self.theater_expanded = self.size == DockSize::Expanded;
-        }
-    }
-
     /// Sample real `stream_bytes` progression for every persona in `model`.
     /// Performs zero work on completely static idle workspaces.
     pub(crate) fn record_sample(&mut self, model: &StageModel, ui_time: f64) {
         if !ui_time.is_finite() || ui_time < 0.0_f64 {
             return;
         }
-        let gen_changed = model.generation != self.last_generation;
+        let gen_changed = model.records_generation != self.last_records_generation;
         let any_live = model.personas.iter().any(|p| p.state.is_live());
         let any_decaying = self.personas.values().any(|t| {
             t.was_live
@@ -810,7 +790,7 @@ impl StreamMonitorState {
         if gen_changed {
             let valid: BTreeSet<&str> = model.personas.iter().map(|p| p.id.as_str()).collect();
             self.personas.retain(|id, _| valid.contains(id.as_str()));
-            self.last_generation = model.generation;
+            self.last_records_generation = model.records_generation;
         }
     }
 

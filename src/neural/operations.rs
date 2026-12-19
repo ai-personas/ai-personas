@@ -80,8 +80,8 @@ pub(super) fn check_appraisal_input(db: &Connection, snapshot: &Snapshot, apprai
             super::development::observed_experience(db, snapshot, event)?;
         }
         if feature.evidence.iter().any(|r|
-            (r.starts_with("question_use:") || r.starts_with("development:")) && !super::development::observed(snapshot, r)) {
-            return Err(failure("Select the exact development or question_use record for a full read before referencing it in an appraisal."));
+            r.starts_with("development:") && !super::development::observed(snapshot, r)) {
+            return Err(failure("Select the exact development record for a full read before referencing it in an appraisal."));
         }
     }
     Ok(())
@@ -780,8 +780,6 @@ fn validate_pegboard_meta(db: &Connection, meta: &tools::PegboardMeta) -> Result
         }
         let ancestor_author = ancestor.body["last_content_author"]
             .as_str()
-            .or_else(|| ancestor.body["owner"].as_str())
-            .or_else(|| ancestor.body["created_by"].as_str())
             .unwrap_or("unknown")
             .to_owned();
         return Ok(Some(ancestor_author));
@@ -1110,8 +1108,6 @@ pub fn save_asset(
                     .and_then(|anc| {
                         anc.body["last_content_author"]
                             .as_str()
-                            .or_else(|| anc.body["owner"].as_str())
-                            .or_else(|| anc.body["created_by"].as_str())
                             .map(str::to_owned)
                     })
                     .unwrap_or_else(|| "unknown".to_owned());
@@ -1383,7 +1379,6 @@ fn prepare_workspace_file_claim(
     if !matches!(op.tool.as_str(), "workspace.write" | "workspace.edit") {
         return Ok(None);
     }
-    let has_table = store::has_table(db, "workspace_files")?;
     let root = working_dir.filter(|dir| dir.is_dir());
 
     let check_in_flight = |tracked: &Option<store::WorkspaceFileHead>, norm_path: &str| -> Result<()> {
@@ -1408,11 +1403,7 @@ fn prepare_workspace_file_claim(
     if op.tool == "workspace.write" {
         let w: tools::WorkspaceWrite = decode(&op.input)?;
         let norm_path = super::workspace::normalize_relative_path(&w.path)?;
-        let tracked = if has_table {
-            store::get_workspace_file(db, &norm_path)?
-        } else {
-            None
-        };
+        let tracked = store::get_workspace_file(db, &norm_path)?;
         check_in_flight(&tracked, &norm_path)?;
         let last_author = tracked.as_ref().map(|h| h.author.as_str());
         let cross_peer = last_author.is_some_and(|a| a != snapshot.actor);
@@ -1466,7 +1457,7 @@ fn prepare_workspace_file_claim(
             (String::new(), 0)
         };
 
-        return Ok(has_table.then(|| store::WorkspaceFileHead {
+        return Ok(Some(store::WorkspaceFileHead {
             path: norm_path,
             sha256: existing_sha256,
             bytes: existing_bytes,
@@ -1482,11 +1473,7 @@ fn prepare_workspace_file_claim(
     // `workspace.edit`
     let e: tools::WorkspaceEdit = decode(&op.input)?;
     let norm_path = super::workspace::normalize_relative_path(&e.path)?;
-    let tracked = if has_table {
-        store::get_workspace_file(db, &norm_path)?
-    } else {
-        None
-    };
+    let tracked = store::get_workspace_file(db, &norm_path)?;
     check_in_flight(&tracked, &norm_path)?;
     let last_author = tracked.as_ref().map(|h| h.author.as_str());
     let cross_peer = last_author.is_some_and(|a| a != snapshot.actor);
@@ -1582,7 +1569,7 @@ fn prepare_workspace_file_claim(
         (String::new(), 0)
     };
 
-    Ok(has_table.then(|| store::WorkspaceFileHead {
+    Ok(Some(store::WorkspaceFileHead {
         path: norm_path,
         sha256: existing_sha256,
         bytes: existing_bytes,
@@ -2079,10 +2066,7 @@ fn collect_actor_observed_evidence(
             let handle = format!("{kind}:{rec_id}@{rev}");
             if kind == "asset" {
                 if let Ok(body) = serde_json::from_slice::<Value>(&raw) {
-                    let authored = body["last_content_author"]
-                        .as_str()
-                        .or_else(|| body["owner"].as_str())
-                        == Some(actor);
+                    let authored = body["last_content_author"].as_str() == Some(actor);
                     if authored && !is_imported_or_registered_asset(db, &body)? {
                         fully_observed.insert(handle);
                         if let Some(blob) = body["blob"].as_str() {
@@ -2127,10 +2111,7 @@ fn collect_actor_observed_evidence(
             };
             let handle = format!("{kind}:{rec_id}@{rev}");
             if kind == "asset" {
-                let authored = body["last_content_author"]
-                    .as_str()
-                    .or_else(|| body["owner"].as_str())
-                    == Some(actor);
+                let authored = body["last_content_author"].as_str() == Some(actor);
                 if !authored {
                     continue;
                 }
@@ -5104,7 +5085,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             }
             if part.declined{return Err(failure("declined participation cannot perform operations"));}
             if tools::is_external(&op.tool) {
-                validate_external(db,&persona,&op,snapshot.development_version)?;
+                validate_external(db,&persona,&op)?;
                 let effect_id = id("effect")?;
                 let ws_claim = prepare_workspace_file_claim(
                     db,
@@ -5296,7 +5277,7 @@ pub(super) fn check_observed_reply(
     super::experience::check_reply(db, &snapshot.work, Some(&snapshot.actor), to, parent)
 }
 
-pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation, version: u32) -> Result<()> {
+pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> Result<()> {
     match op.tool.as_str() {
         "command.install" => {
             let input: super::commands::Install = decode(&op.input)?;
@@ -5437,7 +5418,7 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation, ver
             if x.probes.is_empty() {
                 return Err(failure("Assessment requires at least one probe (hypothetical situation or replay_decision) to compare."));
             }
-            let subject = super::assessment::Subject::resolve(db, persona, &x, version)?;
+            let subject = super::assessment::Subject::resolve(db, persona, &x)?;
             for p in &x.probes {
                 subject.prepare(db, persona, p)?;
             }

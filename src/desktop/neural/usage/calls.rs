@@ -70,13 +70,12 @@ fn estimate_receipt_row_height(
     h
 }
 
-fn call_kind_badge(call: &Value, p: theme::Palette) -> (&'static str, Color32) {
+fn call_kind_badge(call: &Value) -> (&'static str, Color32) {
     let label = call_kind_pill_label(call);
     let tone = match call_kind(call) {
         CallKind::OrdinaryTurn => TEAL,
         CallKind::BirthInit => theme::BLUE,
         CallKind::BlindTwin => PURPLE,
-        CallKind::LegacyPreDecision => p.muted,
     };
     (label, tone)
 }
@@ -515,7 +514,7 @@ pub(super) fn call_list(
                             let actor = s(call, "actor");
                             let actor_name = persona_name(personas, actor);
                             let call_num = base_offset + i + 1;
-                            let (kind_label, kind_tone) = call_kind_badge(call, p);
+                            let (kind_label, kind_tone) = call_kind_badge(call);
                             let (state_label, state_tone) = call_state_badge(call, p);
                             let total_str = call["usage"]["total_tokens"]
                                 .as_u64()
@@ -1041,7 +1040,7 @@ fn paint_expanded_call_detail(ui: &mut Ui, call: &Value, p: theme::Palette) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                let (kind_label, kind_tone) = call_kind_badge(call, p);
+                let (kind_label, kind_tone) = call_kind_badge(call);
                 design::pill_tag(ui, kind_label, kind_tone, false, true);
                 ui.label(
                     RichText::new(format!(

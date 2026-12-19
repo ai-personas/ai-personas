@@ -3075,7 +3075,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let activities: Vec<(String, String)> =
             self.home_index.activities.iter().map(|a| (a.id.clone(), a.title.clone())).collect();
-        let generation = self.stage.model.generation;
+        let generation = self.stage.model.records_generation;
         let cache_hit = self.stage.usage_sigils_generation == generation
             && self.stage.usage_sigils_work.as_deref() == Some(self.work.as_str());
         if !cache_hit {

@@ -1690,61 +1690,17 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
         .transpose()?
         .unwrap_or_default();
     for mode in [Stream::Stdout, Stream::Stderr] {
+        if !selected.contains(&mode) {
+            continue;
+        }
         let name = match mode {
             Stream::Stdout => "stdout",
             Stream::Stderr => "stderr",
         };
         let observed = &mut run[name];
         let Some(object_ref) = observed["object"].as_str().map(str::to_owned) else {
-            if selected.contains(&mode) {
-                return Err(failure("Missing local stream reference"));
-            }
-            continue;
+            return Err(failure("Missing local stream reference"));
         };
-        if !selected.contains(&mode) {
-            // Redact any secrets from legacy inline excerpts before projecting to the model.
-            if let Some(excerpt_str) = observed
-                .get("excerpt")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            {
-                let redacted = crate::secret_hygiene::redact_text(&excerpt_str, &live_secrets);
-                if redacted.redacted_count > 0 {
-                    observed["excerpt"] = Value::String(redacted.text);
-                    observed["secrets_redacted"] = json!(true);
-                    observed["redacted"] = json!(true);
-                    observed["body_complete"] = json!(false);
-                    observed["lead_only_not_full_read"] = json!(true);
-                }
-            }
-            // Backfill consistent stream metadata fields on legacy receipts as well.
-            if let Some(total) = observed["bytes"].as_u64() {
-                if observed.get("reference").is_none() {
-                    observed["reference"] = json!(object_ref);
-                }
-                if observed.get("total_bytes").is_none() {
-                    observed["total_bytes"] = json!(total);
-                }
-                let capture_complete = observed["capture_complete"].as_bool().unwrap_or(true);
-                let complete =
-                    capture_complete && observed["excerpt_complete"].as_bool().unwrap_or(false);
-                if observed.get("body_complete").is_none() {
-                    observed["body_complete"] = json!(complete);
-                }
-                if observed.get("lead_only_not_full_read").is_none() {
-                    observed["lead_only_not_full_read"] = json!(!complete);
-                }
-                if observed.get("range").is_none() {
-                    let end = if complete {
-                        total
-                    } else {
-                        observed["excerpt"].as_str().map_or(0, |s| s.len() as u64).min(total)
-                    };
-                    observed["range"] = json!([0, end]);
-                }
-            }
-            continue;
-        }
         let reference = object_ref
             .strip_prefix("object:")
             .ok_or_else(|| failure("Missing local stream reference"))?;

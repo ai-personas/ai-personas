@@ -3533,7 +3533,8 @@ fn cached_mind_peers(
 ) -> Arc<MindPeersCache> {
     let eff_work = view.scope_work.or(person.work.as_deref());
     if let Some(cached) = state.mind_peers_cache.as_ref() {
-        if cached.model_gen == view.model.generation
+        if cached.records_gen == view.model.records_generation
+            && cached.timeline_gen == view.model.timeline_generation
             && cached.flow_gen == view.flow.generation
             && cached.persona_id == person.id
             && cached.scope_work.as_deref() == eff_work
@@ -3671,7 +3672,8 @@ fn cached_mind_peers(
     let compact_hdr = format!("PASSED WITH PEERS · {compact_summary}");
 
     let built = Arc::new(MindPeersCache {
-        model_gen: view.model.generation,
+        records_gen: view.model.records_generation,
+        timeline_gen: view.model.timeline_generation,
         flow_gen: view.flow.generation,
         persona_id: person.id.clone(),
         scope_work: eff_work.map(str::to_owned),

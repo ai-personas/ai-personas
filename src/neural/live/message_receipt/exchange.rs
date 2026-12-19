@@ -94,7 +94,7 @@ fn full_input(
         || s.work != event.work
         || s.model.is_none()
         || tray::has_context_recovery(&s.data)
-        || s.observation_through.is_some_and(|n| n < event.seq)
+        || s.observation_through < event.seq
     {
         return Ok(None);
     }
@@ -152,12 +152,9 @@ fn first_receipt(
             EXISTS(SELECT 1 FROM json_each({}) e WHERE
                 json_extract(e.value,'$.experience')=?4 OR json_extract(e.value,'$.supplied_result.record.reference')=?4)
             OR EXISTS(SELECT 1 FROM json_each({}) r WHERE
-                json_extract(r.value,'$.record.reference')=?4 OR json_extract(r.value,'$.considered')=?4)
-            OR EXISTS(SELECT 1 FROM json_each({}) v WHERE
-                json_extract(v.value,'$.experience')=?4)) ORDER BY i.rowid",
+                json_extract(r.value,'$.record.reference')=?4 OR json_extract(r.value,'$.considered')=?4)) ORDER BY i.rowid",
         tray::SQL_SNAP_NEW_EVENTS_JSON,
         tray::SQL_SNAP_SELECTED_RESOURCES_JSON,
-        tray::SQL_SNAP_BEFORE_ACTION_EVIDENCE_JSON,
     );
     let mut q = db.prepare(&sql)?;
     let mut rows = q.query(params![event.invocation, event.target, event.work, handle])?;
@@ -213,7 +210,7 @@ pub(super) fn direct(db: &Connection, event: &Event, parent: &Event) -> Result<V
     }
     let (choice, sent) = published(db, event)?;
     let s = &choice.accepted.snapshot;
-    if parent.seq > s.observation_through.unwrap_or(s.cursor) {
+    if parent.seq > s.observation_through {
         return Err(failure("Parent message is later than the answering input"));
     }
     operations::check_observed_reply(db, s, to, &handle)?;

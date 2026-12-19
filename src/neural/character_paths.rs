@@ -33,28 +33,6 @@ pub(super) fn package(db: &Connection, digest: &str, owner: &str) -> Result<Mode
     Ok(package)
 }
 
-/// Historical pre-action deliberation routes were retired in favor of the
-/// canonical Slot-4 two-turn weather refresh (`AppraisalChoice::Refresh`).
-pub fn pre_action_source(
-    _db: &Connection,
-    _owner: &str,
-    _work: &str,
-    _call: &str,
-) -> Result<Option<String>> {
-    Ok(None)
-}
-
-/// Historical pause lookup retained for callers inspecting archived runs.
-#[allow(dead_code)]
-pub(super) fn received_pause(
-    _db: &Connection,
-    _owner: &str,
-    _work: &str,
-    _call: &str,
-) -> Result<Option<(String, super::provider_evidence::Accepted)>> {
-    Ok(None)
-}
-
 pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Value> {
     let use_query = query.decision.strip_prefix("character_use:");
     let decision = match use_query {
@@ -109,7 +87,7 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
     let numerical = recorded.numerical_digest(&contract).map_err(failure)?;
     if supply["model"] != digest
         || supply["contract"] != recorded.contract
-        || (!verified["numerical"].is_null() && verified["numerical"] != numerical)
+        || verified["numerical"] != numerical
         || serde_json::to_value(&paths.outputs)? != supply["outputs"]
     {
         return Err(failure(
@@ -183,9 +161,6 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
         "supplied":{"package":format!("object:{digest}"),"numerical":numerical,"paths":paths},"alternate":alternate,
         "coordinates":"Direct terms use direct[row,column]. Hidden inputs use hidden[unit,column], hidden_bias[unit,0] and output[row,unit]. Unlisted weights are zero. By default only hidden units with a nonzero output weight appear.",
         "scope":"Verified supplied inclinations and local forward arithmetic. Any alternate is evaluated on this decision's recorded appraisal."});
-    if let Some(choice) = choice.get("work_choice").filter(|v| v.is_object()) {
-        report["choice"]["work_choice"] = choice.clone();
-    }
     if !accepted.snapshot.image_blobs.is_empty() {
         report["ordered_image_inputs"] = serde_json::to_value(super::image_inputs::ordered(db, &accepted.snapshot.image_blobs)?)?;
     }

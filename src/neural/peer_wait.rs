@@ -2,7 +2,7 @@
 //! issue in this activity. Neither assigns work nor changes the peer's state.
 use super::{
     context::Snapshot,
-    failure, now,
+    failure,
     protocol::{Continuation, Operation, Participation, PeerPublication, PublicationKind},
     store, tray, Result,
 };
@@ -23,66 +23,6 @@ pub(super) const MIN_FUTURE_WAKE_SECS: i64 = 5;
 pub(super) fn is_future_wake(wake_at_unix: i64, snapshot: &Snapshot, adopt_now: i64) -> bool {
     let reference_unix = snapshot.data["now_unix"].as_i64().unwrap_or(adopt_now);
     wake_at_unix > reference_unix.saturating_add(MIN_FUTURE_WAKE_SECS)
-}
-
-/// Effective future wake deadline for a persisted `Continuation::Wait`.
-///
-/// Legacy workspaces may contain a persisted `Wait` whose `wake_at_unix` was copied
-/// directly from `snapshot.now_unix` or set `<= decision_created_unix + 5`. Treat such
-/// non-future deadlines as event-only waits (`Ok(None)`) so legacy workspaces never
-/// spin at 0 ms in an infinite loop or mask peer-wait deadlocks. Valid short timers
-/// whose inference elapsed past `wake_at_unix` remain due (`Ok(Some(*ts))`).
-pub(super) fn effective_wake_at_unix(
-    db: &Connection,
-    part: &Participation,
-) -> Result<Option<i64>> {
-    let Continuation::Wait {
-        wake_at_unix: Some(ts),
-        ..
-    } = &part.continuation
-    else {
-        return Ok(None);
-    };
-    let part_id = format!("{}/{}", part.work, part.persona);
-    let decision_times: Option<(i64, i64)> = db
-        .query_row(
-            "SELECT v.created, i.created
-             FROM versions v
-             JOIN invocations i ON i.id = v.invocation
-             WHERE v.kind = 'participation'
-               AND v.id = ?1
-               AND i.work = ?2
-               AND i.actor = ?3
-               AND i.state = 'accepted'
-             ORDER BY v.revision DESC
-             LIMIT 1",
-            params![part_id, part.work, part.persona],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let created_at = match decision_times {
-        Some((v_created, inv_created)) => v_created.min(inv_created),
-        None => {
-            let v_created: Option<i64> = db
-                .query_row(
-                    "SELECT created FROM versions
-                     WHERE kind = 'participation' AND id = ?1
-                     ORDER BY revision DESC
-                     LIMIT 1",
-                    [&part_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match v_created {
-                Some(ts_created) => ts_created,
-                None => return Ok(Some(*ts)),
-            }
-        }
-    };
-    if *ts <= created_at.saturating_add(MIN_FUTURE_WAKE_SECS) {
-        return Ok(None);
-    }
-    Ok(Some(*ts))
 }
 
 /// Check whether an event `(kind, target)` emitted in this activity will actually
@@ -234,11 +174,6 @@ fn has_active_execution(
                 item["work"].as_str().is_none_or(|w| w == work) && item["state"] != "uncertain"
             })
         }))
-        || exec["background_jobs"].as_array().is_some_and(|a| {
-            a.iter().any(|item| {
-                item["work"].as_str().is_none_or(|w| w == work) && item["state"] != "uncertain"
-            })
-        })
 }
 
 /// True when `op` mutates shared/workspace/persona state or emits a peer-visible
@@ -307,7 +242,6 @@ fn asset_feedback_recipient(db: &Connection, op: &Operation) -> Option<String> {
     }
     asset.body["last_content_author"]
         .as_str()
-        .or_else(|| asset.body["owner"].as_str())
         .map(str::to_owned)
 }
 
@@ -573,7 +507,7 @@ fn check_peer_cycle_state(
             }
             return Ok(CycleState::Alive);
         };
-        if wake_at_unix.is_some() && effective_wake_at_unix(db, &part)?.is_some() {
+        if wake_at_unix.is_some() {
             return Ok(CycleState::Alive);
         }
         if has_live_invocation_or_outbox(db, &snapshot.work, peer)? {
@@ -685,28 +619,6 @@ fn has_open_cross_activity_request(db: &Connection, work: &str, actor: &str) -> 
 /// waits where watched/active peers are blocked with no active outbox/timer and
 /// no operation in this turn waking them (unless this wait itself sets
 /// `wake_at_unix` or a non-peer event wake in `on_events`).
-#[allow(dead_code)]
-pub(super) fn validate_with_ops(
-    db: &Connection,
-    snapshot: &Snapshot,
-    on_peer_settled: &[String],
-    on_peer_publication: &[PeerPublication],
-    wake_at_unix: Option<i64>,
-    on_events: &[String],
-    operations: &[Operation],
-) -> Result<()> {
-    validate_with_ops_at(
-        db,
-        snapshot,
-        on_peer_settled,
-        on_peer_publication,
-        wake_at_unix,
-        on_events,
-        operations,
-        now(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_with_ops_at(
     db: &Connection,

@@ -146,13 +146,6 @@ fn projection(db: &Connection, subject: &Subject, call: &str) -> Result<Value> {
     if let Some(alt_numerical) = &subject.alternate_numerical {
         entry["comparison_numerical_digest"] = json!(alt_numerical);
     }
-    if let Some(stance) = current
-        .response
-        .get("character_stance")
-        .filter(|v| v.is_object())
-    {
-        entry["character_stance"] = stance.clone();
-    }
     Ok(entry)
 }
 

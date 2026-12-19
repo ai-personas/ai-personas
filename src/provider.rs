@@ -907,7 +907,7 @@ pub enum Failure {
     HttpStatus,
     #[error("HTTP response was not an unencoded SSE stream")]
     ContentType,
-    // Historical receipts retain this label; current stream counting uses Unrepresentable.
+    // Local stream, frame, or carrier resource limit exceeded; counter overflow uses Unrepresentable.
     #[error("local resource limit exceeded")]
     Limit,
     #[error("observed value cannot be represented")]
@@ -1989,7 +1989,7 @@ impl ReqwestTransport {
     pub fn build_request(&self, request: HttpRequest) -> Result<reqwest::Request, Failure> {
         use reqwest::header::HeaderValue;
         let profile = request.mode.wire_profile();
-        if !secret_valid(&request.bearer, 16_384) {
+        if !secret_valid(&request.bearer) {
             return Err(Failure::InvalidCredential);
         }
         let authorization_text = if profile.authorization_scheme.is_empty() {
@@ -2027,7 +2027,7 @@ impl ReqwestTransport {
         }
         match (profile.account_header, request.account_header.as_ref()) {
             (Some(name), Some(account)) => {
-                if !secret_valid(account, 512) {
+                if !secret_valid(account) {
                     return Err(Failure::InvalidCredential);
                 }
                 let mut value = HeaderValue::from_str(account.expose())
@@ -2235,9 +2235,9 @@ impl Inner {
         if !grant_matches(settings.mode, grant) {
             return Err(Failure::GrantMismatch);
         }
-        if !secret_valid(&bearer, 16_384)
-            || !secret_valid(&account, 512)
-            || !secret_valid(&bundle.evidence_account, 512)
+        if !secret_valid(&bearer)
+            || !secret_valid(&account)
+            || !secret_valid(&bundle.evidence_account)
         {
             return Err(Failure::InvalidCredential);
         }
@@ -2583,7 +2583,7 @@ fn response_only_body_with_chat_extensions(
         include_openrouter_cache_control,
         images,
     )?);
-    let offer_web_search = web_search::enabled(profile.id, schema);
+    let offer_web_search = web_search::enabled(profile.id);
     let instructions = if offer_web_search {
         RESEARCH_INSTRUCTIONS
     } else {
@@ -2712,7 +2712,7 @@ impl ModelProvider for DirectProvider {
             } else {
                 encoded(&body_value)?
             };
-            let web_search_offered = web_search::enabled(profile.id, &request.output_schema)
+            let web_search_offered = web_search::enabled(profile.id)
                 && body_value
                     .get("tools")
                     .and_then(Value::as_array)
@@ -3127,7 +3127,7 @@ fn grant_matches(mode: AccessMode, grant: Option<OAuthGrant>) -> bool {
             )
     )
 }
-fn secret_valid(secret: &Secret, _historical_maximum: usize) -> bool {
+fn secret_valid(secret: &Secret) -> bool {
     !secret.0.is_empty() && secret.0.bytes().all(|b| b.is_ascii_graphic())
 }
 fn identifier(s: &str) -> bool {
