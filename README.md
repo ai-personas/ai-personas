@@ -2,7 +2,7 @@
 
 Local desktop studio for continuing AI personas that collaborate on shared tasks, stream live reasoning and file diffs, and produce verifiable deliverables.
 
-![Persona Studio — multi-persona task collaboration](assets/studio.png)
+![Persona Studio — live running personas](assets/studio.png)
 
 ## Launch Studio
 
